@@ -14,4 +14,10 @@ whole directories a build does not read: Aether's `tests`, `docs` (but for
 A change made here is a commit of its own after that one, so
 `git log -p -- vendor/aether` shows what differs from upstream and can be sent back.
 
+## Changed here
+
+- **aether, `compiler/codegen/codegen_stmt.c`**: `return v` from a `-> T!` function
+  takes a reference and wraps a variant, as `return v, ""` did. Before, a struct or
+  sum holding a slice was freed twice. `tests/syntax/test_result_value_slot_owned.ae`.
+
 ae3d is not vendored: neither app draws in 3D.
