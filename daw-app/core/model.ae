@@ -12,7 +12,7 @@ exports (
     new_track, new_synth, new_project, default_project, copy_project, alloc_id,
     copy_midi, copy_device, track_index, find_clip, find_midi, find_device, find_section, asset_of,
     clip_length, clip_fades, ticks_to_seconds, seconds_to_ticks, seconds_of, ticks_of, bpm_at, seconds_between, ticks_per_bar, ticks_per_beat, project_end,
-    track_color, next_track_color, PALETTE_LEN, MAX_SEND, MAX_TRIM, section_start, param_value, is_audible, passes_solo, copy_lane
+    track_color, next_track_color, PALETTE_LEN, MAX_SEND, MAX_TRIM, section_start, param_value, is_audible, passes_solo, feeds, Edge, edges_into, copy_lane
 )
 
 import core.tempo
@@ -43,7 +43,15 @@ struct Param { id: string  value: float }
 
 // One card in a track's chain. `kind` names a definition in core.devices, and
 // params holds a value for each parameter that definition has.
-struct Device { id: long  kind: string  name: string  enabled: bool  params: Param[] }
+struct Device {
+    id: long
+    kind: string
+    name: string
+    enabled: bool
+    params: Param[]
+    key: long                // the track it listens to instead of its own sound, 0 for none
+    preset: string           // the last one loaded, "" for none
+}
 
 struct Note { id: int  pitch: int  start: long  length: long  velocity: int }
 
@@ -246,7 +254,7 @@ copy_lane(l: Lane) -> Lane {
 copy_device(d: Device) -> Device {
     Param[] params = []
     for v in d.params { params.push(v) }
-    return Device { id: d.id, kind: d.kind, name: d.name, enabled: d.enabled, params: params }
+    return Device { id: d.id, kind: d.kind, name: d.name, enabled: d.enabled, params: params, key: d.key, preset: d.preset }
 }
 
 // ── Finding things ─────────────────────────────────────────────────────────
@@ -368,6 +376,39 @@ next_track_color(p: *Project) -> int {
 // Heard now: not muted, and soloed if anything is. A return stays open to what
 // a soloed track sends it.
 is_audible(p: *Project, index: int) -> bool { return !p.tracks[index].mute && passes_solo(p, index) }
+
+// A track that one needs the sound of: `must` when it is sent there, and otherwise
+// for a device to listen to.
+struct Edge { from: int  must: bool }
+
+edges_into(p: *Project, to: int) -> Edge[] {
+    Edge[] out = []
+    for (i = 0; i < to; i++) {
+        ss = p.tracks[i].sends
+        for (k = 0; k < ss.len; k++) { if ss[k].target == p.tracks[to].id { out.push(Edge { from: i, must: true })  break } }
+    }
+    ds = p.tracks[to].devices
+    for (k = 0; k < ds.len; k++) {
+        if ds[k].key != 0 {
+            i = track_index(p, ds[k].key)
+            if i >= 0 && i != to { out.push(Edge { from: i, must: false }) }
+        }
+    }
+    return out
+}
+
+// Whether what is on track `from` comes to be heard, or listened to, on `to`.
+feeds(p: *Project, from: int, to: int) -> bool {
+    seen = make([]bool, p.tracks.len)
+    int[] left = []
+    left.push(to)
+    for (n = 0; n < left.len; n++) {
+        t = left[n]
+        if t == from { return true }
+        if !seen[t] { seen[t] = true  for e in edges_into(p, t) { left.push(e.from) } }
+    }
+    return false
+}
 
 passes_solo(p: *Project, index: int) -> bool {
     if p.tracks[index].solo || p.tracks[index].kind == TrackKind.Return { return true }

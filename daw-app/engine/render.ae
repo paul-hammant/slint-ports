@@ -16,7 +16,7 @@ exports ( Renderer, new_renderer, load_sound, render_block, render_song, reset, 
 
 import core.model
 import core.automation
-import core.model (Project, Track, TrackKind, Clip, MidiClip, Synth, Lane)
+import core.model (Project, Track, TrackKind, Clip, MidiClip, Device, Synth, Lane)
 import engine.dsp
 import engine.dsp (Now)
 import engine.effects
@@ -39,7 +39,9 @@ const OF_DEVICE: int = 0
 const OF_SYNTH: int = 1
 const OF_BYPASS: int = 2             // a device that is off, passing the time
 const OF_TRACK: int = 3              // a track waiting for the latest one
-const OF_SEND: int = 4               // and a send: this and up, one each
+const OF_OWN: int = 4                // what a track plays, waiting for what its devices listen to
+const OF_KEY: int = 5                // what one of them does listen to, waiting for the track
+const OF_SEND: int = 6               // and a send: this and up, one each
 
 struct Loaded { asset: long  sound: Sound }
 // A key held down on a keyboard, or ringing on: when it went down and up by the
@@ -345,10 +347,12 @@ _strip(t: Track, l: float[], b: float[], n: int) {
     }
 }
 
-// A track's chain, on frames that are already `behind` the song. One that is off
-// is still as late as when it is on, or switching it would move the track.
-_run_devices(r: *Renderer, t: Track, now: Now, behind: int, l: float[], b: float[], n: int) {
-    late = behind
+// A track's chain, on frames that are already as late as the plan has them. One that
+// is off is still as late as when it is on, or switching it would move the track.
+_run_devices(r: *Renderer, p: *Project, ti: int, t: Track, now: Now, plan: Plan, ls: float[][], rs: float[][], n: int) {
+    l = ls[ti]
+    b = rs[ti]
+    late = plan.before[ti]
     for (k = 0; k < t.devices.len; k++) {
         d = t.devices[k]
         own = effects.latency(d, now.rate)
@@ -357,7 +361,21 @@ _run_devices(r: *Renderer, t: Track, now: Now, behind: int, l: float[], b: float
             mi = _memory(r, d.id, OF_DEVICE, room.state, room.line)
             heard = now
             heard.beat = now.beat - late / now.rate * now.bpm / 60.0
-            effects.run(d, r.memory[mi].z, r.memory[mi].dl, r.memory[mi].dr, l, b, n, heard)
+            z = r.memory[mi].z
+            dl = r.memory[mi].dl
+            dr = r.memory[mi].dr
+            if effects.listens(d) {
+                heard.keyed = true
+                from = _source(p, d, plan.place, ti)
+                kl = make([]float, n)    // silence, if there is no such track
+                kr = make([]float, n)
+                if from >= 0 {           // as it leaves its fader
+                    kl = _part(ls[from], 0, n)
+                    kr = _part(rs[from], 0, n)
+                    _wait(r, d.id, OF_KEY, late - plan.after[from], kl, kr, n)
+                }
+                effects.run(d, z, dl, dr, kl, kr, l, b, n, heard)
+            } else { effects.run(d, z, dl, dr, l, b, l, b, n, heard) }
         } else { _wait(r, d.id, OF_BYPASS, own, l, b, n) }
         late = late + own
     }
@@ -389,33 +407,74 @@ _wait(r: *Renderer, id: long, part: int, frames: int, l: float[], b: float[], n:
     z[0] = at * 1.0
 }
 
-// How late each track is in the mix: as sound reaches its devices, and after them.
-// A return waits for the latest of what is sent to it.
-struct Lateness { before: int[]  after: int[]  most: int }
+// The order the tracks are made in, each after all it is sent or listens to; and how
+// late each is in the mix, as sound reaches its devices and after them. One waits
+// for the latest of what comes to it.
+struct Plan { order: int[]  place: int[]  before: int[]  after: int[]  most: int }
 
-_lateness(p: *Project, rate: float) -> Lateness {
+_plan(p: *Project, rate: float) -> Plan {
     count = p.tracks.len
+    order = make([]int, count)
+    place = make([]int, count)
     before = make([]int, count)
     after = make([]int, count)
     most = 0
-    for (i = 0; i < count; i++) {
+    for (i = 0; i < count; i++) { place[i] = -1 }
+    for (n = 0; n < count; n++) {
+        t = _next(p, place)
+        order[n] = t
+        place[t] = n
+        for e in model.edges_into(p, t) { if e.must && after[e.from] > before[t] { before[t] = after[e.from] } }
         own = 0
-        ds = p.tracks[i].devices
-        for (k = 0; k < ds.len; k++) { own = own + effects.latency(ds[k], rate) }
-        after[i] = before[i] + own
-        if after[i] > most { most = after[i] }
-        ss = p.tracks[i].sends
-        for (k = 0; k < ss.len; k++) {
-            to = model.track_index(p, ss[k].target)
-            if to > i && after[i] > before[to] { before[to] = after[i] }
+        ds = p.tracks[t].devices
+        for (k = 0; k < ds.len; k++) {
+            // What it listens to has to be here by when the sound gets to it.
+            from = _source(p, ds[k], place, t)
+            if from >= 0 && after[from] - own > before[t] { before[t] = after[from] - own }
+            own = own + effects.latency(ds[k], rate)
+        }
+        after[t] = before[t] + own
+        if after[t] > most { most = after[t] }
+    }
+    return Plan { order: order, place: place, before: before, after: after, most: most }
+}
+
+// The first track with nothing left to wait for. Where tracks listen to each other
+// in a ring, one of the ring goes first, and hears nothing.
+_next(p: *Project, place: int[]) -> int {
+    ring = -1
+    rest = -1
+    for (t = 0; t < p.tracks.len; t++) {
+        if place[t] < 0 {
+            ready = true
+            sent = true
+            round = false
+            for e in model.edges_into(p, t) {
+                if place[e.from] < 0 {
+                    ready = false
+                    if e.must { sent = false } else if model.feeds(p, t, e.from) { round = true }
+                }
+            }
+            if ready { return t }
+            if sent && round && ring < 0 { ring = t }
+            if rest < 0 { rest = t }
         }
     }
-    return Lateness { before: before, after: after, most: most }
+    if ring >= 0 { return ring }
+    return rest
+}
+
+// The track a device on track `t` listens to, or -1 if that is not made before it.
+_source(p: *Project, d: Device, place: int[], t: int) -> int {
+    if d.key == 0 { return -1 }
+    i = model.track_index(p, d.key)
+    if i < 0 || place[i] < 0 || place[i] >= place[t] { return -1 }
+    return i
 }
 
 // How many frames after its place in the song a sound is heard, for what the
 // devices need to see ahead: the same for every track.
-latency(r: *Renderer, p: *Project) -> int { late = _lateness(p, r.rate * 1.0)  return late.most }
+latency(r: *Renderer, p: *Project) -> int { late = _plan(p, r.rate * 1.0)  return late.most }
 
 // ── The mix ────────────────────────────────────────────────────────────────
 
@@ -508,10 +567,11 @@ _piece(r: *Renderer, p: *Project, from: long, n: int, start: long, end_: long, o
     at = _tick(p, r, start)
     into = (from - start) as int
     of = (end_ - start) as int
-    late = _lateness(p, r.rate * 1.0)
+    late = _plan(p, r.rate * 1.0)
     now = Now { rate: r.rate * 1.0, bpm: model.bpm_at(p, at as long), beat: _tick(p, r, from) / 960.0, playing: !r.still }
 
-    for (ti = 0; ti < count; ti++) {
+    for (turn = 0; turn < count; turn++) {
+        ti = late.order[turn]
         l = ls[ti]
         b = rs[ti]
         // Automation is of the song, and what comes through here is that much behind it.
@@ -527,7 +587,8 @@ _piece(r: *Renderer, p: *Project, from: long, n: int, start: long, end_: long, o
         if kind == TrackKind.Audio && !r.still { _play_clips(p, r, ti, from, l, b, n) }
         if kind == TrackKind.Audio && t.monitor && !r.recorded { _play_input(r, t, l, b, n) }
         if kind == TrackKind.Instrument { _play_midi(p, r, t, from, l, b, n) }
-        _run_devices(r, t, now, late.before[ti], l, b, n)
+        if kind != TrackKind.Return { _wait(r, t.id, OF_OWN, late.before[ti], l, b, n) }
+        _run_devices(r, p, ti, t, now, late, ls, rs, n)
 
         _strip(out, l, b, n)
         heard = !out.mute && model.passes_solo(p, ti)
@@ -550,10 +611,11 @@ _piece(r: *Renderer, p: *Project, from: long, n: int, start: long, end_: long, o
         }
         // One armed and not monitored shows what it is about to record.
         if kind == TrackKind.Audio && t.arm && !t.monitor && !r.recorded {
-            for (i = 0; i < n; i++) { l[i] = 0.0  b[i] = 0.0 }
-            _play_input(r, t, l, b, n)
-        }
-        _note_level(r, t.id, l, b, n)
+            wl = make([]float, n)
+            wr = make([]float, n)
+            _play_input(r, t, wl, wr, n)
+            _note_level(r, t.id, wl, wr, n)
+        } else { _note_level(r, t.id, l, b, n) }
     }
     if !r.recorded { r.count = r.count + n  _tend(r, p) }
     if r.click && !r.still { _metronome(r, p, from - late.most, out_l, out_r, n) }
@@ -565,7 +627,7 @@ _piece(r: *Renderer, p: *Project, from: long, n: int, start: long, end_: long, o
     _note_level(r, 0, out_l, out_r, n)
 }
 
-_send(r: *Renderer, p: *Project, ti: int, pre: bool, late: Lateness, l: float[], b: float[], ls: float[][], rs: float[][], n: int) {
+_send(r: *Renderer, p: *Project, ti: int, pre: bool, late: Plan, l: float[], b: float[], ls: float[][], rs: float[][], n: int) {
     ss = p.tracks[ti].sends
     for (k = 0; k < ss.len; k++) {
         if ss[k].pre == pre {

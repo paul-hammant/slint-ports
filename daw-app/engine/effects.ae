@@ -6,10 +6,10 @@
 // `room_for` says how much that is, and all of it nothing is a device at rest.
 // The frames may come in pieces of any length: the sound is the same.
 
-exports ( Room, room_for, latency, run )
+exports ( Room, room_for, latency, listens, run )
 
 import core.model (Device)
-import engine.dsp (Now)
+import engine.dsp (Now, on)
 import engine.dynamics
 import engine.echo
 import engine.eq
@@ -25,6 +25,9 @@ import engine.tone
 struct Room { state: int  line: int }
 
 room_for(kind: string, rate: float) -> Room {
+    if kind == "utility" { return Room { state: tone.UTILITY_Z, line: 0 } }
+    if kind == "auto-filter" { return Room { state: tone.FILTER_Z, line: 0 } }
+    if kind == "distortion" { return Room { state: tone.BENT_Z, line: tone.CLIP_LINE } }
     if kind == "limiter" { return Room { state: dynamics.LIMITER_Z, line: dynamics.limiter_line(rate) } }
     if kind == "gate" { return Room { state: dynamics.GATE_Z, line: dynamics.gate_line(rate) } }
     if kind == "glue-compressor" { return Room { state: dynamics.GLUE_Z, line: dynamics.GLUE_LINE + 9 } }
@@ -43,7 +46,7 @@ room_for(kind: string, rate: float) -> Room {
     if kind == "declipper" { return Room { state: restore.CLIPPED_Z, line: restore.declipper_line(rate) } }
     if kind == "denoiser" { return Room { state: 4, line: restore.denoiser_line(rate) } }
     if kind == "grains" { return Room { state: grains.GRAINS_Z, line: grains.grains_line(rate) } }
-    if kind == "delay" { return Room { state: 1, line: space.delay_line(rate) } }
+    if kind == "delay" { return Room { state: space.DELAY_Z, line: space.delay_line(rate) } }
     if kind == "reverb" { return Room { state: space.REVERB_Z, line: space.reverb_line(rate) } }
     if kind == "pitch-shifter" { return Room { state: 4, line: pitch.shifter_line(rate) } }
     return Room { state: 16, line: 0 }
@@ -56,6 +59,7 @@ latency(d: Device, rate: float) -> int {
     if kind == "gate" { return dynamics.gate_late(rate) }
     if kind == "glue-compressor" || kind == "transient-shaper" { return dynamics.GLUE_LATE }
     if kind == "ring-mod" { return modulation.RING_LATE }
+    if kind == "distortion" { return tone.BENT_LATE }
     if kind == "soft-clipper" || kind == "tapesaturation" { return tone.CLIP_LATE }
     if kind == "pitch-shifter" { return pitch.shifter_late(rate) }
     if kind == "mastering-limiter" { return mastering.mastering_late(d, rate) }
@@ -64,16 +68,26 @@ latency(d: Device, rate: float) -> int {
     return 0
 }
 
-// `n` frames of l and b, in place.
-run(d: Device, z: float[], dl: float[], dr: float[], l: float[], b: float[], n: int, now: Now) {
-    if d.kind == "utility" { tone.utility(d, l, b, n) }
+// Whether it is to go by another track and not by its own sound: it has been given
+// one, and is switched to it.
+listens(d: Device) -> bool {
+    if d.key == 0 { return false }
+    if d.kind == "compressor" { return on(d, "sidechainEnable") }
+    if d.kind == "glue-compressor" { return on(d, "sidechain") }
+    return d.kind == "echo" && on(d, "duck_key")
+}
+
+// `n` frames of l and b, in place. `kl` and `kr` are what a device that can listen
+// to another track hears, or l and b themselves.
+run(d: Device, z: float[], dl: float[], dr: float[], kl: float[], kr: float[], l: float[], b: float[], n: int, now: Now) {
+    if d.kind == "utility" { tone.utility(d, z, l, b, n, now) }
     if d.kind == "auto-filter" { tone.auto_filter(d, z, l, b, n, now) }
-    if d.kind == "distortion" { tone.distortion(d, z, l, b, n, now) }
+    if d.kind == "distortion" { tone.distortion(d, z, dl, dr, l, b, n, now) }
     if d.kind == "delay" { space.delay(d, z, dl, dr, l, b, n, now) }
-    if d.kind == "compressor" { dynamics.compressor(d, z, l, b, n, now) }
+    if d.kind == "compressor" { dynamics.compressor(d, z, kl, kr, l, b, n, now) }
     if d.kind == "limiter" { dynamics.limiter(d, z, dl, dr, l, b, n, now) }
     if d.kind == "gate" { dynamics.gate(d, z, dl, dr, l, b, n, now) }
-    if d.kind == "glue-compressor" { dynamics.glue(d, z, dl, dr, l, b, n, now) }
+    if d.kind == "glue-compressor" { dynamics.glue(d, z, dl, dr, kl, kr, l, b, n, now) }
     if d.kind == "transient-shaper" { dynamics.transient(d, z, l, b, n, now) }
     if d.kind == "tremolo" { modulation.tremolo(d, z, l, b, n, now) }
     if d.kind == "autopanner" { modulation.autopanner(d, z, l, b, n, now) }
@@ -92,7 +106,7 @@ run(d: Device, z: float[], dl: float[], dr: float[], l: float[], b: float[], n: 
     if d.kind == "multiband-compressor" { dynamics.multiband(d, z, l, b, n, now) }
     if d.kind == "trance-gate" { modulation.trance_gate(d, z, l, b, n, now) }
     if d.kind == "channeleq" { eq.channel_eq(d, z, l, b, n, now) }
-    if d.kind == "echo" { echo.echo(d, z, dl, dr, l, b, n, now) }
+    if d.kind == "echo" { echo.echo(d, z, dl, dr, kl, kr, l, b, n, now) }
     if d.kind == "mastering-limiter" { mastering.mastering(d, z, dl, dr, l, b, n, now) }
     if d.kind == "declipper" { restore.declipper(d, z, dl, dr, l, b, n, now) }
     if d.kind == "denoiser" { restore.denoiser(d, z, dl, dr, l, b, n, now) }

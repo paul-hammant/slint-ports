@@ -17,6 +17,7 @@ import core.automation
 import core.devices
 import core.devices (ParamDef, Format)
 import core.model
+import core.presets
 import core.model (Track, TrackKind, Device, Synth)
 import core.taper
 import engine.render
@@ -146,6 +147,53 @@ _shown(d: Device, def: int, page: string) -> int[] {
     return out
 }
 
+// Under the name: the preset, with the one before and after it a click away; and for
+// a device that can, what it listens to.
+_strip(_ctx: ptr, st: *Studio, d: Device, def: int, w: float) {
+    id = d.id
+    wide = w - 20.0
+    if devices.has_key(def) { wide = (w - 24.0) / 2.0 }
+    name = d.preset
+    if name == "" { name = "Presets" } else if presets.is_changed(d) { name = "${name}*" }
+    icon_button(_ctx, 9.0, 33.0, 15.0, icons.CHEVRON_LEFT, 9.0, 1.3, 0x8e8f93, false, "${d.name} previous preset") callback { studio.step_preset(st, id, -1) }
+    icon_button(_ctx, 10.0 + wide - 14.0, 33.0, 15.0, icons.CHEVRON_RIGHT, 9.0, 1.3, 0x8e8f93, false, "${d.name} next preset") callback { studio.step_preset(st, id, 1) }
+    _opener(_ctx, 25.0, 33.0, wide - 30.0, name, "${d.name} preset") callback |mx: float, my: float| {
+        MenuItem[] items = []
+        for (i = 0; i < presets.preset_count(def); i++) { p = presets.preset_at(def, i)  items.push(menu.item(i, p.name, "", p.name == d.preset)) }
+        studio.open_menu(st, items, mx, my) callback |i: int| { studio.load_preset(st, id, i) }
+    }
+    if !devices.has_key(def) { return }
+    heard = "No sidechain"
+    if d.key != 0 {
+        heard = "Key: a track that is gone"
+        i = model.track_index(st.doc.project, d.key)
+        if i >= 0 { heard = "Key: ${st.doc.project.tracks[i].name}" }
+    }
+    _opener(_ctx, 14.0 + wide, 33.0, wide, heard, "${d.name} sidechain") callback |mx: float, my: float| {
+        MenuItem[] items = []
+        items.push(menu.item(-1, "None", "", d.key == 0))
+        items.push(menu.rule())
+        ts = st.doc.project.tracks
+        for (i = 0; i < ts.len; i++) { if ts[i].id == d.key || studio.may_listen(st, id, i) { items.push(menu.item(i, "${i + 1} ${ts[i].name}", "", ts[i].id == d.key)) } }
+        studio.open_menu(st, items, mx, my) callback |i: int| {
+            if i < 0 { studio.listen_to(st, id, 0) } else { studio.listen_to(st, id, st.doc.project.tracks[i].id) }
+        }
+    }
+}
+
+// Words in a well that open a menu below them: `open` is |x, y| in the window.
+_opener(_ctx: ptr, x: float, y: float, w: float, text: string, label: string, open: @keep fn) {
+    wash(_ctx, x, y, w, 15.0, 4.0, 0x17181b, 1.0)
+    element(_ctx, x, y, w, 15.0) {
+        ink = 0xa6a8ad
+        if hovering(label) { ink = tokens.WHITE }
+        text_elided(6.0, 7.5, w - 20.0, text, 8.6, paint.BOLD, ink)
+        path_icon(icons.CHEVRON_DOWN, w - 13.0, 3.0, 9.0, 1.3, ink)
+        mx, my = menu.window_xy(0.0, 16.0)
+        touch_area(label) { clicked() callback { call(open, mx, my) } }
+    }
+}
+
 _card(_ctx: ptr, st: *Studio, track: long, d: Device, at: int, count: int, x: float, hex: int) -> float {
     def = devices.find(d.kind)
     pages = devices.pages_of(def)
@@ -173,7 +221,8 @@ _card(_ctx: ptr, st: *Studio, track: long, d: Device, at: int, count: int, x: fl
     if !d.enabled { inner = faded(box, 0.5) }
     // The picture, the pages' names under it, and the dials.
     top = 188.0 - (rows - 1) * 74.0
-    tall = top - 44.0
+    tall = top - 62.0
+    _strip(inner, st, d, def, w)
     if pages.len > 0 {
         tall = tall - 14.0
         wide = (w - 20.0) / pages.len
@@ -181,9 +230,9 @@ _card(_ctx: ptr, st: *Studio, track: long, d: Device, at: int, count: int, x: fl
             text_button(inner, 10.0 + k * wide, top - 21.0, wide - 3.0, 14.0, pages[k], 9.0, pages[k] == page, "${d.name} page ${pages[k]}") callback { studio.turn_page(st, id, k) }
         }
     }
-    if d.kind == "channeleq" { eq_picture(inner, st, d, 10.0, 34.0, w - 20.0, tall, hex) }
-    else if d.kind == "trance-gate" { step_picture(inner, st, d, 10.0, 34.0, w - 20.0, tall, hex) }
-    else { face(inner, d, 10.0, 34.0, w - 20.0, tall, hex) }
+    if d.kind == "channeleq" { eq_picture(inner, st, d, 10.0, 52.0, w - 20.0, tall, hex) }
+    else if d.kind == "trance-gate" { step_picture(inner, st, d, 10.0, 52.0, w - 20.0, tall, hex) }
+    else { face(inner, d, 10.0, 52.0, w - 20.0, tall, hex) }
     for (k = 0; k < shown.len; k++) {
         _knob_cell(inner, st, track, 12.0 + (k % cols) * CELL, top + (k / cols) * 74.0, d, devices.param_at(def, shown[k]), hex)
     }

@@ -1,0 +1,442 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// presets.ae: the factory presets of each device, as the original has them. A
+// value one does not name is where the device starts it.
+
+exports ( Preset, preset_count, preset_at, preset_find, loaded, is_changed, KEY_SWITCHES )
+
+import core.devices
+import core.model
+import core.model (Device, Param)
+import std.string
+
+// `values` is names and numbers by turns, a space between them.
+struct Preset { name: string  values: string }
+
+// The parameters that follow whether a device has a key to listen to: a preset
+// never says.
+const KEY_SWITCHES[] = ["sidechainEnable", "sidechain"]
+// For listening in a certain way for a moment: a preset puts them back.
+const PASSING[] = ["listen", "unity_monitor", "delta_monitor", "bass_mono_audition"]
+// While this is on, it and the mix stay.
+const LOCK: string = "mix_lock"
+
+preset_count(def: int) -> int { return FIRST[def + 1] - FIRST[def] }
+preset_at(def: int, i: int) -> Preset { return PRESETS[FIRST[def] + i] }
+
+// Which one goes by a name, or -1.
+preset_find(def: int, name: string) -> int {
+    for (i = 0; i < preset_count(def); i++) { p = preset_at(def, i)  if p.name == name { return i } }
+    return -1
+}
+
+_is_one(names: string[], id: string) -> bool {
+    for n in names { if n == id { return true } }
+    return false
+}
+
+// What a preset says of a parameter.
+_said(p: Preset, id: string, otherwise: float) -> float {
+    at = string.index_of(" ${p.values}", " ${id} ")
+    if at < 0 { return otherwise }
+    from = at + string.length(id) + 1
+    rest = string.substring(p.values, from, string.length(p.values))
+    end = string.index_of(rest, " ")
+    if end < 0 { end = string.length(rest) }
+    v, err = string.to_float(string.substring(rest, 0, end))
+    if err != "" { return otherwise }
+    return v
+}
+
+// What a device's parameters are once a preset is loaded on it.
+loaded(d: Device, i: int) -> Param[] {
+    def = devices.find(d.kind)
+    p = preset_at(def, i)
+    locked = model.param_value(d, LOCK, 0.0) >= 0.5
+    Param[] out = []
+    for (k = 0; k < devices.param_count(def); k++) {
+        r = devices.param_at(def, k)
+        v = _said(p, r.id, r.start)
+        if _is_one(PASSING[..], r.id) { v = r.start }
+        if _is_one(KEY_SWITCHES[..], r.id) || locked && (r.id == LOCK || r.id == "mix") { v = model.param_value(d, r.id, r.start) }
+        out.push(Param { id: r.id, value: v })
+    }
+    return out
+}
+
+// Whether a device is no longer as its preset has it.
+is_changed(d: Device) -> bool {
+    def = devices.find(d.kind)
+    i = preset_find(def, d.preset)
+    if i < 0 { return false }
+    for v in loaded(d, i) {
+        r = devices.param_at(def, devices.param_index(def, v.id))
+        off = model.param_value(d, v.id, r.start) - v.value
+        if off < 0.0 { off = -off }
+        if off > 0.0001 * (r.hi - r.lo) { return true }
+    }
+    return false
+}
+
+// Where each device's begin, in the order of core.devices, and where the last's end.
+const FIRST[] = [
+    0, 7, 23, 33, 57, 63, 68, 76, 84, 94, 105, 115, 125, 135, 145, 156, 164, 170, 176, 181, 186, 214, 226,
+    238, 246, 262, 276, 300, 308, 345, 349, 353
+]
+const PRESETS[] = [
+    Preset { name: "Headroom -12 dB", values: "gain -12" },
+    Preset { name: "Sub Focus 90 Hz", values: "bass_mono 1 bass_mono_freq 90" },
+    Preset { name: "Half Width", values: "width 50" },
+    Preset { name: "Wider 150%", values: "width 150 bass_mono 1 bass_mono_freq 150" },
+    Preset { name: "Clean Up DC", values: "dc_filter 1" },
+    Preset { name: "Polarity Flip Both", values: "phase_l 1 phase_r 1" },
+    Preset { name: "Left Mic Centred", values: "channel_mode 1 gain -3" },
+    Preset { name: "Gentle Dusk", values: "frequency 3200 resonance 0.12" },
+    Preset { name: "Thin Air", values: "filter_type 1 frequency 700 resonance 0.08 slope 1" },
+    Preset { name: "Through the Wall", values: "frequency 300 resonance 0.1 slope 1" },
+    Preset { name: "Bar Sweep Down", values: "frequency 1200 resonance 0.35 slope 1 lfo_amount 40 lfo_sync 1 lfo_rate_sync 0 lfo_shape 1" },
+    Preset { name: "Half-Note Breathe", values: "frequency 900 resonance 0.28 lfo_amount 30 lfo_sync 1 lfo_rate_sync 1 lfo_shape 0 mix 90" },
+    Preset { name: "Wide Drift", values: "frequency 1800 resonance 0.2 lfo_amount 24 lfo_rate_free 0.15 lfo_shape 0 lfo_stereo 120" },
+    Preset { name: "Dotted Wub", values: "frequency 400 resonance 0.42 slope 1 drive 6 lfo_amount 40 lfo_sync 1 lfo_rate_sync 8 lfo_shape 0" },
+    Preset { name: "Sixteenth Gate", values: "frequency 650 resonance 0.3 slope 1 lfo_amount 34 lfo_sync 1 lfo_rate_sync 10 lfo_shape 3" },
+    Preset { name: "Stepped Chatter", values: "filter_type 2 frequency 1400 resonance 0.3 lfo_amount 28 lfo_sync 1 lfo_rate_sync 7 lfo_shape 4" },
+    Preset { name: "Wandering Notch", values: "filter_type 3 frequency 1000 resonance 0.4 lfo_amount 30 lfo_rate_free 0.3 lfo_shape 5 lfo_stereo 90" },
+    Preset { name: "Quack", values: "filter_type 2 frequency 450 resonance 0.45 drive 3 env_amount 48 env_attack 3 env_release 120" },
+    Preset { name: "Pluck Opener", values: "frequency 300 resonance 0.25 slope 1 env_amount 60 env_attack 0.5 env_release 250" },
+    Preset { name: "Duck Under", values: "frequency 8000 resonance 0.2 slope 1 env_amount -48 env_attack 2 env_release 400" },
+    Preset { name: "Saw Rise", values: "filter_type 1 frequency 200 resonance 0.18 lfo_amount 36 lfo_sync 1 lfo_rate_sync 0 lfo_shape 2" },
+    Preset { name: "Crunch Box", values: "filter_type 2 frequency 1100 resonance 0.15 slope 1 drive 12" },
+    Preset { name: "DJ High Sweep", values: "mode 1 dj_position 0.35 resonance 0.25" },
+    Preset { name: "Edge of Breakup", values: "drive 18 tone 7500 output_gain -2.5" },
+    Preset { name: "Velvet Tube", values: "drive 28 tone 8200 mode 2 bias 35 mix 65 output_gain -3" },
+    Preset { name: "Amp Stack", values: "drive 52 tone 4200 output -8 output_gain -1.5" },
+    Preset { name: "Clipped Snare", values: "drive 42 tone 10500 mode 3 output -6 mix 70 output_gain -2" },
+    Preset { name: "Low End Hair", values: "drive 36 tone 2600 mix 40 output_gain -3.5" },
+    Preset { name: "Octave Fuzz", values: "drive 70 tone 3800 mode 1 bias 25 output -9 output_gain -3" },
+    Preset { name: "Telephone Grit", values: "drive 60 tone 1500 mode 3 output -4 output_gain -4" },
+    Preset { name: "Starved Tube", values: "drive 80 tone 5600 mode 2 bias 70 output -7 output_gain -2" },
+    Preset { name: "Parallel Heat", values: "drive 85 tone 6500 mix 30 output -6 output_gain -1" },
+    Preset { name: "Wrecked", values: "drive 100 tone 9000 mode 1 bias 90 output -12 output_gain -3" },
+    Preset { name: "Clean Quarter Repeat", values: "timeDivision 6 feedback 32 mix 28 mode 1 eq0Freq 170 eq0Enabled 1" },
+    Preset { name: "Dotted Drive", values: "timeDivision 8 feedback 42 mix 27 mode 1 eq0Freq 210 eq0Enabled 1 eq5Freq 9500 eq5Enabled 1" },
+    Preset { name: "Eighth Pulse", values: "timeDivision 9 feedback 28 mix 30 mode 1 eq0Freq 190 eq0Enabled 1" },
+    Preset { name: "Triplet Skip", values: "timeDivision 10 feedback 33 mix 32 mode 1 eq0Freq 240 eq0Enabled 1" },
+    Preset { name: "Long Half Tail", values: "timeDivision 3 feedback 22 mix 33 mode 1 eq0Freq 260 eq0Enabled 1 eq5Freq 7500 eq5Enabled 1" },
+    Preset { name: "Rockabilly Slap", values: "feedback 6 mix 34 mode 0 eq0Freq 140 eq0Enabled 1 sync 0 timeMs 95" },
+    Preset { name: "Short Clean Slap", values: "feedback 4 mix 26 mode 1 eq0Freq 230 eq0Enabled 1 eq5Freq 7500 eq5Enabled 1 sync 0 timeMs 72" },
+    Preset { name: "Wide Double", values: "feedback 0 modSpeed 0.45 modDepth 25 mix 38 mode 1 eq0Freq 160 eq0Enabled 1 sync 0 timeMs 21 link 0 timeMsR 33" },
+    Preset { name: "Precedence Spread", values: "feedback 0 mix 100 mode 1 sync 0 dry 0 timeMs 2 link 0 timeMsR 17" },
+    Preset { name: "Bounce Eighths", values: "timeDivision 9 feedback 48 stereoWidth 200 mix 40 mode 1 eq0Freq 220 eq0Enabled 1" },
+    Preset { name: "Bounce Dotted", values: "timeDivision 8 feedback 44 stereoWidth 185 mix 38 mode 1 eq0Freq 230 eq0Enabled 1 eq5Freq 9000 eq5Enabled 1" },
+    Preset { name: "Bounce Quarters", values: "timeDivision 6 feedback 38 stereoWidth 170 mix 36 mode 1 eq0Freq 190 eq0Enabled 1" },
+    Preset { name: "Offset Quarter / Triplet", values: "timeDivision 6 feedback 30 mix 30 mode 1 eq0Freq 210 eq0Enabled 1 link 0 timeDivisionR 7" },
+    Preset { name: "Offset Eighth / Dotted", values: "timeDivision 9 feedback 36 mix 34 mode 1 eq0Freq 230 eq0Enabled 1 link 0 timeDivisionR 8" },
+    Preset { name: "Warm Tape Repeats", values: "timeDivision 6 feedback 46 grit 25 modSpeed 0.7 modDepth 15 mix 33 mode 0 eq0Freq 160 eq0Enabled 1" },
+    Preset { name: "Stretched Tape", values: "timeDivision 8 feedback 52 grit 50 modSpeed 1.1 modDepth 55 mix 40 mode 0 eq0Freq 240 eq0Enabled 1 eq5Freq 3800 eq5Enabled 1" },
+    Preset { name: "Analog Chip Echo", values: "timeDivision 9 feedback 42 grit 28 modSpeed 0.45 modDepth 22 mix 35 mode 2 eq0Freq 180 eq0Enabled 1 eq5Freq 4200 eq5Enabled 1" },
+    Preset { name: "Broken Radio", values: "timeDivision 10 feedback 48 grit 85 modSpeed 2.2 modDepth 40 mix 48 mode 2 eq0Freq 500 eq0Enabled 1 eq5Freq 2300 eq5Enabled 1" },
+    Preset { name: "Dub Space", values: "timeDivision 8 feedback 70 modDepth 12 stereoWidth 150 mix 50 mode 0 eq0Freq 320 eq0Enabled 1 eq5Freq 2200 eq5Enabled 1" },
+    Preset { name: "Runaway Dub", values: "timeDivision 6 feedback 88 grit 18 mix 30 mode 0 eq0Freq 420 eq0Enabled 1 eq5Freq 1600 eq5Enabled 1" },
+    Preset { name: "Muffled Repeats", values: "timeDivision 6 feedback 58 mix 24 mode 1 eq0Freq 220 eq0Enabled 1 eq4Freq 2800 eq4Gain -10 eq5Freq 3600 eq5Enabled 1" },
+    Preset { name: "Send: Quarter", values: "timeDivision 6 feedback 38 mix 100 mode 1 eq0Freq 210 eq0Enabled 1 dry 0" },
+    Preset { name: "Send: Dotted", values: "timeDivision 8 feedback 42 mix 100 mode 1 eq0Freq 210 eq0Enabled 1 eq5Freq 9500 eq5Enabled 1 dry 0" },
+    Preset { name: "Send: Bounce", values: "timeDivision 9 feedback 44 stereoWidth 190 mix 100 mode 1 eq0Freq 210 eq0Enabled 1 dry 0" },
+    Preset { name: "Gentle Leveler", values: "threshold -18 ratio 2 attack 20 release 250 knee 12 makeup_gain 3 style 3" },
+    Preset { name: "Vocal Rider", values: "threshold -22 ratio 3 attack 8 release 160 knee 8 makeup_gain 4 style 1" },
+    Preset { name: "Drum Snap", values: "threshold -20 ratio 5 attack 25 release 80 knee 3 makeup_gain 3 style 2" },
+    Preset { name: "Bass Hold", values: "threshold -26 ratio 4 attack 12 release 180 knee 6 makeup_gain 4.5" },
+    Preset { name: "Parallel Crush", values: "threshold -40 ratio 12 attack 2 release 120 knee 0 makeup_gain 12 mix 35 style 2" },
+    Preset { name: "Bus Glue", values: "threshold -14 ratio 1.8 attack 30 release 400 knee 16 makeup_gain 1.5 style 3" },
+    Preset { name: "Ceiling Guard", values: "ceiling -0.5 release 150 lookahead 4" },
+    Preset { name: "Hot Master", values: "ceiling -0.8 release 70 lookahead 3 input_gain 8" },
+    Preset { name: "Drum Peak Shave", values: "ceiling -2 release 25 lookahead 1.5 input_gain 5 true_peak 0" },
+    Preset { name: "Smooth Bus", values: "ceiling -1.5 release 400 lookahead 12 input_gain 4" },
+    Preset { name: "Parallel Squash", values: "ceiling -6 release 60 lookahead 2 input_gain 14 mix 40" },
+    Preset { name: "Kick Tightener", values: "threshold -20 ratio 80 attack 0.2 hold 12 release 40 lookahead 3 sidechain_hpf 30" },
+    Preset { name: "Snare Isolate", values: "threshold -22 ratio 40 attack 0.15 hold 30 release 80 lookahead 3 sidechain_hpf 180" },
+    Preset { name: "Tom Ring Control", values: "threshold -26 ratio 20 attack 0.3 hold 60 release 150 lookahead 3 sidechain_hpf 60" },
+    Preset { name: "Voice Clean", values: "threshold -38 ratio 6 attack 1.5 hold 70 release 220 lookahead 4 sidechain_hpf 120" },
+    Preset { name: "Amp Hiss Stop", values: "threshold -48 ratio 12 attack 0.8 hold 40 release 180" },
+    Preset { name: "Soft Expander", values: "threshold -32 ratio 2 attack 3 hold 20 release 250" },
+    Preset { name: "Stutter Chop", values: "threshold -10 ratio 100 attack 0.03 hold 0 release 8 lookahead 1" },
+    Preset { name: "Big Gated Room", values: "threshold -15 ratio 100 attack 0.08 hold 120 release 6 lookahead 1.5 sidechain_hpf 250" },
+    Preset { name: "Drum Group Glue", values: "threshold -22 ratio 1 attack 3 release 1 makeup 5.5 color 65 sc_hpf 1" },
+    Preset { name: "Mix Bus Gentle", values: "threshold -10 ratio 0 attack 5 release 4 makeup 2.5 color 40 range 6 sc_hpf 2" },
+    Preset { name: "Vocal Stack", values: "threshold -18 ratio 1 attack 2 release 2 makeup 5 color 30 sc_hpf 3" },
+    Preset { name: "Keys Bed", values: "threshold -16 ratio 0 attack 4 release 4 makeup 4 color 55 sc_hpf 1" },
+    Preset { name: "Room Crush", values: "threshold -30 ratio 2 attack 0 release 1 makeup 12 color 85 range 16 sc_hpf 4" },
+    Preset { name: "New York Blend", values: "threshold -28 ratio 2 attack 1 release 0 makeup 11 mix 35 color 70 output_gain 1.5" },
+    Preset { name: "Pump Feel", values: "threshold -26 ratio 2 attack 2 release 1 makeup 9 color 50 range 10" },
+    Preset { name: "Clean Control", values: "threshold -12 ratio 1 attack 4 release 4 makeup 3 color 0 range 8 sc_hpf 2" },
+    Preset { name: "Kick Click", values: "attack 45 sustain -10 sensitivity 55 output_gain -1 attack_time 12" },
+    Preset { name: "Snare Crack", values: "attack 55 sustain 10 output_gain -1.5 attack_time 6 sustain_time 400" },
+    Preset { name: "Dry Up Drums", values: "attack 15 sustain -55 output_gain 2.5 sustain_time 250" },
+    Preset { name: "Pull Back Room", values: "sustain -40 sensitivity 60 output_gain 3" },
+    Preset { name: "Round Off Hits", values: "attack -55 output_gain 1 attack_time 40" },
+    Preset { name: "Long Tails", values: "sustain 60 sensitivity 45 output_gain -5" },
+    Preset { name: "Thick Toms", values: "attack 30 sustain 35 output_gain -3.5 attack_time 60 sustain_time 600" },
+    Preset { name: "Parallel Snap", values: "attack 70 sustain -20 output_gain -1 mix 45 clip 1" },
+    Preset { name: "Gentle Strum", values: "attack -30 sustain 15 attack_time 10" },
+    Preset { name: "Hard Snap Clip", values: "attack 80 sensitivity 70 output_gain 2 attack_time 15 clip 1" },
+    Preset { name: "Slow Throb", values: "depth 50 shape 1 sync 1 rate_sync 5" },
+    Preset { name: "Quarter Pump", values: "depth 65 sync 1 rate_sync 8" },
+    Preset { name: "Eighth Chop", values: "depth 95 shape 2 sync 1 rate_sync 11" },
+    Preset { name: "Dotted Stutter", values: "depth 80 shape 2 sync 1 rate_sync 10" },
+    Preset { name: "Sixteenth Shimmer", values: "depth 45 shape 1 sync 1 rate_sync 14" },
+    Preset { name: "Ramp Duck", values: "depth 85 shape 3 sync 1 rate_sync 8" },
+    Preset { name: "Ping-Pong Pulse", values: "depth 80 shape 1 stereo_phase 180 sync 1 rate_sync 11" },
+    Preset { name: "Combo Wobble", values: "rate 6.2 depth 50" },
+    Preset { name: "Wide Swirl", values: "rate 3.5 depth 60 stereo_phase 120" },
+    Preset { name: "Rotor Blades", values: "rate 14 depth 100 shape 2" },
+    Preset { name: "Parallel Flutter", values: "rate 9 depth 90 mix 45" },
+    Preset { name: "Gentle Sway", values: "depth 40 rate_sync 5" },
+    Preset { name: "Quarter Swing", values: "depth 75" },
+    Preset { name: "Eighth Bounce", values: "depth 85 shape 1 rate_sync 11" },
+    Preset { name: "Side Switch", values: "depth 90 shape 2 rate_sync 8" },
+    Preset { name: "Triplet Roll", values: "depth 65 rate_sync 12" },
+    Preset { name: "Bar Wander", values: "depth 55 phase 90 rate_sync 3" },
+    Preset { name: "Dotted Weave", values: "depth 60 shape 1 rate_sync 10" },
+    Preset { name: "Scatter Shot", values: "depth 80 shape 3 rate_sync 11" },
+    Preset { name: "Slow Orbit", values: "rate 0.25 depth 90 sync 0" },
+    Preset { name: "Fast Spin", values: "rate 5.2 depth 60 sync 0" },
+    Preset { name: "Light Double", values: "rate 0.35 depth 1.8 mix 30 voices 1 output_gain 0.3" },
+    Preset { name: "Classic Stereo", values: "rate 0.6 depth 3.5 mix 50" },
+    Preset { name: "Thick Quad", values: "rate 0.5 depth 6 mix 45 voices 3 output_gain 0.6" },
+    Preset { name: "Detuned Section", values: "rate 0.9 depth 5 mix 60 voices 2 output_gain 0.5" },
+    Preset { name: "Slow Wide Pad", values: "rate 0.18 depth 7 mix 55 voices 2" },
+    Preset { name: "Glassy Keys", values: "rate 1.2 depth 2.2 mix 40 feedback 15 width 85" },
+    Preset { name: "Resonant Chorus", values: "rate 0.7 depth 2.5 mix 40 feedback 45 output_gain -0.8" },
+    Preset { name: "Centered Bass", values: "rate 0.45 depth 3 mix 35 width 0 output_gain -0.5" },
+    Preset { name: "Vibrato Wash", values: "rate 4.8 depth 1.5 mix 100 width 0" },
+    Preset { name: "Half-Note Swirl", values: "depth 4.5 mix 50 feedback 20 sync 1 rate_sync 5" },
+    Preset { name: "Light Flange", values: "rate 0.25 depth 2 feedback 25 mix 35 output_gain -0.3" },
+    Preset { name: "Airplane Sweep", values: "rate 0.12 depth 7 feedback 75 mode 1 output_gain -1.5" },
+    Preset { name: "Tight Comb", values: "rate 0.2 depth 1 feedback 80 width 30 output_gain -2.5" },
+    Preset { name: "Inverted Hollow", values: "rate 0.3 depth 3.5 feedback -65 output_gain -1.5" },
+    Preset { name: "Wide Swoosh", values: "rate 0.1 depth 6 feedback 55 width 100 output_gain -0.6" },
+    Preset { name: "Zero Crossing", values: "rate 0.12 depth 3 feedback 20 mix 55 mode 2" },
+    Preset { name: "Metal Tube", values: "rate 0.05 depth 0.6 feedback 88 output_gain -3" },
+    Preset { name: "Fast Warble", values: "rate 3 depth 1.5 feedback 30 mix 45" },
+    Preset { name: "Two-Bar Rise", values: "depth 5 feedback 60 sync 1 rate_sync 2 output_gain -1.2" },
+    Preset { name: "Quarter Whoosh", values: "depth 2.5 feedback 45 width 70 sync 1 rate_sync 8 output_gain -0.8" },
+    Preset { name: "Four-Pole Swirl", values: "rate 0.45 depth 75 feedback 45 width 30 output_gain -1" },
+    Preset { name: "Quick Funk", values: "rate 2.2 depth 55 feedback 30 width 15" },
+    Preset { name: "Two-Stage Wobble", values: "rate 1.8 depth 60 feedback 20 stages 0" },
+    Preset { name: "Resonant Six", values: "rate 0.3 depth 85 feedback 80 stages 2 output_gain -1.6" },
+    Preset { name: "Negative Hollow", values: "rate 0.4 depth 75 feedback -60 stages 2 output_gain -1" },
+    Preset { name: "Twelve Deep", values: "rate 0.2 depth 90 feedback 60 stages 3 output_gain -1.2" },
+    Preset { name: "Glacial Sweep", values: "rate 0.05 depth 100 feedback 55 stages 3 width 80 output_gain -1.4" },
+    Preset { name: "Wide Stereo Sweep", values: "rate 0.25 depth 70 feedback 25 mix 40 width 100 output_gain 0.8" },
+    Preset { name: "Half-Note Phase", values: "depth 80 feedback 50 stages 2 sync 1 rate_sync 5 output_gain -1" },
+    Preset { name: "Sixteenth Ripple", values: "depth 40 feedback 25 sync 1 rate_sync 14 output_gain 1" },
+    Preset { name: "Struck Bell", values: "frequency 1100 mix 55 output 2.5" },
+    Preset { name: "Machine Talk", values: "frequency 95 output 2" },
+    Preset { name: "Clang", values: "frequency 280 modulator 2 mix 75 output 1" },
+    Preset { name: "Sub Growl", values: "frequency 55 modulator 3 mix 50 output 1.5" },
+    Preset { name: "Half-Wave Buzz", values: "frequency 220 rectify 100 mix 60 output -1" },
+    Preset { name: "Wide Detune Ring", values: "frequency 600 spread 100 modulator 1 output 3" },
+    Preset { name: "Shimmer Air", values: "frequency 3500 spread 70 mix 25 output 0.5" },
+    Preset { name: "Noise Fizz", values: "frequency 2000 modulator 4 mix 45 output 2" },
+    Preset { name: "Random Bits", values: "frequency 12 modulator 5 bias 40 output 3" },
+    Preset { name: "Soft Pulse", values: "frequency 5 bias 100 mix 70 output 1.5" },
+    Preset { name: "Square Gate", values: "frequency 6 bias 100 modulator 2 output 2" },
+    Preset { name: "Vintage Sampler 12", values: "bitdepth 12 downsample 2.5" },
+    Preset { name: "Toy Keyboard", values: "bitdepth 7 downsample 3.5" },
+    Preset { name: "Pocket Game", values: "bitdepth 4 downsample 7" },
+    Preset { name: "Grainy Parallel", values: "bitdepth 6 downsample 2 mix 45" },
+    Preset { name: "Dithered Dust", values: "bitdepth 9 downsample 1.6 dither 70 mix 80" },
+    Preset { name: "Shaky Clock", values: "bitdepth 10 downsample 6 jitter 45" },
+    Preset { name: "Aliased Air", values: "bitdepth 20 downsample 18 mix 55" },
+    Preset { name: "Two-Bit Rubble", values: "bitdepth 2 downsample 12 jitter 20" },
+    Preset { name: "Peak Shave", values: "input 3 ceiling -0.5 softness 30" },
+    Preset { name: "Round Edges", values: "input 5 softness 85 output_gain -2.5" },
+    Preset { name: "Transient Trim", values: "input 8 ceiling -4 softness 15 shape 2 output_gain -2" },
+    Preset { name: "Even Glow", values: "input 10 softness 75 shape 1 gain_match 1" },
+    Preset { name: "Brickwall-ish", values: "input 2 ceiling -0.3 softness 2 shape 2" },
+    Preset { name: "Loud and Proud", values: "input 7 ceiling -0.8 softness 40 gain_match 0" },
+    Preset { name: "Gentle Spread", values: "width2 130" },
+    Preset { name: "Open Chorus Bed", values: "width2 240 lowcut 200 midgain -1" },
+    Preset { name: "Super Side", values: "width2 340 lowcut 250 sidegain 2 midgain -1.5" },
+    Preset { name: "Air Only", values: "width2 260 lowcut 480" },
+    Preset { name: "Centre Focus", values: "width2 60 midgain 1.5" },
+    Preset { name: "Fold to Centre", values: "width2 0 lowcut 20" },
+    Preset { name: "Mains 50 Hz", values: "frequency 50 num_harmonics 4 notch_width 6 depth -40" },
+    Preset { name: "Mains 60 Hz", values: "frequency 60 num_harmonics 4 notch_width 6 depth -40" },
+    Preset { name: "Amp Buzz 50 Hz", values: "frequency 50 num_harmonics 7 notch_width 3 depth -50" },
+    Preset { name: "Amp Buzz 60 Hz", values: "frequency 60 num_harmonics 7 notch_width 3 depth -50" },
+    Preset { name: "Fundamental Only", values: "num_harmonics 1 notch_width 9 depth -45" },
+    Preset { name: "Soft Sibilance", values: "frequency 6500 bandwidth 1.1 threshold -30 reduction 5" },
+    Preset { name: "Low Voice", values: "frequency 4800 bandwidth 0.9 threshold -34 reduction 10" },
+    Preset { name: "Bright Voice", values: "frequency 8200 bandwidth 0.8 threshold -35 reduction 10" },
+    Preset { name: "Podcast Speech", values: "frequency 6000 bandwidth 0.7 threshold -32 reduction 7 mix 90" },
+    Preset { name: "Hi-Hat Tamer", values: "frequency 11000 bandwidth 0.6 threshold -38 reduction 7" },
+    Preset { name: "Booth Close", values: "size 10 decay 0.25 damping 60 predelay 1 mix 20 width 55 mode2 0 highcut2 9000 lowcut2 180" },
+    Preset { name: "Wooden Studio", values: "size 38 decay 0.7 damping 70 predelay 3 mix 24 mode2 0 highcut2 7500 lowcut2 90" },
+    Preset { name: "Kit in the Garage", values: "size 55 decay 1 damping 35 predelay 6 mix 40 mode2 0 highcut2 11000 lowcut2 160" },
+    Preset { name: "Gated Snare Room", values: "size 62 decay 0.9 damping 25 predelay 0 mix 80 mode2 0 highcut2 14000 lowcut2 260" },
+    Preset { name: "Recital Hall", values: "size 70 decay 2.4 damping 48 predelay 22 mix 22 mode2 1 highcut2 9500 lowcut2 70" },
+    Preset { name: "Hall for Vocals", values: "size 58 decay 1.8 damping 58 predelay 45 mix 20 mode2 1 highcut2 8500 lowcut2 200" },
+    Preset { name: "Velvet Hall", values: "size 78 decay 3 damping 75 predelay 18 mix 25 mode2 1 highcut2 5000 lowcut2 70" },
+    Preset { name: "Stone Nave", values: "size 100 decay 6.5 damping 60 predelay 60 mix 30 mode2 1 highcut2 6500 lowcut2 110 moddepth 35" },
+    Preset { name: "Orchestral Depth", values: "size 88 decay 3.2 damping 42 predelay 28 mix 33 mode2 1 highcut2 10500 lowcut2 85" },
+    Preset { name: "Silver Plate", values: "size 52 decay 1.7 damping 25 predelay 25 mix 16 mode2 2 highcut2 13000 lowcut2 220" },
+    Preset { name: "Snare Sheet", values: "size 42 decay 1.1 damping 32 predelay 10 mix 45 mode2 2 highcut2 11500 lowcut2 240" },
+    Preset { name: "Dark Steel Plate", values: "size 55 decay 2.2 damping 65 predelay 14 mix 18 mode2 2 highcut2 6500 lowcut2 260" },
+    Preset { name: "Long Shine Plate", values: "size 80 decay 4.5 damping 30 predelay 24 mix 13 mode2 2 highcut2 12500 lowcut2 180" },
+    Preset { name: "Amp Tank", values: "size 38 decay 1.4 damping 48 predelay 0 mix 30 mode2 3 highcut2 5800 lowcut2 140" },
+    Preset { name: "Reggae Tank", values: "size 62 decay 2.8 damping 38 predelay 0 mix 40 mode2 3 highcut2 4600 lowcut2 220 moddepth 45" },
+    Preset { name: "Twangy Drip", values: "size 48 decay 2 damping 22 predelay 0 mix 45 mode2 3 highcut2 8200 lowcut2 320" },
+    Preset { name: "Rising Octaves", values: "size 82 decay 6.5 damping 42 predelay 18 mix 38 mode2 4 highcut2 12000 lowcut2 160 shift1 7 shift2 10 shimmer 55" },
+    Preset { name: "Fifths Above", values: "size 72 decay 4.6 damping 50 predelay 15 mix 30 mode2 4 highcut2 9800 lowcut2 150 shift1 6 shift2 8 shimmer 45" },
+    Preset { name: "Low Shimmer Floor", values: "size 88 decay 6 damping 62 predelay 12 mix 32 mode2 4 highcut2 6200 lowcut2 90 shift1 0 shift2 0 shimmer 40" },
+    Preset { name: "Chorused Halo", values: "size 68 decay 3.8 damping 48 predelay 22 mix 30 mode2 4 highcut2 10000 lowcut2 130 moddepth 35 shift1 3 shift2 5 shimmer 65" },
+    Preset { name: "Mist", values: "size 62 decay 5 damping 48 predelay 28 mix 45 mode2 5 highcut2 11000 lowcut2 130 diffusion 55" },
+    Preset { name: "Overcast", values: "size 75 decay 7.5 damping 68 predelay 35 mix 36 mode2 5 highcut2 6000 lowcut2 180 diffusion 70" },
+    Preset { name: "Infinite Breath", values: "size 100 decay 10 damping 45 predelay 45 mix 48 mode2 5 highcut2 9500 lowcut2 140 moddepth 45 diffusion 95" },
+    Preset { name: "Tape Fog", values: "size 58 decay 3.2 damping 72 predelay 8 mix 55 mode2 5 highcut2 2800 lowcut2 380 moddepth 110 modrate 1.4 diffusion 60" },
+    Preset { name: "Drift Hall", values: "size 92 decay 5.5 damping 58 predelay 55 mix 58 mode2 1 highcut2 6500 lowcut2 190 moddepth 65 modrate 0.7" },
+    Preset { name: "Send: Room", values: "size 42 decay 0.75 damping 50 predelay 5 mix 100 mode2 0 highcut2 9500 lowcut2 160 dry 0" },
+    Preset { name: "Send: Plate", values: "size 50 decay 1.5 damping 38 predelay 28 mix 100 mode2 2 highcut2 11000 lowcut2 210 dry 0" },
+    Preset { name: "Send: Big Hall", values: "size 85 decay 3.2 damping 52 predelay 30 mix 100 mode2 1 highcut2 8500 lowcut2 130 dry 0" },
+    Preset { name: "Up an Octave, Natural", values: "semitones 12 formant_preserve 1" },
+    Preset { name: "Down an Octave", values: "semitones -12" },
+    Preset { name: "Major Third Above", values: "semitones 4 formant_preserve 1 mix 45" },
+    Preset { name: "Fifth Harmony", values: "semitones 7 formant_preserve 1 mix 50" },
+    Preset { name: "Low Fifth Bed", values: "semitones -7 mix 35" },
+    Preset { name: "Sub Weight", values: "semitones -12 mix 30" },
+    Preset { name: "Wide Detune", values: "cents 11 mix 40" },
+    Preset { name: "Slight Flat Double", values: "cents -9 mix 45" },
+    Preset { name: "Helium", values: "semitones 9" },
+    Preset { name: "Giant", values: "semitones -10" },
+    Preset { name: "Lower Register Voice", values: "semitones -4 formant_preserve 1" },
+    Preset { name: "Two Octaves Up", values: "semitones 24 mix 25" },
+    Preset { name: "Rumble Guard", values: "band0_enabled 1 band0_freq 60 hp_slope 1" },
+    Preset { name: "Mud Scoop", values: "band3_freq 280 band3_gain2 -3.5 band3_q 1.1 output_gain 1" },
+    Preset { name: "Nasal Dip", values: "band4_freq 900 band4_gain2 -3 band4_q 2" },
+    Preset { name: "Sheen", values: "band6_freq 9000 band6_gain2 3 band6_q 0.8 output_gain -0.5" },
+    Preset { name: "Dialog Clean", values: "band0_enabled 1 band0_freq 100 band3_freq 220 band3_gain2 -2 band3_q 1.4 band5_freq 3200 band5_gain2 2 band5_q 1" },
+    Preset { name: "Kick Weight", values: "band2_freq 55 band2_gain2 3.5 band2_q 1.4 band4_freq 350 band4_gain2 -3 band4_q 1.6 band5_freq 3500 band5_gain2 2 band5_q 1.2 output_gain -1" },
+    Preset { name: "Snare Body", values: "band3_freq 180 band3_gain2 2.5 band3_q 1.2 band5_freq 5000 band5_gain2 2 band5_q 1 output_gain -1" },
+    Preset { name: "Bass Focus", values: "band0_enabled 1 band0_freq 30 hp_slope 1 band1_freq 90 band1_gain2 2 band1_q 0.8 band3_freq 300 band3_gain2 -2.5 band3_q 1.2" },
+    Preset { name: "Lo-Fi Band", values: "band0_enabled 1 band0_freq 500 hp_slope 1 band7_enabled 1 band7_freq 2800 lp_slope 1 band4_freq 1200 band4_gain2 3 band4_q 0.9 output_gain 2" },
+    Preset { name: "Air Lift", values: "band6_freq 12000 band6_gain2 3.5 band6_q 0.7" },
+    Preset { name: "Tilt Dark", values: "band1_freq 150 band1_gain2 2 band1_q 0.7 band6_freq 4000 band6_gain2 -3 band6_q 0.7" },
+    Preset { name: "Gentle Smile", values: "band1_freq 80 band1_gain2 2.5 band1_q 0.7 band4_freq 1000 band4_gain2 -1 band4_q 0.6 band6_freq 10000 band6_gain2 2.5 band6_q 0.7 output_gain -1.5" },
+    Preset { name: "Light Print", values: "drive 15 warmth 30 compression 15" },
+    Preset { name: "Bus Cohesion", values: "drive 25 warmth 45 compression 40 output_gain -1" },
+    Preset { name: "Vocal Sheen", values: "drive 20 warmth 25 compression 35 mix 75" },
+    Preset { name: "Thick Low End", values: "drive 35 warmth 80 compression 30 output_gain -1.5" },
+    Preset { name: "Kit Squash", values: "drive 65 warmth 50 compression 70 mix 60 output_gain -3" },
+    Preset { name: "Overbiased Reel", values: "drive 85 warmth 55 compression 55 output_gain -4" },
+    Preset { name: "Mixtape", values: "drive 40 warmth 60 compression 45 noise -42 mode 1 output_gain -1.5" },
+    Preset { name: "Rental Tape", values: "drive 50 warmth 70 compression 50 noise -34 mode 2 output_gain -2" },
+    Preset { name: "Three-Way Squash", values: "low_crossover 95 high_crossover 2800 low_threshold -38 low_ratio 16 low_attack 5 low_release 35 low_makeup 10 low_up_threshold -44 low_up_ratio 3.5 mid_threshold -33 mid_ratio 16 mid_attack 4 mid_release 32 mid_makeup 6 mid_up_threshold -45 mid_up_ratio 3.5 high_threshold -40 high_ratio 16 high_attack 6 high_release 16 high_makeup 10 high_up_threshold -45 high_up_ratio 3.5 depth 80 output_gain 1" },
+    Preset { name: "Half-Strength Squash", values: "low_crossover 95 high_crossover 2800 low_threshold -38 low_ratio 16 low_attack 5 low_release 35 low_makeup 10 low_up_threshold -44 low_up_ratio 3.5 mid_threshold -33 mid_ratio 16 mid_attack 4 mid_release 32 mid_makeup 6 mid_up_threshold -45 mid_up_ratio 3.5 high_threshold -40 high_ratio 16 high_attack 6 high_release 16 high_makeup 10 high_up_threshold -45 high_up_ratio 3.5 depth 40 output_gain 1.5" },
+    Preset { name: "Mastering Polish", values: "low_threshold -22 low_ratio 1.6 low_attack 35 low_release 220 mid_threshold -22 mid_ratio 1.4 mid_attack 25 mid_release 160 high_threshold -28 high_ratio 1.6 high_attack 12 high_release 110 output_gain 1" },
+    Preset { name: "Bus Density", values: "low_threshold -26 low_ratio 3.5 low_attack 2 low_release 110 low_makeup 2.5 mid_threshold -24 mid_ratio 3 mid_attack 2 mid_release 85 mid_makeup 2.5 high_threshold -30 high_ratio 3 high_attack 1.5 high_release 55 high_makeup 2 output_gain 3.5" },
+    Preset { name: "Quiet Detail Up", values: "low_ratio 1 mid_ratio 1 high_ratio 1 low_up_threshold -26 low_up_ratio 3 mid_up_threshold -24 mid_up_ratio 3 high_up_threshold -34 high_up_ratio 2.5 output_gain -1" },
+    Preset { name: "Drum Bus Snap", values: "low_threshold -22 low_ratio 3.5 low_attack 30 low_release 70 mid_threshold -24 mid_ratio 3 mid_attack 22 mid_release 55 high_threshold -30 high_ratio 2.5 high_attack 12 high_release 45 output_gain 2.5" },
+    Preset { name: "Drum Bus Crush", values: "low_threshold -30 low_ratio 7 low_attack 0.4 low_release 55 low_makeup 6 mid_threshold -30 mid_ratio 7 mid_attack 0.4 mid_release 45 mid_makeup 6 high_threshold -34 high_ratio 6 high_attack 0.2 high_release 35 high_makeup 5 mix 70 output_gain 4" },
+    Preset { name: "Low End Control", values: "low_crossover 110 low_threshold -20 low_ratio 3.5 low_attack 18 low_release 140 low_makeup 4 mid_ratio 1 high_ratio 1" },
+    Preset { name: "Vocal Even Out", values: "low_crossover 220 high_crossover 4000 low_threshold -32 low_ratio 2.5 low_attack 15 low_release 130 mid_threshold -25 mid_ratio 3 mid_attack 8 mid_release 90 mid_makeup 2 high_threshold -38 high_ratio 2.5 high_attack 1.5 high_release 55 output_gain 3" },
+    Preset { name: "Voice-Over Presence", values: "low_crossover 160 high_crossover 3500 low_threshold -28 low_ratio 4 low_attack 8 low_release 90 mid_threshold -24 mid_ratio 3.5 mid_attack 4 mid_release 70 mid_makeup 3 mid_up_threshold -48 mid_up_ratio 1.8 high_threshold -34 high_ratio 2.5 high_attack 1.5 high_release 50 high_makeup 3 output_gain 3" },
+    Preset { name: "Acoustic Balance", values: "low_crossover 200 high_crossover 3200 low_threshold -24 low_ratio 2.5 low_attack 25 low_release 170 mid_threshold -21 mid_ratio 1.8 mid_attack 18 mid_release 130 high_threshold -34 high_ratio 1.8 high_attack 6 high_release 90 output_gain 2" },
+    Preset { name: "Harsh Highs Tamer", values: "high_crossover 3200 low_ratio 1 mid_ratio 1 high_threshold -32 high_ratio 3.5 high_attack 0.8 high_release 70" },
+    Preset { name: "Mud Reducer", values: "low_crossover 180 high_crossover 1200 low_ratio 1 mid_threshold -24 mid_ratio 3.5 mid_attack 12 mid_release 110 high_ratio 1 output_gain 1.5" },
+    Preset { name: "Cymbal Softener", values: "high_crossover 7000 low_ratio 1 mid_ratio 1 high_threshold -36 high_ratio 3.5 high_attack 0.3 high_release 55" },
+    Preset { name: "Upward Air", values: "low_ratio 1 mid_ratio 1 high_ratio 1 high_crossover 5000 high_up_threshold -40 high_up_ratio 3 mid_up_threshold -50 mid_up_ratio 1.5 downward 0 depth 60" },
+    Preset { name: "Parallel Band Crush", values: "low_threshold -36 low_ratio 12 low_attack 3 low_release 40 low_makeup 9 mid_threshold -34 mid_ratio 12 mid_attack 3 mid_release 35 mid_makeup 7 high_threshold -40 high_ratio 12 high_attack 2 high_release 25 high_makeup 9 mix 45 time 200 output_gain 3" },
+    Preset { name: "Pulse Grid", values: "rate 7 attack 1.5 decay 70 sustain 55 release 9 p1_steps 16 p1_lo 46967 p1_hi 0" },
+    Preset { name: "Lifted Sixteenths", values: "rate 7 attack 2.5 decay 110 sustain 72 release 14 p1_steps 16 p1_lo 47965 p1_hi 0" },
+    Preset { name: "Thirty-Two Steps", values: "rate 9 attack 0.8 decay 38 sustain 64 release 5 p1_steps 32 p1_lo 23387 p1_hi 60267" },
+    Preset { name: "Bass Shuffle", values: "rate 7 attack 1 decay 55 sustain 35 release 7 swing 45 p1_steps 16 p1_lo 46774 p1_hi 0" },
+    Preset { name: "Pad Breath", values: "rate 4 attack 45 decay 260 sustain 88 release 180 mix 78 p1_steps 8 p1_lo 91 p1_hi 0" },
+    Preset { name: "Quarter Bloom", values: "rate 1 attack 160 decay 140 sustain 95 release 90 mix 85 p1_steps 4 p1_lo 15 p1_hi 0" },
+    Preset { name: "Upbeat Chop", values: "rate 7 attack 3 decay 90 sustain 50 release 18 p1_steps 8 p1_lo 170 p1_hi 0" },
+    Preset { name: "Ducked Pump", values: "rate 7 attack 85 decay 2 sustain 100 release 6 p1_steps 4 p1_lo 15 p1_hi 0" },
+    Preset { name: "Triplet Rain", values: "rate 8 attack 1 decay 45 sustain 60 release 6 p1_steps 12 p1_lo 1723 p1_hi 0" },
+    Preset { name: "Dotted Steps", values: "rate 6 attack 2 decay 100 sustain 70 release 12 p1_steps 16 p1_lo 28013 p1_hi 0" },
+    Preset { name: "Riser Fill", values: "rate 7 attack 1 decay 80 sustain 65 release 10 p1_steps 32 p1_lo 21777 p1_hi 65535" },
+    Preset { name: "Stutter Burst", values: "rate 10 attack 0.5 decay 15 sustain 75 release 2 p1_steps 32 p1_lo 15055 p1_hi 42741" },
+    Preset { name: "Telegraph", values: "rate 9 attack 1 decay 900 sustain 100 release 4 p1_steps 32 p1_lo 20951 p1_hi 6001" },
+    Preset { name: "Swing House", values: "rate 7 attack 1.5 decay 75 sustain 60 release 9 swing 55 p1_steps 16 p1_lo 21845 p1_hi 0" },
+    Preset { name: "Vox Slap Cart", values: "machine 2 motor 0.78 intensity 1.8 mix 18 duck_on 1 duck_amount 50" },
+    Preset { name: "Vox Quarter Loop", values: "machine 0 sync 1 note_l 10 note_r 12 intensity 4.6 mix 22 duck_on 1 tail_lp_l 4500 tail_lp_r 4500" },
+    Preset { name: "Ducked Lead Wash", values: "machine 0 intensity 5.8 mix 28 duck_on 1 duck_amount 72 duck_release 300 tail_lp_l 3800 tail_lp_r 3800" },
+    Preset { name: "Drum Room Two Heads", values: "machine 1 mode_drum 0 combo_drum 4 intensity 3.4 mix 20 tail_hp_l 220 tail_hp_r 220" },
+    Preset { name: "Swelling Drum", values: "machine 1 mode_drum 2 intensity 6.2 swell 55 mix 38" },
+    Preset { name: "Wire Spring Drum", values: "machine 1 mode_drum 0 combo_drum 0 intensity 2.5 spring_on 1 spring 45 mix 20" },
+    Preset { name: "Four-Head Gallop", values: "machine 1 combo_drum 9 intensity 4.4 mix 26 width 150 sync 1 note_l 13 note_r 13" },
+    Preset { name: "Bias Burn Drum", values: "machine 1 mode_drum 0 art_bias -60 intensity 7 mix 34" },
+    Preset { name: "Loop Single Head Short", values: "machine 0 mode_loop 0 motor 0.95 intensity 1.6 mix 24" },
+    Preset { name: "Loop Far Head", values: "machine 0 mode_loop 2 intensity 4 mix 28" },
+    Preset { name: "Loop Spring Bath", values: "machine 0 mode_loop 11 spring_on 1 spring 65 mix 40 trim 2" },
+    Preset { name: "Siren Feedback", values: "machine 0 mode_loop 10 spring_on 1 intensity 7.8 tone_bass 3 mix 38" },
+    Preset { name: "Slow Motor Bloom", values: "machine 0 mode_loop 2 motor 0.15 generations 0.62 intensity 6.2 mix 40 trim 1.5" },
+    Preset { name: "Sound-on-Sound Layers", values: "machine 2 mode_cartridge 1 generations 0.65 intensity 7 mix 42 trim 2" },
+    Preset { name: "Cart Long Slide", values: "machine 2 motor 0.05 intensity 4 mix 30" },
+    Preset { name: "Cart Warble", values: "machine 2 motor 0.4 intensity 5.2 art_wf 100 width 140 mix 34" },
+    Preset { name: "Fresh Studio Tape", values: "machine 1 mode_drum 0 combo_drum 5 generations 0 art_hiss 15 art_wf 20 intensity 4.2 mix 28" },
+    Preset { name: "Dying Tape", values: "machine 2 generations 1 motor 0.35 intensity 6 mix 40 trim 2" },
+    Preset { name: "Throw Catcher", values: "machine 0 intensity 6.4 mix 36 duck_on 1 duck_fb_only 1 throw_level 4" },
+    Preset { name: "Filtered Ping", values: "machine 0 sync 1 note_r 13 intensity 4.8 width 170 tail_hp_l 160 tail_hp_r 300 tail_lp_l 3000 tail_lp_r 3600 mix 30" },
+    Preset { name: "Golden Field", values: "machine 0 mode_loop 10 spacing 3 intensity 3.2 width 135 mix 36" },
+    Preset { name: "Silver Steps", values: "machine 0 mode_loop 10 spacing 4 spacing_morph 0.7 generations 0.5 intensity 3 mix 38" },
+    Preset { name: "Triplet Cascade", values: "machine 1 mode_drum 0 combo_drum 9 spacing 2 intensity 3.5 width_humanize 70 mix 34" },
+    Preset { name: "Send: Tape Loop", values: "machine 0 intensity 5.6 mix 100 kill_dry 1 tail_lp_l 5000 tail_lp_r 5000" },
+    Preset { name: "Streaming Safe", values: "threshold -3 ceiling -1.5 lookahead 3" },
+    Preset { name: "Open and Clear", values: "threshold -2 ceiling -1 release 250 lookahead 4 transient_link 60" },
+    Preset { name: "Warm Master", values: "threshold -5 ceiling -1 release 400 style 2 lookahead 4.5 attack 2 transient_link 100" },
+    Preset { name: "Club Pressure", values: "threshold -11 ceiling -0.8 release 80 style 1 lookahead 1.2 attack 8 transient_link 100" },
+    Preset { name: "CD Master 16-bit", values: "threshold -6 ceiling -0.3 dither_bits 3 dither_shape 2" },
+    Preset { name: "Punch First", values: "threshold -6 ceiling -1 release 40 auto_release 0 lookahead 0.8 attack 1 transient_link 20" },
+    Preset { name: "Thick and Even", values: "threshold -9 ceiling -1 release 90 auto_release 0 style 3 lookahead 2.5 attack 40 transient_link 100" },
+    Preset { name: "Wide Master", values: "threshold -4 ceiling -1 ms_mode 1 transient_link 40 release_link 60" },
+    Preset { name: "Crystal Mist", values: "size 160 density 34 spray 140 spread 12 width 85 blur 35 space 30 mix 55" },
+    Preset { name: "Soft Veil", values: "size 300 density 40 spray 260 shape 75 width 90 drift 20 blur 55 tone -20 space 35 mix 65 output 1" },
+    Preset { name: "Hailstones", values: "size 20 density 140 spray 700 spread 12 scale 6 shape 12 width 100 space 15 mix 50 output 2" },
+    Preset { name: "Floating Specks", values: "size 35 density 14 spray 1000 spread 5 reverse 25 shape 15 width 100 tone 25 space 40 output 1.5" },
+    Preset { name: "Amber Cloud", values: "size 550 density 18 spray 450 shape 92 drift 45 blur 75 tone -50 space 45 mix 75 output 1.5" },
+    Preset { name: "Octave Sparkle", values: "size 70 density 70 spray 220 pitch 12 spread 12 scale 2 shape 35 width 100 tone 20 space 25 mix 40" },
+    Preset { name: "Half-Speed Dream", values: "size 700 density 8 spray 120 pitch -12 scale 2 shape 85 blur 35 mix 65" },
+    Preset { name: "Granular Dust", values: "size 10 density 170 spray 80 width 90 mix 55 output 2.5" },
+    Preset { name: "Held Pad", values: "size 480 density 16 spray 380 shape 90 width 85 drift 35 blur 55 space 50 mix 100 output 3.5" },
+    Preset { name: "Chord Cloud", values: "size 320 density 28 spray 550 spread 12 scale 5 shape 80 width 100 blur 65 space 45 mix 100 output 2.5" },
+    Preset { name: "Ice Shelf", values: "size 1000 density 9 spray 1400 shape 96 drift 55 blur 85 tone -30 space 65 mix 100 output 2" },
+    Preset { name: "Harmonic Organ", values: "size 280 density 38 spray 60 spread 12 scale 2 shape 100 blur 35 mix 100 output 1.5" },
+    Preset { name: "Fifth Halo", values: "size 400 density 22 spray 650 pitch 12 spread 12 scale 3 feedback 35 blur 65 tone 10 space 50 mix 85 output 2" },
+    Preset { name: "Worn Tape Pad", values: "size 360 density 20 spray 350 shape 82 drift 45 blur 35 tone -35 character 1 mix 100 output 1" },
+    Preset { name: "Low Bloom", values: "size 650 density 11 spray 280 pitch -12 scale 2 shape 88 blur 45 tone -45 mix 85 output 2" },
+    Preset { name: "Repeat Last Beat", values: "mode 1 position_note 5 rate 5 spray 0 shape 75 mix 100" },
+    Preset { name: "Machine Gun 32", values: "mode 1 position_note 0 gate 55 rate 10 spray 0 shape 25 mix 100 output 3.5" },
+    Preset { name: "Shuffle Triplets", values: "mode 1 gate 75 rate 6 spray 0 shape 55 width 55 mix 65 output -1.5" },
+    Preset { name: "Low Chop", values: "mode 1 position_note 5 rate 5 pitch -12 scale 2 shape 80 mix 100" },
+    Preset { name: "Phantom Hits", values: "mode 1 gate 40 chance 50 spray 300 reverse 25 shape 45 width 75 output -1" },
+    Preset { name: "Dotted Grain Echo", values: "mode 1 position_note 4 rate 4 shape 65 width 85 feedback 45 blur 20 mix 40" },
+    Preset { name: "Scatter Grid", values: "mode 1 gate 45 rate 10 chance 70 spray 600 pitch 12 scale 2 reverse 35 shape 25 mix 65 output 3" },
+    Preset { name: "Rolling Hats", values: "mode 1 position_note 2 gate 65 rate 10 chance 65 spray 200 shape 18 mix 50 output -1.5" },
+    Preset { name: "Beat Reorder", values: "mode 1 position_note 5 gate 98 spray 1700 shape 88 width 35 mix 100" },
+    Preset { name: "Crate Chops", values: "mode 1 position_note 5 rate 5 chance 85 spray 450 pitch -12 scale 2 shape 78 character 2 mix 100" },
+    Preset { name: "Bar Scramble", values: "mode 1 position_note 7 rate 2 spray 1900 shape 88 mix 100 output 2" },
+    Preset { name: "Backwards Steps", values: "mode 1 position_note 5 rate 5 spray 900 reverse 60 shape 82 mix 100" },
+    Preset { name: "Rising Feedback Shine", values: "size 280 density 22 spray 220 spread 12 scale 2 feedback 60 blur 55 tone 15 space 55 mix 50" },
+    Preset { name: "Key Harmonies", values: "density 36 spread 7 scale 5 width 85 output -0.5" },
+    Preset { name: "Pentatonic Rain", values: "size 80 density 45 spray 320 spread 24 scale 6 shape 32 width 100 space 28 mix 42" },
+    Preset { name: "Detuned Shimmer", values: "size 220 density 55 spray 25 spread 0.4 scale 0 width 100 blur 25 mix 55 output 1" },
+    Preset { name: "Ghost Voices", values: "size 200 density 18 spray 800 spread 12 reverse 45 width 100 blur 45 space 40 mix 50" },
+    Preset { name: "Cassette Haze", values: "size 240 density 24 spray 220 drift 40 blur 30 tone -45 space 25 character 1 mix 65 output 1" },
+    Preset { name: "Twelve-Bit Fog", values: "size 120 density 28 spray 180 tone -25 character 2 mix 65" },
+    Preset { name: "Reverse Bloom", values: "size 900 density 5 spray 450 reverse 100 shape 80 blur 40 space 50 mix 70 output 3" },
+    Preset { name: "Swirling Feedback", values: "size 260 density 28 spray 260 width 85 feedback 70 blur 45 space 35 mix 50 output 2" },
+    Preset { name: "Deep Water", values: "size 340 density 26 spray 240 shape 72 width 75 drift 65 blur 55 tone -80 mix 85 output 3.5" },
+    Preset { name: "Room Tone", values: "threshold -52 reduction -12 frequency_smoothing 60 release 120" },
+    Preset { name: "Tape Hiss", values: "threshold -46 reduction -18 frequency_smoothing 40 attack 3 release 80" },
+    Preset { name: "Fan and Air", values: "threshold -38 reduction -24 frequency_smoothing 70 attack 10 release 200" },
+    Preset { name: "Dialogue Cleanup", values: "threshold -42 reduction -15 release 150 mix 90" },
+    Preset { name: "Gentle Repair", values: "threshold -1.5 mix 85" },
+    Preset { name: "Restore Peaks", values: "threshold -2.5 ceiling -1" },
+    Preset { name: "Live Recording", values: "threshold -3.5 ceiling -0.5 oversampling 2" },
+    Preset { name: "Crushed Master", values: "threshold -5 ceiling -1 oversampling 2" }
+]

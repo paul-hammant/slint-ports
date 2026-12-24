@@ -6,7 +6,7 @@
 // compressor, limiter, gate, glue compressor, transient shaper.
 
 exports (
-    compressor, limiter, limiter_late, limiter_line, LIMITER_Z, gate, gate_late, gate_line, GATE_Z, glue, GLUE_Z, GLUE_LATE, GLUE_LINE,
+    compressor, compressor_target, limiter, limiter_late, limiter_line, LIMITER_Z, gate, gate_late, gate_line, GATE_Z, glue, GLUE_Z, GLUE_LATE, GLUE_LINE,
     transient, TRANSIENT_Z, glue_target, soft_clip, multiband, MULTI_Z, band_gain
 )
 
@@ -19,20 +19,62 @@ const LOOK_MS: float = 20.0            // the furthest a limiter or a gate sees 
 
 _loudest(a: float, b: float) -> float { return math.max_float(math.abs_float(a), math.abs_float(b)) }
 
-compressor(d: Device, z: float[], l: float[], b: float[], n: int, now: Now) {
+// A soft knee about a threshold, in dB, 0 or less.
+_over(level: float, threshold: float, slope: float, knee: float) -> float {
+    over = level - threshold
+    if knee > 0.0 && 2.0 * over > -knee && 2.0 * over < knee { return slope * (over + 0.5 * knee) * (over + 0.5 * knee) / (2.0 * knee) }
+    return slope * math.max_float(0.0, over)
+}
+
+// What a compressor's curve takes of a level.
+compressor_target(d: Device, level: float) -> float {
+    knee = val(d, "knee")
+    if choice(d, "style") == SMOOTH { knee = knee + 6.0 }
+    return _over(level, val(d, "threshold"), 1.0 / val(d, "ratio") - 1.0, knee)
+}
+
+const OPTO: int = 1
+const PUNCH: int = 2
+const SMOOTH: int = 3
+
+// `kl` and `kr` are what it listens to: the sound itself, or another track.
+compressor(d: Device, z: float[], kl: float[], kr: float[], l: float[], b: float[], n: int, now: Now) {
+    rate = now.rate
+    style = choice(d, "style")
+    knee = val(d, "knee")
+    attack = val(d, "attack")
+    release = val(d, "release")
+    late = release                       // Opto lets go the slower the more it holds
+    mean = 0.0                           // and goes by the mean of a while, as Smooth does
+    if style == OPTO { attack = math.max_float(attack, 5.0)  late = 2.0 * release  release = 0.5 * release  mean = pole(10.0, rate) }
+    if style == PUNCH { attack = 1.6 * attack  release = 0.6 * release  late = release }
+    if style == SMOOTH { attack = 2.0 * attack  release = 1.6 * release  late = release  knee = knee + 6.0  mean = pole(25.0, rate) }
+    up = pole(attack, rate)
+    down = pole(release, rate)
+    down_late = pole(late, rate)
     threshold = val(d, "threshold")
-    slope = 1.0 - 1.0 / val(d, "ratio")
-    up = pole(val(d, "attack"), now.rate)
-    down = pole(val(d, "release"), now.rate)
-    gain = val(d, "makeup_gain")
+    slope = 1.0 / val(d, "ratio") - 1.0
+    makeup = gain_of(val(d, "makeup_gain"))
     mix = val(d, "mix") / 100.0
+    out = gain_of(val(d, "output_gain"))
+    heard = 1.0
+    if now.keyed { heard = gain_of(val(d, "sidechain_gain")) }
+    first = fresh(z)
+    set(z, 1, makeup, first)
+    set(z, 2, mix, first)
+    set(z, 3, out, first)
+    a = pole(20.0, rate)
     for (i = 0; i < n; i++) {
-        want = math.max_float(0.0, db_of(_loudest(l[i], b[i])) - threshold) * slope
-        k = down
-        if want > z[0] { k = up }
-        g = gain_of(gain - glide(z, 0, want, k))
-        l[i] = blend(l[i], l[i] * g, mix)
-        b[i] = blend(b[i], b[i] * g, mix)
+        x = _loudest(kl[i], kr[i]) * heard
+        if mean > 0.0 { x = math.sqrt(glide(z, 5, x * x, mean)) }
+        want = _over(db_of(x), threshold, slope, knee)
+        k = blend(down, down_late, math.min_float(1.0, -z[4] / 18.0))
+        if want < z[4] { k = up }
+        g = gain_of(glide(z, 4, want, k)) * glide(z, 1, makeup, a)
+        m = glide(z, 2, mix, a)
+        o = glide(z, 3, out, a)
+        l[i] = blend(l[i], l[i] * g, m) * o
+        b[i] = blend(b[i], b[i] * g, m) * o
     }
 }
 
@@ -172,7 +214,7 @@ glue_target(d: Device, level: float) -> float {
     return math.max_float(want, -val(d, "range"))
 }
 
-glue(d: Device, z: float[], dl: float[], dr: float[], l: float[], b: float[], n: int, now: Now) {
+glue(d: Device, z: float[], dl: float[], dr: float[], kl: float[], kr: float[], l: float[], b: float[], n: int, now: Now) {
     rate = now.rate
     up = pole(ATTACKS[choice(d, "attack")], rate)
     way = choice(d, "release")
@@ -196,7 +238,7 @@ glue(d: Device, z: float[], dl: float[], dr: float[], l: float[], b: float[], n:
     a = pole(20.0, rate)
     w = z[7] as int
     for (i = 0; i < n; i++) {
-        x = _loudest(dsp.biquad(eq, 0, 5, l[i]), dsp.biquad(eq, 0, 7, b[i]))
+        x = _loudest(dsp.biquad(eq, 0, 5, kl[i]), dsp.biquad(eq, 0, 7, kr[i]))
         want = glue_target(d, db_of(x))
         k = down
         if want < z[5] { k = up }

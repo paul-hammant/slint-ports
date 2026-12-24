@@ -1,7 +1,7 @@
 // What the tests of the devices share: sounds to put through one, and ways to
 // measure what comes out.
 
-exports ( RATE, TAU, SECOND, near, still, fresh, with, tone, flat, click, hiss, pieces, through, loud, at_hz, peak, db, gain_at )
+exports ( RATE, TAU, SECOND, near, still, fresh, with, tone, flat, click, hiss, pieces, keyed, through, loud, at_hz, peak, db, gain_at )
 
 import core.devices
 import core.model (Device, Param)
@@ -52,7 +52,17 @@ hiss(n: int) -> float[] {
 }
 
 // Both sides through the device, `piece` frames at a time, the song going by.
-pieces(d: Device, left: float[], right: float[], piece: int, now: Now) -> (float[], float[]) {
+pieces(d: Device, left: float[], right: float[], piece: int, now: Now) -> (float[], float[]) { return _pieces(d, left, right, left, right, piece, now) }
+
+// One sound through it on both sides while it listens to another.
+keyed(d: Device, xs: float[], key: float[]) -> float[] {
+    now = still()
+    now.keyed = true
+    l, _r = _pieces(d, xs, xs, key, key, 128, now)
+    return l
+}
+
+_pieces(d: Device, left: float[], right: float[], kl: float[], kr: float[], piece: int, now: Now) -> (float[], float[]) {
     n = left.len
     l = make([]float, n)
     b = make([]float, n)
@@ -67,7 +77,7 @@ pieces(d: Device, left: float[], right: float[], piece: int, now: Now) -> (float
         if n - done < k { k = n - done }
         t = now
         t.beat = now.beat + done / now.rate * now.bpm / 60.0
-        effects.run(d, z, dl, dr, l[done..done + k], b[done..done + k], k, t)
+        effects.run(d, z, dl, dr, kl[done..done + k], kr[done..done + k], l[done..done + k], b[done..done + k], k, t)
         done = done + k
     }
     return l, b

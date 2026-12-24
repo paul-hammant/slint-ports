@@ -10,6 +10,7 @@ import core.command (Command, AddTrack, RemoveTrack, RenameTrack, MoveTrack, Set
     ClearSend, Batch, Flag)
 import core.document
 import core.devices
+import core.presets
 import core.persist
 import core.taper
 import std.spec
@@ -134,7 +135,7 @@ main() {
         }
         spec.it("undo exactly: devices, synth and sends") callback {
             Param[] none_ = []
-            round_trips(AddDevice { track: AUDIO, index: 0, device: Device { id: 30, kind: "utility", name: "Utility", enabled: true, params: none_ } })
+            round_trips(AddDevice { track: AUDIO, index: 0, device: Device { id: 30, kind: "utility", name: "Utility", enabled: true, params: none_, key: 0, preset: "" } })
             round_trips(RemoveDevice { device: DEV })
             round_trips(SetDeviceEnabled { device: DEV, enabled: false })
             round_trips(SetDeviceParam { device: DEV, param: "mix", value: 10.0 })
@@ -246,6 +247,100 @@ main() {
             document.undo(d)
             document.execute(d, SetMasterMute { mute: true }, 0)
             spec.assert_false(document.can_redo(d), "no way back to the other branch")
+        }
+    }
+    spec.describe(fw, "presets") {
+        spec.it("name parameters their device has, at values it can be at") callback {
+            total = 0
+            for (k = 0; k < devices.DEVICE_COUNT; k++) {
+                spec.assert_true(presets.preset_count(k) > 0, "${devices.name_of(k)} has some")
+                for (i = 0; i < presets.preset_count(k); i++) {
+                    p = presets.preset_at(k, i)
+                    total = total + 1
+                    spec.assert_eq(presets.preset_find(k, p.name), i, "${p.name} is the only one of its name")
+                    // As many as there are numbers, each known by its name.
+                    known = 0
+                    for (j = 0; j < devices.param_count(k); j++) { r = devices.param_at(k, j)  if string.contains(" ${p.values}", " ${r.id} ") == 1 { known = known + 1 } }
+                    spaces = 0
+                    for c in string.bytes(p.values) { if c as int == 32 { spaces = spaces + 1 } }
+                    spec.assert_eq(known * 2 - 1, spaces, "${devices.name_of(k)}, ${p.name}: every name is one of its own")
+                    vs = presets.loaded(devices.new_device(1, k), i)
+                    for (j = 0; j < vs.len; j++) { r = devices.param_at(k, j)  spec.assert_true(vs[j].value >= r.lo && vs[j].value <= r.hi, "${p.name}: ${r.id} at ${vs[j].value}") }
+                }
+            }
+            spec.assert_eq(total, 353, "all of the original's")
+        }
+        spec.it("set what they name and put the rest where it starts") callback {
+            d = devices.new_device(1, devices.find("limiter"))
+            for (i = 0; i < d.params.len; i++) { if d.params[i].id == "mix" { d.params[i].value = 7.0 } }
+            i = presets.preset_find(devices.find("limiter"), "Hot Master")
+            d.params = presets.loaded(d, i)
+            d.preset = "Hot Master"
+            near(model.param_value(d, "ceiling", 0.0), -0.8, "a value it names")
+            near(model.param_value(d, "mix", 0.0), 100.0, "one it does not")
+            spec.assert_false(presets.is_changed(d), "as it was loaded")
+            d.params[0].value = -3.0
+            spec.assert_true(presets.is_changed(d), "and not any more")
+        }
+        spec.it("leave the key's switch and a locked mix alone, and stop any listening in") callback {
+            d = devices.new_device(1, devices.find("compressor"))
+            d.params[devices.param_index(devices.find("compressor"), "sidechainEnable")].value = 1.0
+            d.params = presets.loaded(d, 0)
+            near(model.param_value(d, "sidechainEnable", 0.0), 1.0, "still listening")
+            e = devices.find("echo")
+            d = devices.new_device(1, e)
+            d.params[devices.param_index(e, "mix_lock")].value = 1.0
+            d.params[devices.param_index(e, "mix")].value = 12.0
+            d.params = presets.loaded(d, 0)
+            near(model.param_value(d, "mix", 0.0), 12.0, "the mix as it was")
+            q = devices.find("channeleq")
+            d = devices.new_device(1, q)
+            d.params[devices.param_index(q, "listen")].value = 3.0
+            d.params = presets.loaded(d, 0)
+            near(model.param_value(d, "listen", 1.0), 0.0, "all of the sound again")
+        }
+        spec.it("undo exactly, name and all") callback {
+            d = devices.new_device(DEV, devices.find("delay"))
+            round_trips(SetDeviceParams { device: DEV, params: presets.loaded(d, 2), preset: "x" })
+            Param[] few = []
+            refused(SetDeviceParams { device: DEV, params: few, preset: "x" }, "not the parameters")
+        }
+    }
+    spec.describe(fw, "a sidechain") {
+        spec.it("is a track that a device which can listens to") callback {
+            p = song()
+            p.tracks[0].devices.push(devices.new_device(90, devices.find("compressor")))
+            d = document.new_document(p)
+            other = p.tracks[1].id
+            spec.assert_str_eq(document.execute(d, SetDeviceKey { device: 90, key: other }, 0), "", "given")
+            spec.assert_true(model.feeds(p, 1, 0) && !model.feeds(p, 0, 1), "that way only")
+            i, j = model.find_device(p, 90)
+            spec.assert_eq_long(p.tracks[i].devices[j].key, other, "there")
+            document.undo(d)
+            i, j = model.find_device(d.project, 90)
+            spec.assert_eq_long(d.project.tracks[i].devices[j].key, 0, "and undone")
+            spec.assert_contains(document.execute(d, SetDeviceKey { device: 90, key: p.tracks[0].id }, 0), "its own track", "not to itself")
+            spec.assert_contains(document.execute(d, SetDeviceKey { device: DEV, key: other }, 0), "nothing but its own", "not a delay")
+        }
+        spec.it("and the preset are kept in the file") callback {
+            p = song()
+            d = devices.new_device(p.next_id, devices.find("glue-compressor"))
+            p.next_id = p.next_id + 1
+            d.key = p.tracks[1].id
+            d.preset = "Pump Feel"
+            p.tracks[0].devices.push(d)
+            q, err = persist.from_json(shape(p))
+            spec.assert_ok(err, "read")
+            i, j = model.find_device(q, d.id)
+            spec.assert_eq_long(q.tracks[i].devices[j].key, p.tracks[1].id, "the track")
+            spec.assert_str_eq(q.tracks[i].devices[j].preset, "Pump Feel", "the name")
+        }
+        spec.it("a delay from before it had one keeps its own time") callback {
+            text = string.replace_all(shape(song()), "\"sync\":", "\"was_sync\":")
+            q, err = persist.from_json(text)
+            spec.assert_ok(err, "read")
+            i, j = model.find_device(q, DEV)
+            near(model.param_value(q.tracks[i].devices[j], "sync", 1.0), 0.0, "free, as it was")
         }
     }
     spec.describe(fw, "a project file") {

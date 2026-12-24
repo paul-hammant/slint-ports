@@ -13,11 +13,12 @@ exports (
     AddClip, RemoveClip, MoveClip, TrimClip, SetClipEnabled, SetClipGain, SetClipTake, SetClipFades,
     AddMidiClip, RemoveMidiClip, MoveMidiClip, ResizeMidiClip, SetMidiNotes,
     SetTempo, SetTempoMap, SetTimeSignature, SetLoop, SetProjectKey, SetSynth,
-    AddDevice, RemoveDevice, MoveDevice, SetDeviceEnabled, SetDeviceParam, SetSend, ClearSend, SetLane, Batch,
+    AddDevice, RemoveDevice, MoveDevice, SetDeviceEnabled, SetDeviceParam, SetDeviceParams, SetDeviceKey, SetSend, ClearSend, SetLane, Batch,
     Flag, apply, label, coalesce_key, split_clip, duplicate_track, delete_clip, move_clip, MIN_CLIP
 )
 
 import core.automation
+import core.devices
 import core.model
 import core.tempo
 import core.tempo (TempoPoint)
@@ -72,6 +73,10 @@ struct RemoveDevice { device: long }
 struct MoveDevice { device: long  index: int }
 struct SetDeviceEnabled { device: long  enabled: bool }
 struct SetDeviceParam { device: long  param: string  value: float }
+// All of its parameters at once, as a preset has them.
+struct SetDeviceParams { device: long  params: Param[]  preset: string }
+// The track it listens to, 0 for none.
+struct SetDeviceKey { device: long  key: long }
 struct SetSend { track: long  target: long  level: float }
 struct ClearSend { track: long  target: long }
 // A target's lane of automation, on a track or the master (0): there, or gone.
@@ -86,7 +91,7 @@ type Command = AddTrack | RemoveTrack | RenameTrack | MoveTrack | SetTrackColor
     | AddClip | RemoveClip | MoveClip | TrimClip | SetClipEnabled | SetClipGain | SetClipTake | SetClipFades
     | AddMidiClip | RemoveMidiClip | MoveMidiClip | ResizeMidiClip | SetMidiNotes
     | SetTempo | SetTempoMap | SetTimeSignature | SetLoop | SetProjectKey | SetSynth
-    | AddDevice | RemoveDevice | MoveDevice | SetDeviceEnabled | SetDeviceParam
+    | AddDevice | RemoveDevice | MoveDevice | SetDeviceEnabled | SetDeviceParam | SetDeviceParams | SetDeviceKey
     | SetSend | ClearSend | SetLane | Batch
 
 // What Edit > Undo calls it.
@@ -135,6 +140,8 @@ label(c: Command) -> string {
         MoveDevice -> "Move Device"
         SetDeviceEnabled -> _enable_label(c.enabled, "Device")
         SetDeviceParam -> "Device Parameter Change"
+        SetDeviceParams -> "Load Preset"
+        SetDeviceKey -> "Sidechain Change"
         SetSend -> "Send Level Change"
         ClearSend -> "Remove Send"
         SetLane -> _lane_label(c)
@@ -248,6 +255,8 @@ apply(p: *Project, c: Command) -> Command! {
         MoveDevice -> { return _move_device(p, c) }
         SetDeviceEnabled -> { return _set_device_enabled(p, c) }
         SetDeviceParam -> { return _set_device_param(p, c) }
+        SetDeviceParams -> { return _set_device_params(p, c) }
+        SetDeviceKey -> { return _set_device_key(p, c) }
         SetSend -> { return _set_send(p, c) }
         ClearSend -> { return _clear_send(p, c) }
         SetLane -> { return _set_lane(p, c) }
@@ -737,6 +746,35 @@ _set_device_param(p: *Project, c: SetDeviceParam) -> Command! {
     if !found { return _refused("${d.kind} has no parameter ${c.param}") }
     p.tracks[i].devices[j].params = out
     return _done(SetDeviceParam { device: c.device, param: c.param, value: was })
+}
+
+_set_device_params(p: *Project, c: SetDeviceParams) -> Command! {
+    i, j = model.find_device(p, c.device)
+    if i < 0 { return _refused("no device ${c.device}") }
+    was = p.tracks[i].devices[j]
+    if c.params.len != was.params.len { return _refused("not the parameters of ${was.kind}") }
+    for (k = 0; k < c.params.len; k++) { if c.params[k].id != was.params[k].id { return _refused("not the parameters of ${was.kind}") } }
+    Param[] old = []
+    for v in was.params { old.push(v) }
+    name = was.preset
+    p.tracks[i].devices[j].params = c.params
+    p.tracks[i].devices[j].preset = c.preset
+    return _done(SetDeviceParams { device: c.device, params: old, preset: name })
+}
+
+// A track that is gone, or that by now hears this one, may be put back by an undo:
+// what plays the song lets such a key be silent.
+_set_device_key(p: *Project, c: SetDeviceKey) -> Command! {
+    i, j = model.find_device(p, c.device)
+    if i < 0 { return _refused("no device ${c.device}") }
+    d = p.tracks[i].devices[j]
+    if c.key != 0 {
+        if !devices.has_key(devices.find(d.kind)) { return _refused("${d.name} listens to nothing but its own sound") }
+        if c.key == p.tracks[i].id { return _refused("a device cannot listen to its own track") }
+    }
+    was = d.key
+    p.tracks[i].devices[j].key = c.key
+    return _done(SetDeviceKey { device: c.device, key: was })
 }
 
 _set_send(p: *Project, c: SetSend) -> Command! {

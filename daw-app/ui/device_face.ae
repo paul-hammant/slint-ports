@@ -14,8 +14,10 @@ import engine.dsp
 import engine.dsp (val, on, choice, clamp)
 import engine.echo
 import engine.eq
+import engine.eq (Shape, SECTION)
 import engine.grains
 import engine.modulation
+import engine.space
 import engine.tone
 import scenekit.scene (wash, line_at, tint)
 import std.math
@@ -27,7 +29,7 @@ const STEPS: int = 96
 face(_ctx: ptr, d: Device, x: float, y: float, w: float, h: float, hex: int) {
     wash(_ctx, x, y, w, h, 4.0, 0x17181b, 1.0)
     line_at(_ctx, x + 4.0, y + h / 2.0, x + w - 4.0, y + h / 2.0, 0.5, tokens.WHITE, 0.08)
-    if d.kind == "delay" { _echoes(_ctx, val(d, "timeMs"), val(d, "feedback") / 100.0, x, y, w, h, hex)  return }
+    if d.kind == "delay" { tl, _tr = space.delay_times(d, 120.0)  _echoes(_ctx, tl * 1000.0, val(d, "feedback") / 100.0, x, y, w, h, hex)  return }
     if d.kind == "echo" { _heads(_ctx, d, x, y, w, h, hex)  return }
     if d.kind == "reverb" { _tail(_ctx, d, x, y, w, h, hex)  return }
     px = x
@@ -103,16 +105,17 @@ _curve(d: Device, u: float) -> float {
     hz = 20.0 * math.pow(1000.0, u)
     wave = math.sin(u * 2.0 * TAU)
     if d.kind == "auto-filter" {
-        r = hz / val(d, "frequency")
-        re = 1.0 - r * r
-        im = r / (0.707 + val(d, "resonance") * 8.0)
-        den = math.sqrt(re * re + im * im)
-        mode = choice(d, "filter_type")
-        if mode == 1 { return _response(r * r / den) }
-        if mode == 2 { return _response(im / den) }
-        return _response(1.0 / den)
+        kind = choice(d, "filter_type")
+        at = val(d, "frequency")
+        much = 1.0
+        through = 1.0
+        if on(d, "mode") { kind, at, much, through = tone.dj_filter(val(d, "dj_position")) }
+        q, level = tone.sharpness(val(d, "resonance") * much)
+        db = _section(kind, at, q, hz) + dsp.db_of(level)
+        if on(d, "slope") { db = db + _section(kind, at, 0.54, hz) }
+        return _response(dsp.blend(1.0, dsp.gain_of(db), through))
     }
-    if d.kind == "distortion" { return 0.5 + 0.5 * dsp.tanh_((u * 2.0 - 1.0) * (1.0 + val(d, "drive") * 0.3)) }
+    if d.kind == "distortion" { return 0.5 + 0.48 * tone.bend(choice(d, "mode"), (u * 2.0 - 1.0) * (1.0 + val(d, "drive") / 10.0), 0.5 * dsp.tanh_(val(d, "bias") / 50.0)) }
     if d.kind == "channeleq" {
         db = 0.0
         for (k = 0; k < eq.EQ_BANDS; k++) { db = db + eq.band_db(d, k, hz, 48000.0) }
@@ -146,11 +149,7 @@ _curve(d: Device, u: float) -> float {
         plain = math.sin(TAU * u)
         return 0.5 + 0.45 * dsp.blend(plain, math.floor(x * steps + 0.5) / steps, val(d, "mix") / 100.0)
     }
-    if d.kind == "compressor" {
-        db = -60.0 + u * 60.0
-        over = math.max_float(0.0, db - val(d, "threshold"))
-        return _level(-60.0, db - over * (1.0 - 1.0 / val(d, "ratio")))
-    }
+    if d.kind == "compressor" { db = -60.0 + u * 60.0  return _level(-60.0, db + dynamics.compressor_target(d, db)) }
     if d.kind == "mastering-limiter" { return _level(-36.0, math.min_float(-36.0 + u * 36.0 + val(d, "ceiling") - val(d, "threshold"), val(d, "ceiling"))) }
     if d.kind == "denoiser" {
         db = -90.0 + u * 90.0
@@ -217,6 +216,14 @@ _curve(d: Device, u: float) -> float {
     }
     if d.kind == "pitch-shifter" { return 0.5 + 0.42 * math.sin(u * 2.0 * TAU * math.pow(2.0, (val(d, "semitones") + val(d, "cents") / 100.0) / 12.0)) }
     return 0.5 + wave * 0.35 * dsp.gain_of(val(d, "gain"))
+}
+
+// What one of the auto filter's sections makes of a frequency, in dB.
+const FILTERS[] = [Shape.LowPass, Shape.HighPass, Shape.BandPass, Shape.Notch]
+_section(kind: int, at: float, q: float, hz: float) -> float {
+    c = make([]float, SECTION)
+    eq.section(c, 0, FILTERS[kind], at, 0.0, q, 48000.0)
+    return eq.answer_db(c, 0, hz, 48000.0)
 }
 
 // How much of a band-pass is at `r` times its frequency.

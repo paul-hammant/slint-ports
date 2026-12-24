@@ -8,7 +8,7 @@
 
 exports (
     ParamDef, Taper, Format, DEVICE_COUNT, find, kind_of, name_of, group_of, param_count, param_at, param_index,
-    new_device, norm_of, value_at, value_text, choice_text, applies, pages_of, HIDDEN
+    new_device, norm_of, value_at, value_text, choice_text, applies, pages_of, HIDDEN, has_key
 )
 
 import core.model
@@ -23,7 +23,8 @@ enum Format { Percent, Db, Hertz, Millis, Seconds, Degrees, Times, Plain, Whole,
 
 // A choice's `names` are its values, " | " between them; its value is the index.
 // `only` says when it means anything: "sync 1" is while the device's sync is 1,
-// "mode2 4 5" while its mode2 is one of those, and "" is always.
+// "mode2 4 5" while its mode2 is one of those, "" is always, and ", " is
+// between two that must both be so.
 // A device with more than its card holds has them in pages, by name; and one on
 // HIDDEN is no dial at all, but part of a picture the card has of its own.
 const HIDDEN: string = "-"
@@ -54,8 +55,8 @@ const GROUPS[] = [
 ]
 // Where each one's parameters begin in PARAMS, and where the last one's end.
 const FIRST[] = [
-    0, 4, 8, 13, 17, 23, 30, 38, 48, 56, 63, 70, 79, 88, 97, 104, 109, 116, 121, 126, 132, 148, 152, 196,
-    203, 236, 268, 312, 329, 353, 359, 363
+    0, 12, 29, 36, 75, 86, 93, 101, 112, 120, 127, 134, 143, 152, 161, 168, 173, 180, 185, 190, 196, 212,
+    216, 260, 267, 300, 332, 378, 395, 420, 426, 430
 ]
 
 const PARAMS[] = [
@@ -63,29 +64,92 @@ const PARAMS[] = [
     ParamDef { id: "balance", label: "Balance", lo: -50.0, hi: 50.0, start: 0.0, taper: Taper.Linear, format: Format.Plain, names: "", only: "", page: "" },
     ParamDef { id: "width", label: "Width", lo: 0.0, hi: 400.0, start: 100.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "" },
     ParamDef { id: "mono", label: "Mono", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "" },
+    ParamDef { id: "channel_mode", label: "Channels", lo: 0.0, hi: 3.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Stereo | Left | Right | Swap", only: "", page: "" },
+    ParamDef { id: "phase_l", label: "Phase L", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "" },
+    ParamDef { id: "phase_r", label: "Phase R", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "" },
+    ParamDef { id: "bass_mono", label: "Bass Mono", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "" },
+    ParamDef { id: "bass_mono_freq", label: "Bass Below", lo: 50.0, hi: 500.0, start: 120.0, taper: Taper.Log, format: Format.Hertz, names: "", only: "", page: "" },
+    ParamDef { id: "bass_mono_audition", label: "Hear Bass", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "" },
+    ParamDef { id: "mute", label: "Mute", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "" },
+    ParamDef { id: "dc_filter", label: "DC Filter", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "" },
 
-    ParamDef { id: "filter_type", label: "Filter", lo: 0.0, hi: 2.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "LP | HP | BP", only: "", page: "" },
-    ParamDef { id: "frequency", label: "Frequency", lo: 20.0, hi: 20000.0, start: 20000.0, taper: Taper.Log, format: Format.Hertz, names: "", only: "", page: "" },
+    ParamDef { id: "mode", label: "Mode", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Filter | DJ", only: "", page: "" },
+    ParamDef { id: "filter_type", label: "Filter", lo: 0.0, hi: 3.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "LP | HP | BP | Notch", only: "mode 0", page: "" },
+    ParamDef { id: "slope", label: "Slope", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "12 | 24", only: "", page: "" },
+    ParamDef { id: "frequency", label: "Frequency", lo: 20.0, hi: 20000.0, start: 20000.0, taper: Taper.Log, format: Format.Hertz, names: "", only: "mode 0", page: "" },
+    ParamDef { id: "dj_position", label: "Position", lo: -1.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Plain, names: "", only: "mode 1", page: "" },
     ParamDef { id: "resonance", label: "Resonance", lo: 0.0, hi: 1.25, start: 0.0, taper: Taper.Linear, format: Format.Plain, names: "", only: "", page: "" },
+    ParamDef { id: "drive", label: "Drive", lo: 0.0, hi: 24.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "", only: "", page: "" },
+    ParamDef { id: "env_amount", label: "Env Amount", lo: -72.0, hi: 72.0, start: 0.0, taper: Taper.Linear, format: Format.Whole, names: "", only: "mode 0", page: "" },
+    ParamDef { id: "env_attack", label: "Env Attack", lo: 0.1, hi: 500.0, start: 1.0, taper: Taper.Log, format: Format.Millis, names: "", only: "mode 0", page: "" },
+    ParamDef { id: "env_release", label: "Env Release", lo: 1.0, hi: 3000.0, start: 100.0, taper: Taper.Log, format: Format.Millis, names: "", only: "mode 0", page: "" },
+    ParamDef { id: "lfo_amount", label: "LFO Amount", lo: 0.0, hi: 72.0, start: 0.0, taper: Taper.Linear, format: Format.Whole, names: "", only: "mode 0", page: "" },
+    ParamDef { id: "lfo_rate_free", label: "LFO Rate", lo: 0.01, hi: 30.0, start: 1.0, taper: Taper.Log, format: Format.Hertz, names: "", only: "lfo_sync 0", page: "" },
+    ParamDef { id: "lfo_rate_sync", label: "LFO Rate", lo: 0.0, hi: 13.0, start: 4.0, taper: Taper.Linear, format: Format.Choice, names: "1/1 | 1/2 | 1/2. | 1/2T | 1/4 | 1/4. | 1/4T | 1/8 | 1/8. | 1/8T | 1/16 | 1/16. | 1/16T | 1/32", only: "lfo_sync 1", page: "" },
+    ParamDef { id: "lfo_shape", label: "LFO Shape", lo: 0.0, hi: 5.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Sine | Triangle | Saw | Square | S&H | Random", only: "mode 0", page: "" },
+    ParamDef { id: "lfo_sync", label: "LFO Timebase", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Free | Sync", only: "mode 0", page: "" },
+    ParamDef { id: "lfo_stereo", label: "LFO Stereo", lo: 0.0, hi: 180.0, start: 0.0, taper: Taper.Linear, format: Format.Degrees, names: "", only: "mode 0", page: "" },
     ParamDef { id: "mix", label: "Mix", lo: 0.0, hi: 100.0, start: 100.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "" },
 
     ParamDef { id: "drive", label: "Drive", lo: 0.0, hi: 100.0, start: 30.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "" },
     ParamDef { id: "tone", label: "Tone", lo: 20.0, hi: 20000.0, start: 4000.0, taper: Taper.Log, format: Format.Hertz, names: "", only: "", page: "" },
     ParamDef { id: "bias", label: "Bias", lo: 0.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "" },
     ParamDef { id: "mix", label: "Mix", lo: 0.0, hi: 100.0, start: 100.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "" },
+    ParamDef { id: "mode", label: "Mode", lo: 0.0, hi: 3.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Overdrive | Fuzz | Tube | Hard Clip", only: "", page: "" },
+    ParamDef { id: "output", label: "Gain", lo: -24.0, hi: 6.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "", only: "", page: "" },
     ParamDef { id: "output_gain", label: "Output", lo: -12.0, hi: 12.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "", only: "", page: "" },
 
-    ParamDef { id: "timeMs", label: "Time", lo: 1.0, hi: 12000.0, start: 500.0, taper: Taper.Log, format: Format.Millis, names: "", only: "", page: "" },
-    ParamDef { id: "feedback", label: "Feedback", lo: 0.0, hi: 100.0, start: 50.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "" },
-    ParamDef { id: "stereoWidth", label: "Stereo Width", lo: 0.0, hi: 200.0, start: 100.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "" },
-    ParamDef { id: "mix", label: "Mix", lo: 0.0, hi: 100.0, start: 50.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "" },
+    ParamDef { id: "timeMs", label: "Time", lo: 1.0, hi: 12000.0, start: 500.0, taper: Taper.Log, format: Format.Millis, names: "", only: "sync 0", page: "Delay" },
+    ParamDef { id: "timeDivision", label: "Time", lo: 0.0, hi: 14.0, start: 8.0, taper: Taper.Linear, format: Format.Choice, names: "2/1 | 1/1 | Dot 1/2 | 1/2 | Trip 1/2 | Dot 1/4 | 1/4 | Trip 1/4 | Dot 1/8 | 1/8 | Trip 1/8 | Dot 1/16 | 1/16 | Trip 1/16 | 1/32", only: "sync 1", page: "Delay" },
+    ParamDef { id: "feedback", label: "Feedback", lo: 0.0, hi: 100.0, start: 50.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "Delay" },
+    ParamDef { id: "stereoWidth", label: "Stereo Width", lo: 0.0, hi: 200.0, start: 100.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "Delay" },
+    ParamDef { id: "mix", label: "Mix", lo: 0.0, hi: 100.0, start: 50.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "Delay" },
+    ParamDef { id: "mode", label: "Mode", lo: 0.0, hi: 2.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Tape | Digital | BBD", only: "", page: "Delay" },
+    ParamDef { id: "grit", label: "Grit", lo: 0.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "Delay" },
+    ParamDef { id: "modSpeed", label: "Mod Speed", lo: 0.01, hi: 10.0, start: 0.0692, taper: Taper.Log, format: Format.Hertz, names: "", only: "", page: "Delay" },
+    ParamDef { id: "modDepth", label: "Mod Depth", lo: 0.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "Delay" },
+    ParamDef { id: "sync", label: "Timebase", lo: 0.0, hi: 1.0, start: 1.0, taper: Taper.Linear, format: Format.Choice, names: "Free | Sync", only: "", page: "Delay" },
+    ParamDef { id: "dry", label: "Dry", lo: 0.0, hi: 1.0, start: 1.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Delay" },
+    ParamDef { id: "link", label: "Link L+R", lo: 0.0, hi: 1.0, start: 1.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Delay" },
+    ParamDef { id: "timeMsR", label: "Time R", lo: 1.0, hi: 12000.0, start: 500.0, taper: Taper.Log, format: Format.Millis, names: "", only: "sync 0, link 0", page: "Delay" },
+    ParamDef { id: "timeDivisionR", label: "Time R", lo: 0.0, hi: 14.0, start: 8.0, taper: Taper.Linear, format: Format.Choice, names: "2/1 | 1/1 | Dot 1/2 | 1/2 | Trip 1/2 | Dot 1/4 | 1/4 | Trip 1/4 | Dot 1/8 | 1/8 | Trip 1/8 | Dot 1/16 | 1/16 | Trip 1/16 | 1/32", only: "sync 1, link 0", page: "Delay" },
+    ParamDef { id: "time", label: "BPM", lo: 40.0, hi: 250.0, start: 120.0, taper: Taper.Linear, format: Format.Whole, names: "", only: "", page: "-" },
+    ParamDef { id: "eq0Freq", label: "HP Freq", lo: 20.0, hi: 20000.0, start: 20.0, taper: Taper.Log, format: Format.Hertz, names: "", only: "", page: "EQ" },
+    ParamDef { id: "eq0Gain", label: "HP Gain", lo: -30.0, hi: 15.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "", only: "", page: "-" },
+    ParamDef { id: "eq0Q", label: "HP Q", lo: 0.1, hi: 20.0, start: 0.71, taper: Taper.Log, format: Format.Plain, names: "", only: "", page: "-" },
+    ParamDef { id: "eq0Enabled", label: "HP On", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "EQ" },
+    ParamDef { id: "eq1Freq", label: "Low Freq", lo: 20.0, hi: 20000.0, start: 150.0, taper: Taper.Log, format: Format.Hertz, names: "", only: "", page: "EQ" },
+    ParamDef { id: "eq1Gain", label: "Low Gain", lo: -30.0, hi: 15.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "", only: "", page: "EQ" },
+    ParamDef { id: "eq1Q", label: "Low Q", lo: 0.1, hi: 20.0, start: 1.0, taper: Taper.Log, format: Format.Plain, names: "", only: "", page: "-" },
+    ParamDef { id: "eq1Enabled", label: "Low On", lo: 0.0, hi: 1.0, start: 1.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "-" },
+    ParamDef { id: "eq2Freq", label: "Low Mid Freq", lo: 20.0, hi: 20000.0, start: 500.0, taper: Taper.Log, format: Format.Hertz, names: "", only: "", page: "EQ" },
+    ParamDef { id: "eq2Gain", label: "Low Mid Gain", lo: -30.0, hi: 15.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "", only: "", page: "EQ" },
+    ParamDef { id: "eq2Q", label: "Low Mid Q", lo: 0.1, hi: 20.0, start: 1.0, taper: Taper.Log, format: Format.Plain, names: "", only: "", page: "-" },
+    ParamDef { id: "eq2Enabled", label: "Low Mid On", lo: 0.0, hi: 1.0, start: 1.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "-" },
+    ParamDef { id: "eq3Freq", label: "High Mid Freq", lo: 20.0, hi: 20000.0, start: 3000.0, taper: Taper.Log, format: Format.Hertz, names: "", only: "", page: "EQ" },
+    ParamDef { id: "eq3Gain", label: "High Mid Gain", lo: -30.0, hi: 15.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "", only: "", page: "EQ" },
+    ParamDef { id: "eq3Q", label: "High Mid Q", lo: 0.1, hi: 20.0, start: 1.0, taper: Taper.Log, format: Format.Plain, names: "", only: "", page: "-" },
+    ParamDef { id: "eq3Enabled", label: "High Mid On", lo: 0.0, hi: 1.0, start: 1.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "-" },
+    ParamDef { id: "eq4Freq", label: "High Freq", lo: 20.0, hi: 20000.0, start: 8000.0, taper: Taper.Log, format: Format.Hertz, names: "", only: "", page: "EQ" },
+    ParamDef { id: "eq4Gain", label: "High Gain", lo: -30.0, hi: 15.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "", only: "", page: "EQ" },
+    ParamDef { id: "eq4Q", label: "High Q", lo: 0.1, hi: 20.0, start: 1.0, taper: Taper.Log, format: Format.Plain, names: "", only: "", page: "-" },
+    ParamDef { id: "eq4Enabled", label: "High On", lo: 0.0, hi: 1.0, start: 1.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "-" },
+    ParamDef { id: "eq5Freq", label: "LP Freq", lo: 20.0, hi: 20000.0, start: 20000.0, taper: Taper.Log, format: Format.Hertz, names: "", only: "", page: "EQ" },
+    ParamDef { id: "eq5Gain", label: "LP Gain", lo: -30.0, hi: 15.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "", only: "", page: "-" },
+    ParamDef { id: "eq5Q", label: "LP Q", lo: 0.1, hi: 20.0, start: 0.71, taper: Taper.Log, format: Format.Plain, names: "", only: "", page: "-" },
+    ParamDef { id: "eq5Enabled", label: "LP On", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "EQ" },
 
     ParamDef { id: "threshold", label: "Threshold", lo: -60.0, hi: 0.0, start: -24.0, taper: Taper.Linear, format: Format.Db, names: "", only: "", page: "" },
     ParamDef { id: "ratio", label: "Ratio", lo: 1.0, hi: 20.0, start: 4.0, taper: Taper.Log, format: Format.Ratio, names: "", only: "", page: "" },
     ParamDef { id: "attack", label: "Attack", lo: 1.0, hi: 1000.0, start: 10.0, taper: Taper.Log, format: Format.Millis, names: "", only: "", page: "" },
     ParamDef { id: "release", label: "Release", lo: 10.0, hi: 3000.0, start: 100.0, taper: Taper.Log, format: Format.Millis, names: "", only: "", page: "" },
+    ParamDef { id: "knee", label: "Knee", lo: 0.0, hi: 40.0, start: 6.0, taper: Taper.Linear, format: Format.Db, names: "", only: "", page: "" },
     ParamDef { id: "makeup_gain", label: "Gain", lo: -12.0, hi: 24.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "", only: "", page: "" },
     ParamDef { id: "mix", label: "Mix", lo: 0.0, hi: 100.0, start: 100.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "" },
+    ParamDef { id: "style", label: "Circuit", lo: 0.0, hi: 3.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Clean | Opto | Punch | Smooth", only: "", page: "" },
+    ParamDef { id: "output_gain", label: "Output", lo: -12.0, hi: 12.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "", only: "", page: "" },
+    ParamDef { id: "sidechain_gain", label: "Key Gain", lo: -24.0, hi: 24.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "", only: "sidechainEnable 1", page: "" },
+    ParamDef { id: "sidechainEnable", label: "Sidechain", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "-" },
 
     ParamDef { id: "ceiling", label: "Ceiling", lo: -12.0, hi: 0.0, start: -0.3, taper: Taper.Linear, format: Format.Db, names: "", only: "", page: "" },
     ParamDef { id: "release", label: "Release", lo: 1.0, hi: 1000.0, start: 100.0, taper: Taper.Log, format: Format.Millis, names: "", only: "", page: "" },
@@ -114,6 +178,7 @@ const PARAMS[] = [
     ParamDef { id: "range", label: "Range", lo: 1.0, hi: 24.0, start: 24.0, taper: Taper.Linear, format: Format.Db, names: "", only: "", page: "" },
     ParamDef { id: "sc_hpf", label: "Detector HPF", lo: 0.0, hi: 4.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | 60 Hz | 90 Hz | 150 Hz | 300 Hz", only: "", page: "" },
     ParamDef { id: "output_gain", label: "Output", lo: -12.0, hi: 12.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "", only: "", page: "" },
+    ParamDef { id: "sidechain", label: "Sidechain", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "-" },
 
     ParamDef { id: "attack", label: "Attack", lo: -100.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "" },
     ParamDef { id: "sustain", label: "Sustain", lo: -100.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "" },
@@ -367,6 +432,7 @@ const PARAMS[] = [
     ParamDef { id: "mix", label: "Mix", lo: 0.0, hi: 100.0, start: 35.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "Machine" },
     ParamDef { id: "kill_dry", label: "Kill Dry", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Machine" },
     ParamDef { id: "trim", label: "Trim", lo: -24.0, hi: 12.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "", only: "", page: "Machine" },
+    ParamDef { id: "mix_lock", label: "Mix Lock", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Machine" },
     ParamDef { id: "input_drive", label: "Input Drive", lo: 0.0, hi: 10.0, start: 5.0, taper: Taper.Linear, format: Format.Plain, names: "", only: "", page: "Tape" },
     ParamDef { id: "rec_level", label: "Rec Level", lo: 0.0, hi: 10.0, start: 5.0, taper: Taper.Linear, format: Format.Plain, names: "", only: "", page: "Tape" },
     ParamDef { id: "spacing", label: "Spacing", lo: 0.0, hi: 4.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Machine | Even | Triplet | Golden | Silver", only: "", page: "Tape" },
@@ -394,6 +460,7 @@ const PARAMS[] = [
     ParamDef { id: "duck_thresh", label: "Threshold", lo: -60.0, hi: 0.0, start: -24.0, taper: Taper.Linear, format: Format.Db, names: "", only: "", page: "Duck" },
     ParamDef { id: "duck_attack", label: "Attack", lo: 0.5, hi: 100.0, start: 5.0, taper: Taper.Log, format: Format.Millis, names: "", only: "", page: "Duck" },
     ParamDef { id: "duck_release", label: "Release", lo: 20.0, hi: 1000.0, start: 180.0, taper: Taper.Log, format: Format.Millis, names: "", only: "", page: "Duck" },
+    ParamDef { id: "duck_key", label: "Duck By", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Input | Key", only: "", page: "Duck" },
     ParamDef { id: "duck_fb_only", label: "Repeats Only", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Duck" },
     ParamDef { id: "throw", label: "Throw", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Duck" },
     ParamDef { id: "throw_level", label: "Throw Level", lo: -24.0, hi: 12.0, start: 6.0, taper: Taper.Linear, format: Format.Db, names: "", only: "", page: "Duck" },
@@ -440,6 +507,7 @@ const PARAMS[] = [
     ParamDef { id: "character", label: "Character", lo: 0.0, hi: 2.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Clean | Tape | Sampler", only: "", page: "Sound" },
     ParamDef { id: "mix", label: "Mix", lo: 0.0, hi: 100.0, start: 50.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "Sound" },
     ParamDef { id: "output", label: "Output", lo: -24.0, hi: 12.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "", only: "", page: "Sound" },
+    ParamDef { id: "mix_lock", label: "Mix Lock", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Sound" },
 
     ParamDef { id: "threshold", label: "Threshold", lo: -80.0, hi: 0.0, start: -40.0, taper: Taper.Linear, format: Format.Db, names: "", only: "", page: "" },
     ParamDef { id: "reduction", label: "Reduction", lo: -60.0, hi: 0.0, start: -20.0, taper: Taper.Linear, format: Format.Db, names: "", only: "", page: "" },
@@ -474,7 +542,7 @@ param_index(def: int, id: string) -> int {
 new_device(id: long, def: int) -> Device {
     Param[] params = []
     for (i = 0; i < param_count(def); i++) { r = param_at(def, i)  params.push(Param { id: r.id, value: r.start }) }
-    return Device { id: id, kind: KINDS[def], name: NAMES[def], enabled: true, params: params }
+    return Device { id: id, kind: KINDS[def], name: NAMES[def], enabled: true, params: params, key: 0, preset: "" }
 }
 
 // Where a value is on its knob, 0 to 1, and back.
@@ -507,12 +575,22 @@ choice_text(r: ParamDef, i: int) -> string {
     return string.substring(rest, 0, cut)
 }
 
+// Whether a device can listen to another track.
+has_key(def: int) -> bool { return KINDS[def] == "compressor" || KINDS[def] == "glue-compressor" || KINDS[def] == "echo" }
+
 // Whether a parameter does anything as the device is set.
 applies(d: Device, r: ParamDef) -> bool {
-    cut = string.index_of(r.only, " ")
-    if cut < 0 { return true }
-    v = model.param_value(d, string.substring(r.only, 0, cut), 0.0)
-    return string.contains("${r.only} ", " ${(v + 0.5) as int} ") == 1
+    rest = r.only
+    while rest != "" {
+        one = rest
+        cut = string.index_of(rest, ", ")
+        rest = ""
+        if cut >= 0 { rest = string.substring(one, cut + 2, string.length(one))  one = string.substring(one, 0, cut) }
+        gap = string.index_of(one, " ")
+        v = model.param_value(d, string.substring(one, 0, gap), 0.0)
+        if string.contains("${one} ", " ${(v + 0.5) as int} ") == 0 { return false }
+    }
+    return true
 }
 
 // The names of a device's pages, in order; none for one that needs none.

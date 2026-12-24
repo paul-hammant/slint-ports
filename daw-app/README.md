@@ -43,9 +43,13 @@ AGPL-3.0-or-later, see [LICENSE](LICENSE). The Inter typeface is under the
     spring, shimmer, haze), grains, pitch shifter.
   - Restoration: de-hummer, de-esser, de-noiser, de-clipper.
 
-  The first five ported (utility, auto filter, distortion, delay, compressor) have the main
-  few of their parameters. The others have all of theirs, but for sidechain inputs and the
-  echo's own-placed heads.
+  Each has all of the original's parameters, but for the echo's own-placed heads.
+- Presets: the original's 353, from the name on a device's card or the arrows beside it. A
+  star says it has been changed since. As in the original, there are none of your own to
+  save.
+- Sidechain: a compressor, a glue compressor or an echo's ducking can go by another track,
+  as it leaves its fader. That track may be anywhere in the list; one that already hears
+  this one is not offered.
 - Delay compensation: a device that sees ahead lets its sound out late, and the rest of the
   song waits for it, so that every track stays together, live and in a file.
 - Undo and redo, and the original's `.dsproj` project format. Opening a project
@@ -57,10 +61,10 @@ AGPL-3.0-or-later, see [LICENSE](LICENSE). The Inter typeface is under the
 The bends and other controllers of a keyboard; choosing a keyboard or channel for a
 track; MIDI on other than Linux; AU, VST3 and CLAP plugins; the other effects (the
 character compressor, EQ and mod, pitch corrector, shaper, LFO, tuner, spectrum), the
-rack, the samplers and the larger synth; sidechain inputs and the presets; a search in the
-choice of a lane, and the value of a point under the pointer; groups and warping; Smart
-Fill, the assistant and MCP; stems, MP3, MIDI and Ableton export; the settings panel and
-the light theme.
+samplers and the larger synth, the rack and its saved chains; a search in the choice of a
+lane, and the value of a point under the pointer; groups and warping; Smart Fill, the
+assistant and MCP; stems, MP3, MIDI and Ableton export; the settings panel and the light
+theme.
 
 The engine runs on a thread of its own, with its own copy of the song, so a window busy
 drawing does not hold the sound up. The window reaches it only through `engine/desk.ae`.

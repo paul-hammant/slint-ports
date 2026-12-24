@@ -13,7 +13,7 @@ exports (
     run, undo, redo, end_gesture, say,
     select_track, select_clip, selected_track, set_gain, set_flag, toggle_flag, add_track, delete_selected,
     place_clip, split_at, split_at_playhead, duplicate_selected, add_midi_clip, set_send_level, add_return, add_device,
-    set_param, set_param_norm, set_two_params, page_of, turn_page, toggle_play, rewind, seek, playhead, tap_tempo, tempo_drag, toggle_loop,
+    set_param, set_param_norm, set_two_params, load_preset, step_preset, listen_to, may_listen, page_of, turn_page, toggle_play, rewind, seek, playhead, tap_tempo, tempo_drag, toggle_loop,
     open_menu, close_menu, ask, answer, cancel_ask, rename_track, edit_tempo,
     new_song, open_song, open_from, save_song, save_as, import_audio, import_at, export_mix, adopt, title,
     track_now, master_now, bpm_now,  is_automated, put_lane, automate, power_lane, toggle_arm_lanes, toggle_lanes, keep_writing, master_h, open_extras, EXTRA_H,
@@ -24,7 +24,7 @@ exports (
 import core.automation
 import core.command
 import core.command (Command, AddTrack, RemoveTrack, RenameTrack, SetTrackGain, SetTrackPan, SetTrackFlag, SetMasterGain,
-    AddAsset, AddClip, AddMidiClip, SetMidiNotes, ResizeMidiClip, SetTempo, SetTempoMap, SetLoop, AddDevice, SetDeviceParam, SetSend, Batch, Flag, SetLane, SetTrackTrim, SetTrackWidth, SetTrackMono, SetDeviceEnabled, SetSynth)
+    AddAsset, AddClip, AddMidiClip, SetMidiNotes, ResizeMidiClip, SetTempo, SetTempoMap, SetLoop, AddDevice, SetDeviceParam, SetDeviceParams, SetDeviceKey, SetSend, Batch, Flag, SetLane, SetTrackTrim, SetTrackWidth, SetTrackMono, SetDeviceEnabled, SetSynth)
 import core.devices
 import core.document
 import core.document (Document)
@@ -40,6 +40,7 @@ import ui.auto (Auto, Doing)
 import ui.tokens
 import engine.desk (Desk)
 import core.prefs
+import core.presets
 import core.prefs (Prefs)
 import engine.render
 import soundkit.keyboard (Port)
@@ -579,6 +580,44 @@ add_device(st: *Studio, def: int) {
 
 set_param(st: *Studio, device: long, id: string, v: float) {
     run(st, SetDeviceParam { device: device, param: id, value: v })
+}
+
+// The preset of a device that is `i`th, or the next or the last from the one it has.
+load_preset(st: *Studio, device: long, i: int) {
+    t, j = model.find_device(st.doc.project, device)
+    if t < 0 { return }
+    d = st.doc.project.tracks[t].devices[j]
+    p = presets.preset_at(devices.find(d.kind), i)
+    run(st, SetDeviceParams { device: device, params: presets.loaded(d, i), preset: p.name })
+}
+step_preset(st: *Studio, device: long, by: int) {
+    t, j = model.find_device(st.doc.project, device)
+    if t < 0 { return }
+    d = st.doc.project.tracks[t].devices[j]
+    def = devices.find(d.kind)
+    n = presets.preset_count(def)
+    at = presets.preset_find(def, d.preset)
+    if at < 0 && by < 0 { at = 0 }
+    load_preset(st, device, (at + by + n) % n)
+}
+
+// The track a device listens to, 0 for its own sound; and its switch with it.
+listen_to(st: *Studio, device: long, track: long) {
+    t, j = model.find_device(st.doc.project, device)
+    if t < 0 { return }
+    d = st.doc.project.tracks[t].devices[j]
+    if d.key == track { return }
+    Command[] parts = []
+    parts.push(SetDeviceKey { device: device, key: track })
+    turned = 0.0
+    if track != 0 { turned = 1.0 }
+    for id in presets.KEY_SWITCHES { if devices.param_index(devices.find(d.kind), id) >= 0 { parts.push(SetDeviceParam { device: device, param: id, value: turned }) } }
+    run(st, Batch { label: "Sidechain Change", commands: parts })
+}
+// Whether a device might listen to a track: not its own, nor one that hears it.
+may_listen(st: *Studio, device: long, track: int) -> bool {
+    t, _j = model.find_device(st.doc.project, device)
+    return t >= 0 && track != t && !model.feeds(st.doc.project, t, track)
 }
 
 // Two at once, as one edit: a point dragged on a picture.

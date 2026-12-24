@@ -4,42 +4,158 @@
 //
 // space.ae: the devices that give a sound somewhere to be: delay and reverb.
 
-exports ( delay, delay_line, reverb, reverb_line, REVERB_Z )
+exports ( delay, delay_line, delay_times, DELAY_Z, reverb, reverb_line, REVERB_Z )
 
 import core.model (Device)
 import engine.dsp
-import engine.dsp (Now, TAU, val, on, choice, fresh, set, glide, pole, blend, put, tap_between)
+import engine.dsp (Now, TAU, val, on, choice, fresh, set, glide, pole, blend, put, tap_between, clamp)
+import engine.eq
+import engine.eq (Shape, SECTION)
 import engine.pitch
 import std.math
 
-const DELAY_SECONDS: int = 12
+// ── Delay ──────────────────────────────────────────────────────────────────
+// Each side a line that feeds itself; wider than whole, each feeds the other, and
+// the echoes go from side to side. What goes round goes through an equaliser each
+// time, and through what the machine does to it.
 
-delay_line(rate: float) -> int { return (rate * DELAY_SECONDS) as int + 1 }
+const DELAY_SECONDS: float = 12.1
+const DELAY_Z: int = 128
+const BEATS[] = [8.0, 4.0, 3.0, 2.0, 1.3333333333333333, 1.5, 1.0, 0.6666666666666666, 0.75, 0.5, 0.3333333333333333, 0.375, 0.25, 0.16666666666666666, 0.125]
+const TAPE: int = 0
+const DIGITAL: int = 1
+const BBD: int = 2
+const BANDS[] = [Shape.HighPass, Shape.LowShelf, Shape.Bell, Shape.Bell, Shape.HighShelf, Shape.LowPass]
+
+delay_line(rate: float) -> int { return (rate * DELAY_SECONDS) as int + 8 }
+
+// How long until each side's echo, in seconds.
+delay_times(d: Device, bpm: float) -> (float, float) {
+    sync = on(d, "sync")
+    left = val(d, "timeMs") / 1000.0
+    if sync { left = BEATS[choice(d, "timeDivision")] * 60.0 / bpm }
+    right = left
+    if !on(d, "link") {
+        right = val(d, "timeMsR") / 1000.0
+        if sync { right = BEATS[choice(d, "timeDivisionR")] * 60.0 / bpm }
+    }
+    return math.min_float(left, 12.0), math.min_float(right, 12.0)
+}
+
+// Up to 1 as it is, and then ever more softly to 1.5.
+_hold(x: float) -> float {
+    a = math.abs_float(x)
+    if a <= 1.0 { return x }
+    y = 1.0 + 0.5 * _squash((a - 1.0) * 2.0)
+    if x < 0.0 { return -y }
+    return y
+}
+
+// In z: 1 to 3 glide; 4 the lines' place, 5 the wow's phase, 6 to 9 the drift, its
+// end, its count and chance; for each side from 10 where it reads, where it is to,
+// where it was and how far across it is; its tone's one pole at 20; the equaliser's
+// six sections and the BBD's two, and each side's states.
+const EQ: int = 24
+const PAST: int = 88
 
 delay(d: Device, z: float[], dl: float[], dr: float[], l: float[], b: float[], n: int, now: Now) {
+    rate = now.rate
     size = dl.len
-    back = (val(d, "timeMs") * now.rate / 1000.0) as int
-    if back < 1 { back = 1 }
-    if back >= size { back = size - 1 }
-    fb = val(d, "feedback") / 100.0 * 0.98
+    mode = choice(d, "mode")
+    tl, tr = delay_times(d, now.bpm)
+    fb = val(d, "feedback") / 100.0
+    grit = val(d, "grit") / 100.0
     mix = val(d, "mix") / 100.0
-    w = val(d, "stereoWidth") / 100.0
-    at = z[0] as int
-    for (i = 0; i < n; i++) {
-        from = at - back
-        if from < 0 { from = from + size }
-        wl = dl[from]
-        wr = dr[from]
-        dl[at] = l[i] + wl * fb
-        dr[at] = b[i] + wr * fb
-        mid = (wl + wr) / 2.0
-        side = (wl - wr) / 2.0 * w
-        l[i] = blend(l[i], mid + side, mix)
-        b[i] = blend(b[i], mid - side, mix)
-        at = at + 1
-        if at == size { at = 0 }
+    width = val(d, "stereoWidth") / 100.0
+    across = math.max_float(0.0, width - 1.0)
+    dry = on(d, "dry")
+    first = fresh(z)
+    set(z, 1, mix, first)
+    set(z, 2, fb, first)
+    set(z, 3, math.min_float(width, 1.0), first)
+    set(z, 9, 1592594996.0, first)
+    for (c = 0; c < 2; c++) {
+        s = 10 + c * 4
+        to = tl * rate
+        if c == 1 { to = tr * rate }
+        if first { z[s] = to  z[s + 1] = to  z[s + 2] = to  z[s + 3] = 1.0 }
+        if mode == DIGITAL {             // a new time is faded to; the others wind to it
+            if math.abs_float(to - z[s + 1]) > 0.5 {
+                if z[s + 3] >= 0.5 { z[s + 2] = z[s + 1] }
+                z[s] = to
+                z[s + 3] = 0.0
+            }
+        } else { z[s + 3] = 1.0 }
+        z[s + 1] = to
     }
-    z[0] = at * 1.0
+    bands = make([]int, 6)
+    for (k = 0; k < 6; k++) {
+        if on(d, "eq${k}Enabled") && (k == 0 || k == 5 || val(d, "eq${k}Gain") != 0.0) { bands[k] = 1  eq.section(z, EQ + k * SECTION, BANDS[k], val(d, "eq${k}Freq"), val(d, "eq${k}Gain"), val(d, "eq${k}Q"), rate) }
+    }
+    hiss = 0.0
+    tone = 0.0
+    if mode == TAPE { hiss = grit * grit * 0.0015  tone = math.exp(-TAU * (16000.0 - 12500.0 * grit) / rate) }
+    if mode == BBD {                     // as many buckets however long, so the longer the duller
+        hiss = grit * 0.002
+        hz = clamp(716.8 / math.max_float(0.5 * (tl + tr), 0.001), 1500.0, 11000.0) * (1.0 - 0.45 * grit)
+        eq.section(z, EQ + 6 * SECTION, Shape.LowPass, hz, 0.0, 0.54, rate)
+        eq.section(z, EQ + 7 * SECTION, Shape.LowPass, hz, 0.0, 1.31, rate)
+    }
+    drive = 1.0 + 5.0 * grit
+    steps = math.pow(2.0, 15.0 - 10.0 * grit)
+    sway = val(d, "modDepth") / 100.0 * 0.004 * rate
+    wow = val(d, "modSpeed") / rate
+    a = pole(20.0, rate)
+    wind = pole(120.0, rate)
+    fade = 1000.0 / (60.0 * rate)
+    w = z[4] as int
+    for (i = 0; i < n; i++) {
+        z[5] = dsp.wrap(z[5] + wow)
+        move = sway * (1.0 + math.sin(TAU * z[5]))
+        if mode == TAPE {
+            z[8] = z[8] - 1.0
+            if z[8] <= 0.0 { z[7] = 0.5 * (dsp.random(z, 9) + 1.0)  z[8] = 0.25 * rate }
+            z[6] = z[6] + (z[7] - z[6]) * 0.00005
+            move = move + sway * 0.6 * z[6]
+        }
+        if mode != DIGITAL { glide(z, 10, z[11], wind)  glide(z, 14, z[15], wind) }
+        yl = _read(z, 10, dl, size, w, move, fade)
+        yr = _read(z, 14, dr, size, w, move, fade)
+        g = glide(z, 2, fb, a)
+        il = blend(l[i], 0.5 * (l[i] + b[i]), across) + g * blend(yl, yr, across)
+        ir = b[i] * (1.0 - across) + g * blend(yr, yl, across)
+        put(dl, 0, size, w, _round(z, 0, bands, il, mode, grit, drive, steps, tone, hiss))
+        w = put(dr, 0, size, w, _round(z, 1, bands, ir, mode, grit, drive, steps, tone, hiss))
+        mid = 0.5 * (yl + yr)
+        side = 0.5 * (yl - yr) * glide(z, 3, math.min_float(width, 1.0), a)
+        m = glide(z, 1, mix, a)
+        left = 0.0
+        if dry { left = 1.0 - m }
+        l[i] = l[i] * left + (mid + side) * m
+        b[i] = b[i] * left + (mid - side) * m
+    }
+    z[4] = w * 1.0
+}
+
+_read(z: float[], s: int, xs: float[], size: int, w: int, move: float, fade: float) -> float {
+    v = dsp.tap(xs, 0, size, w, z[s] + move - 1.0)
+    if z[s + 3] < 1.0 {
+        v = blend(dsp.tap(xs, 0, size, w, z[s + 2] + move - 1.0), v, z[s + 3])
+        z[s + 3] = math.min_float(1.0, z[s + 3] + fade)
+    }
+    return v
+}
+
+// What becomes of a frame on its way into the line.
+_round(z: float[], c: int, bands: int[], x: float, mode: int, grit: float, drive: float, steps: float, tone: float, hiss: float) -> float {
+    past = PAST + c * 16
+    v = x
+    for (k = 0; k < 6; k++) { if bands[k] == 1 { v = eq.hear(z, EQ + k * SECTION, z, past + k * 2, v) } }
+    if mode == DIGITAL { if grit > 0.0 { v = math.floor(v * steps + 0.5) / steps }  return _hold(v) }
+    if mode == TAPE { v = glide(z, 20 + c, v, tone) }
+    if mode == BBD { v = eq.hear(z, EQ + 7 * SECTION, z, past + 14, eq.hear(z, EQ + 6 * SECTION, z, past + 12, v)) }
+    if grit > 0.0 { v = blend(v, _squash(v * drive) / drive, grit) + hiss * dsp.random(z, 9) }
+    return _hold(v)
 }
 
 // ── Reverb ─────────────────────────────────────────────────────────────────

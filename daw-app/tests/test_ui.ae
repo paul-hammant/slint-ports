@@ -493,14 +493,14 @@ main() {
             ds = st.doc.project.tracks[0].devices
             spec.assert_true(ds[0].kind == "delay" && ds[1].kind == "utility", "in order")
             drag_to(b, "Delay Feedback", 0.0, -30.0)
-            near(st.doc.project.tracks[0].devices[0].params[1].value, 70.0, 0.5, "a fifth of the travel on 50%")
+            near(model.param_value(st.doc.project.tracks[0].devices[0], "feedback", 0.0), 70.0, 0.5, "a fifth of the travel on 50%")
             spec.assert_true(shows(b, "70%"), "and it says so")
             press(b, "Move Utility left")
             spec.assert_str_eq(st.doc.project.tracks[0].devices[0].kind, "utility", "first now")
             press(b, "Utility on")
             spec.assert_false(st.doc.project.tracks[0].devices[0].enabled, "off")
             press(b, "Utility Mono On")
-            near(st.doc.project.tracks[0].devices[0].params[3].value, 1.0, 0.001, "a choice")
+            near(model.param_value(st.doc.project.tracks[0].devices[0], "mono", 0.0), 1.0, 0.001, "a choice")
             press(b, "Remove Utility")
             spec.assert_eq(st.doc.project.tracks[0].devices.len, 1, "one left")
         }
@@ -542,6 +542,10 @@ main() {
             spec.assert_true(shows(b, "5 Hz"), "free")
             press(b, "Tremolo Timebase Sync")
             spec.assert_true(shows(b, "1/4") && !shows(b, "5 Hz"), "a quarter note")
+            press(b, "Add Delay")
+            spec.assert_true(has_touch(b, "Delay Time") && !has_touch(b, "Delay Time R"), "one time for both sides")
+            press(b, "Delay Link L+R Off")
+            spec.assert_true(has_touch(b, "Delay Time R"), "and one each")
         }
         spec.it("an equaliser's band is dragged by its point, as one step of undo") callback {
             st = fresh()
@@ -575,6 +579,49 @@ main() {
             press(m, "Menu 6")
             press(b, "Trance Gate step 18")
             spec.assert_true(modulation.step_on(st.doc.project.tracks[0].devices[0], 17), "past the sixteenth, in a pattern that has them")
+        }
+        spec.it("load a preset from a menu, or the next with an arrow, and say when it is changed") callback {
+            st = fresh()
+            b = show_bottom(st)
+            m = show_menu(st)
+            press(b, "Add Limiter")
+            press(b, "Limiter preset")
+            press(m, "Menu Smooth Bus")
+            now = st.doc.project.tracks[0].devices[0]
+            near(model.param_value(now, "release", 0.0), 400.0, 0.001, "loaded")
+            spec.assert_true(shows(b, "Smooth Bus"), "by name")
+            drag_to(b, "Limiter Release", 0.0, 20.0)
+            spec.assert_true(shows(b, "Smooth Bus*"), "changed")
+            press(b, "Limiter next preset")
+            spec.assert_true(shows(b, "Parallel Squash"), "the next")
+            press(b, "Limiter next preset")
+            spec.assert_true(shows(b, "Ceiling Guard"), "round to the first")
+            press(b, "Limiter previous preset")
+            spec.assert_true(shows(b, "Parallel Squash"), "and back")
+            studio.undo(st)
+            spec.assert_true(shows(b, "Ceiling Guard"), "one undo each")
+        }
+        spec.it("listen to another track, chosen from a menu, as one step of undo") callback {
+            st = fresh()
+            b = show_bottom(st)
+            m = show_menu(st)
+            press(b, "Add Compressor")
+            spec.assert_true(shows(b, "No sidechain") && !has_touch(b, "Compressor Key Gain"), "its own sound")
+            press(b, "Compressor sidechain")
+            other = st.doc.project.tracks[1].name
+            spec.assert_false(has_touch(m, "Menu 1 ${st.doc.project.tracks[0].name}"), "never its own track")
+            press(m, "Menu 2 ${other}")
+            d = st.doc.project.tracks[0].devices[0]
+            spec.assert_true(d.key == st.doc.project.tracks[1].id && model.param_value(d, "sidechainEnable", 0.0) == 1.0, "that one, switched on")
+            spec.assert_true(shows(b, "Key: ${other}") && has_touch(b, "Compressor Key Gain"), "and it says so")
+            studio.select_track(st, 2)
+            press(b, "Add Compressor")
+            press(b, "Compressor sidechain")
+            spec.assert_false(has_touch(m, "Menu 1 ${st.doc.project.tracks[0].name}"), "nor one that hears this")
+            press(m, "Close menu")
+            studio.undo(st)
+            studio.undo(st)
+            spec.assert_eq_long(st.doc.project.tracks[0].devices[0].key, 0, "undone in one")
         }
         spec.it("draw what they do") callback {
             for (k = 0; k < devices.DEVICE_COUNT; k++) {

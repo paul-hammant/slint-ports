@@ -1,12 +1,97 @@
 // The devices that change what a sound is made of, or how wide it is.
+import engine.dsp (Now)
+import engine.effects
 import engine.eq
 import std.math
 import std.spec
-import tests.bench (RATE, SECOND, near, still, fresh, with, tone, hiss, pieces, through, loud, at_hz, peak, db, gain_at)
+import tests.bench (click, RATE, SECOND, near, still, fresh, with, tone, flat, hiss, pieces, through, loud, at_hz, peak, db, gain_at)
 
 main() {
     fw = spec.init()
+    spec.describe(fw, "the utility") {
+        spec.it("sends each side where it is told, and turns its phase") callback {
+            xs = tone(500.0, 0.2, 6000)
+            ys = tone(700.0, 0.1, 6000)
+            l, r = pieces(with(fresh("utility"), "channel_mode", 3.0), xs, ys, 128, still())
+            near(l[3000], ys[3000], 0.000001, "swapped")
+            near(r[3000], xs[3000], 0.000001, "both")
+            l, r = pieces(with(with(fresh("utility"), "channel_mode", 1.0), "phase_r", 1.0), xs, ys, 128, still())
+            near(l[3000], xs[3000], 0.000001, "the left")
+            near(r[3000], -xs[3000], 0.000001, "and the left again, upside down")
+        }
+        spec.it("keeps the bass in the middle, and lets it be heard alone") callback {
+            d = with(fresh("utility"), "bass_mono", 1.0)
+            for hz in [40.0, 2000.0] {
+                l, _r = pieces(d, tone(hz, 0.2, SECOND), tone(hz, -0.2, SECOND), 128, still())
+                side = db(at_hz(l, hz, 24000, SECOND) / 0.2)
+                if hz < 100.0 { spec.assert_true(side < -30.0, "no sides at ${hz}: ${side}") } else { near(side, 0.0, 0.1, "all of them at ${hz}") }
+            }
+            alone = with(fresh("utility"), "bass_mono_audition", 1.0)
+            near(gain_at(alone, 40.0), 0.0, 0.3, "the bass")
+            spec.assert_true(gain_at(alone, 1000.0) < -60.0, "and nothing else")
+        }
+        spec.it("mutes, and takes out what stands still") callback {
+            spec.assert_true(peak(through(with(fresh("utility"), "mute", 1.0), tone(500.0, 0.5, 3000)), 0, 3000) == 0.0, "silence")
+            ys = through(with(fresh("utility"), "dc_filter", 1.0), flat(0.5, SECOND))
+            near(ys[SECOND - 1], 0.0, 0.001, "gone in a second")
+        }
+    }
+    spec.describe(fw, "the auto filter") {
+        spec.it("is as steep as its slope") callback {
+            d = with(with(fresh("auto-filter"), "frequency", 500.0), "resonance", 0.25)
+            one = gain_at(d, 2000.0) - gain_at(d, 4000.0)
+            two = gain_at(with(d, "slope", 1.0), 2000.0) - gain_at(with(d, "slope", 1.0), 4000.0)
+            near(one, 12.0, 1.0, "12 dB an octave")
+            near(two, 24.0, 2.0, "24")
+        }
+        spec.it("opens with the loudness of the sound") callback {
+            d = with(with(fresh("auto-filter"), "frequency", 200.0), "env_amount", 48.0)
+            quiet = db(loud(through(d, tone(2000.0, 0.01, SECOND)), 24000, SECOND) / 0.01)
+            loud_ = db(loud(through(d, tone(2000.0, 1.0, SECOND)), 24000, SECOND))
+            spec.assert_true(quiet < -30.0 && loud_ > -4.0, "shut at ${quiet}, open at ${loud_}")
+        }
+        spec.it("is swept by its wave, in time with the song") callback {
+            d = with(with(with(fresh("auto-filter"), "frequency", 600.0), "lfo_amount", 36.0), "lfo_sync", 1.0)
+            d = with(d, "lfo_shape", 3.0)
+            now = Now { rate: RATE, bpm: 120.0, beat: 0.0, playing: true }
+            l, _r = pieces(d, tone(2000.0, 0.2, SECOND), tone(2000.0, 0.2, SECOND), 128, now)
+            // A square, a quarter note long: open for an eighth, then shut.
+            spec.assert_true(loud(l, 4000, 11000) > 8.0 * loud(l, 16000, 23000), "open, then shut")
+            spec.assert_true(loud(l, 28000, 35000) > 8.0 * loud(l, 40000, 47000), "and again on the next beat")
+        }
+        spec.it("as a DJ's: the lows to the left, the highs to the right, all in the middle") callback {
+            d = with(fresh("auto-filter"), "mode", 1.0)
+            near(gain_at(d, 1000.0), 0.0, 0.01, "the middle")
+            left = with(d, "dj_position", -0.7)
+            spec.assert_true(gain_at(left, 25.0) > -1.0 && gain_at(left, 8000.0) < -20.0, "left")
+            right = with(d, "dj_position", 0.7)
+            spec.assert_true(gain_at(right, 100.0) < -20.0 && gain_at(right, 8000.0) > -1.5, "right")
+        }
+    }
     spec.describe(fw, "the saturations") {
+        spec.it("distortion: each mode its own harmonics") callback {
+            d = with(with(fresh("distortion"), "tone", 20000.0), "drive", 60.0)
+            for mode in [0.0, 3.0] {
+                ys = through(with(d, "mode", mode), tone(300.0, 0.6, SECOND))
+                spec.assert_true(at_hz(ys, 900.0, 24000, SECOND) > 0.2, "mode ${mode}: the third")
+                spec.assert_true(at_hz(ys, 600.0, 24000, SECOND) < 0.001, "and no second")
+            }
+            ys = through(with(d, "mode", 1.0), tone(300.0, 0.6, SECOND))
+            spec.assert_true(at_hz(ys, 600.0, 24000, SECOND) > 0.001, "Fuzz is lopsided")
+            ys = through(with(with(d, "mode", 2.0), "bias", 100.0), tone(300.0, 0.6, SECOND))
+            spec.assert_true(at_hz(ys, 600.0, 24000, SECOND) > 0.05, "Tube by its bias")
+        }
+        spec.it("distortion: is as late as it says") callback {
+            ys = through(with(with(fresh("distortion"), "drive", 0.0), "tone", 20000.0), click(100, 1000))
+            top = 0
+            for (i = 0; i < 1000; i++) { if math.abs_float(ys[i]) > math.abs_float(ys[top]) { top = i } }
+            near(top * 1.0, 100.0 + effects.latency(fresh("distortion"), RATE), 1.0, "forty, and the tone filter's part of a frame")
+        }
+        spec.it("distortion: hardly folds back") callback {
+            ys = through(with(with(with(fresh("distortion"), "mode", 3.0), "drive", 100.0), "tone", 20000.0), tone(7000.0, 0.8, SECOND))
+            // The fifth harmonic, 35000 Hz, would come back at 13000.
+            spec.assert_true(at_hz(ys, 13000.0, 24000, SECOND) < 0.003, "${at_hz(ys, 13000.0, 24000, SECOND)}")
+        }
         spec.it("bit crusher: steps as coarse as its bits, held as long as it says") callback {
             d = with(with(fresh("bitcrusher"), "bitdepth", 3.0), "downsample", 10.0)
             ys = through(d, tone(100.0, 0.9, 4800))

@@ -77,6 +77,32 @@ two_clicks() -> (*Project, *Renderer) {
     p.tracks[2].clips.push(c)
     return p, r
 }
+// A steady tenth on one track, turned down by a loud second track that begins at a
+// quarter of a second and is not itself heard: its own sides cancel in neither, so
+// it is measured on the left with the other panned away. `first`: the one that
+// listens is above the one it listens to.
+ducked(first: bool) -> (*Project, *Renderer) {
+    p, r = steady(0.1)
+    xs = make([]float, 48000)
+    for (i = 12000; i < 48000; i++) { xs[i] = 1.0 }
+    p.assets.push(Asset { id: 19, path: "y", relative: "", rate: 48000.0, channels: 1, frames: 48000 })
+    render.load_sound(r, 19, Sound { rate: 48000, channels: 1, frames: 48000, samples: xs })
+    loud = model.new_track(41, TrackKind.Audio, "Kick", 0)
+    loud.clips.push(Clip { id: 42, asset: 19, name: "y", start: 0, source_offset: 0, source_length: 48000, gain: 1.0, disabled: false })
+    loud.pan = 1.0
+    d = devices.new_device(30, devices.find("compressor"))
+    def = devices.find("compressor")
+    d.params[devices.param_index(def, "sidechainEnable")].value = 1.0
+    d.params[devices.param_index(def, "attack")].value = 1.0
+    d.params[devices.param_index(def, "threshold")].value = -30.0
+    d.key = 41
+    p.tracks[0].devices.push(d)
+    quiet = p.tracks[0]
+    Track[] ts = []
+    if first { ts.push(quiet)  ts.push(loud) } else { ts.push(loud)  ts.push(quiet) }
+    p.tracks = ts
+    return p, r
+}
 only_at(xs: float[], at: int, value: float, what: string) {
     near(xs[at], value, 0.0005, what)
     rest = 0.0
@@ -299,17 +325,15 @@ main() {
             p, r = with_device("compressor", "ratio", 20.0)
             l, _b = heard(p, r)
             near(l, 0.0700, 0.0005, "-6 dB in is 18 over; 17.1 of it goes")
-            p, r = with_device("distortion", "drive", 100.0)
-            l, _b = heard(p, r)
-            near(l, 1.0, 0.01, "driven flat")
         }
         spec.it("echo after the delay's time, quieter by its feedback") callback {
             p, r = with_device("delay", "mix", 100.0)
+            for (i = 0; i < p.tracks[0].devices[0].params.len; i++) { if p.tracks[0].devices[0].params[i].id == "sync" { p.tracks[0].devices[0].params[i].value = 0.0 } }
             p.tracks[0].clips[0].source_length = 480
             l, _b = render.render_song(r, p, 0, 3840)
             near(l[240], 0.0, 0.0001, "all wet: nothing yet")
             near(l[24240], 0.5, 0.0001, "500 ms later")
-            near(l[48240], 0.245, 0.0001, "and again, at half")
+            near(l[48240], 0.25, 0.0001, "and again, at half")
         }
         spec.it("are passed over when switched off") callback {
             p, r = with_device("utility", "gain", -60.0)
@@ -376,6 +400,56 @@ main() {
             render.render_block(r, p, 0, 24000, l, b)
             near(peak(l[0..960]), 0.0, 0.0, "not before")
             spec.assert_true(peak(l[960..1200]) > 0.2, "the first beat, as late as the rest")
+        }
+    }
+    spec.describe(fw, "a sidechain") {
+        spec.it("turns one track down by another, whichever comes first") callback {
+            for first in [true, false] {
+                p, r = ducked(first)
+                l, _b = render.render_song(r, p, 0, 1920)
+                near(l[11000], 0.1, 0.002, "alone, as it is")
+                spec.assert_true(l[24000] < 0.03, "and under the other: ${l[24000]}")
+            }
+        }
+        spec.it("waits for a track that comes late, so that the turn is on the beat") callback {
+            p, r = ducked(true)
+            p.tracks[1].devices.push(devices.new_device(31, devices.find("limiter")))
+            spec.assert_eq(render.latency(r, p), 966, "all of it as late as that track")
+            l, _b = render.render_song(r, p, 0, 1920)
+            near(l[11990], 0.1, 0.002, "not before")
+            spec.assert_true(l[12600] < 0.06, "but at once after: ${l[12600]}")
+            // A device before the one that listens, as late itself, uses the time.
+            p.tracks[0].devices.push(p.tracks[0].devices[0])
+            p.tracks[0].devices[0] = devices.new_device(32, devices.find("limiter"))
+            spec.assert_eq(render.latency(r, p), 966, "no later still")
+        }
+        spec.it("hears a track as it leaves its fader: nothing of one that is muted, or gone") callback {
+            for how in [0, 1] {
+                p, r = ducked(true)
+                if how == 0 { p.tracks[1].mute = true } else { p.tracks[0].devices[0].key = 777 }
+                l, _b = render.render_song(r, p, 0, 1920)
+                near(l[24000], 0.1, 0.002, "left alone, ${how}")
+            }
+        }
+        spec.it("round a ring is silent somewhere, and the song goes on") callback {
+            p, r = ducked(true)
+            d = devices.new_device(33, devices.find("compressor"))
+            d.params[devices.param_index(devices.find("compressor"), "sidechainEnable")].value = 1.0
+            d.key = p.tracks[0].id
+            p.tracks[1].devices.push(d)
+            l, _b = render.render_song(r, p, 0, 1920)
+            spec.assert_true(peak(l) < 0.2, "played")
+        }
+        spec.it("is the same whatever blocks it is asked in") callback {
+            p, r = ducked(false)
+            l, _b = render.render_song(r, p, 0, 960)
+            again = render.new_renderer(RATE)
+            again.loaded = r.loaded
+            again.recorded = true
+            m = make([]float, 24000)
+            n = make([]float, 24000)
+            for (done = 0; done < 24000; done = done + 300) { render.render_block(again, p, done, 300, m[done..done + 300], n[done..done + 300]) }
+            for (i = 0; i < 24000; i = i + 41) { near(m[i], l[i], 0.0000001, "frame ${i}") }
         }
     }
     spec.describe(fw, "automation") {

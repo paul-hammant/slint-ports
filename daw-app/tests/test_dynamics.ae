@@ -3,7 +3,7 @@ import engine.dynamics
 import engine.effects
 import std.math
 import std.spec
-import tests.bench (RATE, TAU, SECOND, near, still, fresh, with, tone, flat, click, hiss, pieces, through, loud, at_hz, peak, db, gain_at)
+import tests.bench (keyed, RATE, TAU, SECOND, near, still, fresh, with, tone, flat, click, hiss, pieces, through, loud, at_hz, peak, db, gain_at)
 
 noise_of(xs: float[], level: float) -> float[] {
     out = make([]float, xs.len)
@@ -14,6 +14,37 @@ noise_of(xs: float[], level: float) -> float[] {
 main() {
     fw = spec.init()
     spec.describe(fw, "the dynamics") {
+        spec.it("compressor: its curve, with a soft knee") callback {
+            d = with(with(fresh("compressor"), "attack", 1.0), "release", 3000.0)
+            // At -20 dB, 4 over the -24: the knee is 6 wide, so past it. Three quarters goes.
+            near(gain_at(d, 1000.0), -3.0, 0.3, "above it")
+            near(dynamics.compressor_target(d, -24.0), -0.5625, 0.0001, "in the middle of the knee")
+            near(dynamics.compressor_target(with(d, "knee", 0.0), -24.0), 0.0, 0.0001, "none without")
+        }
+        spec.it("compressor: Punch lets more of a hit through than Clean, and Opto lets go slower") callback {
+            xs = make([]float, SECOND)
+            for (i = 4800; i < 24000; i++) { xs[i] = 0.8 * math.sin(TAU * 1000.0 * i / RATE) }
+            for (i = 24000; i < SECOND; i++) { xs[i] = 0.02 * math.sin(TAU * 1000.0 * i / RATE) }
+            d = fresh("compressor")
+            clean = through(d, xs)
+            punch = through(with(d, "style", 2.0), xs)
+            opto = through(with(d, "style", 1.0), xs)
+            spec.assert_true(loud(punch, 5000, 5600) > loud(clean, 5000, 5600), "the hit")
+            // How far each has come back 60 ms after.
+            c = loud(clean, 26500, 27500) / loud(clean, 24100, 24400)
+            o = loud(opto, 26500, 27500) / loud(opto, 24100, 24400)
+            spec.assert_true(o < c * 0.9, "after it: ${o} against ${c}")
+        }
+        spec.it("compressor and glue: go by a key instead, when there is one") callback {
+            for kind in ["compressor", "glue-compressor"] {
+                d = with(fresh(kind), "threshold", -30.0)
+                xs = tone(1000.0, 0.5, SECOND)
+                spec.assert_true(loud(keyed(d, xs, flat(0.0, SECOND)), 24000, SECOND) > 0.45, "${kind}: a silent key")
+                spec.assert_true(loud(keyed(d, tone(1000.0, 0.01, SECOND), tone(200.0, 0.8, SECOND)), 24000, SECOND) < 0.005, "${kind}: a loud one")
+            }
+            d = with(with(fresh("compressor"), "threshold", -30.0), "sidechain_gain", -24.0)
+            spec.assert_true(loud(keyed(d, tone(1000.0, 0.1, SECOND), tone(200.0, 0.4, SECOND)), 24000, SECOND) > 0.09, "Key Gain turns the key down")
+        }
         spec.it("limiter: nothing passes the ceiling, and what is under it is left alone") callback {
             d = with(with(fresh("limiter"), "ceiling", -6.0), "input_gain", 12.0)
             ys = through(d, tone(220.0, 0.8, SECOND))

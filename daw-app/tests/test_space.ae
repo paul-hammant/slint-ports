@@ -5,7 +5,7 @@ import engine.echo
 import engine.grains
 import std.math
 import std.spec
-import tests.bench (RATE, TAU, SECOND, near, still, fresh, with, tone, flat, click, hiss, pieces, through, loud, at_hz, peak, db)
+import tests.bench (keyed, RATE, TAU, SECOND, near, still, fresh, with, tone, flat, click, hiss, pieces, through, loud, at_hz, peak, db, gain_at)
 
 // The first head of a tape loop with none of its faults, and no dry sound.
 plain_echo() -> Device {
@@ -27,6 +27,38 @@ in_time() -> Device {
 
 main() {
     fw = spec.init()
+    spec.describe(fw, "the delay") {
+        spec.it("comes after the note it is told, at the song's tempo, each side its own") callback {
+            d = with(with(with(fresh("delay"), "mix", 100.0), "link", 0.0), "timeDivision", 6.0)
+            d = with(d, "timeDivisionR", 9.0)
+            now = Now { rate: RATE, bpm: 90.0, beat: 0.0, playing: false }
+            l, r = pieces(d, click(0, SECOND), click(0, SECOND), 128, now)
+            spec.assert_eq(loudest(l, 0, SECOND), 32000, "a quarter")
+            spec.assert_eq(loudest(r, 0, SECOND), 16000, "an eighth")
+        }
+        spec.it("wider than whole goes from side to side") callback {
+            d = with(with(with(fresh("delay"), "mix", 100.0), "stereoWidth", 200.0), "timeDivision", 9.0)
+            l, r = pieces(d, click(0, SECOND), make([]float, SECOND), 128, still())
+            spec.assert_true(peak(l, 11900, 12100) > 0.1 && peak(r, 11900, 12100) < 0.000001, "left")
+            spec.assert_true(peak(r, 23900, 24100) > 0.05 && peak(l, 23900, 24100) < 0.000001, "then right")
+        }
+        spec.it("shapes what comes round, not what is played") callback {
+            d = with(with(with(with(fresh("delay"), "sync", 0.0), "timeMs", 100.0), "eq5Enabled", 1.0), "eq5Freq", 1000.0)
+            d = with(with(d, "mix", 100.0), "feedback", 0.0)
+            spec.assert_true(gain_at(d, 8000.0) < -30.0, "a dull echo")
+            near(gain_at(with(d, "mix", 0.0), 8000.0), 0.0, 0.001, "of a bright sound")
+        }
+        spec.it("in buckets is duller the longer it is; and none runs away") callback {
+            d = with(with(with(with(fresh("delay"), "sync", 0.0), "mode", 2.0), "mix", 100.0), "feedback", 0.0)
+            short = gain_at(with(d, "timeMs", 60.0), 5000.0)
+            long_ = gain_at(with(d, "timeMs", 400.0), 5000.0)
+            spec.assert_true(long_ < short - 6.0, "${short} to ${long_}")
+            for mode in [0.0, 1.0, 2.0] {
+                wild = with(with(with(with(d, "mode", mode), "feedback", 100.0), "grit", 100.0), "timeMs", 20.0)
+                spec.assert_true(peak(through(wild, tone(300.0, 0.9, SECOND)), 0, SECOND) <= 1.6, "mode ${mode}")
+            }
+        }
+    }
     spec.describe(fw, "the reverb") {
         spec.it("dies away 60 dB in its decay, in every mode but the one that feeds itself") callback {
             for mode in [0.0, 1.0, 2.0, 5.0] {
@@ -114,6 +146,12 @@ main() {
             spec.assert_true(loud(through(d, xs), 24000, SECOND) < open * 0.05, "under it")
             kept = loud(through(with(d, "duck_fb_only", 1.0), xs), 24000, SECOND)
             spec.assert_true(kept > open * 0.3, "the first echo stays: ${kept} of ${open}")
+        }
+        spec.it("ducks by another track when it is told to") callback {
+            d = with(with(with(with(plain_echo(), "duck_on", 1.0), "duck_amount", 100.0), "duck_key", 1.0), "intensity", 0.0)
+            quiet = keyed(d, tone(500.0, 0.3, SECOND), make([]float, SECOND))
+            under = keyed(d, tone(500.0, 0.3, SECOND), flat(0.8, SECOND))
+            spec.assert_true(loud(under, 24000, SECOND) < 0.05 * loud(quiet, 24000, SECOND), "under that, and not under its own")
         }
         spec.it("is a spring alone, or a loop that keeps what is laid on it") callback {
             spring = through(with(with(plain_echo(), "mode_loop", 11.0), "spring", 100.0), click(0, SECOND))

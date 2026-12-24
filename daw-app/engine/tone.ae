@@ -7,7 +7,7 @@
 // de-hummer, de-esser.
 
 exports (
-    utility, widener, auto_filter, distortion, soft_clipper, clip_curve, CLIP_Z, CLIP_LATE, CLIP_LINE, bitcrusher,
+    utility, UTILITY_Z, widener, auto_filter, FILTER_Z, sharpness, dj_filter, filter_wave, distortion, BENT_Z, BENT_LATE, bend, soft_clipper, clip_curve, CLIP_Z, CLIP_LATE, CLIP_LINE, bitcrusher,
     dehummer, HUM_Z, deesser, sibilance,
     tape, TAPE_Z, tape_curve
 )
@@ -19,19 +19,56 @@ import engine.eq
 import engine.eq (Shape, SECTION)
 import std.math
 
-utility(d: Device, l: float[], b: float[], n: int) {
-    g = gain_of(val(d, "gain"))
+const EVERY: int = 16                    // frames from one design of the filters to the next
+const HALF_POWER: float = 0.7071067811865476
+
+// Level, balance, width, and which side goes where. In z: ten that glide, from 1;
+// the bass's crossover and a countdown; its two filters, each run twice over; and
+// the DC blocks.
+const UTILITY_Z: int = 48
+
+utility(d: Device, z: float[], l: float[], b: float[], n: int, now: Now) {
+    // What goes to the left of the left and the right, and what to the right.
+    to = make([]float, 10)
+    way = choice(d, "channel_mode")
+    if way < 2 { to[0] = 1.0 } else { to[1] = 1.0 }
+    if way == 1 || way == 3 { to[2] = 1.0 } else { to[3] = 1.0 }
+    if on(d, "phase_l") { to[0] = -to[0]  to[1] = -to[1] }
+    if on(d, "phase_r") { to[2] = -to[2]  to[3] = -to[3] }
+    if !on(d, "mono") { to[4] = val(d, "width") / 100.0 }
+    if on(d, "bass_mono") { to[5] = 1.0 }
+    if on(d, "bass_mono_audition") { to[6] = 1.0 }
+    g = 0.0
+    if !on(d, "mute") { g = gain_of(val(d, "gain")) }
     bal = val(d, "balance") / 50.0
-    gl = g
-    gr = g
-    if bal > 0.0 { gl = g * (1.0 - bal) } else { gr = g * (1.0 + bal) }
-    w = val(d, "width") / 100.0
-    if on(d, "mono") { w = 0.0 }
+    to[7] = g * math.min_float(1.0, 1.0 - bal)
+    to[8] = g * math.min_float(1.0, 1.0 + bal)
+    if on(d, "dc_filter") { to[9] = 1.0 }
+    pitch = math.log(val(d, "bass_mono_freq"))
+    first = fresh(z)
+    for (k = 0; k < 10; k++) { set(z, 1 + k, to[k], first) }
+    set(z, 11, pitch, first)
+    a = pole(10.0, now.rate)
+    dc = math.exp(-TAU * 5.0 / now.rate)
     for (i = 0; i < n; i++) {
-        mid = (l[i] + b[i]) / 2.0
-        side = (l[i] - b[i]) / 2.0 * w
-        l[i] = (mid + side) * gl
-        b[i] = (mid - side) * gr
+        for (k = 0; k < 10; k++) { if z[1 + k] != to[k] && math.abs_float(glide(z, 1 + k, to[k], a) - to[k]) < 0.0000001 { z[1 + k] = to[k] } }
+        f = glide(z, 11, pitch, a)
+        if z[12] == 0.0 {
+            z[12] = EVERY * 1.0
+            eq.section(z, 14, Shape.HighPass, math.exp(f), 0.0, HALF_POWER, now.rate)
+            eq.section(z, 14 + SECTION, Shape.LowPass, math.exp(f), 0.0, HALF_POWER, now.rate)
+        }
+        z[12] = z[12] - 1.0
+        x = blend(l[i], dsp.dc_block(z, 38, l[i], dc), z[10])
+        y = blend(b[i], dsp.dc_block(z, 40, b[i], dc), z[10])
+        p = z[1] * x + z[2] * y
+        q = z[3] * x + z[4] * y
+        mid = 0.5 * (p + q)
+        side = 0.5 * (p - q) * z[5]
+        side = blend(side, eq.hear(z, 14, z, 32, eq.hear(z, 14, z, 30, side)), z[6])
+        low = eq.hear(z, 14 + SECTION, z, 36, eq.hear(z, 14 + SECTION, z, 34, mid))
+        l[i] = blend(mid + side, low, z[7]) * z[8]
+        b[i] = blend(mid - side, low, z[7]) * z[9]
     }
 }
 
@@ -66,35 +103,234 @@ widener(d: Device, z: float[], l: float[], b: float[], n: int, now: Now) {
     }
 }
 
-auto_filter(d: Device, z: float[], l: float[], b: float[], n: int, now: Now) {
-    mix = val(d, "mix") / 100.0
-    mode = choice(d, "filter_type")
-    k = 1.0 / (0.707 + val(d, "resonance") * 8.0)
-    a1, a2, a3 = dsp.svf_design(math.min_float(val(d, "frequency"), now.rate * 0.45), k, now.rate)
-    for (i = 0; i < n; i++) {
-        band, low = dsp.svf(z, 0, l[i], a1, a2, a3)
-        l[i] = blend(l[i], _mode(mode, l[i], band, low, k), mix)
-        band, low = dsp.svf(z, 2, b[i], a1, a2, a3)
-        b[i] = blend(b[i], _mode(mode, b[i], band, low, k), mix)
-    }
-}
-_mode(mode: int, x: float, band: float, low: float, k: float) -> float {
-    if mode == 0 { return low }
-    if mode == 1 { return x - k * band - low }
-    return k * band
+// ── Auto filter ────────────────────────────────────────────────────────────
+// Its cutoff is moved by a wave and by how loud the sound is, in semitones; or by
+// one knob, as a DJ's is: low-pass to the left of the middle, high-pass to the right.
+
+const FILTER_Z: int = 64
+const LOOKS: int = 8                     // frames from one look at what moves it to the next
+const SHAPES[] = [Shape.LowPass, Shape.HighPass, Shape.BandPass, Shape.Notch]
+const QUARTERS[] = [4.0, 2.0, 3.0, 1.3333333333333333, 1.0, 1.5, 0.6666666666666666, 0.5, 0.75, 0.3333333333333333, 0.25, 0.375, 0.16666666666666666, 0.125]
+
+// How sharp a resonance of 0 to 1.25 is, and how much softer that is made for it.
+sharpness(resonance: float) -> (float, float) {
+    t = resonance / 1.25
+    q = 0.5 * math.exp(t * (6.0 - 1.6 * t))
+    return q, math.pow((1.0 + q * q / 4.0) / 1.0625, -0.1)
 }
 
-distortion(d: Device, z: float[], l: float[], b: float[], n: int, now: Now) {
-    drive = 1.0 + val(d, "drive") * 0.3
-    bias = val(d, "bias") / 200.0
+_ease(x: float) -> float { t = dsp.clamp(x, 0.0, 1.0)  return t * t * (3.0 - 2.0 * t) }
+
+// Where a DJ's knob has the filter: 0 low-pass or 1 high-pass, its cutoff, how much
+// of the resonance, and how much of the sound goes through it.
+dj_filter(at: float) -> (int, float, float, float) {
+    n = (math.abs_float(at) - 0.06) / 0.94
+    if n < 0.0 { return 0, 20000.0, 0.0, 0.0 }
+    wet = _ease(n * 9.965784284662087 * 3.0)
+    if at < 0.0 { return 0, 20000.0 * math.pow(0.001, n), n * n, wet }
+    return 1, 20.0 * math.pow(1000.0, n), n * n, wet
+}
+
+// A number for a cycle that looks like chance: the same each time that cycle comes.
+_chance_of(cycle: float) -> float {
+    v = math.sin(cycle * 12.9898 + 78.233) * 43758.5453
+    return 2.0 * (v - math.floor(v)) - 1.0
+}
+
+// The wave at a phase counted in cycles from the beginning.
+filter_wave(shape: int, phase: float) -> float {
+    cycle = math.floor(phase)
+    f = phase - cycle
+    if shape == 0 { return math.sin(TAU * f) }
+    if shape == 1 { return 4.0 * math.abs_float(f - 0.5) - 1.0 }
+    if shape == 2 { return 2.0 * f - 1.0 }
+    if shape == 3 { if f < 0.5 { return 1.0 }  return -1.0 }
+    if shape == 4 { return _chance_of(cycle) }
+    return blend(_chance_of(cycle), _chance_of(cycle + 1.0), 0.5 - 0.5 * math.cos(TAU / 2.0 * f))
+}
+
+// In z: 1 to 5 the mix, the pitch, the resonance, the knob and the loudness; 6 the
+// wave's phase, 7 a countdown, 8 and 9 each side's cutoff, 10 and 11 what went into
+// its drive last, 12 the wet, 13 the level; from 16 each side's two sections, and
+// from 48 their states.
+auto_filter(d: Device, z: float[], l: float[], b: float[], n: int, now: Now) {
+    rate = now.rate
+    pitch = math.log(val(d, "frequency"))
+    resonance = val(d, "resonance")
+    knob = val(d, "dj_position")
+    dj = on(d, "mode")
+    steep = on(d, "slope")
     mix = val(d, "mix") / 100.0
-    out = gain_of(val(d, "output_gain"))
-    rest = dsp.tanh_(bias * drive)
-    a = math.exp(-TAU * val(d, "tone") / now.rate)          // a one-pole tone control after the curve
-    for (i = 0; i < n; i++) {
-        l[i] = blend(l[i], glide(z, 0, dsp.tanh_((l[i] + bias) * drive) - rest, a), mix) * out
-        b[i] = blend(b[i], glide(z, 1, dsp.tanh_((b[i] + bias) * drive) - rest, a), mix) * out
+    by_env = val(d, "env_amount") * SEMITONE
+    by_wave = val(d, "lfo_amount") * SEMITONE
+    shape = choice(d, "lfo_shape")
+    apart = val(d, "lfo_stereo") / 360.0
+    up = pole(val(d, "env_attack"), rate)
+    down = pole(val(d, "env_release"), rate)
+    step = val(d, "lfo_rate_free") / rate
+    if on(d, "lfo_sync") {
+        q = QUARTERS[choice(d, "lfo_rate_sync")]
+        step = now.bpm / 60.0 / q / rate
+        if now.playing { z[6] = now.beat / q }
     }
+    drive = gain_of(val(d, "drive"))
+    driven = math.min_float(1.0, val(d, "drive") / 3.0)
+    top = math.log(math.min_float(20000.0, 0.49 * rate))
+    first = fresh(z)
+    set(z, 1, mix, first)
+    set(z, 2, pitch, first)
+    set(z, 3, resonance, first)
+    set(z, 4, knob, first)
+    set(z, 8, pitch, first)
+    set(z, 9, pitch, first)
+    a = pole(20.0, rate)
+    quick = pole(4.0, rate / LOOKS)
+    slow = pole(20.0, rate / LOOKS)
+    for (i = 0; i < n; i++) {
+        x = math.max_float(math.abs_float(l[i]), math.abs_float(b[i]))
+        r = down
+        if x > z[5] { r = up }
+        glide(z, 5, x, r)
+        if z[7] == 0.0 {
+            z[7] = LOOKS * 1.0
+            glide(z, 2, pitch, slow)
+            glide(z, 3, resonance, slow)
+            glide(z, 4, knob, slow)
+            kind = choice(d, "filter_type")
+            base = z[2]
+            much = 1.0
+            z[12] = mix
+            loud = dsp.clamp((db_of(z[5]) + 40.0) / 40.0, 0.0, 1.0)
+            if dj {
+                side, hz, share, wet = dj_filter(z[4])
+                kind = side
+                base = math.log(hz)
+                much = share
+                z[12] = wet * mix
+            }
+            sharp, level = sharpness(z[3] * much)
+            z[13] = level
+            for (c = 0; c < 2; c++) {
+                to = base
+                if !dj { to = to + loud * by_env + by_wave * filter_wave(shape, z[6] + apart * c) }
+                glide(z, 8 + c, dsp.clamp(to, 2.995732273553991, top), quick)
+                eq.section(z, 16 + c * 16, SHAPES[kind], math.exp(z[8 + c]), 0.0, sharp, rate)
+                eq.section(z, 24 + c * 16, SHAPES[kind], math.exp(z[8 + c]), 0.0, 0.54, rate)
+            }
+        }
+        z[7] = z[7] - 1.0
+        z[6] = z[6] + step
+        m = glide(z, 1, z[12], a)
+        l[i] = blend(l[i], _filtered(z, 0, l[i], steep, drive, driven) * z[13], m)
+        b[i] = blend(b[i], _filtered(z, 1, b[i], steep, drive, driven) * z[13], m)
+    }
+}
+const SEMITONE: float = 0.05776226504666211
+
+_log_cosh(x: float) -> float { a = math.abs_float(x)  return a + math.log(1.0 + math.exp(-2.0 * a)) - 0.6931471805599453 }
+
+_filtered(z: float[], c: int, dry: float, steep: bool, drive: float, driven: float) -> float {
+    x = dry
+    u = drive * dry
+    if driven > 0.0 {
+        // The curve's mean between this frame and the last, which folds back far less.
+        was = z[10 + c]
+        v = dsp.tanh_(0.5 * (u + was))
+        if math.abs_float(u - was) > 0.001 { v = (_log_cosh(u) - _log_cosh(was)) / (u - was) }
+        x = blend(dry, v / drive, driven)
+    }
+    z[10 + c] = u
+    y = eq.hear(z, 16 + c * 16, z, 48 + c * 4, x)
+    if steep { y = eq.hear(z, 24 + c * 16, z, 50 + c * 4, y) }
+    return y
+}
+
+// ── Distortion ─────────────────────────────────────────────────────────────
+
+const BENT_Z: int = 546                  // OVER_SIZE from 36
+const BENT_LATE: int = 40
+
+// Overdrive, Fuzz, Tube or Hard Clip; `lean` is how lopsided the tube is.
+bend(mode: int, x: float, lean: float) -> float {
+    if mode == 1 { if x >= 0.0 { return dsp.tanh_(2.0 * x) }  return math.atan(3.0 * x) * 0.6366197723675814 }
+    if mode == 2 { t = x / (1.0 + math.abs_float(x))  return t - lean * t * t }
+    if mode == 3 { return dsp.clamp(x, -1.0, 1.0) }
+    return dsp.tanh_(x)
+}
+// The area under it from 0.
+_area(mode: int, x: float, lean: float) -> float {
+    a = math.abs_float(x)
+    if mode == 1 {
+        if x >= 0.0 { return 0.5 * _log_cosh(2.0 * a) }
+        return 0.6366197723675814 * (x * math.atan(3.0 * x) - math.log(1.0 + 9.0 * x * x) / 6.0)
+    }
+    if mode == 2 {
+        v = lean * (a - 2.0 * math.log(1.0 + a) + a / (1.0 + a))
+        if x < 0.0 { v = -v }
+        return a - math.log(1.0 + a) - v
+    }
+    if mode == 3 { if a <= 1.0 { return 0.5 * x * x }  return a - 0.5 }
+    return _log_cosh(x)
+}
+
+// In z: 1 to 6 glide, 7 the ring's place, 8 a countdown, 9 the mode; then the tone's
+// section and its states, the DC blocks, and each side's last level and its area.
+distortion(d: Device, z: float[], dl: float[], dr: float[], l: float[], b: float[], n: int, now: Now) {
+    drive = val(d, "drive") / 100.0
+    pitch = math.log(val(d, "tone"))
+    mix = val(d, "mix") / 100.0
+    gain = gain_of(val(d, "output"))
+    bias = val(d, "bias") / 100.0
+    out = gain_of(val(d, "output_gain"))
+    mode = choice(d, "mode")
+    first = fresh(z)
+    if first { dsp.over_design(z, 36) }
+    set(z, 1, drive, first)
+    set(z, 2, pitch, first)
+    set(z, 3, mix, first)
+    set(z, 4, gain, first)
+    set(z, 5, bias, first)
+    set(z, 6, out, first)
+    a = pole(20.0, now.rate)
+    slow = pole(30.0, now.rate)
+    dc = math.exp(-TAU * 10.0 / now.rate)
+    four = make([]float, 4)
+    w = z[7] as int
+    for (i = 0; i < n; i++) {
+        g = 1.0 + 10.0 * glide(z, 1, drive, a)
+        tone_ = glide(z, 2, pitch, slow)
+        m = glide(z, 3, mix, a)
+        wet = glide(z, 4, gain, a)
+        by = glide(z, 5, bias, a)
+        o = glide(z, 6, out, a)
+        lean = 0.5 * dsp.tanh_(2.0 * by)
+        if z[8] == 0.0 { z[8] = EVERY * 1.0  eq.section(z, 10, Shape.LowPass, math.exp(tone_), 0.0, HALF_POWER, now.rate) }
+        z[8] = z[8] - 1.0
+        put(dl, 0, CLIP_LINE, w, l[i])
+        w = put(dr, 0, CLIP_LINE, w, b[i])
+        from = (w - BENT_LATE + CLIP_LINE) % CLIP_LINE
+        l[i] = blend(dl[from], _bent(z, 0, four, l[i], g, 0.5 * by, mode, lean, dc) * wet, m) * o
+        b[i] = blend(dr[from], _bent(z, 1, four, b[i], g, 0.5 * by, mode, lean, dc) * wet, m) * o
+    }
+    z[7] = w * 1.0
+}
+
+_bent(z: float[], c: int, four: float[], x: float, g: float, off: float, mode: int, lean: float, dc: float) -> float {
+    dsp.four_times(z, 36, c, x, four)
+    s = 26 + c * 2
+    rest = bend(mode, off, lean)
+    was = _area(mode, z[s], lean)
+    for (k = 0; k < 4; k++) {
+        u = four[k] * g + off
+        area = _area(mode, u, lean)
+        by = u - z[s]
+        v = 0.0
+        if math.abs_float(by) > 0.0001 { v = (area - was) / by } else { v = bend(mode, 0.5 * (u + z[s]), lean) }
+        z[s] = u
+        was = area
+        four[k] = v - rest
+    }
+    return eq.hear(z, 10, z, 18 + c * 2, dsp.dc_block(z, 22 + c * 2, dsp.once_of_four(z, 36, c, four), dc))
 }
 
 // ── Soft clipper ───────────────────────────────────────────────────────────
@@ -279,9 +515,7 @@ _taped(z: float[], ch: int, four: float[], x: float, mode: int, drive: float, mo
     for (k = 0; k < 4; k++) { four[k] = tape_curve(mode, four[k], drive, most) }
     y = eq.hear(z, 18 + SECTION, z, 78 + ch * 2, dsp.once_of_four(z, 114, ch, four))
     s = 12 + ch * 2
-    v = dc * (z[s + 1] + y - z[s])
-    z[s] = y
-    z[s + 1] = v
+    v = dsp.dc_block(z, s, y, dc)
     for (k = 2; k < 5; k++) { v = eq.hear(z, 18 + k * SECTION, z, 74 + k * 4 + ch * 2, v) }
     if noise > 0.0 {
         h = eq.hear(z, 18 + 5 * SECTION, z, 94 + ch * 2, dsp.random(z, 16) * 1.7320508)
@@ -334,8 +568,6 @@ _step(x: float, steps: float, noise: float, z: float[]) -> float {
 // A notch on the hum and on each multiple of it, as deep as Depth.
 
 const HUM_Z: int = 72
-const EVERY: int = 16                    // frames from one design of the filters to the next
-
 dehummer(d: Device, z: float[], l: float[], b: float[], n: int, now: Now) {
     hz = val(d, "frequency")
     count = (val(d, "num_harmonics") + 0.5) as int

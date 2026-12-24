@@ -135,6 +135,8 @@ _midi(m: MidiClip) -> ptr {
     return o
 }
 
+const WRITER: string = "daw-app (Aether)"
+
 _device(d: Device) -> ptr {
     o = json.obj()
     json.set(o, "id", json.from_int(d.id))
@@ -149,6 +151,8 @@ _device(d: Device) -> ptr {
     ps = json.obj()
     for v in d.params { json.set(ps, v.id, json.num(v.value)) }
     json.set(o, "params", ps)
+    if d.key != 0 { json.set(o, "sidechain", json.from_int(d.key)) }
+    if d.preset != "" { json.set(o, "preset", json.str(d.preset)) }
     return o
 }
 
@@ -234,7 +238,7 @@ to_json(p: *Project) -> string {
     version = 1
     if p.tempo.len > 0 { version = 2 }
     json.set(env, "schema_version", json.from_int(version))
-    json.set(env, "saved_with", json.str("daw-app (Aether)"))
+    json.set(env, "saved_with", json.str(WRITER))
     o = json.obj()
     json.set(o, "name", json.str(p.name))
     t = json.obj()
@@ -381,7 +385,8 @@ _read_lanes(a: ptr, master: bool) -> Lane[] {
     return out
 }
 
-_read_track(o: ptr) -> Track {
+// `ours`: the file was written by this port.
+_read_track(o: ptr, ours: bool) -> Track {
     kind = TrackKind.Audio
     k = _str(o, "kind")
     if k == "instrument" { kind = TrackKind.Instrument }
@@ -438,9 +443,11 @@ _read_track(o: ptr) -> Track {
                 r = devices.param_at(def, j)
                 v = r.start
                 if vs != null { v = _num(vs, r.id, r.start) }
+                // A delay this port wrote before it could follow the song did not.
+                if ours && r.id == "sync" && devices.kind_of(def) == "delay" && _get(vs, "sync") == null { v = 0.0 }
                 params.push(Param { id: r.id, value: v })
             }
-            t.devices.push(Device { id: _long(d, "id", 0), kind: devices.kind_of(def), name: devices.name_of(def), enabled: _bool(d, "enabled"), params: params })
+            t.devices.push(Device { id: _long(d, "id", 0), kind: devices.kind_of(def), name: devices.name_of(def), enabled: _bool(d, "enabled"), params: params, key: _long(d, "sidechain", 0), preset: _str(d, "preset") })
         }
     }
     ss = _get(o, "sends")
@@ -483,7 +490,8 @@ from_json(text: string) -> *Project! {
     p.master_mute = _bool(o, "master_mute")
     p.master_lanes = _read_lanes(_get(o, "master_automation"), true)
     ts = _get(o, "tracks")
-    for (i = 0; i < _len(ts); i++) { p.tracks.push(_read_track(_at(ts, i))) }
+    ours = _str(env, "saved_with") == WRITER
+    for (i = 0; i < _len(ts); i++) { p.tracks.push(_read_track(_at(ts, i), ours)) }
     fs_ = _get(o, "assets")
     for (i = 0; i < _len(fs_); i++) {
         a = _at(fs_, i)
