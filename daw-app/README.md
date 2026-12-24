@@ -1,127 +1,101 @@
 # daw-app
 
-A port of [Device DAW](https://github.com/devicedaw/device), commit `2988be7`, from
-Rust, Slint and C++ to Aether and aether-ui. It is not the official Device DAW and
-its authors do not endorse it.
+A digital audio workstation: a timeline of sound and notes, a piano roll, a mixer, 45
+instruments and effects, and recording. It is a port of
+[Device DAW](https://github.com/devicedaw/device/blob/2988be7fbffcc00a51604752149894da3efd2ad3/README.md) from Rust, Slint and C++.
 
-Copyright 2026 Chris Laupama and the Device DAW contributors.
-AGPL-3.0-or-later, see [LICENSE](LICENSE). The Inter typeface is under the
-[SIL Open Font Licence](assets/fonts).
+![Four tracks and a return on the timeline, with the bass track's devices below](screenshots/song.png)
+*The demo song. The bass track is selected, and below are its strip, synth and distortion.*
+
+| | |
+|---|---|
+| Original | [devicedaw/device](https://github.com/devicedaw/device/tree/2988be7fbffcc00a51604752149894da3efd2ad3), commit `2988be7`: [window](https://github.com/devicedaw/device/tree/2988be7fbffcc00a51604752149894da3efd2ad3/crates/dstudio-app/ui), [document](https://github.com/devicedaw/device/tree/2988be7fbffcc00a51604752149894da3efd2ad3/crates/dstudio-core/src), [engine](https://github.com/devicedaw/device/tree/2988be7fbffcc00a51604752149894da3efd2ad3/engine/src) |
+| Port | [`main.ae`](main.ae); `core/` the document, `engine/` the sound, `ui/` the panes, with [`studio.ae`](ui/studio.ae) the state behind them and [`host.ae`](ui/host.ae) all that is outside the window |
+| Uses | [`scene-kit`](../scene-kit), `std.audio`, `contrib.midi` |
+| Checked | by [`tests/`](tests); the engine's thread also by ThreadSanitizer |
+
+[`FEATURES.md`](FEATURES.md) goes through what it does and what is not ported.
+
+![The mixer, a strip to each track](screenshots/mixer.png)
+*The mixer, with the return set off from the tracks, and the master at the right.*
+
+![Synth V2's modulation matrix](screenshots/synth.png)
+*Synth V2 playing one of its hundred sounds, at the page that lists what moves what.*
+
+![A clip of sound with its beats pinned](screenshots/warping.png)
+*A drum loop made at 100 to the minute in a song at 112. The pins hold two of its hits to
+the beat, one of them early.*
+
+## A slice of the engine
+
+One slice of a drum loop at a moment in the song, going quiet as it runs out. The original,
+in C++, from [`warp.cpp`](https://github.com/devicedaw/device/blob/2988be7fbffcc00a51604752149894da3efd2ad3/engine/src/warp.cpp):
+
+<!-- from https://github.com/devicedaw/device/blob/2988be7fbffcc00a51604752149894da3efd2ad3/engine/src/warp.cpp -->
+```cpp
+bool read(const WarpSlice& s, int64_t t, float& a, float& b) const noexcept {
+    const double pos = s.source + static_cast<double>(t - s.start) * rate;
+    if (pos >= s.end) return false;
+    sampler::read_frame(tables, cutoff, clip.src_l, clip.src_r, clip.source_frames, pos, a, b);
+    const double left = s.end - pos;
+    if (left < fade) {
+        const auto w = static_cast<float>(left / fade);
+        a *= w;
+        b *= w;
+    }
+    return true;
+}
+```
+
+The port, from [`engine/warping.ae`](engine/warping.ae). It also plays backwards, which the
+original does from a reversed copy of the file:
+
+<!-- from daw-app/engine/warping.ae -->
+```
+_read_cut(sinc: float[], s: Sound, c: Cut, f: long, step: float, cut: int, level: float, one: float[], y: float[]) {
+    way = 1.0
+    if c.end < c.source { way = -1.0 }
+    pos = c.source + (f - c.start) * step * way
+    left = (c.end - pos) * way
+    if left <= 0.0 { return }
+    voices.read_frame(sinc, cut, s, pos, one)
+    v = level
+    if left < FADE * s.rate { v = v * left / (FADE * s.rate) }
+    y[0] = y[0] + one[0] * v
+    y[1] = y[1] + one[1] * v
+}
+```
+
+## Running it
 
     ../build.sh daw-app && ../build/daw-app.sh [Song.dsproj]
 
-## Ported
+With no song it opens the demo.
 
-- Timeline: audio, instrument and return tracks; clips moved, trimmed, faded, split,
-  duplicated; markers, loop, snapping, zoom.
-- Piano roll: draw, move, resize, velocity, quantise.
-- Mixer: faders, pan, sends, mute, solo, meters.
-- Warping: a clip of sound opened in the Clip tab follows the song's tempo, from its own,
-  which is found by its transients; at another speed, higher or lower, or backwards. Double
-  click the row of pins to pin a beat, and drag it; Shift slides the sound under it. Drums
-  plays each hit as it was recorded, Melody and Vocal stretch, Auto does whichever suits a
-  passage, and in Re-pitch the pitch goes with the speed. The stretcher is this port's own
-  (`engine/warping.ae`): the original uses signalsmith-stretch, and the two will not sound
-  quite the same. A warped clip can be split here, which the original refuses.
-- Groups: `Ctrl+G` puts the selected track in one, and Out, in its strip, puts others in.
-  A group has a fader, devices and sends of its own, folds away its tracks in the timeline
-  and the mixer, and moves with them.
-- Recording: arm tracks (R), choose what an audio track hears (In), and record sound and
-  notes together as one step of undo. Takes are placed where they were heard, by the
-  clocks of both devices. A count-in of one or two bars (right-click the record button);
-  round a loop, notes pile up in one clip and sound makes a take of each time round.
-- MIDI keyboards, found as they are plugged in: they play the tracks that are armed or
-  monitored (I), whether or not the song is playing. The sustain pedal is heard, and by
-  Synth V2 and the samplers the bend, by Synth V2 the wheel and a key pressed on; clips
-  record the keys only, as the original's do.
-- Automation: lanes for a track's volume, pan, mute, trim, width and mono, the synth's
-  cutoff, resonance and output, every device parameter and its switch, and the master's
-  volume. Click the line for a point, drag it, Shift-drag to bend, box, or draw with the
-  pencil (`B`); `A` shows the lanes, and a control's right click offers its own; the choice of one has a
-  search. Controls
-  follow their lanes, and with Automation arm on, moving one while the song plays writes it.
-- Tempo changes along the song: in the master's row choose Song › Tempo. A point holds its
-  tempo, or by its right click ramps to the next. They are marked on the ruler, and the
-  transport shows and sets the one at the playhead. Bars stay put and time stretches.
-- Devices: a simple synth and all 39 of the effects, each with its panel and a drawing of
-  what it does.
-  - Dynamics and utility: compressor, limiter, mastering limiter, gate, glue
-    compressor, multiband compressor, character compressor (six circuits, and a rider that
-    keeps a level), transient shaper, utility, stereo widener.
-  - Tone: Channel EQ, and the twelve-band Character EQ, whose bands can move with the sound;
-    both are dragged by their points; auto filter; distortion,
-    soft clipper, tape saturation, bit crusher.
-  - Movement: tremolo, auto-panner, chorus, flanger, phaser, ring mod; the character mod's
-    eleven machines; trance gate, whose steps are clicked on and off; shaper, seven lines
-    over a cycle that are drawn on. Rates can follow the song's tempo.
-  - Space and pitch: delay, echo (tape loop, drum, cartridge), reverb (room, hall, plate,
-    spring, shimmer, haze), grains, pitch shifter, pitch corrector.
-  - Restoration: de-hummer, de-esser, de-noiser, de-clipper.
-  - Listening: tuner, and spectrum (as a line, a landscape, or over its past).
+## How it is checked
 
-  Each has all of the original's parameters, but for the echo's own-placed heads.
-- Synth V2, the original's large synth: two oscillators up to eight deep, a sub, seven kinds
-  of noise, a filter, two envelopes, two waves, 32 routes, eight macros and four effects,
-  with its 100 sounds. Right-click a knob to have one of the synth's own sources move it, or
-  a macro take it; the Matrix and Macros pages list what does. An instrument track has the
-  simple synth until it is given this or a sampler.
-- Samplers, each in place of an instrument track's synth: the Sampler plays a sound over the
-  keys, whole, looped or in slices cut by the beat, by its hits or by hand, with envelopes,
-  a filter, a wave, glide and stretching to a note's length; the Pad Sampler has up to eight
-  sounds that take turns; the Drum Rack has sixteen such pads, from C2. Load a sound from the
-  card or by pressing it under Files with the track selected; press the picture or a pad to
-  hear it; drag its flags and cuts; or right-click a clip to send it to a sampler.
-- Chains: devices under one switch, with eight macros. The original's 85 are under Chains in
-  the browser. Press a device's name to put it in a new one, or a chain's to add to it,
-  save it, load another in its place or unpack it; the arrows on a card take a device in and
-  out. Right-click a knob in a chain to map it to a macro, whose card shows what it moves
-  and between where; double-click a macro's name to change it.
-- LFO: right-click a knob to have an LFO move it, by as much as its card says; an arc about
-  the knob shows how far. One LFO moves any number of knobs on its track, and a knob takes
-  three. They go by the song, or by themselves.
-- Presets: the original's 549, from the name on a device's card or the arrows beside it. A
-  star says it has been changed since. As in the original, there are none of your own to
-  save.
-- Sidechain: a compressor (plain, glue or character), a shaper or an echo's ducking can go by another track,
-  as it leaves its fader. That track may be anywhere in the list; one that already hears
-  this one is not offered.
-- Delay compensation: a device that sees ahead lets its sound out late, and the rest of the
-  song waits for it, so that every track stays together, live and in a file.
-- Undo and redo, and the original's `.dsproj` project format. Opening a project
-  that uses something this port lacks says so, because saving would lose it.
-- WAV import, and export of the mix or the loop as 16 or 24-bit WAV; of each track by
-  itself, dry of any return, into a new folder (File menu); and of a MIDI clip as a
-  Standard MIDI File, at the song's tempo as it changes (the clip's menu).
+    ../run-tests.sh daw-app
 
-## Not ported
+builds it and runs all of its tests. For one of them alone, which is faster:
 
-MIDI on other than Linux; AU, VST3 and CLAP plugins; the large windows the character
-devices, the spectrum and the shaper open into, with their meters; automation of a shaper's
-points; Smart Fill, the
-assistant and MCP; MP3 and Ableton export; the settings panel and the light
-theme.
+    . ../env.sh && ae build tests/test_warp.ae --quick --lib . --lib ../scene-kit \
+        --lib ../vendor/aether-ui --lib ../vendor/aether -o /tmp/test_warp && /tmp/test_warp
 
-The engine runs on a thread of its own, with its own copy of the song, so a window busy
-drawing does not hold the sound up. The window reaches it only through `engine/desk.ae`.
-On a virtual sound card here a key was heard after a median of 37 ms, and it was 83 ms when
-the engine shared the window's thread. Half of that is the card's: under the gear it can
-be asked to take 5 ms at a time, not 10, for 20 ms in all, from the next start. Here, with
-no graphics card and all the drawing done by the processor, 5 ms dropped 2% of the sound.
-What a device needs to see ahead (20 ms for a limiter or a gate, 6 for the
-mastering limiter, 21 for the de-noiser and the pitch corrector,
-20 for a shaper that shifts pitch, 43 for the pitch shifter, a character compressor's Lookahead,
-2 or less for the rest) is added to that for every track.
-The thread asks for no real-time priority, so a computer busy with other things can still
-make a gap. If a machine's sound card misreports itself, put takes right with Recording
-offset, under the gear.
+Not covered: how it sounds to a person; a real sound card, microphone or keyboard, for
+which there are stand-ins; a song saved by the original; macOS and Windows. The
+stretcher is not the original's, and will not sound quite the same. More in
+[`CHECK.md`](../CHECK.md).
 
-Recording has been checked against a virtual sound card whose microphone hears its
-speakers, and a stand-in for a keyboard. It has not been tried with real ones.
+The pictures are made by
 
-What is recorded goes to `media` in the song's folder, or until there is one to
-`~/.local/share/device-aether/Unsaved recordings`, where it stays.
+    ../screenshots.sh daw-app
 
-## Layout
+which runs [`tests/shots.ae`](tests/shots.ae) over the demo song and
+[a song made up for it](tests/fixtures/README.md).
 
-`core/` the document, its commands and its file. `engine/` renders it. `ui/` the
-panes, with `studio.ae` the state behind them and `host.ae` everything outside the window.
+## Licence
+
+Copyright 2026 Chris Laupama and the Device DAW contributors. AGPL-3.0-or-later, see
+[LICENSE](LICENSE). The Inter typeface is under the
+[SIL Open Font Licence](assets/fonts). This is not the official Device DAW, and its authors
+do not endorse it.

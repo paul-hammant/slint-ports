@@ -1,53 +1,91 @@
 # concat-app
 
-A video editor: a port of [Concat](https://github.com/jub0t/Concat), commit
-`06ae7e5`, from Rust and Slint to Aether and aether-ui. It is not the official
-Concat, and its author does not endorse it. Concat's name and logo are not
-licensed with its source, so this port has no logo, and needs a name of its own
-before anyone distributes it.
+A video editor: films, stills, titles and shapes on lanes, with effects, masks and
+keyframes, and a film at the end of it. It is a port of
+[Concat](https://github.com/jub0t/Concat/blob/06ae7e561e48d07a0c448d37b9db7037ec70e9dd/README.md) from Rust and Slint.
 
-Copyright 2026 Jareer Abdullah and Concat contributors.
-AGPL-3.0-or-later, see [LICENSE](LICENSE). The Hanken Grotesk typeface is under the
-[SIL Open Font Licence](assets/fonts/LICENSE-HankenGrotesk.txt), the icons are
-[Lucide's](assets/LICENSE-Lucide.txt).
+![The demo film in the preview, over its eight clips on five lanes](screenshots/editor.png)
+*The demo film, which is all shapes and titles, where the sun has come up.*
+
+| | |
+|---|---|
+| Original | [jub0t/Concat](https://github.com/jub0t/Concat/tree/06ae7e561e48d07a0c448d37b9db7037ec70e9dd), commit `06ae7e5`: [window](https://github.com/jub0t/Concat/tree/06ae7e561e48d07a0c448d37b9db7037ec70e9dd/src/crates/concat/ui), [core](https://github.com/jub0t/Concat/tree/06ae7e561e48d07a0c448d37b9db7037ec70e9dd/src/crates/concat-core/src) |
+| Port | [`main.ae`](main.ae); `core/` the document and its edits, `engine/` decodes, composes, mixes and exports, `ui/` the panes, with [`editor.ae`](ui/editor.ae) the state behind them and [`host.ae`](ui/host.ae) all that is outside the window |
+| Uses | [`scene-kit`](../scene-kit), `contrib.avcodec`; the `ffmpeg` program, to export |
+| Checked | by [`tests/`](tests); effects also against the original's own reference values |
+
+[`FEATURES.md`](FEATURES.md) goes through what it does and what is not ported.
+
+![A film seen through a round mask](screenshots/mask.png)
+*A film with a circle for a mask, and the grips that move, size, turn and soften it.*
+
+![The keyframes pane](screenshots/keyframes.png)
+*The same film's keys: scale, rotation and opacity, each on a line of its own.*
+
+## An ease, solved
+
+How far along an eased move is at a moment: Newton's steps, on the way to a CSS timing
+curve. These are the loops of both and not the whole functions. The original, in Rust, from
+[`animate.rs`](https://github.com/jub0t/Concat/blob/06ae7e561e48d07a0c448d37b9db7037ec70e9dd/src/crates/concat-core/src/animate.rs):
+
+<!-- from https://github.com/jub0t/Concat/blob/06ae7e561e48d07a0c448d37b9db7037ec70e9dd/src/crates/concat-core/src/animate.rs -->
+```rust
+for _ in 0..8 {
+    let error = bezier_axis(x1, x2, t) - x;
+    if error.abs() < 1e-7 {
+        return bezier_axis(y1, y2, t);
+    }
+    let slope = bezier_axis_slope(x1, x2, t);
+    if slope.abs() < 1e-9 {
+        break;
+    }
+    t -= error / slope;
+}
+```
+
+The port, from [`core/animate.ae`](core/animate.ae):
+
+<!-- from concat-app/core/animate.ae -->
+```
+for (i = 0; i < 8; i++) {
+    off = _axis(k.x1, k.x2, t) - x
+    if math.abs_float(off) < 0.0000001 { return _axis(k.y1, k.y2, t) }
+    s = _slope(k.x1, k.x2, t)
+    if math.abs_float(s) < 0.000000001 { break }
+    t = t - off / s
+}
+```
+
+## Running it
 
     ../build.sh concat-app && ../build/concat-app.sh [Film.concat]
 
-Exporting needs the `ffmpeg` program.
+It opens on a start screen, which has the demo.
 
-## Ported
+## How it is checked
 
-- Start screen, bin, preview, inspector and timeline, in the original's dark theme.
-- Clips dragged from the bin, between lanes, trimmed, split, duplicated; snapping,
-  the magnetic timeline, several timelines, lanes hidden, muted, locked and sized.
-- Film strips and waves; volume and fades set on the clip.
-- Titles, ten shapes, adjustment layers; position, scale, rotation and opacity by
-  handles in the preview or by number; speed; detached audio.
-- Keyframes on place, size, turn, opacity, volume, every number of a mask and every
-  setting of an effect: diamonds in the inspector and on the ruler, and a pane with
-  the dopesheet and the curves. Eases are CSS's cubic timings, as in the original.
-- Masks on video and stills: six shapes, stacked by adding, subtracting and
-  intersecting, with feather and expansion, held by grips in the preview.
-- Seven effects, checked against the original's own reference values, and the dissolve.
-- Undo and redo, and the original's `.concat` project format. Opening a project
-  that uses something this port lacks says so, because saving would lose it.
-- Export to MP4 in H.264, HEVC or AV1.
+    ../run-tests.sh concat-app
 
-## Not ported
+builds it and runs all of its tests. For one of them alone, which is faster:
 
-Stretching a picture one way (and so its Width and Height keys), blend modes, crop,
-speed curves, masks an effect is held to, mask tracking, chroma key; the other effects and
-transitions, LUTs and custom effects; captions, speech, voices, transcripts and every
-AI feature; voiceover recording; stickers, templates and nested timelines; the audio
-page, pitch and loudness; HDR; the GPU renderer; movable panels, themes, languages
-and accounts.
+    . ../env.sh && ae build tests/test_animate.ae --quick --lib . --lib ../scene-kit \
+        --lib ../vendor/aether-ui --lib ../vendor/aether -o /tmp/test_animate && /tmp/test_animate
 
-Pictures are composed on the CPU and decoded on the window's thread: 1080p previews
-well at half size, and 4K sources or many layers will drop frames. Importing reads a
-file's whole sound into memory, so a long film takes a moment.
+Not covered: a project saved by the original; pictures set beside the original's, but for
+the effects; long films and 4K; macOS and Windows. More in [`CHECK.md`](../CHECK.md).
 
-## Layout
+The pictures are made by
 
-`core/` the document, its edits and its file. `engine/` decodes, composes, mixes and
-exports. `ui/` the panes, with `editor.ae` the state behind them and `host.ae`
-everything outside the window.
+    ../screenshots.sh concat-app
+
+which runs [`tests/shots.ae`](tests/shots.ae) over the demo and a film of slow colours that
+it makes.
+
+## Licence
+
+Copyright 2026 Jareer Abdullah and Concat contributors. AGPL-3.0-or-later, see
+[LICENSE](LICENSE). The Hanken Grotesk typeface is under the
+[SIL Open Font Licence](assets/fonts/LICENSE-HankenGrotesk.txt), the icons are
+[Lucide's](assets/LICENSE-Lucide.txt). This is not the official Concat, and its author does
+not endorse it. Concat's name and logo are not licensed with its source, so this port has no
+logo, and needs a name of its own before anyone distributes it.

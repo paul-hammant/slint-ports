@@ -1,0 +1,115 @@
+# What daw-app does
+
+And how, where it is not plain from the window. Back to [the README](README.md).
+
+## Ported
+
+- Timeline: audio, instrument and return tracks; clips moved, trimmed, faded, split,
+  duplicated; markers, loop, snapping, zoom.
+- Piano roll: draw, move, resize, velocity, quantise.
+- Mixer: faders, pan, sends, mute, solo, meters.
+- Warping: a clip of sound opened in the Clip tab follows the song's tempo, from its own,
+  which is found by its transients; at another speed, higher or lower, or backwards. Double
+  click the row of pins to pin a beat, and drag it; Shift slides the sound under it. Drums
+  plays each hit as it was recorded, Melody and Vocal stretch, Auto does whichever suits a
+  passage, and in Re-pitch the pitch goes with the speed. The stretcher is this port's own
+  (`engine/warping.ae`): the original uses signalsmith-stretch, and the two will not sound
+  quite the same. A warped clip can be split here, which the original refuses.
+- Groups: `Ctrl+G` puts the selected track in one, and Out, in its strip, puts others in.
+  A group has a fader, devices and sends of its own, folds away its tracks in the timeline
+  and the mixer, and moves with them.
+- Recording: arm tracks (R), choose what an audio track hears (In), and record sound and
+  notes together as one step of undo. Takes are placed where they were heard, by the
+  clocks of both devices. A count-in of one or two bars (right-click the record button);
+  round a loop, notes pile up in one clip and sound makes a take of each time round.
+- MIDI keyboards, found as they are plugged in: they play the tracks that are armed or
+  monitored (I), whether or not the song is playing. The sustain pedal is heard, and by
+  Synth V2 and the samplers the bend, by Synth V2 the wheel and a key pressed on; clips
+  record the keys only, as the original's do.
+- Automation: lanes for a track's volume, pan, mute, trim, width and mono, the synth's
+  cutoff, resonance and output, every device parameter and its switch, and the master's
+  volume. Click the line for a point, drag it, Shift-drag to bend, box, or draw with the
+  pencil (`B`); `A` shows the lanes, and a control's right click offers its own; the choice of one has a
+  search. Controls
+  follow their lanes, and with Automation arm on, moving one while the song plays writes it.
+- Tempo changes along the song: in the master's row choose Song › Tempo. A point holds its
+  tempo, or by its right click ramps to the next. They are marked on the ruler, and the
+  transport shows and sets the one at the playhead. Bars stay put and time stretches.
+- Devices: a simple synth and all 39 of the effects, each with its panel and a drawing of
+  what it does.
+  - Dynamics and utility: compressor, limiter, mastering limiter, gate, glue
+    compressor, multiband compressor, character compressor (six circuits, and a rider that
+    keeps a level), transient shaper, utility, stereo widener.
+  - Tone: Channel EQ, and the twelve-band Character EQ, whose bands can move with the sound;
+    both are dragged by their points; auto filter; distortion,
+    soft clipper, tape saturation, bit crusher.
+  - Movement: tremolo, auto-panner, chorus, flanger, phaser, ring mod; the character mod's
+    eleven machines; trance gate, whose steps are clicked on and off; shaper, seven lines
+    over a cycle that are drawn on. Rates can follow the song's tempo.
+  - Space and pitch: delay, echo (tape loop, drum, cartridge), reverb (room, hall, plate,
+    spring, shimmer, haze), grains, pitch shifter, pitch corrector.
+  - Restoration: de-hummer, de-esser, de-noiser, de-clipper.
+  - Listening: tuner, and spectrum (as a line, a landscape, or over its past).
+
+  Each has all of the original's parameters, but for the echo's own-placed heads.
+- Synth V2, the original's large synth: two oscillators up to eight deep, a sub, seven kinds
+  of noise, a filter, two envelopes, two waves, 32 routes, eight macros and four effects,
+  with its 100 sounds. Right-click a knob to have one of the synth's own sources move it, or
+  a macro take it; the Matrix and Macros pages list what does. An instrument track has the
+  simple synth until it is given this or a sampler.
+- Samplers, each in place of an instrument track's synth: the Sampler plays a sound over the
+  keys, whole, looped or in slices cut by the beat, by its hits or by hand, with envelopes,
+  a filter, a wave, glide and stretching to a note's length; the Pad Sampler has up to eight
+  sounds that take turns; the Drum Rack has sixteen such pads, from C2. Load a sound from the
+  card or by pressing it under Files with the track selected; press the picture or a pad to
+  hear it; drag its flags and cuts; or right-click a clip to send it to a sampler.
+- Chains: devices under one switch, with eight macros. The original's 85 are under Chains in
+  the browser. Press a device's name to put it in a new one, or a chain's to add to it,
+  save it, load another in its place or unpack it; the arrows on a card take a device in and
+  out. Right-click a knob in a chain to map it to a macro, whose card shows what it moves
+  and between where; double-click a macro's name to change it.
+- LFO: right-click a knob to have an LFO move it, by as much as its card says; an arc about
+  the knob shows how far. One LFO moves any number of knobs on its track, and a knob takes
+  three. They go by the song, or by themselves.
+- Presets: the original's 549, from the name on a device's card or the arrows beside it. A
+  star says it has been changed since. As in the original, there are none of your own to
+  save.
+- Sidechain: a compressor (plain, glue or character), a shaper or an echo's ducking can go by another track,
+  as it leaves its fader. That track may be anywhere in the list; one that already hears
+  this one is not offered.
+- Delay compensation: a device that sees ahead lets its sound out late, and the rest of the
+  song waits for it, so that every track stays together, live and in a file.
+- Undo and redo, and the original's `.dsproj` project format. Opening a project
+  that uses something this port lacks says so, because saving would lose it.
+- WAV import, and export of the mix or the loop as 16 or 24-bit WAV; of each track by
+  itself, dry of any return, into a new folder (File menu); and of a MIDI clip as a
+  Standard MIDI File, at the song's tempo as it changes (the clip's menu).
+
+## Not ported
+
+MIDI on other than Linux; AU, VST3 and CLAP plugins; the large windows the character
+devices, the spectrum and the shaper open into, with their meters; automation of a shaper's
+points; Smart Fill, the
+assistant and MCP; MP3 and Ableton export; the settings panel and the light theme.
+
+## Sound and time
+
+The engine runs on a thread of its own, with its own copy of the song, so a window busy
+drawing does not hold the sound up. The window reaches it only through `engine/desk.ae`.
+On a virtual sound card here a key was heard after a median of 37 ms, and it was 83 ms when
+the engine shared the window's thread. Half of that is the card's: under the gear it can
+be asked to take 5 ms at a time, not 10, for 20 ms in all, from the next start. Here, with
+no graphics card and all the drawing done by the processor, 5 ms dropped 2% of the sound.
+What a device needs to see ahead (20 ms for a limiter or a gate, 6 for the
+mastering limiter, 21 for the de-noiser and the pitch corrector,
+20 for a shaper that shifts pitch, 43 for the pitch shifter, a character compressor's Lookahead,
+2 or less for the rest) is added to that for every track.
+The thread asks for no real-time priority, so a computer busy with other things can still
+make a gap. If a machine's sound card misreports itself, put takes right with Recording
+offset, under the gear.
+
+Recording has been checked against a virtual sound card whose microphone hears its
+speakers, and a stand-in for a keyboard. It has not been tried with real ones.
+
+What is recorded goes to `media` in the song's folder, or until there is one to
+`~/.local/share/device-aether/Unsaved recordings`, where it stays.
