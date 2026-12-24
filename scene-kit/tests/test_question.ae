@@ -1,0 +1,56 @@
+// Asking a line of text, and who is told to redraw: state, with no window.
+import scenekit.question
+import scenekit.watchers
+import std.spec
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "a question") {
+        spec.it("tells the answer once, and is away by then") callback {
+            q = question.new_question()
+            heard = ""
+            up = true
+            question.ask(q, "Name", "Bass") callback |s: string| { heard = "${heard}${s};"  up = question.is_asking(q) }
+            spec.assert_true(question.is_asking(q), "it is up")
+            spec.assert_str_eq(q.text, "Bass", "with what it is now")
+            spec.assert_true(question.answer(q, "Sub"), "answered")
+            spec.assert_false(question.answer(q, "again"), "once")
+            spec.assert_str_eq(heard, "Sub;", "heard")
+            spec.assert_false(up, "away")
+        }
+        spec.it("may be answered with another question") callback {
+            q = question.new_question()
+            last = ""
+            question.ask(q, "First", "") callback |_a: string| {
+                question.ask(q, "Second", "") callback |b: string| { last = b }
+            }
+            question.answer(q, "a")
+            spec.assert_str_eq(q.title, "Second", "the next")
+            question.answer(q, "b")
+            spec.assert_str_eq(last, "b", "its answer")
+        }
+        spec.it("tells nobody when cancelled") callback {
+            q = question.new_question()
+            n = 0
+            question.ask(q, "Name", "") callback |_s: string| { n = n + 1 }
+            question.cancel(q)
+            question.answer(q, "x")
+            spec.assert_eq(n, 0, "nothing")
+        }
+    }
+    spec.describe(fw, "watchers") {
+        spec.it("redraws all on a change and only the clocks as time moves") callback {
+            w = watchers.new_watchers()
+            panel = 0
+            clock = 0
+            watchers.watch(w, || { panel = panel + 1 }, false)
+            watchers.watch(w, || { clock = clock + 1 }, true)
+            watchers.changed(w)
+            watchers.moved(w)
+            watchers.moved(w)
+            spec.assert_eq(panel, 1, "the panel")
+            spec.assert_eq(clock, 3, "the clock")
+        }
+    }
+    return spec.run_summary(fw)
+}

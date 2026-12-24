@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// watchers.ae: what is redrawn, and when: some of it whenever anything changes,
+// some of it also as the time moves on while something plays.
+
+exports ( Watchers, new_watchers, watch, changed, moved, live )
+
+import scenekit.scene
+import scenekit.scene (Surface)
+
+struct Watchers { all: fn[]  ticking: fn[] }
+
+new_watchers() -> *Watchers { return heap.new(Watchers) }
+
+watch(w: *Watchers, redraw: @keep fn, ticks: bool) {
+    w.all.push(redraw)
+    if ticks { w.ticking.push(redraw) }
+}
+
+changed(w: *Watchers) { for (i = 0; i < w.all.len; i++) { f = w.all[i]  call(f) } }
+moved(w: *Watchers) { for (i = 0; i < w.ticking.len; i++) { f = w.ticking[i]  call(f) } }
+
+// A surface drawn at zoom `z`, and again when things change.
+live(w: *Watchers, s: @keep *Surface, z: float, ticks: bool) {
+    scene.set_zoom(s, z)
+    watch(w, || { scene.refresh(s) }, ticks)
+}

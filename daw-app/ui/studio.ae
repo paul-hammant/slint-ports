@@ -39,9 +39,13 @@ import soundkit.wav
 import soundkit.wav (Sound)
 import std.path
 import std.string
+import scenekit.question
+import scenekit.question (Question)
 import scenekit.menu
 import scenekit.menu (Menu, MenuItem)
 import scenekit.scene (Surface)
+import scenekit.watchers
+import scenekit.watchers (Watchers)
 
 struct Host {
     now: fn              // || -> long, milliseconds
@@ -59,8 +63,7 @@ struct Studio {
     player: *Player
     mix: *Renderer
     host: Host
-    watchers: fn[]       // everything redrawn when anything changes
-    tickers: fn[]        // what is redrawn as the song plays
+    watchers: *Watchers
     folder: string       // where the song is saved, "" until it is
     status: string
     // Selection
@@ -98,11 +101,7 @@ struct Studio {
     quantize: float
     // A menu, and a question, over the window
     menu: *Menu
-    ask_title: string
-    ask_text: string
-    ask_done: fn         // |text: string| { }
-    typing: bool         // a text field has the keys
-    ask_shown: int       // the overlay it is in, 0 while there is none
+    asking: *Question
     // A drag on the timeline: where it took hold
     grab_x: float
     grab_y: float
@@ -138,20 +137,17 @@ new_studio(p: @keep *Project, pl: @keep *Player, mix: @keep *Renderer, host: @ke
     st.quantize = 1.0
     st.roll_scroll = 48.0
     st.menu = menu.new_menu()
-    st.ask_done = |_t: string| { return }
+    st.asking = question.new_question()
+    st.watchers = watchers.new_watchers()
     if p.tracks.len > 0 { st.track = p.tracks[0].id }
     return st
 }
 
-watch(st: *Studio, redraw: @keep fn, ticks: bool) {
-    st.watchers.push(redraw)
-    if ticks { st.tickers.push(redraw) }
-}
-
-changed(st: *Studio) { for (i = 0; i < st.watchers.len; i++) { f = st.watchers[i]  call(f) } }
+watch(st: *Studio, redraw: @keep fn, ticks: bool) { watchers.watch(st.watchers, redraw, ticks) }
+changed(st: *Studio) { watchers.changed(st.watchers) }
 
 // The song has moved on and nothing else has: meters, clock and playhead.
-moved(st: *Studio) { for (i = 0; i < st.tickers.len; i++) { f = st.tickers[i]  call(f) } }
+moved(st: *Studio) { watchers.moved(st.watchers) }
 
 now(st: *Studio) -> long { f = st.host.now  long t = call(f)  return t }
 
@@ -530,22 +526,9 @@ open_menu(st: *Studio, items: @keep MenuItem[], x: float, y: float, pick: @keep 
 
 close_menu(st: *Studio) { menu.put_away(st.menu)  changed(st) }
 
-ask(st: *Studio, title: string, text: string, done: @keep fn) {
-    st.ask_title = title
-    st.ask_text = text
-    st.ask_done = done
-    changed(st)
-}
-
-answer(st: *Studio, text: string) {
-    if st.ask_title == "" { return }
-    f = st.ask_done
-    st.ask_title = ""
-    changed(st)
-    call(f, text)
-}
-
-cancel_ask(st: *Studio) { st.ask_title = ""  changed(st) }
+ask(st: *Studio, title: string, text: string, done: @keep fn) { question.ask(st.asking, title, text, done)  changed(st) }
+answer(st: *Studio, text: string) { if question.answer(st.asking, text) { changed(st) } }
+cancel_ask(st: *Studio) { question.cancel(st.asking)  changed(st) }
 
 // ── Files ──────────────────────────────────────────────────────────────────
 

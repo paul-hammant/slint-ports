@@ -17,8 +17,10 @@ import engine.player
 import engine.render
 import scenekit.menu
 import scenekit.menu (menu_layer, Skin)
+import scenekit.question
 import scenekit.scene
-import scenekit.scene (Surface, surface, refresh, set_zoom, surface_widget)
+import scenekit.scene (Surface, surface, surface_widget)
+import scenekit.watchers
 import soundkit.speaker
 import std.os
 import std.os (os_getenv)
@@ -57,7 +59,7 @@ main() {
                 top = surface(1200, _px(tokens.HEADER_H, z)) callback |root: ptr| { header(root, st) }
                 ui.style_height(surface_widget(top), _px(tokens.HEADER_H, z))
                 ui.fill_width(surface_widget(top))
-                _live(st, top, z, true)
+                watchers.live(st.watchers, top, z, true)
                 hstack(tokens.GUTTER) {
                     weight(1)
                     side = zstack() { width(_px(tokens.BROWSER_W, z))  _browser(st, z) }
@@ -65,25 +67,25 @@ main() {
                     lanes = surface(900, 300) callback |root: ptr| { timeline(root, st) }
                     ui.style_weight(surface_widget(lanes), 1)
                     st.lanes_surface = lanes
-                    _live(st, lanes, z, true)
+                    watchers.live(st.watchers, lanes, z, true)
                 }
                 low = surface(1200, _px(tokens.BOTTOM_H, z)) callback |root: ptr| { bottom_panel(root, st) }
                 ui.style_height(surface_widget(low), _px(tokens.BOTTOM_H, z))
                 ui.fill_width(surface_widget(low))
-                _live(st, low, z, true)
+                watchers.live(st.watchers, low, z, true)
                 status = text(st.status)
                 ui.style_text_color(status, 0.6, 0.6, 0.63)
                 ui.style_font_size(status, 8.5)
                 studio.watch(st, || { ui.set_text(status, st.status) }, false)
             }
             over = surface(1200, 700) callback |root: ptr| { menu_layer(root, st.menu, _skin(), || { studio.changed(st) }) }
-            _live(st, over, z, false)
+            watchers.live(st.watchers, over, z, false)
             shown = surface_widget(over)
             ui.set_hidden(shown, 1)
             studio.watch(st, || { ui.set_hidden(shown, _is(!menu.is_shown(st.menu))) }, false)
         }
         st.menu.window = whole
-        studio.watch(st, || { _ask_if_asked(st) }, false)
+        studio.watch(st, || { question.show_asked(st.asking, |s: string| { studio.answer(st, s) }, || { studio.cancel_ask(st) }) }, false)
 
         _menus(st)
         _keys(st)
@@ -97,16 +99,10 @@ main() {
     }
 }
 
-// Drawn at zoom `z`, and again whenever anything changes; `ticks`, as the song plays too.
-_live(st: *Studio, s: *Surface, z: float, ticks: bool) {
-    set_zoom(s, z)
-    studio.watch(st, || { refresh(s) }, ticks)
-}
-
 // The browser, with a native field over its place for one.
 _browser(_ctx: ptr, st: *Studio, z: float) {
     list = surface(_ctx, _px(tokens.BROWSER_W, z), 300) callback |root: ptr| { browser(root, st, || { return host.sound_files(st.files_dir) }) }
-    _live(st, list, z, false)
+    watchers.live(st.watchers, list, z, false)
     find = textfield(_ctx, "Search") callback |s: string| { st.search = s  studio.changed(st) }
     ui.style_bg_color(find, 0.145, 0.149, 0.169, 1.0)
     ui.style_text_color(find, 0.9, 0.9, 0.91)
@@ -115,12 +111,7 @@ _browser(_ctx: ptr, st: *Studio, z: float) {
     ui.set_width(find, _px(tokens.BROWSER_W - 16, z))
     ui.set_height(find, _px(22, z))
     ui.zstack_place(find, _px(8, z), _px(31, z))
-    _watch_typing(st, find)
-}
-
-// Plain keys belong to the song except while a field has them.
-_watch_typing(st: *Studio, field: Widget) {
-    ui.on_focus_change(field) callback |on: int| { st.typing = on == 1 }
+    question.watch_typing(st.asking, find)
 }
 
 _skin() -> Skin {
@@ -135,35 +126,6 @@ _open_named(st: *Studio, dir: string) {
     if err != "" { studio.say(st, err)  return }
     studio.adopt(st, p, dir)
     if lost != "" { studio.say(st, "This port does not know, and would not save: ${lost}") }
-}
-
-// ── A question ─────────────────────────────────────────────────────────────
-
-// One line of text wanted: a name, a tempo. Shown while studio.ask_title says so.
-_ask_if_asked(st: *Studio) {
-    if st.ask_title == "" {
-        if st.ask_shown > 0 { ui.dismiss_overlay(st.ask_shown)  st.ask_shown = 0  st.typing = false }
-        return
-    }
-    if st.ask_shown > 0 { return }
-    typed = st.ask_text
-    card = ui.root_vstack(10) {
-        margin(16, 16, 16, 16)
-        width(300)
-        bg_color(0.13, 0.133, 0.153, 1.0)
-        corner_radius(8.0)
-        text(st.ask_title) { text_color(1.0, 1.0, 1.0)  font_bold() }
-        field = textfield("") callback |s: string| { typed = s }
-        ui.set_text(field, st.ask_text)
-        _watch_typing(st, field)
-        ui.on_submit(field) callback |s: string| { studio.answer(st, s) }
-        hstack(8) {
-            spacer()
-            btn("Cancel") callback { studio.cancel_ask(st) }
-            btn("OK") callback { studio.answer(st, typed) }
-        }
-    }
-    st.ask_shown = ui.overlay(0, card, "center", 0, 0)
 }
 
 // ── Menu bar and keys ──────────────────────────────────────────────────────
@@ -213,7 +175,7 @@ _keys(st: *Studio) {
     ui.shortcut("Primary+Shift+T", || { studio.add_track(st, TrackKind.Instrument) })
     ui.shortcut("Primary+Alt+M", || { st.mixer = !st.mixer  studio.changed(st) })
     // Plain keys are the song's, unless something is being typed.
-    free = || { return _is(!st.typing) }
+    free = || { return _is(!st.asking.typing) }
     ui.shortcut_when("Space", free, || { studio.toggle_play(st) })
     ui.shortcut_when("Home", free, || { studio.rewind(st) })
     ui.shortcut_when("Delete", free, || { studio.delete_selected(st) })

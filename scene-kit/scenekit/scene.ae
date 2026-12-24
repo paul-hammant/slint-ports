@@ -23,7 +23,7 @@ exports (
     Surface, El, Touch,
     surface, refresh, set_zoom, surface_widget, surface_of, headless,
     within, element, rectangle, bordered, faded, clipped,
-    text_at, text_in, text_elided, path_icon, circle, arc_at, line_at, tint, wash,
+    text_at, text_in, text_elided, path_icon, path_icon_in, image_at, modifiers_of, circle, arc_at, line_at, tint, wash,
     touch_area, clicked, double_clicked, right_clicked, dragged, scrolled,
     width_of, height_of, canvas_of, offset_of, pointer_x, pointer_y, hovering, hovering_here,
     press, press_right, press_double, drag_to, wheel, touch_count, has_touch, touch_box, nodes, shows,
@@ -90,6 +90,7 @@ struct Surface {
     at_y: float
     busy: int            // a handler is running
     stale: int           // refresh was asked for while it ran
+    mods: int            // the modifier keys, where there is no window to ask
 }
 
 struct El {
@@ -305,11 +306,30 @@ text_elided(_ctx: ptr, x: float, mid_y: float, w: float, s: string, size: float,
 }
 
 // A path drawn in a 16 x 16 box, scaled to `size`: filled when `stroke` is 0.
-path_icon(_ctx: ptr, d: string, x: float, y: float, size: float, stroke: float, hex: int) {
+path_icon(_ctx: ptr, d: string, x: float, y: float, size: float, stroke: float, hex: int) { path_icon_in(_ctx, d, x, y, size, 16.0, stroke, hex) }
+
+// The same drawn in a `box` x `box` one: 24 for Lucide's.
+path_icon_in(_ctx: ptr, d: string, x: float, y: float, size: float, box: float, stroke: float, hex: int) {
     e = _ctx as *El
     if e.s.canvas <= 0 { return }
     z = e.s.z
-    paint.svg_path(e.s.canvas, d, e.x + x * z, e.y + y * z, size * z, 16.0, stroke * z, hex, e.alpha)
+    paint.svg_path(e.s.canvas, d, e.x + x * z, e.y + y * z, size * z, box, stroke * z, hex, e.alpha)
+}
+
+// `iw` x `ih` RGBA pixels, a byte each, stretched over a box. They are copied.
+image_at(_ctx: ptr, x: float, y: float, w: float, h: float, iw: int, ih: int, px: byte[]) {
+    e = _ctx as *El
+    if e.s.canvas <= 0 || iw < 1 || ih < 1 { return }
+    z = e.s.z
+    ui.canvas_draw_image_scaled_ptr(e.s.canvas, e.x + x * z, e.y + y * z, w * z, h * z, iw, ih, px as ptr, iw * ih * 4)
+}
+
+// The modifier keys held: 1 shift, 2 control, 4 alt, 8 command. A test with no
+// window sets `mods`.
+modifiers_of(_ctx: ptr) -> int {
+    e = _ctx as *El
+    if e.s.canvas > 0 { return ui.modifiers() }
+    return e.s.mods
 }
 
 circle(_ctx: ptr, cx: float, cy: float, r: float, hex: int) {
