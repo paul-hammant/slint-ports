@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// detect.ae: which note a sound is, for the devices that ask: by how well it matches
+// itself a period later.
+
+exports ( Ear, ear, ear_line, EAR_Z, listen, HZ, VOICED )
+
+import engine.dsp
+import engine.dsp (TAU)
+import engine.eq
+import engine.eq (Shape)
+import engine.fft
+import std.math
+
+// How one listens: every `every`th frame, windows of `n` of those, `hop` apart; the
+// shortest and longest period it knows; and how many frames ago what it says was so.
+struct Ear { every: int  n: int  hop: int  least: int  most: int  late: int }
+
+ear(rate: float, lo: float, hi: float, hop_ms: float) -> Ear {
+    every = math.max_int(1, (rate / 20000.0) as int)
+    slow = rate / every
+    n = 8
+    while n < 2.0 * slow / lo { n = n * 2 }
+    return Ear {
+        every: every, n: n, hop: math.max_int(16, (hop_ms * slow / 1000.0) as int),
+        least: math.max_int(2, (slow / math.min_float(slow / 4.0, hi)) as int), most: math.min_int(n / 2, math.ceil(slow / lo) as int + 2), late: n / 2 * every
+    }
+}
+ear_line(e: Ear) -> int { return 8 * e.n }
+
+// Its state at z[s..]: three filters and their pasts; its place, and two counts; and
+// what it has heard, at HZ and VOICED.
+const EAR_Z: int = 40
+const PAST: int = 24
+const AT: int = 30
+const SKIP: int = 31
+const SINCE: int = 32
+const HZ: int = 33
+const VOICED: int = 34
+// In its line, in windows: the last of the sound, a spectrum's two of double length,
+// what that turns by, and the likeness at each period.
+const RE: int = 1
+const IM: int = 3
+const TURNS: int = 5
+const LIKE: int = 7
+
+// One frame; true when it has listened again.
+listen(z: float[], s: int, xs: float[], base: int, e: Ear, lo: float, rate: float, x: float) -> bool {
+    n = e.n
+    if z[s] == 0.0 {
+        eq.section(z, s, Shape.HighPass, math.min_float(lo * 0.5, 30.0), 0.0, 0.7071067811865476, rate)
+        top = math.min_float(0.42 * rate / e.every, 0.45 * rate)
+        eq.section(z, s + 8, Shape.LowPass, top, 0.0, 0.5411961, rate)
+        eq.section(z, s + 16, Shape.LowPass, top, 0.0, 1.306563, rate)
+        fft.turns(xs[base + TURNS * n..base + (TURNS + 2) * n], 2 * n)
+    }
+    v = eq.hear(z, s, z, s + PAST, x)
+    if e.every > 1 { v = eq.hear(z, s + 16, z, s + PAST + 4, eq.hear(z, s + 8, z, s + PAST + 2, v)) }
+    z[s + SKIP] = z[s + SKIP] + 1.0
+    if z[s + SKIP] < e.every { return false }
+    z[s + SKIP] = 0.0
+    at = z[s + AT] as int
+    xs[base + at] = v
+    z[s + AT] = ((at + 1) % n) * 1.0
+    z[s + SINCE] = z[s + SINCE] + 1.0
+    if z[s + SINCE] < e.hop { return false }
+    z[s + SINCE] = 0.0
+    was = z[s + VOICED] > 0.5
+    hz, clear = _period(xs, base, e, (at + 1) % n, rate / e.every)
+    need = 0.8
+    if was { need = 0.62 }
+    z[s + HZ] = 0.0
+    z[s + VOICED] = 0.0
+    if clear >= need { z[s + HZ] = hz  z[s + VOICED] = 1.0 }
+    return true
+}
+
+// The pitch of the window that begins at `from`, and how sure that is, 0 to 1.
+_period(xs: float[], base: int, e: Ear, from: int, rate: float) -> (float, float) {
+    n = e.n
+    re = xs[base + RE * n..base + (RE + 2) * n]
+    im = xs[base + IM * n..base + (IM + 2) * n]
+    co = xs[base + TURNS * n..base + (TURNS + 2) * n]
+    like = xs[base + LIKE * n..base + (LIKE + 1) * n]
+    energy = 0.0
+    for (i = 0; i < n; i++) {
+        v = xs[base + (from + i) % n]
+        re[i] = v
+        re[n + i] = 0.0
+        im[i] = v                        // kept here while the spectrum is made
+        im[n + i] = 0.0
+        energy = energy + v * v
+    }
+    if energy < 0.000001 * n { return 0.0, 0.0 }
+    // The likeness at every period at once, by the spectrum of its power; divided by
+    // what there is to be alike.
+    m = 2.0 * energy
+    for (t = 1; t <= e.most; t++) { m = m - im[t - 1] * im[t - 1] - im[n - t] * im[n - t]  like[t] = m }
+    for (i = 0; i < n; i++) { im[i] = 0.0 }
+    fft.transform(re, im, co, 2 * n, -1.0)
+    for (i = 0; i < 2 * n; i++) { re[i] = re[i] * re[i] + im[i] * im[i]  im[i] = 0.0 }
+    fft.transform(re, im, co, 2 * n, 1.0)
+    for (t = 1; t <= e.most; t++) { if like[t] > 0.000000000001 { like[t] = re[t] / (n * like[t]) } else { like[t] = 0.0 } }
+    like[0] = 1.0
+
+    // The tops of the hills after it first goes under nothing; the first of those as
+    // good, near enough, as the best.
+    best = 0.0
+    chosen = 0
+    for (round = 0; round < 2; round++) {
+        t = 1
+        while t <= e.most && like[t] > 0.0 { t = t + 1 }
+        while t <= e.most && chosen == 0 {
+            while t <= e.most && like[t] <= 0.0 { t = t + 1 }
+            top = 0
+            while t <= e.most && like[t] > 0.0 { if top == 0 || like[t] > like[top] { top = t }  t = t + 1 }
+            if top >= e.least && top < e.most {
+                if round == 0 { best = math.max_float(best, like[top]) } else if like[top] >= 0.9 * best { chosen = top }
+            }
+        }
+    }
+    if chosen == 0 { return 0.0, 0.0 }
+    a = like[chosen - 1]
+    b = like[chosen]
+    c = like[chosen + 1]
+    bow = a - 2.0 * b + c
+    by = 0.0
+    if math.abs_float(bow) > 0.000000001 { by = dsp.clamp(0.5 * (a - c) / bow, -0.5, 0.5) }
+    return rate / (chosen + by), dsp.clamp(b - 0.25 * (a - c) * by, 0.0, 1.0)
+}

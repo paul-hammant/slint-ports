@@ -149,14 +149,6 @@ picture(d: Device, bpm: float) -> (Head[], float[], float) {
     return hs, ts, loop_gain(d, hs, speed)
 }
 
-_squash(x: float) -> float { c = clamp(x, -3.0, 3.0)  return c * (27.0 + c * c) / (27.0 + 9.0 * c * c) }
-_smear(xs: float[], base: int, size: int, w: int, x: float, d: float, g: float) -> float {
-    old = tap_between(xs, base, size, w, d - 1.0)
-    v = x + g * old
-    put(xs, base, size, w, v)
-    return old - g * v
-}
-
 // In z, after what glides: the loop's two shelves and the four filters of the tail,
 // their states, and the spring's sixteen stages.
 const SHAPES: int = 24
@@ -282,15 +274,15 @@ echo(d: Device, z: float[], tape: float[], rings: float[], kl: float[], kr: floa
         loop = dsp.biquad(z, SHAPES + 5, STATES + 2, dsp.biquad(z, SHAPES, STATES, loop))
         loop = glide(z, 15, loop, dull)
         if smear > 0.0 {
-            loop = _smear(rings, 0, one, w1, loop, 7.3 * rate / 1000.0, smear)
-            loop = _smear(rings, one, one, w1, loop, 12.9 * rate / 1000.0, smear)
+            loop = dsp.smear(rings, 0, one, w1, loop, 7.3 * rate / 1000.0, smear)
+            loop = dsp.smear(rings, one, one, w1, loop, 12.9 * rate / 1000.0, smear)
         }
         w1 = w1 + 1
         if w1 == one { w1 = 0 }
-        in_ = _squash(0.5 * (xl + xr) * drive) * sent
+        in_ = dsp.squash(0.5 * (xl + xr) * drive) * sent
         wr = in_ + loop
         if building { wr = wr + tap(tape, 0, size, w, m.loop / spd * rate - 1.0) * 0.82 / worn }
-        wr = _squash(wr * hot) / hot
+        wr = dsp.squash(wr * hot) / hot
         if alone { wr = 0.0 }
         w = put(tape, 0, size, w, wr)
 

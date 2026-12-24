@@ -11,6 +11,7 @@ exports ( master_target, track_rows, master_row, lane_pill, extra_headers, offer
 import core.automation
 import core.command (SetLane)
 import core.document
+import core.links
 import core.model
 import core.model (Project, TrackKind, Lane, Target, Point, What)
 import scenekit.menu
@@ -558,6 +559,33 @@ offer(_ctx: ptr, st: *Studio, track: long, t: Target) {
     right_clicked(_ctx) callback |x: float, y: float| {
         MenuItem[] items = []
         items.push(menu.item(0, "Automate ${automation.name_of(t)}", "", false))
-        studio.open_menu(st, items, mx + x, my + y) callback |_i: int| { studio.automate(st, track, t) }
+        at = model.track_index(st.doc.project, track)
+        long[] by = []                   // the LFOs, in the order they are offered
+        may = t.what == What.Builtin && at >= 0
+        if may {
+            k = st.doc.project.tracks[at]
+            for d in k.devices {
+                if d.id == t.device && links.is_source(d) { may = false }
+                if links.is_source(d) { by.push(d.id) }
+            }
+        }
+        if may {
+            items.push(menu.rule())
+            for (i = 0; i < by.len; i++) {
+                name = "LFO"
+                if by.len > 1 { name = "LFO ${i + 1}" }
+                items.push(menu.item(1 + i, "Move by ${name}", "", _moves(st, at, by[i], t)))
+            }
+            items.push(menu.item(-1, "Move by a New LFO", "", false))
+        }
+        studio.open_menu(st, items, mx + x, my + y) callback |i: int| {
+            if i == 0 { studio.automate(st, track, t)  return }
+            if i < 0 { studio.link_new(st, track, t.device, t.param)  return }
+            if _moves(st, at, by[i - 1], t) { studio.unlink(st, by[i - 1], t.device, t.param) } else { studio.link(st, by[i - 1], t.device, t.param) }
+        }
     }
+}
+_moves(st: *Studio, track: int, source: long, t: Target) -> bool {
+    for d in st.doc.project.tracks[track].devices { if d.id == source { return links.linked(d.links, t.device, t.param) >= 0 } }
+    return false
 }

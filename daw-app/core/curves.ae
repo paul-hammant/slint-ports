@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// curves.ae: the Shaper's lanes: a line through up to sixteen points over one cycle,
+// each stretch of it bent or straight. What is drawn is what is heard.
+
+exports (
+    LANES, LANE_IDS, RESTS, STRIDE, MOST_DOTS, TIME, PITCH, ON, RATE, DEPTH, BAND, SPLIT, POINTS, Dot, dots_of, writes, height, along, bend_through,
+    outline_count, outline_name, outline_dots, outline_of
+)
+
+import core.model (Device, Param)
+import std.math
+import std.string
+
+const LANES: int = 7
+const LANE_IDS[] = ["vol", "time", "width", "pan", "filter", "crush", "pitch"]
+// Where each does nothing.
+const RESTS[] = [1.0, 0.0, 0.5, 0.5, 1.0, 0.0, 0.5]
+const TIME: int = 1
+const PITCH: int = 6
+// A lane's parameters are together in core.devices, STRIDE of them in this order,
+// the points last, by their place, height and bend.
+const STRIDE: int = 54
+const ON: int = 0
+const RATE: int = 1
+const DEPTH: int = 2
+const BAND: int = 3
+const SPLIT: int = 4
+const POINTS: int = 5
+const DOTS: int = 6
+const MOST_DOTS: int = 16
+
+// All 0 to 1, but `bend`, -1 to 1: of the stretch after it, towards its end or its
+// beginning.
+struct Dot { x: float  y: float  bend: float }
+
+_unit(v: float) -> float { return math.max_float(0.0, math.min_float(1.0, v)) }
+
+dots_of(d: Device, lane: int) -> Dot[] {
+    base = lane * STRIDE
+    Dot[] out = []
+    n = math.max_int(2, math.min_int(MOST_DOTS, (d.params[base + POINTS].value + 0.5) as int))
+    last = 0.0
+    for (k = 0; k < n; k++) {
+        at = base + DOTS + 3 * k
+        x = math.max_float(last, _unit(d.params[at].value))
+        if k == 0 { x = 0.0 }
+        if k == n - 1 { x = 1.0 }
+        last = x
+        y = d.params[at + 1].value / 100.0
+        if lane == PITCH { y = (d.params[at + 1].value + 12.0) / 24.0 }
+        out.push(Dot { x: x, y: _unit(y), bend: math.max_float(-1.0, math.min_float(1.0, d.params[at + 2].value / 100.0)) })
+    }
+    return out
+}
+
+// The parameters that hold a line: those of the points it does not have as well, out
+// of the way.
+writes(lane: int, dots: Dot[]) -> Param[] {
+    id = LANE_IDS[lane]
+    Param[] out = []
+    out.push(Param { id: "${id}_points", value: dots.len * 1.0 })
+    for (k = 0; k < MOST_DOTS; k++) {
+        q = Dot { x: 1.0, y: RESTS[lane], bend: 0.0 }
+        if k < dots.len { q = dots[k] }
+        y = q.y * 100.0
+        if lane == PITCH { y = q.y * 24.0 - 12.0 }
+        out.push(Param { id: "${id}_p${k + 1}_x", value: q.x })
+        out.push(Param { id: "${id}_p${k + 1}_y", value: y })
+        out.push(Param { id: "${id}_p${k + 1}_bend", value: q.bend * 100.0 })
+    }
+    return out
+}
+
+// From one height to another, `t` of the way along.
+along(a: Dot, b: Dot, t: float) -> float {
+    k = a.bend * 12.0
+    if b.y < a.y { k = -k }
+    f = t
+    if math.abs_float(k) >= 0.0001 { f = (1.0 - math.exp(-k * t)) / (1.0 - math.exp(-k)) }
+    return a.y + (b.y - a.y) * f
+}
+
+height(dots: Dot[], x: float) -> float {
+    if x <= 0.0 { return dots[0].y }
+    if x >= 1.0 { return dots[dots.len - 1].y }
+    i = 0
+    while i + 2 < dots.len && x > dots[i + 1].x { i = i + 1 }
+    span = dots[i + 1].x - dots[i].x
+    if span <= 0.000001 { return dots[i + 1].y }
+    return along(dots[i], dots[i + 1], (x - dots[i].x) / span)
+}
+
+// The bend that has the middle of a stretch at a height.
+bend_through(a: Dot, b: Dot, y: float) -> float {
+    if math.abs_float(b.y - a.y) < 0.000001 { return 0.0 }
+    r = math.max_float(0.0025, math.min_float(0.9975, (y - a.y) / (b.y - a.y)))
+    k = 2.0 * math.log(r / (1.0 - r)) / 12.0
+    if b.y < a.y { k = -k }
+    return math.max_float(-1.0, math.min_float(1.0, k))
+}
+
+// ── Lines there are already ────────────────────────────────────────────────
+
+struct Outline { name: string  dots: string }
+
+outline_count(lane: int) -> int { return OF_LANE[lane + 1] - OF_LANE[lane] }
+outline_name(lane: int, i: int) -> string { o = _outline(lane, i)  return o.name }
+_outline(lane: int, i: int) -> Outline { return OUTLINES[OF_LANE[lane] + i] }
+outline_dots(lane: int, i: int) -> Dot[] {
+    o = _outline(lane, i)
+    Dot[] out = []
+    three = make([]float, 3)
+    n = 0
+    rest = o.dots
+    while rest != "" {
+        cut = string.index_of(rest, " ")
+        one = rest
+        if cut >= 0 { one = string.substring(rest, 0, cut)  rest = string.substring(rest, cut + 1, string.length(rest)) } else { rest = "" }
+        v, _err = string.to_float(one)
+        three[n % 3] = v
+        n = n + 1
+        if n % 3 == 0 { out.push(Dot { x: three[0], y: three[1], bend: three[2] }) }
+    }
+    return out
+}
+// The name of the one a line is, "" for one of its own.
+outline_of(lane: int, dots: Dot[]) -> string {
+    for (i = 0; i < outline_count(lane); i++) {
+        those = outline_dots(lane, i)
+        same = those.len == dots.len
+        if same { for (k = 0; k < dots.len; k++) { if math.abs_float(those[k].x - dots[k].x) + math.abs_float(those[k].y - dots[k].y) + math.abs_float(those[k].bend - dots[k].bend) > 0.006 { same = false } } }
+        if same { return outline_name(lane, i) }
+    }
+    return ""
+}
+
+const OF_LANE[] = [0, 9, 16, 21, 26, 32, 37, 45]
+const OUTLINES[] = [
+    Outline { name: "Sidechain", dots: "0 0 0.55 0.5 1 0 1 1 0" },
+    Outline { name: "Hard Duck", dots: "0 0 0.85 0.22 1 0 1 1 0" },
+    Outline { name: "Soft Duck", dots: "0 0.4 0.3 0.8 1 0 1 1 0" },
+    Outline { name: "Upbeat Duck", dots: "0 1 0 0.45 1 0 0.5 0 0.6 1 1 0" },
+    Outline { name: "Half Gate", dots: "0 1 0 0.45 1 0 0.45 0 0 1 0 0" },
+    Outline { name: "Chop", dots: "0 1 0 0.15 1 0 0.15 0 0 0.25 0 0 0.25 1 0 0.4 1 0 0.4 0 0 0.5 0 0 0.5 1 0 0.65 1 0 0.65 0 0 0.75 0 0 0.75 1 0 0.9 1 0 0.9 0 0 1 0 0" },
+    Outline { name: "Rise", dots: "0 0 -0.45 1 1 0" },
+    Outline { name: "Fall", dots: "0 1 -0.35 1 0 0" },
+    Outline { name: "Flat", dots: "0 1 0 1 1 0" },
+    Outline { name: "Echo Half", dots: "0 0 0 0.5 0 0 0.5 0.5 0 1 0.5 0" },
+    Outline { name: "Quad Repeat", dots: "0 0 0 0.25 0 0 0.25 0.25 0 0.5 0.25 0 0.5 0.5 0 0.75 0.5 0 0.75 0.75 0 1 0.75 0" },
+    Outline { name: "Brake", dots: "0 0 -0.3 1 0.45 0" },
+    Outline { name: "Drag", dots: "0 0 0 1 0.4 0" },
+    Outline { name: "Backspin", dots: "0 0 0 0.4 0 0 0.7 0.6 0 0.7 0 0 1 0 0" },
+    Outline { name: "Wobble", dots: "0 0 0.4 0.25 0.12 -0.4 0.5 0 0.4 0.75 0.12 -0.4 1 0 0" },
+    Outline { name: "Flat", dots: "0 0 0 1 0 0" },
+    Outline { name: "Swell", dots: "0 0.5 0.45 0.5 1 0.45 1 0.5 0" },
+    Outline { name: "Narrow Hit", dots: "0 0 -0.4 1 0.5 0" },
+    Outline { name: "Wide Hit", dots: "0 1 -0.4 1 0.5 0" },
+    Outline { name: "Flip", dots: "0 0.8 0 0.5 0.8 0 0.5 0.2 0 1 0.2 0" },
+    Outline { name: "Flat", dots: "0 0.5 0 1 0.5 0" },
+    Outline { name: "Circle", dots: "0 0.5 0.5 0.25 1 0.5 0.5 0.5 -0.5 0.75 0 -0.5 1 0.5 0" },
+    Outline { name: "Bounce", dots: "0 0.15 0 0.5 0.15 0 0.5 0.85 0 1 0.85 0" },
+    Outline { name: "Drift Right", dots: "0 0.1 0.2 1 0.9 0" },
+    Outline { name: "Drift Left", dots: "0 0.9 0.2 1 0.1 0" },
+    Outline { name: "Flat", dots: "0 0.5 0 1 0.5 0" },
+    Outline { name: "Close", dots: "0 1 0.4 1 0.15 0" },
+    Outline { name: "Open", dots: "0 0.2 -0.35 1 1 0" },
+    Outline { name: "Wah", dots: "0 0.15 -0.45 0.5 0.85 0.45 1 0.15 0" },
+    Outline { name: "Snap", dots: "0 1 -0.7 0.3 0.12 0 1 0.12 0" },
+    Outline { name: "Stairs", dots: "0 0.25 0 0.25 0.25 0 0.25 0.5 0 0.5 0.5 0 0.5 0.75 0 0.75 0.75 0 0.75 1 0 1 1 0" },
+    Outline { name: "Flat", dots: "0 1 0 1 1 0" },
+    Outline { name: "Fade", dots: "0 1 -0.5 1 0 0" },
+    Outline { name: "Grow", dots: "0 0 -0.4 1 1 0" },
+    Outline { name: "Burst", dots: "0 1 0 0.2 1 0 0.2 0 0 1 0 0" },
+    Outline { name: "Backbeat", dots: "0 0 0 0.45 0 0 0.45 0.9 0 1 0.9 0" },
+    Outline { name: "Flat", dots: "0 0 0 1 0 0" },
+    Outline { name: "Drop", dots: "0 0.5 0.5 1 0 0" },
+    Outline { name: "Climb", dots: "0 0.5 -0.45 1 1 0" },
+    Outline { name: "Laser", dots: "0 1 -0.75 0.2 0.5 0 1 0.5 0" },
+    Outline { name: "Jump Up", dots: "0 0.5 0 0.6 0.5 0 0.6 1 0 1 1 0" },
+    Outline { name: "Jump Down", dots: "0 0.5 0 0.6 0.5 0 0.6 0 0 1 0 0" },
+    Outline { name: "Arpeggio", dots: "0 0.5 0 0.25 0.5 0 0.25 0.6667 0 0.5 0.6667 0 0.5 0.7917 0 0.75 0.7917 0 0.75 1 0 1 1 0" },
+    Outline { name: "Vibrato", dots: "0 0.5 0.5 0.25 0.53 -0.5 0.5 0.5 0.5 0.75 0.47 -0.5 1 0.5 0" },
+    Outline { name: "Flat", dots: "0 0.5 0 1 0.5 0" }
+]

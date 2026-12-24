@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// spectrum.ae: how loud a sound is at each frequency, for the picture. The sound
+// goes by as it is.
+
+exports ( spectrum, spectrum_line, SPECTRUM_Z, BANDS, LEVELS )
+
+import core.model (Device)
+import engine.dsp
+import engine.dsp (Now, TAU, val, choice, fresh)
+import engine.fft
+import std.math
+
+const BANDS: int = 256                   // from 20 Hz to 20 kHz, each as much higher than the last
+const FLOOR_DB: float = -120.0
+const MOST: int = 16384
+// In z: the levels, their peaks, the sides' levels, how long each peak has left; and
+// before them what the window and the turns were made for.
+const LEVELS: int = 8
+const SPECTRUM_Z: int = 1032
+const STEREO: int = 0
+const MIDDLE_AND_SIDE: int = 5
+const HARMONICS[] = [
+    0.5, 0.5, 0.0, 0.0, 0.0,
+    0.54, 0.46, 0.0, 0.0, 0.0,
+    0.42, 0.5, 0.08, 0.0, 0.0,
+    0.35875, 0.48829, 0.14128, 0.01168, 0.0,
+    0.21557895, 0.41663158, 0.277263158, 0.083578947, 0.006947368,
+    1.0, 0.0, 0.0, 0.0, 0.0
+]
+
+// In a line: the last of the sound; and on the left the window and what an FFT turns
+// by, on the right its two halves.
+spectrum_line(_rate: float) -> int { return 3 * MOST }
+
+spectrum(d: Device, z: float[], dl: float[], dr: float[], l: float[], b: float[], n: int, now: Now) {
+    if fresh(z) { for (i = LEVELS; i < LEVELS + 3 * BANDS; i++) { z[i] = FLOOR_DB } }
+    size = 512 << choice(d, "fft_size")
+    hop = 256
+    while hop * 2 <= now.rate / 45.0 { hop = hop * 2 }
+    hop = math.min_int(hop, size / 2)    // none of the sound goes unseen
+    w = z[1] as int
+    for (i = 0; i < n; i++) {
+        dl[w] = l[i]
+        dr[w] = b[i]
+        w = (w + 1) % MOST
+        z[2] = z[2] + 1.0
+        if z[2] >= hop { z[2] = 0.0  _look(d, z, dl, dr, size, w, hop / now.rate, now.rate) }
+    }
+    z[1] = w * 1.0
+}
+
+_look(d: Device, z: float[], dl: float[], dr: float[], n: int, w: int, dt: float, rate: float) {
+    kind = choice(d, "window")
+    win = dl[MOST..MOST + n]
+    co = dl[2 * MOST..2 * MOST + n]
+    if z[3] != n * 8.0 + kind {
+        z[3] = n * 8.0 + kind
+        fft.turns(co, n)
+        sum = 0.0
+        for (i = 0; i < n; i++) {
+            v = 0.0
+            sign = 1.0
+            for (k = 0; k < 5; k++) { v = v + sign * HARMONICS[kind * 5 + k] * math.cos(TAU * k * i / n)  sign = -sign }
+            win[i] = v
+            sum = sum + v
+        }
+        z[4] = 4.0 / (sum * sum)         // a full sine is then 0 dB, whatever the window
+    }
+    hold = choice(d, "peak_hold")
+    if z[5] != n * 8.0 + hold { z[5] = n * 8.0 + hold  for (i = 0; i < BANDS; i++) { z[LEVELS + BANDS + i] = FLOOR_DB } }
+
+    // Two sounds in one transform, as the two halves of a complex number; `apart` is
+    // what tells them from each other again.
+    re = dr[MOST..MOST + n]
+    im = dr[2 * MOST..2 * MOST + n]
+    way = choice(d, "channel_mode")
+    from = (w - n + MOST) % MOST
+    for (i = 0; i < n; i++) {
+        k = (from + i) % MOST
+        x = dl[k]
+        y = dr[k]
+        if way == 1 { y = 0.0 }
+        if way == 2 { x = y  y = 0.0 }
+        if way == 3 { x = 0.5 * (x + y)  y = 0.0 }
+        if way == 4 { x = 0.5 * (x - y)  y = 0.0 }
+        if way == MIDDLE_AND_SIDE { m = 0.5 * (x + y)  y = 0.5 * (x - y)  x = m }
+        re[i] = x * win[i]
+        im[i] = y * win[i]
+    }
+    fft.transform(re, im, co, n, -1.0)
+    for (k = 0; k <= n / 2; k++) {
+        j = (n - k) % n
+        ar = 0.5 * (re[k] + re[j])
+        ai = 0.5 * (im[k] - im[j])
+        br = 0.5 * (im[k] + im[j])
+        bi = 0.5 * (re[j] - re[k])
+        one = (ar * ar + ai * ai) * z[4]
+        two = (br * br + bi * bi) * z[4]
+        if way == STEREO { one = 0.5 * (one + two) }
+        re[k] = one
+        im[k] = two
+    }
+    decay = val(d, "decay") / 100.0
+    fall = 200.0
+    if decay > 0.0 { fall = 3.0 * math.pow(40.0, 1.0 - decay) * dt }
+    slope = val(d, "slope")
+    _bands(z, LEVELS, re, n, slope, fall, rate)
+    if way == MIDDLE_AND_SIDE { _bands(z, LEVELS + 2 * BANDS, im, n, slope, fall, rate) }
+    for (i = 0; i < BANDS; i++) {
+        p = LEVELS + BANDS + i
+        left = LEVELS + 3 * BANDS + i
+        v = z[LEVELS + i]
+        if hold == 0 { z[p] = FLOOR_DB }
+        else if v >= z[p] { z[p] = v  z[left] = 2.0 }
+        else if hold == 1 { z[left] = z[left] - dt  if z[left] <= 0.0 { z[p] = math.max_float(v, z[p] - 24.0 * dt) } }
+    }
+}
+
+// A band is as loud as the loudest in it; where the spectrum is coarser than the
+// bands, what is between two of it.
+_bands(z: float[], at: int, power: float[], n: int, slope: float, fall: float, rate: float) {
+    width = math.pow(1000.0, 1.0 / BANDS)
+    lo = 20.0 * n / rate
+    half = math.sqrt(width)
+    for (i = 0; i < BANDS; i++) {
+        hi = lo * width
+        a = math.ceil(lo) as int
+        e = math.min_int(math.floor(hi) as int, n / 2)
+        v = 0.0
+        if a <= e { for (k = a; k <= e; k++) { v = math.max_float(v, power[k]) } }
+        else {
+            p = math.min_float(lo * half, n / 2.0 - 1.0)
+            k = p as int
+            v = power[k] + (p - k) * (power[k + 1] - power[k])
+        }
+        octaves = (i + 0.5) / BANDS * 9.965784284662087 - 5.643856189774724
+        db = FLOOR_DB
+        if v > 0.000000000001 { db = math.max_float(FLOOR_DB, 4.342944819032518 * math.log(v) + slope * octaves) }
+        z[at + i] = math.max_float(db, math.max_float(FLOOR_DB, z[at + i] - fall))
+        lo = hi
+    }
+}

@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// readouts.ae: what the devices that say something have said of late: a spectrum's
+// averages and the ones before, a voice's pitch over the last seconds.
+
+exports ( Seen, View, new_seen, take, smoothed, DEPTHS, TRACE )
+
+import std.math
+
+// `frames` are the oldest first; the rest are of the last one.
+struct View { id: long  said: float[]  shown: float[]  side: float[]  frames: float[][] }
+struct Seen { views: View[] }
+
+const DEPTHS[] = [32, 64, 96, 128, 192, 256]
+const TRACE: int = 240                   // of a voice
+
+new_seen() -> *Seen { return heap.new(Seen) }
+
+// What a device says now, with what it has said. `bands` of it are averaged, 0 for
+// one whose readings are taken as they are.
+take(s: *Seen, id: long, said: float[], bands: int, averaging: float, depth: int) -> View {
+    at = -1
+    for (i = 0; i < s.views.len; i++) { if s.views[i].id == id { at = i } }
+    if at < 0 {
+        s.views.push(View { id: id })
+        at = s.views.len - 1
+    }
+    v = s.views[at]
+    if said.len == 0 { return v }
+    fresh = v.said.len != said.len
+    same = !fresh
+    if same { for (i = 0; i < said.len; i++) { if said[i] != v.said[i] { same = false } } }
+    v.said = said
+    if bands > 0 {
+        v.shown = _averaged(v.shown, said, 0, bands, averaging)
+        v.side = _averaged(v.side, said, 2 * bands, bands, averaging)
+        // The last of a sound goes on settling after it has stopped being said.
+        if same { for (i = 0; i < bands; i++) { if math.abs_float(v.shown[i] - said[i]) > 0.5 { same = false } } }
+    } else { v.shown = said }
+    if !same {
+        float[][] kept = []
+        from = v.frames.len + 1 - depth
+        if from < 0 { from = 0 }
+        for (i = from; i < v.frames.len; i++) { kept.push(v.frames[i]) }
+        kept.push(v.shown)
+        v.frames = kept
+    }
+    s.views[at] = v
+    return v
+}
+
+// Quicker to rise than to fall.
+_averaged(was: float[], said: float[], from: int, n: int, averaging: float) -> float[] {
+    float[] out = []
+    for (i = 0; i < n; i++) {
+        x = said[from + i]
+        if was.len == n {
+            k = 0.22 - 0.19 * averaging
+            if x > was[i] { k = 0.8 - 0.25 * averaging }
+            x = was[i] + k * (x - was[i])
+        }
+        out.push(x)
+    }
+    return out
+}
+
+// Each band with its neighbours, up to nine either way.
+smoothed(v: float[], much: float) -> float[] {
+    r = (9.0 * much + 0.5) as int
+    if r == 0 { return v }
+    weight = make([]float, r + 1)
+    for (j = 0; j <= r; j++) { weight[j] = math.exp(-0.5 * j * j / (r * r)) }
+    float[] out = []
+    for (i = 0; i < v.len; i++) {
+        sum = 0.0
+        all = 0.0
+        for (j = -r; j <= r; j++) { if i + j >= 0 && i + j < v.len { w = weight[math.abs_int(j)]  sum = sum + w * v[i + j]  all = all + w } }
+        out.push(sum / all)
+    }
+    return out
+}

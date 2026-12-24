@@ -13,7 +13,7 @@ exports (
     run, undo, redo, end_gesture, say,
     select_track, select_clip, selected_track, set_gain, set_flag, toggle_flag, add_track, delete_selected,
     place_clip, split_at, split_at_playhead, duplicate_selected, add_midi_clip, set_send_level, add_return, add_device,
-    set_param, set_param_norm, set_two_params, load_preset, step_preset, listen_to, may_listen, page_of, turn_page, toggle_play, rewind, seek, playhead, tap_tempo, tempo_drag, toggle_loop,
+    set_param, set_param_norm, set_params, link, unlink, set_link, link_new, said_by, load_preset, step_preset, listen_to, may_listen, page_of, turn_page, band_of, turn_band, view_of, toggle_play, rewind, seek, playhead, tap_tempo, tempo_drag, toggle_loop,
     open_menu, close_menu, ask, answer, cancel_ask, rename_track, edit_tempo,
     new_song, open_song, open_from, save_song, save_as, import_audio, import_at, export_mix, adopt, title,
     track_now, master_now, bpm_now,  is_automated, put_lane, automate, power_lane, toggle_arm_lanes, toggle_lanes, keep_writing, master_h, open_extras, EXTRA_H,
@@ -24,18 +24,22 @@ exports (
 import core.automation
 import core.command
 import core.command (Command, AddTrack, RemoveTrack, RenameTrack, SetTrackGain, SetTrackPan, SetTrackFlag, SetMasterGain,
-    AddAsset, AddClip, AddMidiClip, SetMidiNotes, ResizeMidiClip, SetTempo, SetTempoMap, SetLoop, AddDevice, SetDeviceParam, SetDeviceParams, SetDeviceKey, SetSend, Batch, Flag, SetLane, SetTrackTrim, SetTrackWidth, SetTrackMono, SetDeviceEnabled, SetSynth)
+    AddAsset, AddClip, AddMidiClip, SetMidiNotes, ResizeMidiClip, SetTempo, SetTempoMap, SetLoop, AddDevice, SetDeviceParam, SetDeviceParams, SetDeviceKey, SetDeviceLinks, SetSend, Batch, Flag, SetLane, SetTrackTrim, SetTrackWidth, SetTrackMono, SetDeviceEnabled, SetSynth)
 import core.devices
+import core.links
+import core.curves (Dot)
 import core.document
 import core.document (Document)
 import core.model
-import core.model (Project, TrackKind, Clip, MidiClip, Note, Asset, Param, Lane, Target, Point, What)
+import core.model (Project, TrackKind, Clip, MidiClip, Note, Asset, Device, Link, Param, Lane, Target, Point, What)
 import core.notes
 import core.persist
 import core.taper
 import core.tempo
 import engine.desk
 import ui.auto
+import ui.readouts
+import ui.readouts (Seen, View)
 import ui.auto (Auto, Doing)
 import ui.tokens
 import engine.desk (Desk)
@@ -80,7 +84,7 @@ struct Reeled { tape: ptr  path: string  error: string }
 
 struct Held { asset: long  sound: Sound }
 
-struct Page { device: long  at: int }
+struct Page { device: long  at: int  band: int }
 struct Studio {
     doc: *Document
     desk: *Desk          // the engine, on its own thread: it has a copy of the song
@@ -123,7 +127,9 @@ struct Studio {
     files_y: float
     effects_y: float
     pages: Page[]        // the page each device's card is at, if not its first
-    eq_held: int         // the band of an equaliser that is being dragged
+    seen: *Seen          // what the devices have said: see readouts.ae
+    eq_held: int         // the band of an equaliser, or the point of a line, that is being dragged
+    pressed: Dot         // and where a line was pressed
     quantize: float
     // A menu, and a question, over the window
     menu: *Menu
@@ -178,6 +184,7 @@ new_studio(p: @keep *Project, d: @keep *Desk, host: @keep Host) -> *Studio {
     st.menu = menu.new_menu()
     st.asking = question.new_question()
     st.prefs = prefs.new_prefs()
+    st.seen = readouts.new_seen()
     st.auto = auto.new_auto()
     st.key_trouble = ""
     st.mic_trouble = ""
@@ -620,22 +627,69 @@ may_listen(st: *Studio, device: long, track: int) -> bool {
     return t >= 0 && track != t && !model.feeds(st.doc.project, t, track)
 }
 
-// Two at once, as one edit: a point dragged on a picture.
-set_two_params(st: *Studio, device: long, a: string, va: float, b: string, vb: float) {
-    if st.auto.armed && desk.is_playing(st.desk) { set_param(st, device, a, va)  set_param(st, device, b, vb)  return }
+// Several at once, as one edit: a point dragged on a picture.
+set_params(st: *Studio, device: long, vs: Param[]) {
+    if st.auto.armed && desk.is_playing(st.desk) { for v in vs { set_param(st, device, v.id, v.value) }  return }
     Command[] parts = []
-    parts.push(SetDeviceParam { device: device, param: a, value: va })
-    parts.push(SetDeviceParam { device: device, param: b, value: vb })
+    for v in vs { parts.push(SetDeviceParam { device: device, param: v.id, value: v.value }) }
     run(st, Batch { label: "Device Parameters", commands: parts })
+}
+
+// What an LFO moves: one more thing; no longer that; or by so much.
+link(st: *Studio, source: long, target: long, param: string) {
+    ks = _links_now(st, source)
+    ks.push(Link { target: target, param: param, lo: -links.START_AMOUNT, hi: links.START_AMOUNT })
+    run(st, SetDeviceLinks { device: source, links: ks })
+}
+unlink(st: *Studio, source: long, target: long, param: string) {
+    Link[] left = []
+    for k in _links_now(st, source) { if k.target != target || k.param != param { left.push(k) } }
+    run(st, SetDeviceLinks { device: source, links: left })
+}
+set_link(st: *Studio, source: long, one: Link, amount: float) {
+    ks = _links_now(st, source)
+    i = links.linked(ks, one.target, one.param)
+    if i < 0 { return }
+    ks[i] = links.with_amount(ks[i], amount)
+    run(st, SetDeviceLinks { device: source, links: ks })
+}
+// By an LFO that is not there yet, as one edit.
+link_new(st: *Studio, track: long, target: long, param: string) {
+    d = devices.new_device(st.doc.project.next_id, devices.find("lfo"))
+    Link[] ks = []
+    ks.push(Link { target: target, param: param, lo: -links.START_AMOUNT, hi: links.START_AMOUNT })
+    Command[] parts = []
+    parts.push(AddDevice { track: track, index: -1, device: d })
+    parts.push(SetDeviceLinks { device: d.id, links: ks })
+    run(st, Batch { label: "Modulate", commands: parts })
+}
+_links_now(st: *Studio, source: long) -> Link[] {
+    Link[] out = []
+    t, j = model.find_device(st.doc.project, source)
+    if t >= 0 { for k in st.doc.project.tracks[t].devices[j].links { out.push(k) } }
+    return out
 }
 page_of(st: *Studio, device: long) -> int {
     for p in st.pages { if p.device == device { return p.at } }
     return 0
 }
-turn_page(st: *Studio, device: long, at: int) {
-    for (i = 0; i < st.pages.len; i++) { if st.pages[i].device == device { st.pages[i].at = at  changed(st)  return } }
-    st.pages.push(Page { device: device, at: at })
+// And which of its bands, on a page that is of several.
+band_of(st: *Studio, device: long) -> int {
+    for p in st.pages { if p.device == device { return p.band } }
+    return 0
+}
+turn_page(st: *Studio, device: long, at: int) { _turn(st, Page { device: device, at: at, band: band_of(st, device) }) }
+turn_band(st: *Studio, device: long, band: int) { _turn(st, Page { device: device, at: page_of(st, device), band: band }) }
+_turn(st: *Studio, to: Page) {
+    found = false
+    for (i = 0; i < st.pages.len; i++) { if st.pages[i].device == to.device { st.pages[i] = to  found = true } }
+    if !found { st.pages.push(to) }
     changed(st)
+}
+// What a device says of the sound going through it, and has said: see readouts.
+said_by(st: *Studio, d: Device) -> float[] { return desk.readings(st.desk, d.id, d.kind) }
+view_of(st: *Studio, d: Device, bands: int, averaging: float, depth: int) -> View {
+    return readouts.take(st.seen, d.id, said_by(st, d), bands, averaging, depth)
 }
 set_param_norm(st: *Studio, device: long, id: string, norm: float) {
     i, j = model.find_device(st.doc.project, device)

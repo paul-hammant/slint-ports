@@ -17,11 +17,13 @@ struct Preset { name: string  values: string }
 
 // The parameters that follow whether a device has a key to listen to: a preset
 // never says.
-const KEY_SWITCHES[] = ["sidechainEnable", "sidechain"]
+const KEY_SWITCHES[] = ["sidechainEnable", "sidechain", "sc_source"]
 // For listening in a certain way for a moment: a preset puts them back.
-const PASSING[] = ["listen", "unity_monitor", "delta_monitor", "bass_mono_audition"]
+const PASSING[] = ["listen", "unity_monitor", "delta_monitor", "bass_mono_audition", "sc_listen", "listen_band", "mono_audition"]
 // While this is on, it and the mix stay.
 const LOCK: string = "mix_lock"
+// Where a machine's chance starts is its own, whatever the preset.
+const OWN: string = "seed"
 
 preset_count(def: int) -> int { return FIRST[def + 1] - FIRST[def] }
 preset_at(def: int, i: int) -> Preset { return PRESETS[FIRST[def] + i] }
@@ -60,7 +62,7 @@ loaded(d: Device, i: int) -> Param[] {
         r = devices.param_at(def, k)
         v = _said(p, r.id, r.start)
         if _is_one(PASSING[..], r.id) { v = r.start }
-        if _is_one(KEY_SWITCHES[..], r.id) || locked && (r.id == LOCK || r.id == "mix") { v = model.param_value(d, r.id, r.start) }
+        if r.id == OWN || _is_one(KEY_SWITCHES[..], r.id) || locked && (r.id == LOCK || r.id == "mix") { v = model.param_value(d, r.id, r.start) }
         out.push(Param { id: r.id, value: v })
     }
     return out
@@ -71,9 +73,10 @@ is_changed(d: Device) -> bool {
     def = devices.find(d.kind)
     i = preset_find(def, d.preset)
     if i < 0 { return false }
-    for v in loaded(d, i) {
-        r = devices.param_at(def, devices.param_index(def, v.id))
-        off = model.param_value(d, v.id, r.start) - v.value
+    vs = loaded(d, i)
+    for (k = 0; k < vs.len; k++) {
+        r = devices.param_at(def, k)
+        off = d.params[k].value - vs[k].value
         if off < 0.0 { off = -off }
         if off > 0.0001 * (r.hi - r.lo) { return true }
     }
@@ -83,7 +86,7 @@ is_changed(d: Device) -> bool {
 // Where each device's begin, in the order of core.devices, and where the last's end.
 const FIRST[] = [
     0, 7, 23, 33, 57, 63, 68, 76, 84, 94, 105, 115, 125, 135, 145, 156, 164, 170, 176, 181, 186, 214, 226,
-    238, 246, 262, 276, 300, 308, 345, 349, 353
+    238, 246, 262, 276, 300, 308, 345, 349, 353, 369, 386, 410, 416, 416, 416, 432, 432
 ]
 const PRESETS[] = [
     Preset { name: "Headroom -12 dB", values: "gain -12" },
@@ -438,5 +441,84 @@ const PRESETS[] = [
     Preset { name: "Gentle Repair", values: "threshold -1.5 mix 85" },
     Preset { name: "Restore Peaks", values: "threshold -2.5 ceiling -1" },
     Preset { name: "Live Recording", values: "threshold -3.5 ceiling -0.5 oversampling 2" },
-    Preset { name: "Crushed Master", values: "threshold -5 ceiling -1 oversampling 2" }
+    Preset { name: "Crushed Master", values: "threshold -5 ceiling -1 oversampling 2" },
+    Preset { name: "Clear Lead Vocal", values: "model 4 threshold -27 ratio 3 drive 0.9 makeup 9.5" },
+    Preset { name: "Forward Rap Vocal", values: "model 3 threshold -21 ratio 8 attack 0.55 release 200 drive 0.7 makeup 8" },
+    Preset { name: "Tube Bus Cream", values: "model 1 threshold -16 ratio 2 attack 0.4 release 2000 drive 1.2 makeup 2.5" },
+    Preset { name: "Console Bus Lock", values: "model 2 threshold -13 ratio 4 attack 10 release 2000 adapt 1 drive 0.6 makeup 2" },
+    Preset { name: "Snare Crack", values: "model 3 threshold -18 ratio 4 attack 0.8 release 110 drive 1.1 makeup 5" },
+    Preset { name: "Room Mic Smash", values: "model 3 threshold -34 ratio 30 attack 0.05 release 50 drive 1.6 makeup 16 mix 70" },
+    Preset { name: "Steady Bass Line", values: "model 5 threshold -26 ratio 4 drive 1.1 makeup 9" },
+    Preset { name: "Parallel Thump", values: "model 5 threshold -34 ratio 8 drive 1.3 makeup 14 mix 40" },
+    Preset { name: "Soft Piano Even", values: "model 4 threshold -31 ratio 3 drive 1 makeup 10" },
+    Preset { name: "Acoustic Guitar Polish", values: "model 1 threshold -22 ratio 4 attack 0.2 release 800 drive 0.9 makeup 4" },
+    Preset { name: "Transparent Peak Shave", values: "model 0 threshold -4 ratio 20 knee 3 attack 0.5 release 90 lookahead 3" },
+    Preset { name: "Gentle Clean Leveling", values: "model 0 threshold -24 ratio 2 knee 12 attack 25 release 400 adapt 1 makeup 3.5" },
+    Preset { name: "Ignore The Low End", values: "model 0 threshold -20 ratio 3.5 attack 12 release 160 sc_hpf_on 1 sc_hpf_freq 150 makeup 3" },
+    Preset { name: "Side Channel Control", values: "model 0 threshold -26 ratio 2.5 release 250 ms_mode 1 stereo_link 0 makeup 4" },
+    Preset { name: "Broadcast Rider", values: "model 0 threshold -18 ratio 2.5 attack 15 release 220 adapt 1 level_enabled 1 level_amount 65 level_response 10 level1_enabled 1 level1_freq 120 level1_q 0.8 level1_weight -10 makeup 2" },
+    Preset { name: "Long-Term Leveler", values: "model 0 threshold -10 ratio 1 level_enabled 1 level_amount 75 level_response 16 level_tilt 1.5 level2_enabled 1 level2_freq 3000 level2_q 0.9 level2_weight -8" },
+    Preset { name: "Clean Lift", values: "band1_enabled 1 band1_type 0 band1_freq 250 band1_gain -1.5 band1_q 1 band2_enabled 1 band2_type 2 band2_freq 10000 band2_gain 2 band2_q 0.7" },
+    Preset { name: "Low Bump and Dip", values: "bank 1 band1_enabled 1 band1_type 6 band1_freq 60 band1_gain 6 band1_low_atten 4" },
+    Preset { name: "Presence Push", values: "band1_enabled 1 band1_type 3 band1_freq 80 band1_slope 3 band2_enabled 1 band2_freq 2800 band2_gain 2.5 band2_q 1.2" },
+    Preset { name: "Sibilance Soften", values: "band1_enabled 1 band1_freq 6500 band1_q 3 band1_dyn 1 band1_dyn_range -6 band1_dyn_attack 2 band1_dyn_release 80" },
+    Preset { name: "Warm Console", values: "bank 3 warmth_amount 30 band1_enabled 1 band1_type 1 band1_freq 120 band1_gain 1.5 band2_enabled 1 band2_type 2 band2_freq 8000 band2_gain 1.5" },
+    Preset { name: "Valve Glow", values: "valve_enabled 1 valve_trim 1.2 valve_mix 60 band1_enabled 1 band1_freq 3000 band1_gain 1 band1_q 0.8" },
+    Preset { name: "Iron Bass", values: "bank 2 band1_enabled 1 band1_type 1 band1_freq 60 band1_gain 3 band1_overshoot 25 band2_enabled 1 band2_freq 700 band2_gain -2 band2_q 1.2" },
+    Preset { name: "Tight Kick", values: "band1_enabled 1 band1_type 3 band1_freq 30 band1_slope 3 band2_enabled 1 band2_freq 65 band2_gain 3 band2_q 1.3 band3_enabled 1 band3_freq 420 band3_gain -3 band3_q 1.5 output_trim -1.5" },
+    Preset { name: "Bright Snare", values: "band1_enabled 1 band1_freq 220 band1_gain 2 band1_q 1.2 band2_enabled 1 band2_type 2 band2_freq 6000 band2_gain 3 band2_overshoot 15 output_trim -1" },
+    Preset { name: "Guitar Carve", values: "band1_enabled 1 band1_type 3 band1_freq 100 band1_slope 2 band2_enabled 1 band2_freq 400 band2_gain -2.5 band2_q 1.4 band3_enabled 1 band3_freq 3200 band3_gain 2 band3_q 1" },
+    Preset { name: "Keys Space", values: "band1_enabled 1 band1_type 3 band1_freq 70 band2_enabled 1 band2_freq 500 band2_gain -2 band2_q 1 band3_enabled 1 band3_type 2 band3_freq 11000 band3_gain 1.5 band3_q 0.7" },
+    Preset { name: "Mix Bus Sweeten", values: "auto_gain 1 warmth_amount 15 band1_enabled 1 band1_type 1 band1_freq 60 band1_gain 1 band2_enabled 1 band2_type 2 band2_freq 14000 band2_gain 1.5 band2_overshoot 10" },
+    Preset { name: "Resonance Tamer", values: "tame_enabled 1 tame_amount 60 tame2_enabled 1 tame2_freq 2500 tame2_q 2 tame3_enabled 1 tame3_freq 4500 tame3_q 2" },
+    Preset { name: "Broadcast Desk", values: "bank 8 band1_enabled 1 band1_type 3 band1_freq 80 band1_slope 3 band2_enabled 1 band2_freq 2500 band2_gain 2 band2_q 1" },
+    Preset { name: "Mid Honk Fix", values: "bank 9 band1_enabled 1 band1_freq 1000 band1_gain -3 band1_q 1" },
+    Preset { name: "Phone Speaker", values: "band1_enabled 1 band1_type 3 band1_freq 350 band1_slope 3 band2_enabled 1 band2_type 4 band2_freq 3500 band2_slope 3 band3_enabled 1 band3_freq 1500 band3_gain 4 band3_q 1.2 band3_drive 20 output_trim 2" },
+    Preset { name: "Dynamic Mud Control", values: "band1_enabled 1 band1_freq 300 band1_q 1.2 band1_dyn 1 band1_dyn_range -5" },
+    Preset { name: "Juno Wash", values: "mix 45" },
+    Preset { name: "Fast Twin Sparkle", values: "mode_twin 2 rate 9.75 mix 30 voice -50" },
+    Preset { name: "Mono BBD Thicken", values: "model 0 rate 0.45 depth 40 mix 30 width 0" },
+    Preset { name: "Warbly Vibrato", values: "model 0 mode_single 1 rate 5 depth 45 mix 100 art_hiss 20" },
+    Preset { name: "Cross Glass", values: "model 1 mode_crossed 3 rate 0.5 mix 35 trim -2 voice -60" },
+    Preset { name: "Cross Wide Double", values: "model 1 mode_crossed 1 rate 0.25 depth 55 mix 40" },
+    Preset { name: "String Machine", values: "model 3 rate 0.6 depth 60 mix 55 drift 45" },
+    Preset { name: "Tape Double", values: "model 4 rate 0.3 mix 30 drift 50 art_wow 40" },
+    Preset { name: "Zero-Point Flange", values: "model 4 mode_tape 1 rate 0.09 depth 85 mix 50" },
+    Preset { name: "Tape Phase Drift", values: "model 4 mode_tape 2 rate 0.12 depth 90 mix 50 drift 60" },
+    Preset { name: "Lamp Throb", values: "model 5 mode_photocell 1 rate 5.5 depth 55 mix 100 art_darken 0" },
+    Preset { name: "Vibe Chorus", values: "model 5 rate 3.5 mix 50 art_darken 0 trim 2" },
+    Preset { name: "Soft BBD Flange", values: "model 6 rate 0.18 depth 60 mix 50" },
+    Preset { name: "Jet Sweep", values: "model 6 mode_flanger 1 rate 0.22 depth 70 mix 50" },
+    Preset { name: "Plain Four Phase", values: "model 7 rate 0.6 mix 50 art_hiss 0" },
+    Preset { name: "Peaky Phase", values: "model 7 mode_phaser 1 rate 0.5 depth 60 art_hiss 0" },
+    Preset { name: "Endless Rise", values: "model 7 mode_phaser 4 rate 0.2 mix 55 width 70 art_hiss 0" },
+    Preset { name: "Lamp Tremolo", values: "model 8 rate 4.8 depth 60 mix 100 art_hiss 0 art_darken 0 trim -2.5" },
+    Preset { name: "Two-Band Pulse", values: "model 8 mode_trem 2 rate 3.8 depth 55 mix 100 art_hiss 0 art_darken 0" },
+    Preset { name: "Eighth Chop", values: "model 8 mode_trem 1 sync 1 note 13 depth 90 mix 100 voice 60 art_hiss 0 art_darken 0" },
+    Preset { name: "Organ Speaker Slow", values: "model 9 rate 6.5 mix 100 art_hiss 0 trim 3.5" },
+    Preset { name: "Organ Speaker Fast", values: "model 9 mode_rotary 1 rate 6.5 mix 100 art_hiss 0 trim 3.5" },
+    Preset { name: "Side to Side", values: "model 10 rate 1.5 depth 75 mix 100 art_hiss 0 art_drive 0 art_darken 0" },
+    Preset { name: "Circling Source", values: "model 10 mode_panner 1 rate 0.35 depth 90 mix 100 art_hiss 0 art_drive 0 art_darken 0" },
+    Preset { name: "Robot Snap", values: "speed 100 retune_speed_ms 2 humanize 0" },
+    Preset { name: "Studio Polish", values: "speed 75 retune_speed_ms 70 humanize 30" },
+    Preset { name: "Light Touch", values: "speed 35 retune_speed_ms 120 humanize 40" },
+    Preset { name: "Pop Lead", values: "speed 95 retune_speed_ms 25 humanize 10" },
+    Preset { name: "Lazy Glide", values: "speed 85 retune_speed_ms 220 humanize 45" },
+    Preset { name: "Pitched Double", values: "speed 100 retune_speed_ms 10 humanize 5 mix 40" },
+    Preset { name: "Deep Duck", values: "vol_depth 100 output 1 vol_p1_x 0 vol_p1_y 0 vol_p1_bend 80 vol_p2_x 0.32 vol_p2_y 100 vol_p2_bend 0" },
+    Preset { name: "Low-End Duck", values: "vol_band 1 vol_split 180 vol_depth 95 vol_p1_x 0 vol_p1_y 0 vol_p1_bend 65 vol_p2_x 0.4 vol_p2_y 100 vol_p2_bend 0" },
+    Preset { name: "Upbeat Lift", values: "vol_points 4 vol_depth 90 vol_p1_x 0 vol_p1_y 100 vol_p1_bend 0 vol_p2_x 0.45 vol_p2_y 100 vol_p2_bend 0 vol_p3_x 0.5 vol_p3_y 0 vol_p3_bend 60 vol_p4_x 1 vol_p4_y 100 vol_p4_bend 0" },
+    Preset { name: "Half-Bar Breathe", values: "vol_rate 5 vol_depth 70 output 0.5 vol_p1_x 0 vol_p1_y 20 vol_p1_bend 40 vol_p2_x 0.7 vol_p2_y 100 vol_p2_bend 0" },
+    Preset { name: "Eighth Gate", values: "vol_rate 11 vol_points 4 output 1 vol_p1_x 0 vol_p1_y 100 vol_p1_bend 0 vol_p2_x 0.55 vol_p2_y 100 vol_p2_bend 0 vol_p3_x 0.55 vol_p3_y 0 vol_p3_bend 0 vol_p4_x 1 vol_p4_y 0 vol_p4_bend 0" },
+    Preset { name: "Filter Wah", values: "vol_on 0 filter_on 1 filter_rate 11 filter_points 3 filter_resonance 3.5 filter_low 180 filter_high 5000 output -2 filter_p1_x 0 filter_p1_y 15 filter_p1_bend -45 filter_p2_x 0.5 filter_p2_y 85 filter_p2_bend 45 filter_p3_x 1 filter_p3_y 15 filter_p3_bend 0" },
+    Preset { name: "Bar Close", values: "vol_on 0 filter_on 1 filter_rate 3 filter_resonance 1.8 filter_p1_x 0 filter_p1_y 100 filter_p1_bend 35 filter_p2_x 1 filter_p2_y 10 filter_p2_bend 0" },
+    Preset { name: "Filtered Pump", values: "vol_depth 70 filter_on 1 filter_rate 8 filter_points 3 filter_low 300 filter_resonance 1.6 filter_p1_x 0 filter_p1_y 20 filter_p1_bend -35 filter_p2_x 0.6 filter_p2_y 100 filter_p2_bend 0 filter_p3_x 1 filter_p3_y 100 filter_p3_bend 0" },
+    Preset { name: "Quarter Panner", values: "vol_on 0 pan_on 1 pan_rate 8 pan_depth 75 pan_points 4 pan_p1_x 0 pan_p1_y 15 pan_p1_bend 0 pan_p2_x 0.5 pan_p2_y 15 pan_p2_bend 0 pan_p3_x 0.5 pan_p3_y 85 pan_p3_bend 0 pan_p4_x 1 pan_p4_y 85 pan_p4_bend 0" },
+    Preset { name: "Wide Breath", values: "vol_on 0 width_on 1 width_rate 3 width_depth 80 output -1" },
+    Preset { name: "Tape Brake", values: "vol_rate 3 vol_points 2 time_on 1 time_rate 3 time_points 2 vol_p1_y 100 vol_p1_bend 45 vol_p2_x 1 vol_p2_y 0 vol_p2_bend 0 time_p1_bend -30 time_p2_x 1 time_p2_y 45 time_p2_bend 0 time_p1_y 0" },
+    Preset { name: "Quarter Repeater", values: "vol_on 0 time_on 1 time_rate 3 time_points 8 time_p1_x 0 time_p1_y 0 time_p1_bend 0 time_p2_x 0.25 time_p2_y 0 time_p2_bend 0 time_p3_x 0.25 time_p3_y 25 time_p3_bend 0 time_p4_x 0.5 time_p4_y 25 time_p4_bend 0 time_p5_x 0.5 time_p5_y 50 time_p5_bend 0 time_p6_x 0.75 time_p6_y 50 time_p6_bend 0 time_p7_x 0.75 time_p7_y 75 time_p7_bend 0 time_p8_x 1 time_p8_y 75 time_p8_bend 0" },
+    Preset { name: "Octave Climb", values: "vol_on 0 pitch_on 1 pitch_rate 2 pitch_p1_x 0 pitch_p1_y 0 pitch_p1_bend -45 pitch_p2_x 1 pitch_p2_y 12 pitch_p2_bend 0" },
+    Preset { name: "Fifth Hop", values: "vol_on 0 pitch_on 1 pitch_rate 5 pitch_points 4 pitch_p1_x 0 pitch_p1_y 0 pitch_p1_bend 0 pitch_p2_x 0.5 pitch_p2_y 0 pitch_p2_bend 0 pitch_p3_x 0.5 pitch_p3_y 7 pitch_p3_bend 0 pitch_p4_x 1 pitch_p4_y 7 pitch_p4_bend 0" },
+    Preset { name: "Crush Swell", values: "vol_on 0 crush_on 1 crush_rate 2 crush_bits 4 crush_decimate 20 crush_p1_y 0 crush_p1_bend -40 crush_p2_y 100 crush_p2_x 1 crush_p2_bend 0 output -1.5 mix 90" },
+    Preset { name: "Beat Grit", values: "vol_depth 60 crush_on 1 crush_bits 9 crush_decimate 4 crush_points 2 crush_p1_y 85 crush_p1_bend -60 crush_p2_x 1 crush_p2_y 0 crush_p2_bend 0 mix 85 vol_p1_y 30 vol_p2_x 0.6 vol_p1_bend 45 output 0.5" }
 ]

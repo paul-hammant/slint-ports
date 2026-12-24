@@ -13,16 +13,17 @@ exports (
     AddClip, RemoveClip, MoveClip, TrimClip, SetClipEnabled, SetClipGain, SetClipTake, SetClipFades,
     AddMidiClip, RemoveMidiClip, MoveMidiClip, ResizeMidiClip, SetMidiNotes,
     SetTempo, SetTempoMap, SetTimeSignature, SetLoop, SetProjectKey, SetSynth,
-    AddDevice, RemoveDevice, MoveDevice, SetDeviceEnabled, SetDeviceParam, SetDeviceParams, SetDeviceKey, SetSend, ClearSend, SetLane, Batch,
+    AddDevice, RemoveDevice, MoveDevice, SetDeviceEnabled, SetDeviceParam, SetDeviceParams, SetDeviceKey, SetDeviceLinks, SetSend, ClearSend, SetLane, Batch,
     Flag, apply, label, coalesce_key, split_clip, duplicate_track, delete_clip, move_clip, MIN_CLIP
 )
 
 import core.automation
 import core.devices
+import core.links
 import core.model
 import core.tempo
 import core.tempo (TempoPoint)
-import core.model (Project, Track, TrackKind, Clip, MidiClip, Note, Device, Param, Send, Section, Asset, Synth, Lane, Target)
+import core.model (Project, Track, TrackKind, Clip, MidiClip, Note, Device, Link, Param, Send, Section, Asset, Synth, Lane, Target)
 import std.string
 
 const MIN_CLIP: long = 60           // a sixty-fourth note
@@ -77,6 +78,8 @@ struct SetDeviceParam { device: long  param: string  value: float }
 struct SetDeviceParams { device: long  params: Param[]  preset: string }
 // The track it listens to, 0 for none.
 struct SetDeviceKey { device: long  key: long }
+// All that an LFO moves.
+struct SetDeviceLinks { device: long  links: Link[] }
 struct SetSend { track: long  target: long  level: float }
 struct ClearSend { track: long  target: long }
 // A target's lane of automation, on a track or the master (0): there, or gone.
@@ -91,7 +94,7 @@ type Command = AddTrack | RemoveTrack | RenameTrack | MoveTrack | SetTrackColor
     | AddClip | RemoveClip | MoveClip | TrimClip | SetClipEnabled | SetClipGain | SetClipTake | SetClipFades
     | AddMidiClip | RemoveMidiClip | MoveMidiClip | ResizeMidiClip | SetMidiNotes
     | SetTempo | SetTempoMap | SetTimeSignature | SetLoop | SetProjectKey | SetSynth
-    | AddDevice | RemoveDevice | MoveDevice | SetDeviceEnabled | SetDeviceParam | SetDeviceParams | SetDeviceKey
+    | AddDevice | RemoveDevice | MoveDevice | SetDeviceEnabled | SetDeviceParam | SetDeviceParams | SetDeviceKey | SetDeviceLinks
     | SetSend | ClearSend | SetLane | Batch
 
 // What Edit > Undo calls it.
@@ -142,6 +145,7 @@ label(c: Command) -> string {
         SetDeviceParam -> "Device Parameter Change"
         SetDeviceParams -> "Load Preset"
         SetDeviceKey -> "Sidechain Change"
+        SetDeviceLinks -> "Modulation Change"
         SetSend -> "Send Level Change"
         ClearSend -> "Remove Send"
         SetLane -> _lane_label(c)
@@ -183,6 +187,7 @@ coalesce_key(c: Command) -> string {
         SetLoop -> "loop"
         SetSynth -> "synth:${c.track}"
         SetDeviceParam -> "param:${c.device}:${c.param}"
+        SetDeviceLinks -> "links:${c.device}:${c.links.len}"
         SetSend -> "send:${c.track}:${c.target}"
         SetLane -> "lane:${c.track}:${c.written}:${automation.key_of(c.target)}"
         SetClipGain -> "clip-gain:${c.clip}"
@@ -257,6 +262,7 @@ apply(p: *Project, c: Command) -> Command! {
         SetDeviceParam -> { return _set_device_param(p, c) }
         SetDeviceParams -> { return _set_device_params(p, c) }
         SetDeviceKey -> { return _set_device_key(p, c) }
+        SetDeviceLinks -> { return _set_device_links(p, c) }
         SetSend -> { return _set_send(p, c) }
         ClearSend -> { return _clear_send(p, c) }
         SetLane -> { return _set_lane(p, c) }
@@ -777,6 +783,26 @@ _set_device_key(p: *Project, c: SetDeviceKey) -> Command! {
     return _done(SetDeviceKey { device: c.device, key: was })
 }
 
+// One whose device is gone is let be: it has its place when that is put back.
+_set_device_links(p: *Project, c: SetDeviceLinks) -> Command! {
+    i, j = model.find_device(p, c.device)
+    if i < 0 { return _refused("no device ${c.device}") }
+    d = p.tracks[i].devices[j]
+    if !links.is_source(d) { return _refused("${d.name} moves nothing") }
+    for (k = 0; k < c.links.len; k++) {
+        one = c.links[k]
+        if links.linked(c.links, one.target, one.param) != k { return _refused("it moves that already") }
+        if !_within(one.lo, -1.0, 1.0) || !_within(one.hi, -1.0, 1.0) { return _refused("an LFO moves a parameter by its travel at most") }
+        kept = links.linked(d.links, one.target, one.param) >= 0
+        why = links.refusal(p.tracks[i], d.id, one)
+        if why != "" && !kept { return _refused(why) }
+    }
+    Link[] old = []
+    for k in d.links { old.push(k) }
+    p.tracks[i].devices[j].links = c.links
+    return _done(SetDeviceLinks { device: c.device, links: old })
+}
+
 _set_send(p: *Project, c: SetSend) -> Command! {
     i = model.track_index(p, c.track)
     r = model.track_index(p, c.target)
@@ -1020,13 +1046,20 @@ duplicate_track(p: *Project, track: long) -> Command! {
     for c in t.clips { k = c  k.id = next  next = next + 1  d.clips.push(k) }
     for m in t.midi { k = m  k.id = next  next = next + 1  d.midi.push(k) }
     for l in t.lanes { d.lanes.push(model.copy_lane(l)) }
+    first = next
     for v in t.devices {
         // Its lanes are the copy's device's now.
         for (n = 0; n < d.lanes.len; n++) { if t.lanes[n].target.device == v.id { d.lanes[n].target.device = next } }
-        k = v
+        k = model.copy_device(v)
         k.id = next
         next = next + 1
         d.devices.push(k)
+    }
+    // And its LFOs move the copies.
+    for (n = 0; n < d.devices.len; n++) {
+        for (k = 0; k < d.devices[n].links.len; k++) {
+            for (m = 0; m < t.devices.len; m++) { if t.devices[m].id == t.devices[n].links[k].target { d.devices[n].links[k].target = first + m } }
+        }
     }
     for s in t.sends { d.sends.push(s) }
     Command[] parts = []

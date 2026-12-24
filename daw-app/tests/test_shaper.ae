@@ -1,0 +1,137 @@
+// The Shaper: its lines, and what each lane does to a sound by them.
+import core.curves
+import core.curves (Dot, LANES, LANE_IDS, RESTS)
+import core.model (Device, Param)
+import engine.dsp (Now)
+import engine.effects
+import std.math
+import std.spec
+import tests.bench (RATE, SECOND, near, still, fresh, with, tone, flat, hiss, click, pieces, keyed, through, loud, at_hz, peak, db)
+
+_with_all(d: Device, vs: Param[]) -> Device {
+    out = d
+    for v in vs { out = with(out, v.id, v.value) }
+    return out
+}
+// One with a single lane on, its line flat at a height.
+_held(lane: int, y: float) -> Device {
+    Dot[] dots = []
+    dots.push(Dot { x: 0.0, y: y, bend: 0.0 })
+    dots.push(Dot { x: 1.0, y: y, bend: 0.0 })
+    return _alone(lane, dots)
+}
+_alone(lane: int, dots: Dot[]) -> Device {
+    d = with(with(fresh("shaper"), "vol_on", 0.0), "${LANE_IDS[lane]}_on", 1.0)
+    return _with_all(d, curves.writes(lane, dots))
+}
+// The song at 120, from its beginning: a beat is 24000 frames.
+_song() -> Now { return Now { rate: RATE, bpm: 120.0, beat: 0.0, playing: true } }
+_played(d: Device, xs: float[]) -> float[] { l, _r = pieces(d, xs, xs, 128, _song())  return l }
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "a lane's line") {
+        spec.it("is the same line once it is written down") callback {
+            for (lane = 0; lane < LANES; lane++) {
+                spec.assert_str_eq(curves.outline_of(lane, curves.dots_of(fresh("shaper"), lane)), curves.outline_name(lane, 0), "the first of ${LANE_IDS[lane]}'s to begin with")
+                for (i = 0; i < curves.outline_count(lane); i++) {
+                    dots = curves.outline_dots(lane, i)
+                    spec.assert_true(dots.len >= 2 && dots.len <= curves.MOST_DOTS && dots[0].x == 0.0 && dots[dots.len - 1].x == 1.0, "from end to end")
+                    d = _with_all(fresh("shaper"), curves.writes(lane, dots))
+                    spec.assert_str_eq(curves.outline_of(lane, curves.dots_of(d, lane)), curves.outline_name(lane, i), "lane ${lane}'s ${i}")
+                }
+            }
+        }
+        spec.it("goes through its points, jumps where two are at one place, and bends as it is told") callback {
+            dots = curves.outline_dots(0, 4)         // Half Gate
+            near(curves.height(dots, 0.2), 1.0, 0.0001, "open")
+            near(curves.height(dots, 0.6), 0.0, 0.0001, "shut")
+            a = Dot { x: 0.0, y: 0.2, bend: 0.0 }
+            b = Dot { x: 1.0, y: 0.8, bend: 0.0 }
+            near(curves.along(a, b, 0.5), 0.5, 0.0001, "straight")
+            for y in [0.3, 0.45, 0.7] {
+                a.bend = curves.bend_through(a, b, y)
+                near(curves.along(a, b, 0.5), y, 0.001, "bent up through ${y}")
+                c = Dot { x: 0.0, y: 0.8, bend: 0.0 }
+                e = Dot { x: 1.0, y: 0.2, bend: 0.0 }
+                c.bend = curves.bend_through(c, e, y)
+                near(curves.along(c, e, 0.5), y, 0.001, "and down")
+            }
+        }
+    }
+    spec.describe(fw, "the shaper") {
+        spec.it("does nothing where a line rests, but take its time over pitch") callback {
+            for (lane = 0; lane < LANES; lane++) {
+                d = _held(lane, RESTS[lane])
+                if lane == 4 { d = with(with(d, "filter_high", 20000.0), "filter_resonance", 0.7071) }
+                late = effects.latency(d, RATE)
+                spec.assert_eq(late, if_(lane == curves.PITCH, 962, 0), "how late ${LANE_IDS[lane]} is")
+                xs = tone(440.0, 0.4, SECOND)
+                ys = _played(d, xs)
+                far = 0.0
+                for (i = 12000; i < SECOND; i++) { far = math.max_float(far, math.abs_float(ys[i] - xs[i - late])) }
+                spec.assert_true(far < 0.005, "${LANE_IDS[lane]}: ${far} apart")
+            }
+        }
+        spec.it("moves the loudness by the song: ducked on the beat, and up between") callback {
+            ys = _played(fresh("shaper"), tone(1000.0, 0.5, SECOND * 2))
+            for beat in [0, 1, 2, 3] {
+                spec.assert_true(peak(ys, beat * 24000 + 100, beat * 24000 + 300) < 0.12, "beat ${beat}")
+                near(peak(ys, beat * 24000 + 13000, beat * 24000 + 23000), 0.5, 0.001, "after ${beat}")
+            }
+            // Half-way at half Depth.
+            ys = _played(with(_held(0, 0.0), "vol_depth", 50.0), tone(1000.0, 0.5, SECOND))
+            near(peak(ys, 9600, SECOND), 0.25, 0.001, "half of the way down")
+        }
+        spec.it("follows a sound instead, once round for each time it gets loud") callback {
+            d = with(fresh("shaper"), "trigger", 1.0)
+            xs = make([]float, SECOND * 2)
+            for (i = 0; i < SECOND * 2; i++) { xs[i] = 0.2 * math.sin(0.13 * i) }
+            quiet = make([]float, SECOND * 2)
+            near(peak(keyed(d, xs, quiet), SECOND, SECOND * 2), 0.2, 0.001, "at its end until there is one")
+            hits = make([]float, SECOND * 2)
+            for (i = 0; i < 2000; i++) { hits[30000 + i] = 0.9  hits[70000 + i] = 0.9 }
+            ys = keyed(d, xs, hits)
+            spec.assert_true(peak(ys, 30050, 30250) < 0.06 && peak(ys, 70050, 70250) < 0.06, "down at each")
+            near(peak(ys, 45000, 69000), 0.2, 0.001, "up in between")
+        }
+        spec.it("shifts pitch by its line, and holds a tone's pitch exactly") callback {
+            for semis in [-12.0, -5.0, 2.0, 7.0, 12.0] {
+                ys = _played(_held(curves.PITCH, (semis + 12.0) / 24.0), tone(440.0, 0.4, SECOND))
+                hz = 440.0 * math.pow(2.0, semis / 12.0)
+                near(at_hz(ys, hz, 12000, SECOND), 0.4, 0.03, "${semis} semitones")
+            }
+        }
+        spec.it("goes back in the sound by Time") callback {
+            // A quarter of a cycle of a beat: 6000 frames.
+            ys = _played(_held(curves.TIME, 0.25), click(20000, SECOND))
+            near(ys[26000], 0.5, 0.0001, "then")
+            near(peak(ys, 0, 25999), 0.0, 0.0001, "and not before")
+        }
+        spec.it("pans, widens, filters and crushes") callback {
+            l, r = pieces(_held(3, 1.0), tone(500.0, 0.4, SECOND), tone(500.0, 0.4, SECOND), 128, _song())
+            spec.assert_true(peak(l, 24000, SECOND) < 0.001 && peak(r, 24000, SECOND) > 0.39, "all to the right")
+            l, r = pieces(_held(2, 0.0), tone(500.0, 0.4, SECOND), tone(700.0, 0.4, SECOND), 128, _song())
+            near(l[30000], r[30000], 0.0001, "in the middle")
+            low = _played(_held(4, 0.0), tone(5000.0, 0.4, SECOND))
+            spec.assert_true(peak(low, 24000, SECOND) < 0.002, "shut at 150 Hz")
+            d = with(with(_held(5, 1.0), "crush_bits", 3.0), "crush_decimate", 1.0)
+            ys = _played(d, tone(500.0, 0.9, SECOND))
+            stray = 0.0
+            for (i = 24000; i < SECOND; i++) { x = ys[i] * 4.0  stray = math.max_float(stray, math.abs_float(x - math.floor(x + 0.5))) }
+            near(stray, 0.0, 0.0001, "three bits: quarters")
+        }
+        spec.it("works on the lows alone, or the highs, and lets the others by") callback {
+            for band in [1.0, 2.0] {
+                d = with(with(_held(0, 0.0), "vol_band", band), "vol_split", 500.0)
+                ys = _played(d, tone(50.0, 0.4, SECOND))
+                zs = _played(d, tone(5000.0, 0.4, SECOND))
+                if band == 1.0 { spec.assert_true(peak(ys, 24000, SECOND) < 0.01 && peak(zs, 24000, SECOND) > 0.39, "lows gone") }
+                else { spec.assert_true(peak(ys, 24000, SECOND) > 0.39 && peak(zs, 24000, SECOND) < 0.01, "highs gone") }
+            }
+        }
+    }
+    return spec.run_summary(fw)
+}
+
+if_(yes: bool, a: int, b: int) -> int { if yes { return a } return b }

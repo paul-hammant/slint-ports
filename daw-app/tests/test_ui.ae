@@ -2,6 +2,8 @@
 // is a mock Host: each test says what it answers and checks what it was asked.
 import core.command (SetTrackPan, Flag)
 import core.demo
+import core.curves
+import core.curves (Dot)
 import core.devices
 import core.document
 import core.model
@@ -516,7 +518,8 @@ main() {
                 for (i = 0; i < devices.param_count(k); i++) {
                     r = devices.param_at(k, i)
                     if r.page == devices.HIDDEN { continue }
-                    if r.page != "" { press(b, "${name} page ${r.page}") }
+                    if r.page != "" { press(b, "${name} page ${devices.page_name(r)}") }
+                    if devices.page_number(r) > 0 { press(b, "${name} band ${devices.page_number(r)}") }
                     first = "${name} ${r.label}"
                     there = has_touch(b, first) || has_touch(b, "${first} ${devices.choice_text(r, 0)}")
                     if devices.applies(d, r) { spec.assert_true(there, first) }
@@ -561,7 +564,7 @@ main() {
             d = st.doc.project.tracks[0].devices[0]
             near(model.param_value(d, "band4_freq", 0.0), 632.5, 3.0, "half-way along")
             near(model.param_value(d, "band4_gain2", 0.0), 12.0, 0.2, "half-way up")
-            spec.assert_true(has_touch(b, "Channel EQ 5 Gain"), "its page turned to")
+            spec.assert_true(studio.band_of(st, d.id) == 4 && has_touch(b, "Channel EQ Gain"), "its page turned to")
             studio.undo(st)
             d = st.doc.project.tracks[0].devices[0]
             spec.assert_true(model.param_value(d, "band4_freq", 0.0) == 1040.0 && model.param_value(d, "band4_gain2", 1.0) == 0.0, "both back in one")
@@ -622,6 +625,106 @@ main() {
             studio.undo(st)
             studio.undo(st)
             spec.assert_eq_long(st.doc.project.tracks[0].devices[0].key, 0, "undone in one")
+        }
+        spec.it("say what they hear: a tuner its note, a spectrum its picture") callback {
+            st = fresh()
+            b = show_bottom(st)
+            studio.select_track(st, 2)
+            press(b, "Add Tuner")
+            spec.assert_true(shows(b, "–"), "no note yet")
+            // An A held on the keyboard for half a second.
+            st.doc.project.tracks[1].monitor = true
+            st.doc.project.tracks[1].synth.sustain = 1.0
+            r = render.new_renderer(48000)
+            r.still = true
+            render.key(r, st.doc.project, 57, 100)
+            st.desk.pl.r = r
+            l = make([]float, 512)
+            m = make([]float, 512)
+            for (i = 0; i < 50; i++) { render.render_block(r, st.doc.project, 0, 512, l, m) }
+            studio.changed(st)
+            spec.assert_true(shows(b, "A3") && !shows(b, "–"), "the note")
+            // One at a time: what is past the panel's edge is not to be pressed.
+            press(b, "Remove Tuner")
+            press(b, "Add Spectrum")
+            press(b, "Spectrum page Show")
+            menu_ = show_menu(st)
+            for way in ["2D", "Split", "3D"] { press(b, "Spectrum Display")  press(menu_, "Menu ${way}")  render.render_block(r, st.doc.project, 0, 512, l, m)  studio.changed(st)  spec.assert_true(shows(b, way), way) }
+            press(b, "Remove Spectrum")
+            press(b, "Add Pitch Corrector")
+            spec.assert_true(shows(b, "No voice yet"), "nor a voice")
+            for (i = 0; i < 50; i++) { render.render_block(r, st.doc.project, 0, 512, l, m) }
+            studio.changed(st)
+            spec.assert_false(shows(b, "No voice yet"), "one now")
+        }
+        spec.it("a shaper's line is dragged by its points, bent, and given more of them") callback {
+            st = fresh()
+            b = show_bottom(st)
+            m = show_menu(st)
+            press(b, "Add Shaper")
+            x, y, w, h = touch_box(b, "Shaper curve")
+            // The second point is in the middle at the top: pulled down and to the left.
+            pointer_down(b, x + w / 2.0, y + 7.0)
+            pointer_move(b, x + w * 0.3, y + h / 2.0)
+            pointer_up(b, x + w * 0.3, y + h / 2.0)
+            dots = curves.dots_of(st.doc.project.tracks[0].devices[0], 0)
+            near(dots[1].x, 0.3, 0.02, "along")
+            near(dots[1].y, 0.5, 0.02, "down")
+            spec.assert_true(shows(b, "Own shape"), "it is none of those there are")
+            studio.undo(st)
+            spec.assert_true(shows(b, "Sidechain"), "undone in one")
+            // Pressed between two, it bends the stretch.
+            pointer_down(b, x + w * 0.25, y + h * 0.9)
+            pointer_move(b, x + w * 0.25, y + h * 0.8)
+            pointer_up(b, x + w * 0.25, y + h * 0.8)
+            dots = curves.dots_of(st.doc.project.tracks[0].devices[0], 0)
+            near(curves.height(dots, 0.25), (h * 0.2 - 6.0) / (h - 12.0), 0.01, "through the pointer")
+            studio.undo(st)
+            // Twice makes a point where there is none, and takes one away.
+            st.eq_held = -1
+            st.pressed = Dot { x: 0.75, y: 0.4, bend: 0.0 }
+            press_double(b, "Shaper curve")
+            dots = curves.dots_of(st.doc.project.tracks[0].devices[0], 0)
+            spec.assert_true(dots.len == 4 && math.abs_float(dots[2].x - 0.75) < 0.001, "one more")
+            st.eq_held = 2
+            press_double(b, "Shaper curve")
+            spec.assert_eq(curves.dots_of(st.doc.project.tracks[0].devices[0], 0).len, 3, "and one less")
+            st.eq_held = 0
+            press_double(b, "Shaper curve")
+            spec.assert_eq(curves.dots_of(st.doc.project.tracks[0].devices[0], 0).len, 3, "but never an end")
+            press(b, "Shaper page Pan")
+            press(b, "Shaper shape")
+            press(m, "Menu Bounce")
+            spec.assert_true(shows(b, "Bounce"), "or one that there is, for a lane")
+        }
+        spec.it("are moved by an LFO from a knob's menu, by as much as it is told") callback {
+            st = fresh()
+            b = show_bottom(st)
+            m = show_menu(st)
+            press(b, "Add Delay")
+            press_right(b, "Delay Feedback")
+            press(m, "Menu Move by a New LFO")
+            ds = st.doc.project.tracks[0].devices
+            spec.assert_true(ds.len == 2 && ds[1].kind == "lfo" && ds[1].links.len == 1, "one there, that moves it")
+            spec.assert_true(shows(b, "Delay Feedback") && shows(b, "25%"), "and says so")
+            x, y, w, _h = touch_box(b, "LFO moves Delay Feedback")
+            pointer_down(b, x + w / 2.0, y + 5.0)
+            pointer_move(b, x + w / 4.0, y + 5.0)
+            pointer_up(b, x + w / 4.0, y + 5.0)
+            near(st.doc.project.tracks[0].devices[1].links[0].hi, -0.5, 0.02, "half of its travel, the other way up")
+            press_right(b, "Delay Mix")
+            press(m, "Menu Move by LFO")
+            spec.assert_eq(st.doc.project.tracks[0].devices[1].links.len, 2, "another")
+            press_right(b, "Delay Mix")
+            press(m, "Menu Move by LFO")
+            press(b, "LFO lets go of Delay Feedback")
+            spec.assert_eq(st.doc.project.tracks[0].devices[1].links.len, 0, "let go, each way")
+            spec.assert_true(shows(b, "Right-click a knob on this track to have it moved"), "and how to begin")
+            press_right(b, "LFO Depth")
+            spec.assert_false(has_touch(m, "Menu Move by LFO"), "never one by itself")
+            for (i = 0; i < 4; i++) { studio.undo(st) }
+            studio.undo(st)
+            spec.assert_eq(st.doc.project.tracks[0].devices.len, 1, "the LFO and what it moves, undone in one")
         }
         spec.it("draw what they do") callback {
             for (k = 0; k < devices.DEVICE_COUNT; k++) {

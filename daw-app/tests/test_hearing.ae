@@ -1,0 +1,201 @@
+// The devices that listen: the ear that tells a pitch, the pitch corrector, the
+// tuner and the spectrum.
+import core.model (Device)
+import engine.detect
+import engine.detect (Ear, EAR_Z, HZ, VOICED)
+import engine.dsp (Now)
+import engine.effects
+import engine.notes
+import engine.spectrum
+import std.math
+import std.spec
+import tests.bench (RATE, TAU, SECOND, near, still, fresh, with, tone, hiss, through, said, loud, at_hz, db)
+import ui.readouts
+
+// A voice of sorts: a note and its harmonics, falling off.
+_voice(hz: float, n: int) -> float[] {
+    xs = make([]float, n)
+    for (i = 0; i < n; i++) { for (k = 1; k <= 8; k++) { xs[i] = xs[i] + 0.2 / k * math.sin(TAU * hz * k * i / RATE + k * k) } }
+    return xs
+}
+_note(n: float) -> float { return 440.0 * math.pow(2.0, (n - 69.0) / 12.0) }
+
+// What an ear says of a sound, at the end of it.
+_heard(xs: float[]) -> (float, bool) {
+    e = detect.ear(RATE, 30.0, 1500.0, 5.0)
+    z = make([]float, EAR_Z)
+    line = make([]float, detect.ear_line(e))
+    for x in xs { detect.listen(z, 0, line, 0, e, 30.0, RATE, x) }
+    return z[HZ], z[VOICED] > 0.0
+}
+
+// The pitch of a sound from `from`, by the same ear.
+_pitch(xs: float[]) -> float { hz, _ok = _heard(xs)  return 69.0 + 12.0 * math.log(hz / 440.0) / math.log(2.0) }
+
+const HIGH[] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+const LOW[] = [-60.0, -60.0, -60.0, -60.0, -60.0, -60.0]
+const ONE[] = [1.0, 60.0]
+const OTHER[] = [1.0, 61.0]
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "the ear") {
+        spec.it("tells a pitch to a few cents, from a low string to a high voice") callback {
+            for n in [28.0, 40.0, 45.3, 57.0, 64.5, 76.0, 88.0] {
+                for shape in [0, 1] {
+                    xs = tone(_note(n), 0.3, SECOND / 2)
+                    if shape == 1 { xs = _voice(_note(n), SECOND / 2) }
+                    hz, ok = _heard(xs)
+                    spec.assert_true(ok, "${n} is a note")
+                    near(1200.0 * math.log(hz / _note(n)) / math.log(2.0), 0.0, 4.0, "note ${n}, in cents")
+                }
+            }
+        }
+        spec.it("knows a hiss, and nothing at all, for no note") callback {
+            _hz, ok = _heard(hiss(SECOND / 2))
+            spec.assert_false(ok, "hiss")
+            _hz, ok = _heard(make([]float, SECOND / 2))
+            spec.assert_false(ok, "silence")
+        }
+    }
+    spec.describe(fw, "the pitch corrector") {
+        spec.it("finds the nearest note of a scale") callback {
+            spec.assert_eq(notes.nearest_note(61.2, 0, 0), 61, "C sharp, of them all")
+            spec.assert_eq(notes.nearest_note(61.2, 0, 1), 62, "D, in C major")
+            spec.assert_eq(notes.nearest_note(63.9, 0, 2), 63, "E flat, in C minor")
+            spec.assert_eq(notes.nearest_note(65.2, 7, 1), 66, "F sharp, in G major")
+        }
+        spec.it("brings a voice to the note, all of the way or some of it") callback {
+            d = with(with(with(fresh("pitch-corrector"), "retune_speed_ms", 0.0), "humanize", 0.0), "key_follow", 0.0)
+            xs = _voice(_note(57.4), SECOND)
+            near(_pitch(through(with(d, "speed", 100.0), xs)), 57.0, 0.05, "all")
+            near(_pitch(through(with(d, "speed", 50.0), xs)), 57.2, 0.05, "half")
+            near(_pitch(through(with(d, "speed", 0.0), xs)), 57.4, 0.03, "none")
+        }
+        spec.it("follows the song's key when it is told to") callback {
+            d = with(with(with(fresh("pitch-corrector"), "retune_speed_ms", 0.0), "humanize", 0.0), "speed", 100.0)
+            now = still()
+            now.key = 1                  // C major: no C sharp
+            z = said(d, _voice(_note(61.2), SECOND), now)
+            near(z[3], 62.0, 0.001, "D")
+            now.key = 2                  // C sharp major has it
+            z = said(d, _voice(_note(61.2), SECOND), now)
+            near(z[3], 61.0, 0.001, "C sharp")
+            z = said(with(d, "key_follow", 0.0), _voice(_note(61.2), SECOND), now)
+            near(z[3], 61.0, 0.001, "its own, of every note")
+        }
+        spec.it("leaves what is no note alone, only later") callback {
+            xs = hiss(SECOND)
+            d = with(fresh("pitch-corrector"), "speed", 100.0)
+            ys = through(d, xs)
+            late = effects.latency(d, RATE)
+            far = 0.0
+            for (i = 24000; i < SECOND; i++) { far = math.max_float(far, math.abs_float(ys[i] - xs[i - late])) }
+            spec.assert_true(far < 0.0001, "${far} apart")
+        }
+    }
+    spec.describe(fw, "the tuner") {
+        spec.it("says the note, and how far off it is") callback {
+            z = said(fresh("tuner"), _voice(_note(45.2), SECOND), still())
+            near(z[0], 1.0, 0.0, "it has one")
+            near(z[1], 45.0, 0.0, "A2")
+            near(z[2], 20.0, 1.0, "20 cents over")
+            near(z[3], 0.0, 0.0, "not in tune")
+            z = said(fresh("tuner"), _voice(_note(45.01), SECOND), still())
+            near(z[3], 1.0, 0.0, "in tune")
+            z = said(with(fresh("tuner"), "reference", 1.0), tone(432.0, 0.3, SECOND), still())
+            near(z[2], 0.0, 1.0, "by another A")
+        }
+        spec.it("goes by the nearest string of a tuning") callback {
+            z = said(with(fresh("tuner"), "tuning", 1.0), _voice(_note(47.0), SECOND), still())
+            near(z[1], 45.0, 0.0, "the A string")
+            near(z[4], 1.0, 0.0, "the second")
+            z = said(with(fresh("tuner"), "tuning", 2.0), _voice(_note(38.0), SECOND), still())
+            near(z[1], 38.0, 0.0, "a dropped D")
+        }
+        spec.it("holds what it said for a while, then says nothing; and mutes") callback {
+            xs = _voice(_note(45.0), SECOND * 3)
+            for (i = SECOND; i < SECOND * 3; i++) { xs[i] = 0.0 }
+            z = said(fresh("tuner"), xs[0..SECOND * 3 / 2], still())
+            spec.assert_true(z[0] > 0.0 && z[5] > 0.0, "held")
+            z = said(fresh("tuner"), xs, still())
+            near(z[0], 0.0, 0.0, "let go")
+            ys = through(with(fresh("tuner"), "mute_output", 1.0), xs)
+            near(loud(ys, 9600, SECOND), 0.0, 0.0, "muted")
+            ys = through(fresh("tuner"), xs)
+            for (i = 0; i < SECOND; i = i + 101) { near(ys[i], xs[i], 0.0, "and otherwise as it came") }
+        }
+    }
+    spec.describe(fw, "the spectrum") {
+        spec.it("reads a sine at its level, at its frequency, whatever the window and the size") callback {
+            for size in [2.0, 3.0, 5.0] {
+                for win in [0.0, 1.0, 2.0, 3.0, 4.0, 5.0] {
+                    d = with(with(with(fresh("spectrum"), "fft_size", size), "window", win), "slope", 0.0)
+                    // On a bin of every size, so that none falls between two.
+                    z = said(d, tone(1125.0, 0.5, SECOND), still())
+                    at = 0
+                    for (i = 0; i < spectrum.BANDS; i++) { if z[i] > z[at] + 0.01 { at = i } }
+                    near(z[at], db(0.5), 0.2, "size ${size}, window ${win}")
+                    near(20.0 * math.pow(1000.0, (at + 0.5) / spectrum.BANDS), 1125.0, 100.0, "where it is")
+                }
+            }
+        }
+        spec.it("tilts, tells the sides apart, and leaves the sound alone") callback {
+            z = said(with(fresh("spectrum"), "slope", 6.0), tone(4500.0, 0.1, SECOND), still())
+            top = -200.0
+            for (i = 0; i < spectrum.BANDS; i++) { top = math.max_float(top, z[i]) }
+            near(top, -20.0 + 6.0 * math.log(4.5) / math.log(2.0), 0.4, "two octaves and a bit up")
+            z = said(with(fresh("spectrum"), "channel_mode", 4.0), tone(1125.0, 0.5, SECOND), still())
+            top = -200.0
+            for (i = 0; i < spectrum.BANDS; i++) { top = math.max_float(top, z[i]) }
+            spec.assert_true(top < -110.0, "no side to the middle: ${top}")
+            xs = hiss(5000)
+            ys = through(fresh("spectrum"), xs)
+            for (i = 0; i < 5000; i = i + 7) { near(ys[i], xs[i], 0.0, "frame ${i}") }
+        }
+        spec.it("holds its peaks two seconds, or for ever") callback {
+            xs = tone(1125.0, 0.5, SECOND * 4)
+            for (i = SECOND; i < xs.len; i++) { xs[i] = 0.0 }
+            tops = make([]float, 3)
+            for (k = 0; k < 3; k++) {
+                z = said(with(with(fresh("spectrum"), "peak_hold", k * 1.0), "slope", 0.0), xs, still())
+                tops[k] = -200.0
+                for (i = spectrum.BANDS; i < 2 * spectrum.BANDS; i++) { tops[k] = math.max_float(tops[k], z[i]) }
+            }
+            near(tops[0], -120.0, 0.0, "off")
+            spec.assert_true(tops[1] < -20.0 && tops[1] > -60.0, "falling after two seconds: ${tops[1]}")
+            near(tops[2], -6.0, 0.2, "infinite")
+        }
+    }
+    spec.describe(fw, "what a device has said") {
+        spec.it("is averaged, quicker up than down, and kept as deep as it is asked") callback {
+            s = readouts.new_seen()
+            v = readouts.take(s, 7, LOW[..], 2, 0.0, 3)
+            near(v.shown[0], -60.0, 0.0, "the first as it is")
+            v = readouts.take(s, 7, HIGH[..], 2, 0.0, 3)
+            near(v.shown[0], -12.0, 0.001, "four fifths of the way up")
+            v = readouts.take(s, 7, LOW[..], 2, 0.0, 3)
+            near(v.shown[0], -12.0 - 0.22 * 48.0, 0.001, "a fifth of it down")
+            for (i = 0; i < 5; i++) { v = readouts.take(s, 7, LOW[..], 2, 0.0, 3) }
+            spec.assert_eq(v.frames.len, 3, "three of them")
+            v = readouts.take(s, 8, LOW[..], 2, 0.0, 3)
+            spec.assert_eq(v.frames.len, 1, "another device has its own")
+        }
+        spec.it("once it says the same again adds nothing") callback {
+            s = readouts.new_seen()
+            v = readouts.take(s, 7, ONE[..], 0, 0.0, 9)
+            v = readouts.take(s, 7, ONE[..], 0, 0.0, 9)
+            spec.assert_eq(v.frames.len, 1, "one")
+            v = readouts.take(s, 7, OTHER[..], 0, 0.0, 9)
+            spec.assert_eq(v.frames.len, 2, "two")
+        }
+        spec.it("is smoothed over its neighbours, as loud on the whole") callback {
+            xs = [0.0, 0.0, 0.0, 9.0, 0.0, 0.0, 0.0]
+            ys = readouts.smoothed(xs, 0.12)
+            spec.assert_true(ys[3] < 9.0 && ys[2] > 0.0 && ys[1] == 0.0, "one either way")
+            ys = readouts.smoothed([4.0, 4.0, 4.0, 4.0], 1.0)
+            near(ys[0], 4.0, 0.000001, "flat stays flat")
+        }
+    }
+    return spec.run_summary(fw)
+}

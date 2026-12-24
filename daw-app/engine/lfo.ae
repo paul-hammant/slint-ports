@@ -1,0 +1,68 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// lfo.ae: the wave that moves other devices' parameters. The sound goes by it.
+
+exports ( lfo_wave, lfo_look, LFO_Z, LFO_SAID, LFO_SAYS )
+
+import core.model (Device)
+import engine.dsp
+import engine.dsp (TAU, val, on, choice, clamp)
+import std.math
+
+// In z: how far it has run by itself, in cycles; the beat it is at; and what it says:
+// where the wave is, 0 to 1, how deep it goes, and where in its cycle it is.
+const LFO_Z: int = 8
+const LFO_SAID: int = 3
+const LFO_SAYS: int = 3
+
+// A number of chance for a cycle, -1 to 1: the same for the same one, and round
+// again after 4096.
+_chance(cycle: long) -> float {
+    long x = ((cycle & 4095) * 2654435761 & 4294967295) ^ 2246822507
+    x = x ^ (x >> 15)
+    x = x * 739982445 & 4294967295
+    x = x ^ (x >> 12)
+    x = x * 695872825 & 4294967295
+    x = x ^ (x >> 15)
+    return (x >> 8) / 8388608.0 - 1.0
+}
+
+// A wave, -1 to 1, so many cycles from its beginning.
+lfo_wave(shape: int, x: float) -> float {
+    c = math.floor(x)
+    p = x - c
+    if shape == 0 { return math.sin(TAU * p) }
+    if shape == 1 {
+        if p < 0.25 { return 4.0 * p }
+        if p < 0.75 { return 2.0 - 4.0 * p }
+        return 4.0 * p - 4.0
+    }
+    if shape == 2 { return 2.0 * p - 1.0 }
+    if shape == 3 { return 1.0 - 2.0 * p }
+    if shape == 4 { if p < 0.5 { return 1.0 } return -1.0 }
+    a = _chance(c as long)
+    if shape == 5 { return a }
+    b = _chance(c as long + 1)
+    return a + (b - a) * (0.5 - 0.5 * math.cos(TAU / 2.0 * p))
+}
+
+// Where it is for the next `n` frames, which begin a stretch or go on with one: by
+// the song while that plays, `beat` its place at the beginning of the stretch, and by
+// its own count when it does not.
+lfo_look(d: Device, z: float[], n: int, begins: bool, playing: bool, beat: float, bpm: float, rate: float) {
+    if playing { z[2] = beat }
+    if begins || z[0] == 0.0 || playing && on(d, "sync") {
+        x = z[1]
+        if on(d, "sync") { x = z[2] / dsp.division_quarters(choice(d, "rateSync")) }
+        x = x + val(d, "phase") / 100.0
+        z[LFO_SAID] = 0.5 + 0.5 * lfo_wave(choice(d, "shape"), x)
+        z[LFO_SAID + 1] = clamp(val(d, "depth") / 100.0, 0.0, 1.0)
+        z[LFO_SAID + 2] = dsp.wrap(x)
+        z[0] = 1.0
+    }
+    z[1] = z[1] + n * val(d, "rate") / rate
+    if z[1] >= 4096.0 { z[1] = z[1] - 4096.0 }
+    if !playing { z[2] = z[2] + n * bpm / 60.0 / rate }
+}

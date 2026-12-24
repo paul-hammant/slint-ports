@@ -1,0 +1,401 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// circuits.ae: the Character Mod: eleven machines that move a sound, behind one set
+// of knobs. Each has a wave, a little uneven with age; what the machine does with it;
+// and the machine's own noise, saturation and dullness.
+
+exports ( character_mod, circuits_line, CIRCUITS_Z, DOES_HISS, DOES_DRIVE, DOES_DARKEN )
+
+import core.model (Device)
+import engine.dsp
+import engine.dsp (Now, TAU, val, on, choice, fresh, set, glide, pole, gain_of, blend, put, tap, clamp, wrap, onepole, onepole_gain)
+import std.math
+
+const SINGLE: int = 0
+const CROSSED: int = 1
+const TWIN: int = 2
+const ENSEMBLE: int = 3
+const TAPE: int = 4
+const PHOTOCELL: int = 5
+const FLANGER: int = 6
+const PHASER: int = 7
+const TREMOLO: int = 8
+const ROTARY: int = 9
+const PANNER: int = 10
+const MODES[] = ["mode_single", "mode_crossed", "mode_twin", "", "mode_tape", "mode_photocell", "mode_flanger", "mode_phaser", "mode_trem", "mode_rotary", "mode_panner"]
+const DOES_HISS[] = [1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0]
+const DOES_DRIVE[] = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0]
+const DOES_DARKEN[] = [1, 1, 1, 1, 1, 0, 1, 1, 0, 1, 0]
+// The Crossed one's four: where its lines are, how far they go, how much of each goes
+// to the other side, a second wave's speed, and where a second tap is.
+const CENTRE[] = [5.0, 7.5, 6.0, 9.0]
+const SWING[] = [1.8, 2.6, 2.2, 2.8]
+const CROSS[] = [0.35, 0.5, 0.4, 0.5]
+const OTHER[] = [0.0, 0.0, 1.37, 0.0]
+const SECOND[] = [0.0, 0.0, 0.0, 0.62]
+const STAGGER[] = [1.0, 0.42, 2.6, 6.1]
+const NOTES[] = [12.0, 8.0, 5.333333333333333, 6.0, 4.0, 2.6666666666666665, 3.0, 2.0, 1.3333333333333333, 1.5, 1.0, 0.6666666666666666,
+    0.75, 0.5, 0.3333333333333333, 0.375, 0.25, 0.16666666666666666, 0.1875, 0.125, 0.08333333333333333]
+
+// Three rings a side: the line, the dry sound, and what the rotor turns.
+_ring(rate: float) -> int { return math.ceil(0.048 * rate) as int + 8 }
+circuits_line(rate: float) -> int { return 3 * _ring(rate) }
+
+// In z: eleven that glide from 1; the wave's phase, the second's, the flutter's, the
+// rings' place, a countdown; the machine it is; the rotors' speeds and angles, the
+// lamps, the feedback, the endless phaser's phase; three walks of four; what chance is
+// at for each side's noise; from 64 the one-poles; from 96 the all-passes.
+const PHASE: int = 12
+const PHASE2: int = 13
+const FLUTTER: int = 14
+const AT: int = 15
+const COUNT: int = 16
+const IS: int = 17
+const HORN: int = 18
+const DRUM: int = 19
+const HORN_AT: int = 20
+const DRUM_AT: int = 21
+const LAMP: int = 22
+const BACK: int = 24
+const RISE: int = 26
+const WALK_A: int = 28
+const WALK_B: int = 32
+const WALK_WOW: int = 36
+const NOISE: int = 40
+const SEED: int = 42
+const POLES: int = 64
+const PASSES: int = 96
+const CIRCUITS_Z: int = 132
+
+// The wave as this frame has it: two phases, how much of the second, and whether the
+// first is a triangle.
+struct Wave { one: float  two: float  share: float  straight: bool  voice: float }
+
+_wave(m: Wave, off: float) -> float {
+    v = 0.0
+    if m.straight { v = 1.0 - 4.0 * math.abs_float(wrap(m.one + off + 0.25) - 0.5) } else { v = math.sin(TAU * (m.one + off)) }
+    if m.share == 0.0 { return v }
+    return blend(v, math.sin(TAU * (m.two + off)), m.share)
+}
+
+_pass(z: float[], at: int, x: float, a: float) -> float {
+    y = a * x + z[at]
+    z[at] = x - a * y
+    return y
+}
+_turn(hz: float, rate: float) -> float {
+    t = math.tan(TAU / 2.0 * clamp(hz, 10.0, 0.45 * rate) / rate)
+    return (t - 1.0) / (t + 1.0)
+}
+_seed(n: float) -> float { return n * 40503.0 + 12345.0 }
+
+character_mod(d: Device, z: float[], dl: float[], dr: float[], l: float[], b: float[], n: int, now: Now) {
+    rate = now.rate
+    size = _ring(rate)
+    machine = choice(d, "model")
+    mode = 0
+    if machine != ENSEMBLE { mode = choice(d, MODES[machine]) }
+    voice = val(d, "voice") / 100.0
+    first = fresh(z)
+    seed = val(d, "seed")
+    if first || z[SEED] != seed {
+        z[SEED] = seed
+        dsp.set_off(z, WALK_A, _seed(seed * 3.0 + 1.0))
+        dsp.set_off(z, WALK_B, _seed(seed * 7.0 + 5.0))
+        dsp.set_off(z, WALK_WOW, _seed(seed * 11.0 + 2.0))
+        z[NOISE] = _seed(seed * 13.0 + 3.0)
+        z[NOISE + 1] = _seed(seed * 17.0 + 9.0)
+    }
+    if first || z[IS] as int != machine {        // another machine has another past
+        if !first { for (i = 0; i < dl.len; i++) { dl[i] = 0.0  dr[i] = 0.0 }  for (i = LAMP; i < WALK_A; i++) { z[i] = 0.0 }  for (i = POLES; i < CIRCUITS_Z; i++) { z[i] = 0.0 } }
+        z[IS] = machine * 1.0
+        z[LAMP] = 0.5
+        z[LAMP + 1] = 0.5
+        z[HORN] = _speed(d, mode)
+        z[DRUM] = z[HORN]
+        first = true
+    }
+    want = make([]float, 11)
+    want[0] = val(d, "depth") / 50.0 * (1.0 + 0.5 * math.max_float(voice, 0.0))
+    want[1] = val(d, "width") / 100.0
+    dry, wet = dsp.mix_gains(val(d, "mix") / 100.0, 0.0)
+    want[2] = dry
+    want[3] = wet
+    want[4] = gain_of(val(d, "trim"))
+    want[5] = val(d, "depth_m") / 100.0
+    want[6] = val(d, "depth_s") / 100.0 * want[1]
+    if DOES_DRIVE[machine] == 1 { want[7] = val(d, "art_drive") / 100.0 }
+    if DOES_HISS[machine] == 1 { want[8] = val(d, "art_hiss") / 100.0 }
+    want[9] = math.abs_float(voice) * 0.35
+    dark = 0.0
+    if DOES_DARKEN[machine] == 1 { dark = val(d, "art_darken") / 100.0 * (1.0 - 0.5 * math.max_float(-voice, 0.0)) }
+    want[10] = 16000.0 * math.pow(0.12, dark)
+    for (k = 0; k < 11; k++) { set(z, 1 + k, want[k], first) }
+    drift = val(d, "drift") / 100.0
+    wow = 0.0
+    if machine == TAPE { wow = val(d, "art_wow") / 100.0 }
+    loud = math.pow(2.0, choice(d, "input") * 1.0)
+    mono = on(d, "mono_audition")
+    step = val(d, "rate") / rate
+    if on(d, "sync") {
+        q = NOTES[choice(d, "note")]
+        step = now.bpm / 60.0 / q / rate
+        if now.playing { z[PHASE] = wrap(now.beat / q) }
+    }
+    second = 0.31
+    if voice < 0.0 { second = 3.7 }
+    fast = _speed(d, mode)
+    a = pole(30.0, rate)
+    w = z[AT] as int
+    x = make([]float, 2)
+    y = make([]float, 2)
+    kept = make([]float, 2)
+    lowpass = onepole_gain(4000.0, rate)
+    for (i = 0; i < n; i++) {
+        p = dsp.lfo_tick(z, PHASE, step)
+        z[PHASE2] = wrap(z[PHASE2] + step * second)
+        for (k = 0; k < 10; k++) { glide(z, 1 + k, want[k], a) }
+        much = z[1] * (1.0 + 0.25 * drift * dsp.wander(z, WALK_B, 0.07 / rate))
+        m = Wave { one: p + drift * 0.12 * dsp.wander(z, WALK_A, 0.11 / rate), two: z[PHASE2], share: z[10], straight: machine <= TWIN || machine == FLANGER, voice: voice }
+        if z[COUNT] == 0.0 { z[COUNT] = 16.0  z[63] = onepole_gain(glide(z, 11, want[10], pole(4.0, rate)), rate) }
+        z[COUNT] = z[COUNT] - 1.0
+        kept[0] = l[i]
+        kept[1] = b[i]
+        hot = 1.0 + 3.0 * z[8]
+        for (c = 0; c < 2; c++) {
+            x[c] = kept[c]
+            if z[8] > 0.0 || loud > 1.0 { x[c] = dsp.tanh_(hot * kept[c] * loud) / (hot * loud) }
+        }
+        sway = 0.0
+        if wow > 0.0 {
+            z[FLUTTER] = wrap(z[FLUTTER] + 7.0 / rate)
+            sway = wow * (1.2 * dsp.wander(z, WALK_WOW, 0.6 / rate) + 0.15 * math.sin(TAU * z[FLUTTER]))
+        }
+        _machine(z, dl, dr, size, w, machine, mode, m, much, z[2], x, y, kept, fast, sway, step, rate)
+        w = w + 1
+        if w == size { w = 0 }
+        for (c = 0; c < 2; c++) {
+            if z[9] > 0.0 { y[c] = y[c] + onepole(z, POLES + 2 + c, dsp.random(z, NOISE + c), lowpass) * gain_of(-96.0 + 36.0 * z[9]) }
+            if DOES_DARKEN[machine] == 1 { y[c] = onepole(z, POLES + 6 + c, onepole(z, POLES + 4 + c, y[c], z[63]), z[63]) }
+        }
+        mid = 0.5 * (y[0] + y[1]) * z[6]
+        side = 0.5 * (y[0] - y[1]) * z[7]
+        ol = (z[3] * kept[0] + z[4] * (mid + side)) * z[5]
+        or_ = (z[3] * kept[1] + z[4] * (mid - side)) * z[5]
+        if mono { ol = 0.5 * (ol + or_)  or_ = ol }
+        l[i] = ol
+        b[i] = or_
+    }
+    z[AT] = w * 1.0
+}
+
+// How fast the horn is to turn: Slow, Fast or not at all.
+_speed(d: Device, mode: int) -> float {
+    if choice(d, "model") != ROTARY || mode == 2 { return 0.0 }
+    if mode == 0 { return 0.12 * val(d, "rate") }
+    return val(d, "rate")
+}
+
+// `ms` ago on a side's line.
+_ago(xs: float[], base: int, size: int, w: int, ms: float, rate: float) -> float { return tap(xs, base, size, w, math.max_float(1.0, ms * rate / 1000.0 - 1.0)) }
+
+// One frame of x through a machine to y; `dry` may be made late, to be passed.
+_machine(z: float[], dl: float[], dr: float[], size: int, w: int, machine: int, mode: int, m: Wave, much: float, width: float,
+    x: float[], y: float[], dry: float[], fast: float, sway: float, step: float, rate: float) {
+    if machine == TREMOLO { _tremolo(z, mode, m, much, width, x, y, rate)  return }
+    if machine == PHASER { _phaser(z, mode, m, much, width, x, y, step, rate)  return }
+    if machine == PHOTOCELL { _photocell(z, mode, m, much, width, x, y, rate)  return }
+    if machine == ROTARY { _rotary(z, dl, dr, size, w, much, width, x, y, fast, rate)  return }
+    if machine == PANNER { _panner(z, dl, dr, size, w, mode, m, much, width, x, y, rate)  return }
+    if machine == ENSEMBLE {
+        // Three voices a side, each a third of a turn from the last, spread across.
+        far = 0.4 + 0.6 * (1.0 - width)
+        all = 1.7 + far
+        y[0] = (_voice(dl, size, w, m, 0.0, much, rate) + 0.7 * _voice(dl, size, w, m, 1.0 / 3.0, much, rate) + far * _voice(dl, size, w, m, 2.0 / 3.0, much, rate)) / all
+        o = width / 6.0
+        y[1] = (far * _voice(dr, size, w, m, o, much, rate) + 0.7 * _voice(dr, size, w, m, o + 1.0 / 3.0, much, rate) + _voice(dr, size, w, m, o + 2.0 / 3.0, much, rate)) / all
+        put(dl, 0, size, w, x[0])
+        put(dr, 0, size, w, x[1])
+        return
+    }
+    put(dl, size, size, w, x[0])
+    next = put(dr, size, size, w, x[1])
+    middle = 1.0 + 2.0 * math.min_float(much, 2.0)
+    if machine == TAPE && mode > 0 {             // the copy passes through the sound itself
+        dry[0] = tap(dl, size, size, next, middle * rate / 1000.0)
+        dry[1] = tap(dr, size, size, next, middle * rate / 1000.0)
+    }
+    y[0] = _line(z, dl, size, w, 0, machine, mode, m, much, width, x[0], middle, sway, rate)
+    y[1] = _line(z, dr, size, w, 1, machine, mode, m, much, width, x[1], middle, sway, rate)
+    if machine == CROSSED {
+        p = y[0]
+        y[0] = blend(p, y[1], CROSS[mode])
+        y[1] = blend(y[1], p, CROSS[mode])
+    }
+}
+
+_voice(xs: float[], size: int, w: int, m: Wave, off: float, much: float, rate: float) -> float {
+    u = 0.8 * _wave(m, off) + 0.2 * math.sin(TAU * (m.one * 10.3 + off))
+    return _ago(xs, 0, size, w, 6.0 + 1.6 * much * u, rate)
+}
+
+// The machines that are a delay on each side.
+_line(z: float[], xs: float[], size: int, w: int, c: int, machine: int, mode: int, m: Wave, much: float, width: float, x: float, middle: float, sway: float, rate: float) -> float {
+    side = c * width
+    y = 0.0
+    fed = x
+    if machine == SINGLE {
+        u = _wave(m, 0.5 * side)
+        if mode == 1 { y = _ago(xs, 0, size, w, 4.0 + 2.2 * much * u, rate) } else { y = _ago(xs, 0, size, w, 6.5 + 3.0 * much * u, rate) }
+    }
+    if machine == TWIN {
+        swing = 1.85
+        if mode == 2 { swing = 0.35 }
+        y = _ago(xs, 0, size, w, 3.55 + swing * much * _wave(m, 0.5 * side), rate)
+    }
+    if machine == CROSSED {
+        u = _wave(m, 0.5 * side)
+        if OTHER[mode] > 0.0 { u = 0.7 * u + 0.3 * math.sin(TAU * (m.one * OTHER[mode] + 0.25 + 0.5 * c)) }
+        y = _ago(xs, 0, size, w, CENTRE[mode] + SWING[mode] * much * u, rate)
+        if SECOND[mode] > 0.0 { y = 0.6 * y + 0.4 * _ago(xs, 0, size, w, SECOND[mode] * CENTRE[mode] - 0.6 * SWING[mode] * much * u, rate) }
+    }
+    if machine == TAPE {
+        u = _wave(m, 0.5 * side)
+        off = sway * (1.2 - 0.2 * c)
+        if mode == 0 { y = _ago(xs, 0, size, w, 18.0 + 2.0 * side + 1.5 * much * u + off, rate) }
+        if mode == 1 { y = _ago(xs, 0, size, w, middle + 2.0 * much * u + off, rate) }
+        if mode == 2 { y = _ago(xs, 0, size, w, middle + 0.25 * much * u + off, rate) }
+    }
+    if machine == FLANGER {
+        base = 0.6
+        span = 2.2
+        fb = 0.45
+        if mode == 1 { base = 0.35  span = 3.5  fb = 0.78 }
+        if mode == 2 { base = 0.5  span = 3.0  fb = 0.6 }
+        y = _ago(xs, 0, size, w, base + span * math.min_float(much, 2.0) * (0.5 + 0.5 * _wave(m, 0.25 * side)), rate)
+        if mode == 2 { y = onepole(z, POLES + 8 + c, y, onepole_gain(2500.0, rate)) }
+        fed = x + fb * y
+    }
+    put(xs, 0, size, w, fed)
+    return y
+}
+
+// A lamp, which lights faster than it goes out, on four cells.
+_lit(z: float[], c: int, to: float, up: float, down: float) -> float {
+    k = down
+    if to > z[LAMP + c] { k = up }
+    return glide(z, LAMP + c, to, k)
+}
+_photocell(z: float[], mode: int, m: Wave, much: float, width: float, x: float[], y: float[], rate: float) {
+    for (c = 0; c < 2; c++) {
+        lamp = _lit(z, c, 0.5 + 0.5 * _wave(m, 0.25 * width * c), pole(8.0, rate), pole(35.0, rate))
+        hz = 90.0 * math.pow(25.0, clamp(0.5 + (lamp - 0.5) * much, 0.0, 1.0))
+        v = x[c]
+        for (k = 0; k < 4; k++) { v = _pass(z, PASSES + c * 6 + k, v, _turn(hz * STAGGER[k], rate)) }
+        y[c] = v
+        if mode == 0 { y[c] = 0.5 * (x[c] + v) }
+    }
+}
+
+_phaser(z: float[], mode: int, m: Wave, much: float, width: float, x: float[], y: float[], step: float, rate: float) {
+    if mode == 4 {                       // Barber: three that rise for ever, each fading in and out as it goes round
+        z[RISE] = wrap(z[RISE] + step)
+        for (c = 0; c < 2; c++) {
+            sum = 0.0
+            for (k = 0; k < 3; k++) {
+                t = wrap(z[RISE] + k / 3.0 + 0.15 * width * c)
+                a = _turn(80.0 * math.pow(75.0, t), rate)
+                v = x[c]
+                for (s = 0; s < 6; s++) { v = _pass(z, PASSES + k * 12 + c * 6 + s, v, a) }
+                sum = sum + (0.5 - 0.5 * math.cos(TAU * t)) * v
+            }
+            y[c] = 0.5 * x[c] + sum / 3.0
+        }
+        return
+    }
+    stages = 4
+    fb = 0.0
+    if mode == 1 { fb = 0.55 }
+    if mode == 2 { fb = 0.35 }
+    if mode == 3 { stages = 6 }
+    for (c = 0; c < 2; c++) {
+        off = 0.5 * width * c
+        if mode == 3 { off = 0.25 * c }
+        a = _turn(math.exp(6.767898327580835 + 1.5749414766906247 * clamp(much, 0.0, 2.0) * _wave(m, off)), rate)
+        v = x[c] + fb * z[BACK + c]
+        for (s = 0; s < stages; s++) {
+            if mode == 2 { v = dsp.tanh_(1.4 * v) / 1.4 }
+            v = _pass(z, PASSES + c * 6 + s, v, a)
+        }
+        if mode == 2 { v = onepole(z, POLES + 10 + c, v, onepole_gain(3200.0, rate)) }
+        z[BACK + c] = v
+        y[c] = 0.5 * (x[c] + v)
+    }
+}
+
+_tremolo(z: float[], mode: int, m: Wave, much: float, width: float, x: float[], y: float[], rate: float) {
+    deep = clamp(0.6 * much, 0.0, 1.0)
+    for (c = 0; c < 2; c++) {
+        u = _wave(m, 0.5 * width * c)
+        if m.voice > 0.0 { k = 1.0 + 6.0 * m.voice  u = dsp.tanh_(k * u) / dsp.tanh_(k) }
+        if mode == 2 {                   // Harmonic: the lows as the highs go
+            low = onepole(z, POLES + 12 + c, x[c], onepole_gain(650.0, rate))
+            y[c] = low * (1.0 - deep * (0.5 - 0.5 * u)) + (x[c] - low) * (1.0 - deep * (0.5 + 0.5 * u))
+        } else {
+            if mode == 1 { u = dsp.tanh_(2.5 * u) / 0.9866142981514303 }
+            to = 0.5 + 0.5 * u
+            if mode == 0 { to = _lit(z, c, to, pole(5.0, rate), pole(40.0, rate)) }
+            y[c] = x[c] * (1.0 - deep * (1.0 - to))
+        }
+    }
+}
+
+// A horn for the highs and a drum for the lows, each with its weight: the drum takes
+// seconds to come up to speed. Two microphones hear them come and go.
+_rotary(z: float[], dl: float[], dr: float[], size: int, w: int, much: float, width: float, x: float[], y: float[], fast: float, rate: float) {
+    _spin(z, HORN, fast, pole(600.0, rate), pole(900.0, rate))
+    _spin(z, DRUM, fast * 0.88, pole(3200.0, rate), pole(4500.0, rate))
+    z[HORN_AT] = wrap(z[HORN_AT] + z[HORN] / rate)
+    z[DRUM_AT] = wrap(z[DRUM_AT] + z[DRUM] / rate)
+    v = 0.5 * (x[0] + x[1])
+    g = onepole_gain(800.0, rate)
+    low = onepole(z, POLES + 15, onepole(z, POLES + 14, v, g), g)
+    put(dl, 2 * size, size, w, v - low)
+    next = put(dr, 2 * size, size, w, low)
+    a = clamp(much, 0.0, 2.0)
+    for (c = 0; c < 2; c++) {
+        mic = (0.5 * c - 0.25) * width
+        h = TAU * (z[HORN_AT] + mic)
+        r = TAU * (z[DRUM_AT] + mic)
+        horn = tap(dl, 2 * size, size, next, (1.2 + 0.45 * a * math.sin(h)) * rate / 1000.0) * (1.0 - 0.25 * a * (0.5 - 0.5 * math.cos(h)))
+        drum = tap(dr, 2 * size, size, next, (1.2 + 0.15 * a * math.sin(r)) * rate / 1000.0) * (1.0 - 0.12 * a * (0.5 - 0.5 * math.cos(r)))
+        y[c] = horn + drum
+    }
+}
+_spin(z: float[], at: int, to: float, up: float, down: float) {
+    k = down
+    if to > z[at] { k = up }
+    glide(z, at, to, k)
+}
+
+_panner(z: float[], dl: float[], dr: float[], size: int, w: int, mode: int, m: Wave, much: float, width: float, x: float[], y: float[], rate: float) {
+    deep = clamp(0.5 * much, 0.0, 1.0)
+    at = TAU * (0.125 + 0.125 * deep * width * _wave(m, 0.0))
+    y[0] = x[0]
+    y[1] = x[1]
+    if mode == 1 {                       // round the listener: behind, it is duller, softer and later
+        back = 0.5 - 0.5 * deep * _wave(m, 0.25)
+        put(dl, 2 * size, size, w, x[0])
+        next = put(dr, 2 * size, size, w, x[1])
+        far = (0.3 + 0.25 * back) * rate / 1000.0
+        g = onepole_gain(2200.0, rate)
+        p = tap(dl, 2 * size, size, next, far)
+        q = tap(dr, 2 * size, size, next, far)
+        y[0] = blend(p, onepole(z, POLES + 16, p, g), back) * (1.0 - 0.37 * back)
+        y[1] = blend(q, onepole(z, POLES + 17, q, g), back) * (1.0 - 0.37 * back)
+    }
+    y[0] = y[0] * 1.4142135623730951 * math.cos(at)
+    y[1] = y[1] * 1.4142135623730951 * math.sin(at)
+}

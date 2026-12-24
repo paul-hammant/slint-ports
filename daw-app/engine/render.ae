@@ -12,14 +12,17 @@
 // A device that sees ahead lets its sound out late. The rest then wait for it, so
 // that all of the song stays together: everything is heard `latency` late.
 
-exports ( Renderer, new_renderer, load_sound, render_block, render_song, reset, latency, level_of, BLOCK, note_hz, waveform, key, pedal, let_go, listens )
+exports ( Renderer, new_renderer, load_sound, render_block, render_song, reset, latency, level_of, readings, BLOCK, note_hz, waveform, key, pedal, let_go, listens )
 
 import core.model
 import core.automation
+import core.links
+import core.links (Moved)
 import core.model (Project, Track, TrackKind, Clip, MidiClip, Device, Synth, Lane)
 import engine.dsp
 import engine.dsp (Now)
 import engine.effects
+import engine.lfo
 import soundkit.wav
 import soundkit.wav (Sound)
 import std.math
@@ -86,6 +89,17 @@ reset(r: *Renderer) {
 level_of(r: *Renderer, id: long) -> (float, float) {
     for v in r.levels { if v.id == id { return v.l, v.r } }
     return 0.0, 0.0
+}
+
+// What a device says of the sound that went through it last; nothing, of one that
+// has not run.
+readings(r: *Renderer, id: long, kind: string) -> float[] {
+    float[] out = []
+    at, count = effects.readings(kind)
+    for (i = 0; i < r.memory.len; i++) {
+        if r.memory[i].id == id && r.memory[i].part == OF_DEVICE { z = r.memory[i].z  for (k = 0; k < count; k++) { out.push(z[at + k]) } }
+    }
+    return out
 }
 
 _note_level(r: *Renderer, id: long, l: float[], b: float[], n: int) {
@@ -478,7 +492,7 @@ latency(r: *Renderer, p: *Project) -> int { late = _plan(p, r.rate * 1.0)  retur
 
 // ── The mix ────────────────────────────────────────────────────────────────
 
-// While anything is automated the mix is made in pieces: on this grid of the
+// While anything is automated, or moved by an LFO, the mix is made in pieces: on this grid of the
 // song's frames, wherever the blocks fall, and cut at every point, so that a step
 // is where it was put and what plays live is what is exported.
 const PIECE: int = 64
@@ -528,9 +542,17 @@ render_block(r: *Renderer, p: *Project, from: long, n: int, out_l: float[], out_
     Level[] quiet = []
     r.levels = quiet
     r.ear_from = 0
-    if r.still || !automation.any_active(p) { _piece(r, p, from, n, from, from + n, out_l, out_r)  return }
+    moving = _any_links(p)
+    if !moving && (r.still || !automation.any_active(p)) { _piece(r, p, from, n, from, from + n, out_l, out_r)  return }
     done = 0
     while done < n {
+        if r.still {                     // the song stands, but an LFO does not
+            k = math.min_int(PIECE, n - done)
+            _piece(r, p, from, k, from, from + k, out_l[done..done + k], out_r[done..done + k])
+            done = done + k
+            r.ear_from = done
+            continue
+        }
         a, b = _stretch(p, r, from + done)
         k = n - done
         if b - from - done < k { k = (b - from - done) as int }
@@ -538,6 +560,28 @@ render_block(r: *Renderer, p: *Project, from: long, n: int, out_l: float[], out_
         done = done + k
         r.ear_from = done
     }
+}
+
+_any_links(p: *Project) -> bool {
+    for t in p.tracks { for d in t.devices { if d.links.len > 0 && d.enabled { return true } } }
+    return false
+}
+
+// A track's devices as its LFOs have them for `n` frames, `into` a stretch that begins
+// at `beat` of the song.
+_moved(r: *Renderer, ds: Device[], now: Now, n: int, into: int, beat: float) -> Device[] {
+    Moved[] all = []
+    for d in ds {
+        if links.is_source(d) && d.enabled {
+            room = effects.room_for(d.kind, now.rate)
+            mi = _memory(r, d.id, OF_DEVICE, room.state, room.line)
+            z = r.memory[mi].z
+            lfo.lfo_look(d, z, n, into == 0, now.playing, beat, now.bpm, now.rate)
+            for k in d.links { all.push(Moved { target: k.target, param: k.param, by: z[lfo.LFO_SAID + 1] * (k.lo + (k.hi - k.lo) * z[lfo.LFO_SAID]) }) }
+        }
+    }
+    if all.len == 0 { return ds }
+    return links.moved_by(ds, all)
 }
 
 // Each side's part of a track's gain, equal power and unity in the middle.
@@ -568,7 +612,7 @@ _piece(r: *Renderer, p: *Project, from: long, n: int, start: long, end_: long, o
     into = (from - start) as int
     of = (end_ - start) as int
     late = _plan(p, r.rate * 1.0)
-    now = Now { rate: r.rate * 1.0, bpm: model.bpm_at(p, at as long), beat: _tick(p, r, from) / 960.0, playing: !r.still }
+    now = Now { rate: r.rate * 1.0, bpm: model.bpm_at(p, at as long), beat: _tick(p, r, from) / 960.0, playing: !r.still, keyed: false, key: p.key_root + 1, minor: p.key_minor }
 
     for (turn = 0; turn < count; turn++) {
         ti = late.order[turn]
@@ -583,6 +627,7 @@ _piece(r: *Renderer, p: *Project, from: long, n: int, start: long, end_: long, o
             end = out
             if !r.still { end = automation.track_at(p, ti, _tick_before(p, r, end_ - 1, late.after[ti])) }
         }
+        t.devices = _moved(r, t.devices, now, n, into, _tick_before(p, r, start, late.before[ti]) / 960.0)
         kind = t.kind
         if kind == TrackKind.Audio && !r.still { _play_clips(p, r, ti, from, l, b, n) }
         if kind == TrackKind.Audio && t.monitor && !r.recorded { _play_input(r, t, l, b, n) }

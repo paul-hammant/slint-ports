@@ -1,0 +1,200 @@
+// What an LFO moves: its waves, the rules of its links, and the parameters moved.
+import core.command
+import core.command (Command, SetDeviceLinks, AddDevice, RemoveDevice)
+import core.devices
+import core.document
+import core.links
+import core.links (Moved)
+import core.model
+import core.model (Project, Device, Link, Track, TrackKind)
+import core.persist
+import engine.lfo (lfo_wave)
+import engine.render
+import engine.render (Renderer)
+import soundkit.wav (Sound)
+import std.math
+import std.spec
+import tests.bench (near)
+
+const LFO: long = 70
+const GAIN: long = 71
+
+// A steady sound on track 1, through a Utility and an LFO after it.
+_song(rate: float) -> (*Project, *Renderer) {
+    p = model.default_project()
+    p.assets.push(model.Asset { id: 9, path: "x", relative: "", rate: 48000.0, channels: 1, frames: 96000 })
+    p.tracks[0].clips.push(model.Clip { id: 8, asset: 9, name: "x", start: 0, source_offset: 0, source_length: 96000, gain: 1.0, disabled: false })
+    p.tracks[0].devices.push(devices.new_device(GAIN, devices.find("utility")))
+    d = devices.new_device(LFO, devices.find("lfo"))
+    if rate > 0.0 { _put(d, "sync", 0.0)  _put(d, "rate", rate) }
+    p.tracks[0].devices.push(d)
+    p.next_id = 100
+    r = render.new_renderer(48000)
+    xs = make([]float, 96000)
+    for (i = 0; i < 96000; i++) { xs[i] = 0.25 }
+    render.load_sound(r, 9, Sound { rate: 48000, channels: 1, frames: 96000, samples: xs })
+    return p, r
+}
+_put(d: Device, id: string, v: float) { d.params[devices.param_index(devices.find(d.kind), id)].value = v }
+
+// It moves the balance, by so much.
+_linked(p: *Project, lo: float, hi: float) {
+    Link[] ks = []
+    ks.push(Link { target: GAIN, param: "balance", lo: lo, hi: hi })
+    p.tracks[0].devices[1].links = ks
+}
+_set(device: long, ks: @keep Link[]) -> Command { return SetDeviceLinks { device: device, links: ks } }
+_one(target: long, param: string, lo: float, hi: float) -> Link[] {
+    Link[] ks = []
+    ks.push(Link { target: target, param: param, lo: lo, hi: hi })
+    return ks
+}
+_blocks(p: *Project, r: *Renderer, n: int, size: int) -> (float[], float[]) {
+    l = make([]float, n)
+    b = make([]float, n)
+    done = 0
+    while done < n {
+        k = math.min_int(size, n - done)
+        render.render_block(r, p, done, k, l[done..done + k], b[done..done + k])
+        done = done + k
+    }
+    return l, b
+}
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "an LFO's wave") {
+        spec.it("goes between its ends, by its shape, and by the same chance each time") callback {
+            for (shape = 0; shape < 7; shape++) {
+                lo = 2.0
+                hi = -2.0
+                for (x = 0.0; x < 40.0; x = x + 0.01) { v = lfo_wave(shape, x)  lo = math.min_float(lo, v)  hi = math.max_float(hi, v) }
+                spec.assert_true(lo >= -1.0 && lo < -0.8 && hi <= 1.0 && hi > 0.8, "shape ${shape}: ${lo} to ${hi}")
+            }
+            near(lfo_wave(1, 0.25), 1.0, 0.0001, "a triangle's top")
+            near(lfo_wave(4, 0.75), -1.0, 0.0, "a square's foot")
+            spec.assert_true(lfo_wave(5, 3.1) == lfo_wave(5, 3.9) && lfo_wave(5, 3.1) == lfo_wave(5, 4099.5), "a step held, and round again")
+            near(lfo_wave(6, 7.0), lfo_wave(5, 7.5), 0.0001, "the smooth one passes through the same")
+        }
+    }
+    spec.describe(fw, "a link") {
+        spec.it("is made, changed and undone") callback {
+            p, _r = _song(1.0)
+            d = document.new_document(p)
+            spec.assert_str_eq(document.execute(d, _set(LFO, _one(GAIN, "width", -0.25, 0.25)), 0), "", "made")
+            spec.assert_eq(d.project.tracks[0].devices[1].links.len, 1, "there")
+            document.undo(d)
+            spec.assert_eq(d.project.tracks[0].devices[1].links.len, 0, "undone")
+        }
+        spec.it("is refused where it makes no sense") callback {
+            p, _r = _song(1.0)
+            d = document.new_document(p)
+            spec.assert_contains(document.execute(d, _set(GAIN, _one(GAIN, "width", 0.0, 0.1)), 0), "moves nothing", "from what is no LFO")
+            spec.assert_contains(document.execute(d, _set(LFO, _one(LFO, "rate", 0.0, 0.1)), 0), "not moved by another", "to an LFO")
+            spec.assert_contains(document.execute(d, _set(LFO, _one(GAIN, "nonsense", 0.0, 0.1)), 0), "has no nonsense", "to what is not there")
+            spec.assert_contains(document.execute(d, _set(LFO, _one(12345, "width", 0.0, 0.1)), 0), "its own track", "to another track")
+            spec.assert_contains(document.execute(d, _set(LFO, _one(GAIN, "width", -2.0, 0.1)), 0), "travel", "too far")
+            ks = _one(GAIN, "width", 0.0, 0.1)
+            ks.push(ks[0])
+            spec.assert_contains(document.execute(d, _set(LFO, ks), 0), "already", "twice")
+            p.tracks[0].devices.push(devices.new_device(72, devices.find("character-compressor")))
+            spec.assert_contains(document.execute(d, _set(LFO, _one(72, "lookahead", 0.0, 0.1)), 0), "only set by hand", "to what sets how late it is")
+            for (i = 0; i < 3; i++) {
+                k = devices.new_device(80 + i, devices.find("lfo"))
+                k.links = _one(GAIN, "width", 0.0, 0.1)
+                p.tracks[0].devices.push(k)
+            }
+            spec.assert_contains(document.execute(d, _set(LFO, _one(GAIN, "width", 0.0, 0.1)), 0), "3 at most", "a fourth")
+        }
+        spec.it("waits for its device when that is taken away") callback {
+            p, _r = _song(1.0)
+            _linked(p, -0.5, 0.5)
+            d = document.new_document(p)
+            document.execute(d, RemoveDevice { device: GAIN }, 0)
+            t = d.project.tracks[0]
+            near(links.links_of(t, t.devices[0]).len * 1.0, 0.0, 0.0, "none to show")
+            spec.assert_str_eq(document.execute(d, _set(LFO, t.devices[0].links), 0), "", "but kept, and no fault")
+            document.undo(d)
+            document.undo(d)
+            t = d.project.tracks[0]
+            near(links.links_of(t, t.devices[1]).len * 1.0, 1.0, 0.0, "back")
+        }
+        spec.it("is kept in the file, and a copied track's are of the copies") callback {
+            p, _r = _song(1.0)
+            _linked(p, -0.5, 0.25)
+            q, err = persist.from_json(persist.to_json(p))
+            spec.assert_ok(err, "read")
+            k = q.tracks[0].devices[1].links[0]
+            spec.assert_true(k.target == GAIN && k.param == "balance" && k.lo == -0.5 && k.hi == 0.25, "as it was")
+            spec.assert_str_eq(persist.left_out(persist.to_json(p)), "", "and nothing is said to be lost")
+            c, _e = command.duplicate_track(p, p.tracks[0].id)
+            _b, err = command.apply(p, c)
+            spec.assert_str_eq(err, "", "copied")
+            t = p.tracks[1]
+            spec.assert_true(t.devices[1].links[0].target == t.devices[0].id && t.devices[0].id != GAIN, "its own")
+        }
+        spec.it("moves the values it names, about where they are, and no further than they go") callback {
+            Device[] ds = []
+            ds.push(devices.new_device(GAIN, devices.find("utility")))
+            Moved[] by = []
+            by.push(Moved { target: GAIN, param: "balance", by: 0.25 })
+            by.push(Moved { target: GAIN, param: "balance", by: 0.1 })
+            by.push(Moved { target: GAIN, param: "gain", by: 5.0 })
+            out = links.moved_by(ds, by)
+            near(model.param_value(out[0], "balance", 0.0), 35.0, 0.001, "both added")
+            near(model.param_value(out[0], "gain", 0.0), 35.0, 0.001, "its end")
+            near(model.param_value(ds[0], "balance", 0.0), 0.0, 0.0, "the first is let be")
+            k = links.with_amount(Link { target: 1, param: "x", lo: -0.25, hi: 0.25 }, -0.6)
+            near(links.amount_of(k), -0.6, 0.0001, "the other way up")
+        }
+    }
+    spec.describe(fw, "a moved parameter") {
+        spec.it("is heard to move, at its rate") callback {
+            p, r = _song(1.0)
+            _put(p.tracks[0].devices[1], "shape", 4.0)      // a square: one way, and the other
+            _linked(p, -1.0, 1.0)
+            l, b = _blocks(p, r, 48000, 512)
+            spec.assert_true(math.abs_float(l[20000]) < 0.01 && b[20000] > 0.2, "right: ${l[20000]}, ${b[20000]}")
+            spec.assert_true(l[44000] > 0.2 && math.abs_float(b[44000]) < 0.01, "left: ${l[44000]}, ${b[44000]}")
+            p.tracks[0].devices[1].enabled = false
+            l, b = _blocks(p, r, 48000, 512)
+            near(l[44000], b[44000], 0.0001, "off: in the middle")
+        }
+        spec.it("is the same whatever blocks it is made in") callback {
+            for rate in [0.0, 3.3] {
+                p, r = _song(rate)
+                _linked(p, -0.8, 0.3)
+                l, _b = _blocks(p, r, 20000, 512)
+                p2, r2 = _song(rate)
+                _linked(p2, -0.8, 0.3)
+                m, _b = _blocks(p2, r2, 20000, 77)
+                far = 0.0
+                for (i = 0; i < 20000; i++) { far = math.max_float(far, math.abs_float(l[i] - m[i])) }
+                spec.assert_true(far < 0.0000001, "${far} apart, at ${rate}")
+            }
+        }
+        spec.it("goes with the song when it is to, and says where it is") callback {
+            p, r = _song(0.0)
+            _blocks(p, r, 6000, 60)
+            said = render.readings(r, LFO, "lfo")
+            // A quarter of a beat at 120, all but the last of it.
+            near(said[2], 0.25, 0.003, "a quarter of the way round")
+            near(said[0], 1.0, 0.001, "at its top")
+            near(said[1], 1.0, 0.0, "all of its depth")
+            spec.assert_eq(render.readings(r, 999, "lfo").len, 0, "one that is not there says nothing")
+        }
+        spec.it("goes on while the song stands") callback {
+            p, r = _song(2.0)
+            _linked(p, -1.0, 1.0)
+            r.still = true
+            l = make([]float, 512)
+            b = make([]float, 512)
+            render.render_block(r, p, 0, 512, l, b)
+            was = render.readings(r, LFO, "lfo")
+            for (i = 0; i < 10; i++) { render.render_block(r, p, 0, 512, l, b) }
+            now = render.readings(r, LFO, "lfo")
+            near(now[2] - was[2], 5120.0 * 2.0 / 48000.0, 0.0001, "by its own count")
+        }
+    }
+    return spec.run_summary(fw)
+}

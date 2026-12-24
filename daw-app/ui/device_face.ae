@@ -9,6 +9,7 @@
 exports ( face, curve )
 
 import core.model (Device)
+import engine.character
 import engine.dynamics
 import engine.dsp
 import engine.dsp (val, on, choice, clamp)
@@ -116,9 +117,9 @@ _curve(d: Device, u: float) -> float {
         return _response(dsp.blend(1.0, dsp.gain_of(db), through))
     }
     if d.kind == "distortion" { return 0.5 + 0.48 * tone.bend(choice(d, "mode"), (u * 2.0 - 1.0) * (1.0 + val(d, "drive") / 10.0), 0.5 * dsp.tanh_(val(d, "bias") / 50.0)) }
-    if d.kind == "channeleq" {
+    if d.kind == "channeleq" || d.kind == "character-eq" {
         db = 0.0
-        for (k = 0; k < eq.EQ_BANDS; k++) { db = db + eq.band_db(d, k, hz, 48000.0) }
+        for b in eq.bands_of(d) { db = db + eq.band_db(b, hz, 48000.0) }
         return 0.5 + db / 48.0
     }
     if d.kind == "tapesaturation" {
@@ -167,6 +168,7 @@ _curve(d: Device, u: float) -> float {
         p = u * 3.0
         return 0.1 + 0.8 * grains.grain_shape(p - math.floor(p), val(d, "shape") / 100.0) * (0.75 + 0.25 * math.cos(p * 40.0))
     }
+    if d.kind == "character-compressor" { db = -60.0 + u * 60.0  return _level(-60.0, db + character.circuit_gain(d, db)) }
     if d.kind == "limiter" { return _level(-36.0, math.min_float(-36.0 + u * 36.0 + val(d, "input_gain"), val(d, "ceiling"))) }
     if d.kind == "gate" {
         db = -80.0 + u * 80.0

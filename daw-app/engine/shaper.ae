@@ -1,0 +1,381 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// shaper.ae: the Shaper: lines drawn over a cycle of the song, each of which moves
+// one thing about a sound.
+
+exports ( shaper, shaper_late, shaper_line, SHAPER_Z )
+
+import core.curves
+import core.curves (Dot, LANES, RESTS, STRIDE, ON, RATE, DEPTH, BAND, SPLIT, TIME, PITCH)
+import core.model (Device)
+import engine.dsp
+import engine.dsp (Now, TAU, val, on, choice, fresh, set, glide, pole, gain_of, blend, put, tap, tap_between, clamp, wrap)
+import engine.eq
+import engine.eq (Shape, SECTION)
+import std.math
+
+const VOLUME: int = 0
+const WIDTH: int = 2
+const PAN: int = 3
+const FILTER: int = 4
+const CRUSH: int = 5
+const ORDER[] = [1, 6, 4, 5, 2, 3, 0]
+const EVERY: int = 16                    // frames from one look at the lines to the next
+
+// Pitch: grains of two hops, each begun where the sound best goes on from the last,
+// within `_reach` of where it should.
+_hop(rate: float) -> int { return (0.012 * rate + 0.5) as int }
+_reach(rate: float) -> int { return (0.008 * rate + 0.5) as int }
+_pitch_late(rate: float) -> int { return _hop(rate) + _reach(rate) + 2 }
+shaper_late(d: Device, rate: float) -> int {
+    if dsp.param(d, PITCH * STRIDE + ON) >= 0.5 { return _pitch_late(rate) }
+    return 0
+}
+
+// The rings: what Time reads, what Pitch does, the dry sound, and what Pitch lets by.
+_past(rate: float) -> int { return math.ceil(20.0 * rate) as int + 8 }
+_grains(rate: float) -> int { return _pitch_late(rate) + 3 * _hop(rate) + 2 * _reach(rate) + 64 }
+shaper_line(rate: float) -> int { return _past(rate) + _grains(rate) + 2 * (_pitch_late(rate) + 2) }
+
+// In z: 1 and 2 glide, 3 to 6 are where the rings are; the countdown; the beat while
+// the song stands; the trigger's level, whether it is ready and since when; what
+// Crush holds; the filter's pitch and how far in it is; Time's delay, and the one it
+// has left; Pitch's count of frames, its hop, and its two grains; then for each lane
+// where its line is and how much that is each frame, a glide, and an audio cycle's
+// place; the splits' states, and the filter's.
+const PAST_AT: int = 3
+const GRAINS_AT: int = 4
+const DRY_AT: int = 5
+const BY_AT: int = 6
+const COUNT: int = 7
+const BEAT: int = 8
+const LEVEL: int = 9
+const READY: int = 10
+const SINCE: int = 11
+const HELD: int = 12
+const TURN: int = 14
+const G: int = 15
+const IN: int = 17
+const DELAY: int = 19
+const LEFT: int = 20
+const FADE: int = 21
+const FRAMES: int = 22
+const HOP: int = 23
+const GRAIN: int = 24                    // where in the sound it is, its age, and whether it is one
+const VALUE: int = 32
+const STEP: int = 40
+const SMOOTH: int = 48
+const CYCLE: int = 56
+const SPLITS: int = 64
+const SWEEP: int = 176
+const SHAPER_Z: int = 180
+
+_filter_g(d: Device, v: float, rate: float) -> float {
+    lo = val(d, "filter_low")
+    hz = lo * math.pow(val(d, "filter_high") / lo, clamp(v, 0.0, 1.0))
+    return math.tan(TAU / 2.0 * math.min_float(hz / rate, 0.45))
+}
+// A hair on, so that a beat that is whole is not taken for the end of the last.
+_cycle(beat: float, quarters: float) -> float { return wrap(beat / quarters + 0.000000001) }
+
+shaper(d: Device, z: float[], dl: float[], dr: float[], kl: float[], kr: float[], l: float[], b: float[], n: int, now: Now) {
+    rate = now.rate
+    past = _past(rate)
+    late = shaper_late(d, rate)
+    wait = _pitch_late(rate) + 2
+    dry = past + _grains(rate)
+    by = dry + wait
+    first = fresh(z)
+    on_ = make([]int, LANES)
+    deep = make([]float, LANES)
+    quarters = make([]float, LANES)
+    band = make([]int, LANES)
+    c = make([]float, LANES * 2 * SECTION)
+    lines = make([]Dot[], LANES)
+    for (k = 0; k < LANES; k++) {
+        at = k * STRIDE
+        if dsp.param(d, at + ON) >= 0.5 { on_[k] = 1  lines[k] = curves.dots_of(d, k) }
+        deep[k] = dsp.param(d, at + DEPTH) / 100.0
+        quarters[k] = dsp.division_quarters((dsp.param(d, at + RATE) + 0.5) as int)
+        band[k] = (dsp.param(d, at + BAND) + 0.5) as int
+        if on_[k] == 1 && band[k] > 0 {
+            eq.section(c, k * 2 * SECTION, Shape.LowPass, dsp.param(d, at + SPLIT), 0.0, 0.7071067811865476, rate)
+            eq.section(c, (k * 2 + 1) * SECTION, Shape.HighPass, dsp.param(d, at + SPLIT), 0.0, 0.7071067811865476, rate)
+        }
+        set(z, SMOOTH + k, RESTS[k], first)
+        set(z, CYCLE + k, 1.0, first)
+    }
+    mix = val(d, "mix") / 100.0
+    out = gain_of(val(d, "output"))
+    set(z, 1, mix, first)
+    set(z, 2, out, first)
+    if first { z[READY] = 1.0  z[TURN] = 1.0  z[G] = -1.0  z[SINCE] = rate }
+    a = pole(20.0, rate)
+    quick = pole(0.6, rate)
+    heard = on(d, "trigger")
+    mark = gain_of(val(d, "threshold"))
+    fall = pole(30.0, rate)
+    kind = choice(d, "filter_type")
+    damp = 1.0 / val(d, "filter_resonance")
+    bits = val(d, "crush_bits")
+    fewer = math.log(val(d, "crush_decimate"))
+    step = now.bpm / 60.0 / rate
+    beat = z[BEAT]
+    if now.playing { beat = now.beat }
+    z[BEAT] = beat + n * step
+    beat = beat - late * step            // what is heard now came in that long ago
+    x = make([]float, 4)                 // a frame, and the part of it that a lane lets by
+    for (i = 0; i < n; i++) {
+        x[0] = l[i]
+        x[1] = b[i]
+        put(dl, dry, wait, z[DRY_AT] as int, x[0])
+        w = put(dr, dry, wait, z[DRY_AT] as int, x[1])
+        z[DRY_AT] = w * 1.0
+        from = dry + (w - late + wait) % wait
+        ol = dl[from]
+        or_ = dr[from]
+        if heard {
+            v = math.max_float(math.abs_float(x[0]), math.abs_float(x[1]))
+            if now.keyed { v = math.max_float(math.abs_float(kl[i]), math.abs_float(kr[i])) }
+            if v > z[LEVEL] { z[LEVEL] = v } else { glide(z, LEVEL, v, fall) }
+            z[SINCE] = z[SINCE] + 1.0
+            if z[READY] > 0.0 && z[LEVEL] >= mark && z[SINCE] >= 0.03 * rate {
+                z[READY] = 0.0
+                z[SINCE] = 0.0
+                z[COUNT] = 0.0
+                for (k = 0; k < LANES; k++) { z[CYCLE + k] = 0.0 }
+            } else if z[LEVEL] < 0.7079 * mark { z[READY] = 1.0 }
+        }
+        if z[COUNT] == 0.0 {
+            z[COUNT] = EVERY * 1.0
+            for (k = 0; k < LANES; k++) { if on_[k] == 1 { _look(z, k, lines[k], deep[k], quarters[k], beat + i * step, step, heard) } }
+            if on_[FILTER] == 1 {
+                if z[G] < 0.0 { z[G] = _filter_g(d, z[VALUE + FILTER], rate)  z[IN] = math.min_float(1.0, deep[FILTER] * 10.0) }
+                z[G + 1] = (_filter_g(d, z[VALUE + FILTER] + EVERY * z[STEP + FILTER], rate) - z[G]) / EVERY
+                z[IN + 1] = (math.min_float(1.0, deep[FILTER] * 10.0) - z[IN]) / EVERY
+            }
+        }
+        z[COUNT] = z[COUNT] - 1.0
+        for (j = 0; j < LANES; j++) {
+            k = ORDER[j]
+            if on_[k] == 0 {
+                // What remembers goes on listening.
+                if k == TIME { put(dl, 0, past, z[PAST_AT] as int, x[0])  p = put(dr, 0, past, z[PAST_AT] as int, x[1])  z[PAST_AT] = p * 1.0  z[DELAY] = 0.0  z[FADE] = 0.0 }
+                if k == PITCH { _keep(z, dl, dr, past, _grains(rate), x)  z[GRAIN + 2] = 0.0  z[GRAIN + 5] = 0.0  z[HOP] = 0.0 }
+                continue
+            }
+            if band[k] > 0 { _split(z, k, c, x, band[k]) }
+            v = z[VALUE + k] + z[STEP + k]
+            z[VALUE + k] = v
+            if k == TIME {
+                ph = _cycle(beat + (i + 1) * step, quarters[k])
+                if heard { ph = math.min_float(1.0, z[CYCLE + k] - (z[COUNT]) * step / quarters[k]) }
+                _back(z, dl, dr, past, deep[k] * curves.height(lines[k], ph) * quarters[k] / step, x, rate)
+            }
+            if k == PITCH {
+                _shift(z, dl, dr, past, v, x, rate)
+                put(dl, by, wait, z[BY_AT] as int, x[2])
+                p = put(dr, by, wait, z[BY_AT] as int, x[3])
+                z[BY_AT] = p * 1.0
+                if band[k] > 0 { from = by + (p - late + wait) % wait  x[2] = dl[from]  x[3] = dr[from] }
+            }
+            if k == FILTER { _sweep(z, kind, damp, x) }
+            if k == CRUSH { _crush(z, clamp(v, 0.0, 1.0), bits, fewer, x) }
+            if k == WIDTH || k == PAN || k == VOLUME {
+                s = glide(z, SMOOTH + k, v, quick)
+                if k == VOLUME { x[0] = x[0] * s  x[1] = x[1] * s }
+                if k == WIDTH { mid = 0.5 * (x[0] + x[1])  side = (x[0] - x[1]) * s  x[0] = mid + side  x[1] = mid - side }
+                if k == PAN {
+                    q = TAU / 4.0 * clamp(s, 0.0, 1.0)
+                    x[0] = x[0] * math.min_float(1.0, 1.4142135623730951 * math.cos(q))
+                    x[1] = x[1] * math.min_float(1.0, 1.4142135623730951 * math.sin(q))
+                }
+            }
+            if band[k] > 0 { x[0] = x[0] + x[2]  x[1] = x[1] + x[3] }
+        }
+        m = glide(z, 1, mix, a)
+        g = glide(z, 2, out, a)
+        l[i] = blend(ol, x[0], m) * g
+        b[i] = blend(or_, x[1], m) * g
+    }
+}
+
+// Where a line is now, and where by the next look; round the end of a cycle, up to
+// its end.
+_look(z: float[], k: int, line: Dot[], deep: float, quarters: float, beat: float, step: float, heard: bool) {
+    p = 0.0
+    q = 0.0
+    if heard {
+        p = z[CYCLE + k]
+        q = math.min_float(1.0, p + EVERY * step / quarters)
+        z[CYCLE + k] = q
+    } else {
+        p = _cycle(beat, quarters)
+        q = _cycle(beat + EVERY * step, quarters)
+        if q < p { q = 1.0 }
+    }
+    rest = RESTS[k]
+    z[VALUE + k] = rest + deep * (curves.height(line, p) - rest)
+    z[STEP + k] = (rest + deep * (curves.height(line, q) - rest) - z[VALUE + k]) / EVERY
+}
+
+// The lows or the highs in x[0] and x[1], and the others in the rest of it.
+_split(z: float[], k: int, c: float[], x: float[], band: int) {
+    low = k * 2 * SECTION
+    high = low + SECTION
+    for (s = 0; s < 2; s++) {
+        at = SPLITS + k * 16 + s * 8
+        lo = eq.hear(c, low, z, at + 2, eq.hear(c, low, z, at, x[s]))
+        hi = eq.hear(c, high, z, at + 6, eq.hear(c, high, z, at + 4, x[s]))
+        if band == 1 { x[s] = lo  x[s + 2] = hi } else { x[s] = hi  x[s + 2] = lo }
+    }
+}
+
+// The sound of `delay` frames ago. Where the line jumps, the old place is faded out of
+// over five milliseconds.
+_back(z: float[], dl: float[], dr: float[], size: int, frames: float, x: float[], rate: float) {
+    put(dl, 0, size, z[PAST_AT] as int, x[0])
+    w = put(dr, 0, size, z[PAST_AT] as int, x[1])
+    z[PAST_AT] = w * 1.0
+    delay = clamp(frames, 0.0, 20.0 * rate)
+    if math.abs_float(delay - z[DELAY]) > 64.0 { z[LEFT] = z[DELAY]  z[FADE] = 1.0 }
+    z[DELAY] = delay
+    x[0] = _read(dl, size, w, delay)
+    x[1] = _read(dr, size, w, delay)
+    if z[FADE] > 0.0 {
+        x[0] = blend(x[0], _read(dl, size, w, z[LEFT]), z[FADE])
+        x[1] = blend(x[1], _read(dr, size, w, z[LEFT]), z[FADE])
+        z[FADE] = z[FADE] - 1.0 / (0.005 * rate)
+    }
+}
+_read(xs: float[], size: int, w: int, delay: float) -> float {
+    if delay < 1.0 { return tap_between(xs, 0, size, w, delay) }
+    return tap(xs, 0, size, w, delay)
+}
+
+_sweep(z: float[], kind: int, k: float, x: float[]) {
+    z[G] = z[G] + z[G + 1]
+    z[IN] = z[IN] + z[IN + 1]
+    g = z[G]
+    a1 = 1.0 / (1.0 + g * (g + k))
+    for (c = 0; c < 2; c++) {
+        s = SWEEP + c * 2
+        v3 = x[c] - z[s + 1]
+        v1 = a1 * (z[s] + g * v3)
+        v2 = z[s + 1] + g * v1
+        z[s] = 2.0 * v1 - z[s]
+        z[s + 1] = 2.0 * v2 - z[s + 1]
+        y = v2
+        if kind == 1 { y = k * v1 }
+        if kind == 2 { y = x[c] - k * v1 - v2 }
+        x[c] = blend(x[c], y, z[IN])
+    }
+}
+
+_crush(z: float[], much: float, bits: float, fewer: float, x: float[]) {
+    if much < 0.0001 { z[TURN] = 1.0  return }
+    levels = math.pow(2.0, 15.0 + much * (bits - 16.0))
+    z[TURN] = z[TURN] + math.exp(-much * fewer)
+    if z[TURN] >= 1.0 {
+        z[TURN] = wrap(z[TURN])
+        for (c = 0; c < 2; c++) { z[HELD + c] = math.floor(x[c] * levels + 0.5) / levels }
+    }
+    wet = math.min_float(1.0, much * 10.0)
+    for (c = 0; c < 2; c++) { x[c] = blend(x[c], z[HELD + c], wet) }
+}
+
+_keep(z: float[], dl: float[], dr: float[], base: int, size: int, x: float[]) {
+    put(dl, base, size, z[GRAINS_AT] as int, x[0])
+    w = put(dr, base, size, z[GRAINS_AT] as int, x[1])
+    z[GRAINS_AT] = w * 1.0
+    z[FRAMES] = z[FRAMES] + 1.0
+}
+
+_shift(z: float[], dl: float[], dr: float[], base: int, v: float, x: float[], rate: float) {
+    hop = _hop(rate)
+    size = _grains(rate)
+    late = _pitch_late(rate)
+    _keep(z, dl, dr, base, size, x)
+    ratio = math.pow(2.0, (v - 0.5) * 2.0)
+    frames = z[FRAMES]
+    if z[HOP] == 0.0 {
+        old = GRAIN
+        if z[GRAIN + 5] > 0.0 && (z[GRAIN + 2] == 0.0 || z[GRAIN + 4] > z[GRAIN + 1]) { old = GRAIN + 3 }
+        if z[old + 2] == 0.0 { z[old] = frames - late  z[old + 1] = hop * 1.0  z[old + 2] = 1.0 }      // the first, half-way through already
+        other = GRAIN + 3
+        if old == other { other = GRAIN }
+        ideal = frames - late - (ratio - 1.0) * hop
+        whole = math.floor(ideal + 0.5)
+        // As far between two frames as the old one is, or each would be a little out with the last.
+        z[other] = whole + z[old] - math.floor(z[old] + 0.5) + _splice(z, dl, dr, base, size, z[old], whole, (ratio * hop) as int, _reach(rate))
+        z[other + 1] = 0.0
+        z[other + 2] = 1.0
+    }
+    z[HOP] = z[HOP] + 1.0
+    if z[HOP] >= hop { z[HOP] = 0.0 }
+    w = z[GRAINS_AT] as int
+    x[0] = 0.0
+    x[1] = 0.0
+    for (at = GRAIN; at < GRAIN + 6; at = at + 3) {
+        if z[at + 2] > 0.0 {
+            shape = 0.5 - 0.5 * math.cos(TAU * z[at + 1] / (2.0 * hop))
+            back = math.max_float(2.0, frames - z[at])
+            x[0] = x[0] + shape * tap(dl, base, size, w, back)
+            x[1] = x[1] + shape * tap(dr, base, size, w, back)
+            z[at] = math.min_float(z[at] + ratio, frames - 1.0)
+            z[at + 1] = z[at + 1] + 1.0
+            if z[at + 1] >= 2.0 * hop { z[at + 2] = 0.0 }
+        }
+    }
+}
+
+// How far from where a grain should begin the sound goes on best from the one at
+// `from`: looked for coarsely, and then about the best.
+_splice(z: float[], dl: float[], dr: float[], base: int, size: int, from: float, ideal: float, whole: int, reach: int) -> int {
+    span = math.min_int(whole, (z[FRAMES] - math.floor(from + 0.5)) as int)      // no more than there is of it yet
+    w = z[GRAINS_AT] as int
+    a = _place(w, z[FRAMES], from, size)
+    c = _place(w, z[FRAMES], ideal, size)
+    room = (z[FRAMES] - 2.0 - ideal) as int - span      // past which it has not been yet
+    best = 0
+    top = _alike(dl, dr, base, size, a, c, span, 8)
+    if room < 0 { top = -2.0 }
+    for (o = -reach; o <= reach && o <= room; o = o + 4) {
+        v = _alike(dl, dr, base, size, a, (c + o + size) % size, span, 8)
+        if _better(v, top) { top = v  best = o }
+    }
+    if best == 0 { return 0 }
+    near = best
+    top = _alike(dl, dr, base, size, a, (c + near + size) % size, span, 2)
+    for (o = near - 3; o <= near + 3 && o <= room; o++) {
+        if o >= -reach && o <= reach && o != near {
+            v = _alike(dl, dr, base, size, a, (c + o + size) % size, span, 2)
+            if _better(v, top) { top = v  best = o }
+        }
+    }
+    return best
+}
+// By enough to matter: or a sound that is not shifted would not be let alone.
+_better(v: float, than: float) -> bool { return v > than + 0.0001 * math.abs_float(than) + 0.000000001 }
+_place(w: int, frames: float, at: float, size: int) -> int { return (w - (frames - math.floor(at + 0.5)) as int + 2 * size) % size }
+
+_alike(dl: float[], dr: float[], base: int, size: int, a: int, c: int, span: int, step: int) -> float {
+    xy = 0.0
+    yy = 0.000000000001
+    p = base + a
+    q = base + c
+    end = base + size
+    for (j = 0; j < span; j = j + step) {
+        u = dl[p] + dr[p]
+        v = dl[q] + dr[q]
+        xy = xy + u * v
+        yy = yy + v * v
+        p = p + step
+        q = q + step
+        if p >= end { p = p - size }
+        if q >= end { q = q - size }
+    }
+    return xy / math.sqrt(yy)
+}

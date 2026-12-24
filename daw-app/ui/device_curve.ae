@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// device_curve.ae: the Shaper's lines, to be drawn on: a point is dragged, a stretch
+// between two is bent, and a double click makes a point or takes it away.
+
+exports ( curve_picture )
+
+import core.curves
+import core.curves (Dot, LANES, STRIDE, ON, MOST_DOTS)
+import core.model (Device)
+import engine.dsp (clamp)
+import scenekit.menu
+import scenekit.menu (MenuItem)
+import scenekit.scene
+import scenekit.scene (element, wash, line_at, circle, touch_area, dragged, double_clicked)
+import std.math
+import ui.studio
+import ui.studio (Studio)
+import ui.tokens
+import ui.widgets (opener)
+
+const STEPS: int = 160
+const EDGE: float = 6.0
+const NEAR: float = 9.0
+const BENT: int = 100                    // held: not a point, but the stretch after this less this many
+
+_x(v: float, w: float) -> float { return EDGE + v * (w - 2.0 * EDGE) }
+_y(v: float, h: float) -> float { return h - EDGE - v * (h - 2.0 * EDGE) }
+
+// `lane` is the one to draw on; past the last, all that are on are shown.
+curve_picture(_ctx: ptr, st: *Studio, d: Device, lane: int, x: float, y: float, w: float, h: float, hex: int) {
+    element(_ctx, x, y, w, h) {
+        wash(0.0, 0.0, w, h, 4.0, 0x17181b, 1.0)
+        for (i = 1; i < 8; i++) { line_at(_x(i / 8.0, w), 3.0, _x(i / 8.0, w), h - 3.0, 0.5, tokens.WHITE, 0.05 + 0.05 * (1 - i % 2)) }
+        line_at(3.0, h / 2.0, w - 3.0, h / 2.0, 0.5, tokens.WHITE, 0.07)
+        if lane >= LANES {
+            for (k = 0; k < LANES; k++) { if d.params[k * STRIDE + ON].value >= 0.5 { _line(curves.dots_of(d, k), w, h, hex, 0.8) } }
+            return
+        }
+        dots = curves.dots_of(d, lane)
+        ink = hex
+        if d.params[lane * STRIDE + ON].value < 0.5 { ink = 0x6a6c72 }
+        _line(dots, w, h, ink, 1.0)
+        for q in dots { circle(_x(q.x, w), _y(q.y, h), 3.6, ink)  circle(_x(q.x, w), _y(q.y, h), 1.8, 0x17181b) }
+        id = d.id
+        touch_area("${d.name} curve") {
+            dragged() callback |phase: int, mx: float, my: float| {
+                at = clamp((mx - EDGE) / (w - 2.0 * EDGE), 0.0, 1.0)
+                up = clamp((h - EDGE - my) / (h - 2.0 * EDGE), 0.0, 1.0)
+                if phase == scene.DRAG_START { st.eq_held = _taken(dots, mx, my, w, h)  st.pressed = Dot { x: at, y: up, bend: 0.0 }  return }
+                if phase == scene.DRAG_MOVE { studio.set_params(st, id, curves.writes(lane, _dragged(dots, st.eq_held, at, up))) }
+                if phase == scene.DRAG_END { studio.end_gesture(st) }
+            }
+            double_clicked() callback {
+                studio.set_params(st, id, curves.writes(lane, _pressed_twice(dots, st.eq_held, st.pressed)))
+                studio.end_gesture(st)
+            }
+        }
+        name = curves.outline_of(lane, dots)
+        if name == "" { name = "Own shape" }
+        opener(w - 98.0, 4.0, 94.0, name, "${d.name} shape") callback |mx: float, my: float| {
+            MenuItem[] items = []
+            for (i = 0; i < curves.outline_count(lane); i++) { one = curves.outline_name(lane, i)  items.push(menu.item(i, one, "", one == name)) }
+            studio.open_menu(st, items, mx, my) callback |i: int| { studio.set_params(st, id, curves.writes(lane, curves.outline_dots(lane, i)))  studio.end_gesture(st) }
+        }
+    }
+}
+
+_line(_ctx: ptr, dots: Dot[], w: float, h: float, hex: int, a: float) {
+    for (i = 0; i + 1 < dots.len; i++) {
+        p = dots[i]
+        q = dots[i + 1]
+        n = math.max_int(1, ((q.x - p.x) * STEPS) as int)
+        if p.bend == 0.0 { n = 1 }
+        was = p.y
+        for (k = 1; k <= n; k++) {
+            y = curves.along(p, q, k * 1.0 / n)
+            line_at(_ctx, _x(p.x + (q.x - p.x) * (k - 1) / n, w), _y(was, h), _x(p.x + (q.x - p.x) * k / n, w), _y(y, h), 1.5, hex, a)
+            was = y
+        }
+    }
+}
+
+// What is under the pointer: a point, or the stretch it is over.
+_taken(dots: Dot[], mx: float, my: float, w: float, h: float) -> int {
+    best = -1
+    far = NEAR
+    for (k = 0; k < dots.len; k++) {
+        dx = _x(dots[k].x, w) - mx
+        dy = _y(dots[k].y, h) - my
+        off = math.sqrt(dx * dx + dy * dy)
+        if off < far { far = off  best = k }
+    }
+    if best >= 0 { return best }
+    for (k = 0; k + 1 < dots.len; k++) { if mx >= _x(dots[k].x, w) && mx <= _x(dots[k + 1].x, w) { best = BENT + k } }
+    return best
+}
+
+_dragged(dots: Dot[], held: int, x: float, y: float) -> Dot[] {
+    Dot[] out = []
+    for q in dots { out.push(q) }
+    if held >= BENT { k = held - BENT  if k + 1 < out.len { out[k].bend = curves.bend_through(out[k], out[k + 1], y) }  return out }
+    if held < 0 || held >= out.len { return out }
+    out[held].y = y
+    if held > 0 && held < out.len - 1 { out[held].x = clamp(x, out[held - 1].x, out[held + 1].x) }
+    return out
+}
+
+_pressed_twice(dots: Dot[], held: int, at: Dot) -> Dot[] {
+    Dot[] out = []
+    if held >= 0 && held < BENT {        // the ends stay
+        for (k = 0; k < dots.len; k++) { if k != held || k == 0 || k == dots.len - 1 { out.push(dots[k]) } }
+        return out
+    }
+    put_ = dots.len >= MOST_DOTS
+    for q in dots {
+        if !put_ && q.x > at.x { out.push(at)  put_ = true }
+        out.push(q)
+    }
+    return out
+}

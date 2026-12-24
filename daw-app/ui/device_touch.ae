@@ -8,9 +8,10 @@
 exports ( eq_picture, step_picture )
 
 import core.devices
-import core.model (Device)
-import engine.dsp (val, on, choice, clamp)
+import core.model (Device, Param)
+import engine.dsp (choice, clamp)
 import engine.eq
+import engine.eq (Band)
 import engine.modulation
 import scenekit.paint
 import scenekit.scene
@@ -27,23 +28,33 @@ const TALL_DB: float = 24.0              // from the middle to either edge
 _x_of(hz: float, w: float) -> float { return w * math.log(hz / 20.0) / math.log(1000.0) }
 _y_of(db: float, h: float) -> float { return clamp(h / 2.0 - db / TALL_DB * h / 2.0, 5.0, h - 5.0) }
 
-_node(d: Device, band: int, w: float, h: float) -> (float, float) {
+_node(b: Band, w: float, h: float) -> (float, float) {
     db = 0.0
-    if eq.has_gain(eq.shape_of(d, band)) { db = val(d, "band${band}_gain2") }
-    return _x_of(val(d, "band${band}_freq"), w), _y_of(db, h)
+    if eq.has_gain(b.shape) { db = b.db }
+    return _x_of(b.hz, w), _y_of(db, h)
 }
 
-_nearest(d: Device, x: float, y: float, w: float, h: float) -> int {
+_nearest(bands: Band[], x: float, y: float, w: float, h: float) -> int {
     best = -1
     far = 18.0                           // no further off than this
-    for (k = 0; k < eq.EQ_BANDS; k++) {
-        if on(d, "band${k}_enabled") {
-            nx, ny = _node(d, k, w, h)
+    for (k = 0; k < bands.len; k++) {
+        if bands[k].on {
+            nx, ny = _node(bands[k], w, h)
             off = math.sqrt((nx - x) * (nx - x) + (ny - y) * (ny - y))
             if off < far { far = off  best = k }
         }
     }
     return best
+}
+
+// The card turned to a band: on the page it is at, if that is of bands too.
+_turn_to(st: *Studio, d: Device, band: int) {
+    def = devices.find(d.kind)
+    pages = devices.pages_of(def)
+    if devices.page_bands(def, pages[studio.page_of(st, d.id)]) <= band {
+        for (i = 0; i < pages.len; i++) { if pages[i] == "Band" { studio.turn_page(st, d.id, i) } }
+    }
+    studio.turn_band(st, d.id, band)
 }
 
 eq_picture(_ctx: ptr, st: *Studio, d: Device, x: float, y: float, w: float, h: float, hex: int) {
@@ -61,10 +72,11 @@ eq_picture(_ctx: ptr, st: *Studio, d: Device, x: float, y: float, w: float, h: f
             px = nx
             py = ny
         }
-        lit = studio.page_of(st, d.id)
-        for (k = 0; k < eq.EQ_BANDS; k++) {
-            if on(d, "band${k}_enabled") {
-                nx, ny = _node(d, k, w, h)
+        lit = studio.band_of(st, d.id)
+        bands = eq.bands_of(d)
+        for (k = 0; k < bands.len; k++) {
+            if bands[k].on {
+                nx, ny = _node(bands[k], w, h)
                 ink = hex
                 if k == lit { ink = tokens.WHITE }
                 circle(nx, ny, 6.0, ink)
@@ -75,22 +87,28 @@ eq_picture(_ctx: ptr, st: *Studio, d: Device, x: float, y: float, w: float, h: f
         touch_area("${d.name} curve") {
             dragged() callback |phase: int, mx: float, my: float| {
                 if phase == scene.DRAG_START {
-                    st.eq_held = _nearest(d, mx, my, w, h)
-                    if st.eq_held >= 0 { studio.turn_page(st, id, st.eq_held) }
+                    st.eq_held = _nearest(bands, mx, my, w, h)
+                    if st.eq_held >= 0 { _turn_to(st, d, st.eq_held) }
                     return
                 }
                 k = st.eq_held
                 if k < 0 { return }
+                pitch, gain, _switch = eq.band_names(d, k)
                 hz = 20.0 * math.pow(1000.0, clamp(mx / w, 0.0, 1.0))
-                if eq.has_gain(eq.shape_of(d, k)) {
+                if eq.has_gain(bands[k].shape) {
                     db = clamp((h / 2.0 - my) / (h / 2.0) * TALL_DB, -TALL_DB, TALL_DB)
-                    studio.set_two_params(st, id, "band${k}_freq", hz, "band${k}_gain2", db)
-                } else { studio.set_param(st, id, "band${k}_freq", hz) }
+                    Param[] vs = []
+                    vs.push(Param { id: pitch, value: hz })
+                    vs.push(Param { id: gain, value: db })
+                    studio.set_params(st, id, vs)
+                } else { studio.set_param(st, id, pitch, hz) }
                 if phase == scene.DRAG_END { studio.end_gesture(st) }
             }
             double_clicked() callback {
                 k = st.eq_held
-                if k >= 0 && eq.has_gain(eq.shape_of(d, k)) { studio.set_param(st, id, "band${k}_gain2", 0.0)  studio.end_gesture(st) }
+                if k < 0 { return }
+                _pitch, gain, _switch = eq.band_names(d, k)
+                if eq.has_gain(bands[k].shape) { studio.set_param(st, id, gain, 0.0)  studio.end_gesture(st) }
             }
         }
     }

@@ -11,7 +11,7 @@
 exports ( to_json, from_json, left_out, save, FORMAT, PROJECT_FILE, EXTENSION )
 
 import core.model
-import core.model (Project, Track, TrackKind, Clip, MidiClip, Note, Device, Param, Send, Section, Asset, Synth, Lane, Target, Point, What)
+import core.model (Project, Track, TrackKind, Clip, MidiClip, Note, Device, Link, Param, Send, Section, Asset, Synth, Lane, Target, Point, What)
 import core.automation
 import core.devices
 import core.tempo
@@ -152,6 +152,20 @@ _device(d: Device) -> ptr {
     for v in d.params { json.set(ps, v.id, json.num(v.value)) }
     json.set(o, "params", ps)
     if d.key != 0 { json.set(o, "sidechain", json.from_int(d.key)) }
+    if d.links.len > 0 {
+        ks = json.arr()
+        for k in d.links {
+            g = json.obj()
+            json.set(g, "target", json.from_int(k.target))
+            q = json.obj()
+            json.set(q, "builtin", json.str(k.param))
+            json.set(g, "param", q)
+            json.set(g, "min", json.num(k.lo))
+            json.set(g, "max", json.num(k.hi))
+            json.push(ks, g)
+        }
+        json.set(o, "links", ks)
+    }
     if d.preset != "" { json.set(o, "preset", json.str(d.preset)) }
     return o
 }
@@ -447,7 +461,14 @@ _read_track(o: ptr, ours: bool) -> Track {
                 if ours && r.id == "sync" && devices.kind_of(def) == "delay" && _get(vs, "sync") == null { v = 0.0 }
                 params.push(Param { id: r.id, value: v })
             }
-            t.devices.push(Device { id: _long(d, "id", 0), kind: devices.kind_of(def), name: devices.name_of(def), enabled: _bool(d, "enabled"), params: params, key: _long(d, "sidechain", 0), preset: _str(d, "preset") })
+            Link[] ks = []
+            all = _get(d, "links")
+            for (j = 0; j < _len(all); j++) {
+                e = _at(all, j)
+                moved = _str(_get(e, "param"), "builtin")
+                if moved != "" { ks.push(Link { target: _long(e, "target", 0), param: moved, lo: _num(e, "min", 0.0), hi: _num(e, "max", 0.0) }) }
+            }
+            t.devices.push(Device { id: _long(d, "id", 0), kind: devices.kind_of(def), name: devices.name_of(def), enabled: _bool(d, "enabled"), params: params, key: _long(d, "sidechain", 0), preset: _str(d, "preset"), links: ks })
         }
     }
     ss = _get(o, "sends")
@@ -524,7 +545,7 @@ _past_every_id(p: *Project) {
 
 // ── What is not kept ───────────────────────────────────────────────────────
 
-const KNOWN: string = " id kind name color gain pan trim width mono mute solo arm monitor clips midi_clips synth devices sends automation asset start source_offset source_length takes fades disabled length notes plugin enabled params transport master_gain master_mute tracks assets next_id sections input output state instrument_plugin master_automation "
+const KNOWN: string = " id kind name links color gain pan trim width mono mute solo arm monitor clips midi_clips synth devices sends automation asset start source_offset source_length takes fades disabled length notes plugin enabled params transport master_gain master_mute tracks assets next_id sections input output state instrument_plugin master_automation "
 
 _note(out: string, what: string) -> string {
     if string.contains(out, what) == 1 { return out }

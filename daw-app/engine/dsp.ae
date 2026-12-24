@@ -7,7 +7,7 @@
 
 exports (
     Now, TAU, val, on, choice, fresh, set, glide, pole, gain_of, db_of, blend, clamp, tanh_, wrap,
-    tap, tap_between, put, svf_design, svf, onepole, onepole_gain, dc_block, shelf, biquad_pass, biquad_turn, biquad, half_design, half_up, half_down, HALF_LONG, HALF_SHORT, OVER_SIZE,
+    tap, tap_between, put, svf_design, svf, onepole, onepole_gain, dc_block, squash, smear, wander, set_off, param, shelf, biquad_pass, biquad_turn, biquad, half_design, half_up, half_down, HALF_LONG, HALF_SHORT, OVER_SIZE,
     over_design, twice, once, four_times, once_of_four, times, back, BIG_OVER_SIZE, over_late, look_ahead, LOOK_SIZE, peak_design, true_peak, PEAK_SIZE, division_quarters,
     lfo_begin, lfo_tick, random, mix_gains
 )
@@ -20,13 +20,17 @@ const TAU: float = 6.283185307179586
 
 // Where the song is as a device is given its frames: `beat` in quarter notes at
 // the first of them. `keyed`: it listens to another track, and not to its own sound.
-struct Now { rate: float  bpm: float  beat: float  playing: bool  keyed: bool }
+// `key` is the song's, 1 for C to 12 for B and 0 for none, and `minor`.
+struct Now { rate: float  bpm: float  beat: float  playing: bool  keyed: bool  key: int  minor: bool }
 
 // ── Parameters ─────────────────────────────────────────────────────────────
 
 val(d: Device, id: string) -> float { return model.param_value(d, id, 0.0) }
 on(d: Device, id: string) -> bool { return model.param_value(d, id, 0.0) >= 0.5 }
 choice(d: Device, id: string) -> int { return (model.param_value(d, id, 0.0) + 0.5) as int }
+
+// By its place: for a device with hundreds, whose order core.devices gives.
+param(d: Device, i: int) -> float { return d.params[i].value }
 
 // ── Numbers ────────────────────────────────────────────────────────────────
 
@@ -50,6 +54,12 @@ tanh_(x: float) -> float {
     return (e - 1.0) / (e + 1.0)
 }
 
+// Nearly a tanh, for next to nothing.
+squash(x: float) -> float {
+    c = clamp(x, -3.0, 3.0)
+    return c * (27.0 + c * c) / (27.0 + 9.0 * c * c)
+}
+
 // Dry and wet at equal power, for signals as alike as `alike`.
 mix_gains(mix: float, alike: float) -> (float, float) {
     d = 1.0 - mix
@@ -64,6 +74,22 @@ random(z: float[], at: int) -> float {
     s = (s * 1664525 + 1013904223) & 4294967295
     z[at] = s * 1.0
     return (s >> 8) / 8388608.0 - 1.0
+}
+
+// A slow walk between -1 and 1: from one number of chance to the next, evenly. Four
+// floats: where from, where to, how far along, and chance's own.
+wander(z: float[], at: int, step: float) -> float {
+    z[at + 2] = z[at + 2] + step
+    if z[at + 2] >= 1.0 { z[at + 2] = wrap(z[at + 2])  z[at] = z[at + 1]  z[at + 1] = random(z, at + 3) }
+    return z[at] + (z[at + 1] - z[at]) * (0.5 - 0.5 * math.cos(TAU / 2.0 * z[at + 2]))
+}
+
+// Where it sets off from and for, by a number: the same walk for the same one.
+set_off(z: float[], at: int, seed: float) {
+    z[at + 3] = seed
+    z[at] = random(z, at + 3)
+    z[at + 1] = random(z, at + 3)
+    z[at + 2] = 0.0
 }
 
 // ── Values that move smoothly ──────────────────────────────────────────────
@@ -131,6 +157,14 @@ tap_between(xs: float[], base: int, len: int, w: int, d: float) -> float {
     if c < 0 { c = c + len }
     y0 = xs[base + i]
     return y0 + f * (xs[base + c] - y0)
+}
+
+// An all-pass on a ring of its own: each sound smeared over `d` frames and again.
+smear(xs: float[], base: int, size: int, w: int, x: float, d: float, g: float) -> float {
+    old = tap_between(xs, base, size, w, d - 1.0)
+    v = x + g * old
+    put(xs, base, size, w, v)
+    return old - g * v
 }
 
 // ── Filters ────────────────────────────────────────────────────────────────

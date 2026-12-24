@@ -1,0 +1,536 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// character.ae: the Character Compressor, six circuits on one core, and the
+// Character EQ: twelve bands in the manner of old desks, with what those did to a
+// sound besides.
+
+exports (
+    character_compressor, compressor_late, compressor_line, PRESS_Z, circuit_gain, character_eq, TWELVE_Z, TWELVE_LATE, TWELVE_LINE
+)
+
+import core.model (Device)
+import engine.dsp
+import engine.dsp (Now, TAU, val, on, choice, fresh, set, glide, pole, gain_of, db_of, blend, put, clamp)
+import engine.eq
+import engine.eq (Shape, SECTION, BAND_Z)
+import std.math
+
+// ── Character Compressor ───────────────────────────────────────────────────
+
+const CLEAN: int = 0
+const VARI_MU: int = 1
+const BUS: int = 2
+const FET: int = 3
+const OPTO: int = 4
+const RMS: int = 5
+
+// The share of a circuit's own drive, and how lopsided it is.
+const HEAT[] = [0.0, 0.6, 0.35, 0.9, 0.5, 0.3]
+const LEAN[] = [0.0, 0.15, 0.0, 0.1, 0.2, 0.0]
+// How long each averages the sound it goes by, in ms: 0 for its peaks.
+const MEANS[] = [0.0, 5.0, 0.0, 0.0, 10.0, 20.0]
+
+_look(d: Device, rate: float) -> int { return (val(d, "lookahead") * rate / 1000.0 + 0.5) as int }
+_over(d: Device) -> int {
+    if choice(d, "model") == CLEAN { return 1 }
+    if on(d, "oversampling") { return 4 }
+    return 2
+}
+compressor_late(d: Device, rate: float) -> int { return _look(d, rate) + dsp.over_late(_over(d)) }
+_ring(rate: float) -> int { return math.ceil(0.02 * rate) as int + 64 }
+compressor_line(rate: float) -> int { return 2 * _ring(rate) }
+
+_slope(ratio: float) -> float {
+    if ratio >= 29.5 { return -1.0 }
+    return 1.0 / ratio - 1.0
+}
+_soft(over: float, knee: float, slope: float) -> float {
+    if knee > 0.0 && math.abs_float(over) <= 0.5 * knee { t = over + 0.5 * knee  return slope * t * t / (2.0 * knee) }
+    return slope * math.max_float(0.0, over)
+}
+
+// A tube bends the more the more there is: its slope at a level, which is added up
+// from where its knee begins to what it does.
+_tube_slope(over: float, ratio: float, knee: float) -> float {
+    n = clamp((over + 0.5 * knee) / 20.0, 0.0, 1.0)
+    eff = math.max_float(1.0 + (ratio - 1.0) * math.pow(n, 0.7), 1.0 + 19.0 * n * n * n)
+    return clamp((over + 0.5 * knee) / knee, 0.0, 1.0) * (1.0 / eff - 1.0)
+}
+_tube_knee(ratio: float) -> float { return 4.0 + 16.0 * (10.0 - math.min_float(ratio, 10.0)) / 9.0 }
+
+// That in a table of `steps`, from the start of the knee to 20 dB over.
+_tube_table(out: float[], at: int, steps: int, ratio: float) {
+    knee = _tube_knee(ratio)
+    h = (20.0 + 0.5 * knee) / steps
+    out[at] = 0.0
+    was = _tube_slope(-0.5 * knee, ratio, knee)
+    for (i = 0; i < steps; i++) {
+        now = _tube_slope(-0.5 * knee + h * (i + 1), ratio, knee)
+        out[at + i + 1] = out[at + i] + 0.5 * (was + now) * h
+        was = now
+    }
+}
+_tube(table: float[], at: int, steps: int, over: float, ratio: float) -> float {
+    knee = _tube_knee(ratio)
+    if over <= -0.5 * knee { return 0.0 }
+    p = (over + 0.5 * knee) / (20.0 + 0.5 * knee) * steps
+    if p >= steps { return table[at + steps] + _tube_slope(20.0, ratio, knee) * (over - 20.0) }
+    i = p as int
+    return blend(table[at + i], table[at + i + 1], p - i)
+}
+
+// What a circuit takes of a level, in dB, 0 or less. `table` is for the tube.
+_taken(model: int, over: float, ratio: float, knee: float, range: float, table: float[], at: int, steps: int) -> float {
+    g = 0.0
+    if model == CLEAN { g = _soft(over, knee, _slope(ratio)) }
+    if model == VARI_MU { g = _tube(table, at, steps, over, ratio) }
+    if model == BUS { g = _soft(over + 3.0 * math.max_float(0.0, 10.0 - ratio) / 8.0, 4.0, _slope(ratio)) }
+    if model == FET {
+        k = 4.0
+        if ratio >= 25.0 { k = 12.0 + 8.0 * clamp(over / 4.0, 0.0, 1.0) }      // every button in
+        g = _soft(over, k, _slope(ratio))
+    }
+    if model == OPTO { if ratio < 5.5 { g = _soft(over, 10.0, _slope(3.0)) } else { g = _soft(over, 6.0, _slope(8.0)) } }
+    if model == RMS { g = _soft(over, 10.0 + 10.0 * clamp((ratio - 1.0) / 9.0, 0.0, 1.0), _slope(ratio)) }
+    return math.min_float(0.0, math.max_float(g, -range))
+}
+
+// The same for a picture: near enough with a short table.
+circuit_gain(d: Device, level: float) -> float {
+    table = make([]float, 25)
+    model = choice(d, "model")
+    if model == VARI_MU { _tube_table(table, 0, 24, val(d, "ratio")) }
+    return _taken(model, level - val(d, "threshold"), val(d, "ratio"), val(d, "knee"), val(d, "range"), table, 0, 24)
+}
+
+// In z: 1 to 3 glide; each side's gain, its mean and how long it is held; what the
+// circuits remember; what its table was made for; the filters of what it goes by and
+// of its rider, and their states; the oversampler; the table.
+const GAIN: int = 4
+const MEAN: int = 6
+const HOLD: int = 8
+const DC: int = 10
+const LONG: int = 14                     // how hard it has worked of late
+const GLOW: int = 15                     // and an Opto's cell
+const SLOW: int = 16                     // the rider's long mean, and its short
+const QUICK: int = 17
+const TUBE_OF: int = 19
+const CUT: int = 24
+const BELL: int = 32
+const TILT: int = 40
+const WEIGHT: int = 48
+const PAST: int = 80
+const OVER: int = 120
+const TABLE: int = 640
+const STEPS: int = 256
+const PRESS_Z: int = 900
+
+character_compressor(d: Device, z: float[], dl: float[], dr: float[], kl: float[], kr: float[], l: float[], b: float[], n: int, now: Now) {
+    rate = now.rate
+    model = choice(d, "model")
+    threshold = val(d, "threshold")
+    ratio = val(d, "ratio")
+    knee = val(d, "knee")
+    range = val(d, "range")
+    by = _over(d)
+    look = _look(d, rate)
+    late = look + dsp.over_late(by)
+    size = _ring(rate)
+    first = fresh(z)
+    if first { dsp.over_design(z, OVER)  z[SLOW] = -1.0 }
+    if model == VARI_MU && z[TUBE_OF] != ratio { z[TUBE_OF] = ratio  _tube_table(z, TABLE, STEPS, ratio) }
+    timed = model <= FET                 // the last two go by times of their own
+    release = val(d, "release")
+    up = pole(val(d, "attack"), rate)
+    if model == OPTO { up = pole(10.0, rate) }
+    if model == RMS { up = pole(2.0, rate) }
+    down = pole(release, rate)
+    down_late = down
+    if timed && on(d, "adapt") {         // slower to let go the longer it has held
+        down_late = pole(4.0 * release, rate)
+        if model == BUS { down = pole(100.0, rate)  down_late = pole(1200.0, rate) }
+    }
+    if model == OPTO { down = pole(60.0, rate)  down_late = pole(2500.0, rate) }
+    if model == RMS { down = pole(90.0, rate)  down_late = down }
+    hold = 0.0
+    if timed { hold = math.floor(val(d, "hold") * rate / 1000.0) }
+    link = val(d, "stereo_link") / 100.0
+    middle = on(d, "ms_mode")
+    mean = pole(MEANS[model], rate)
+    long_ = pole(800.0, rate)
+    charge = pole(1500.0, rate)
+    fade = pole(6000.0, rate)
+
+    cut = on(d, "sc_hpf_on")
+    if cut { eq.section(z, CUT, Shape.HighPass, val(d, "sc_hpf_freq"), 0.0, 0.7071, rate) } else { z[PAST] = 0.0  z[PAST + 1] = 0.0  z[PAST + 2] = 0.0  z[PAST + 3] = 0.0 }
+    bell = math.abs_float(val(d, "sc_eq_gain")) > 0.05
+    if bell { eq.section(z, BELL, Shape.Bell, val(d, "sc_eq_freq"), val(d, "sc_eq_gain"), val(d, "sc_eq_q"), rate) } else { for (i = 4; i < 8; i++) { z[PAST + i] = 0.0 } }
+    riding = on(d, "level_enabled")
+    bands = make([]int, 4)
+    if riding {
+        eq.section(z, TILT, Shape.HighShelf, 1000.0, val(d, "level_tilt"), 0.5, rate)
+        for (k = 0; k < 4; k++) {
+            much = val(d, "level${k + 1}_weight")
+            if on(d, "level${k + 1}_enabled") && much < -0.05 { bands[k] = 1  eq.section(z, WEIGHT + k * SECTION, Shape.Bell, val(d, "level${k + 1}_freq"), much, val(d, "level${k + 1}_q"), rate) }
+        }
+    } else { z[SLOW] = -1.0  z[QUICK] = 0.0  for (i = 8; i < 28; i++) { z[PAST + i] = 0.0 } }
+    level = gain_of(-0.5 * val(d, "level_tilt"))
+    share = val(d, "level_amount") / 100.0
+    slow = pole(val(d, "level_response") * 1000.0, rate)
+    short = pole(100.0, rate)
+    furthest = math.min_float(range, 12.0)
+
+    // Its saturation: as loud as it was for a quiet sound.
+    heat = HEAT[model] * val(d, "drive")
+    lean = LEAN[model]
+    rest = dsp.squash(heat * lean)
+    even = 1.0
+    if heat > 0.001 { even = 1.0 / (heat * (dsp.squash(heat * lean + 0.001) - dsp.squash(heat * lean - 0.001)) / 0.002) }
+    dc = math.exp(-TAU * 8.0 / rate)
+
+    makeup = gain_of(val(d, "makeup"))
+    if on(d, "auto_gain") { makeup = makeup * gain_of(math.min_float(24.0, -0.5 * _taken(model, -threshold, ratio, knee, range, z, TABLE, STEPS))) }
+    mix = val(d, "mix") / 100.0
+    alone = on(d, "sc_listen")
+    delta = on(d, "delta_monitor")
+    aside = on(d, "bypass")
+    set(z, 1, makeup, first)
+    set(z, 2, mix, first)
+    a = pole(20.0, rate)
+    soft = pole(50.0, rate)
+    four = make([]float, 4)
+    w = z[18] as int
+    for (i = 0; i < n; i++) {
+        xl = l[i]
+        xr = b[i]
+        ride = 0.0
+        if riding {
+            p = 0.5 * (_weighed(z, bands, 0, xl * level) + _weighed(z, bands, 1, xr * level))
+            glide(z, QUICK, p, short)
+            if z[SLOW] < 0.0 { z[SLOW] = gain_of(2.0 * threshold) }
+            if z[QUICK] > 0.00001 { glide(z, SLOW, p, slow) }      // it waits through a silence
+            ride = clamp(share * (threshold - db_of(math.sqrt(z[SLOW]))), -furthest, furthest)
+        }
+        lift = gain_of(glide(z, 3, ride, soft))
+        x = xl * lift
+        y = xr * lift
+        p = x
+        q = y
+        if now.keyed { p = kl[i]  q = kr[i] }
+        if middle {
+            m = 0.5 * (x + y)
+            y = 0.5 * (x - y)
+            x = m
+            m = 0.5 * (p + q)
+            q = 0.5 * (p - q)
+            p = m
+        }
+        if cut { p = eq.hear(z, CUT, z, PAST, p)  q = eq.hear(z, CUT, z, PAST + 2, q) }
+        if bell { p = eq.hear(z, BELL, z, PAST + 4, p)  q = eq.hear(z, BELL, z, PAST + 6, q) }
+
+        // How loud each side is, and nearer to the louder by the link.
+        lp = _loud(z, 0, p, mean)
+        lq = _loud(z, 1, q, mean)
+        top = math.max_float(lp, lq)
+        lp = blend(lp, top, link)
+        lq = blend(lq, top, link)
+        deepest = -math.min_float(z[GAIN], z[GAIN + 1])
+        glide(z, LONG, math.min_float(1.0, deepest / 12.0), long_)
+        by_now = z[LONG]
+        if model == OPTO {
+            to = math.min_float(1.0, deepest / 10.0)
+            k = fade
+            if to > z[GLOW] { k = charge }
+            by_now = glide(z, GLOW, to, k)
+        }
+        back = blend(down, down_late, by_now)
+        gl = _follow(z, 0, _taken(model, lp - threshold, ratio, knee, range, z, TABLE, STEPS), up, back, hold)
+        gr = _follow(z, 1, _taken(model, lq - threshold, ratio, knee, range, z, TABLE, STEPS), up, back, hold)
+
+        put(dl, 0, size, w, x)
+        put(dr, 0, size, w, y)
+        put(dl, size, size, w, xl)
+        w = put(dr, size, size, w, xr)
+        from = (w - look + size) % size
+        x = dl[from] * gl
+        y = dr[from] * gr
+        if middle { m = x + y  y = x - y  x = m }
+        if by > 1 {
+            x = _warmed(z, 0, four, x, by, heat, lean, rest, even, dc)
+            y = _warmed(z, 1, four, y, by, heat, lean, rest, even, dc)
+        }
+        from = size + (w - late + size) % size
+        dry_l = dl[from]
+        dry_r = dr[from]
+        g = glide(z, 1, makeup, a)
+        m = glide(z, 2, mix, a)
+        l[i] = blend(dry_l, x * g, m)
+        b[i] = blend(dry_r, y * g, m)
+        if delta { l[i] = dry_l - x  b[i] = dry_r - y }
+        if aside { l[i] = dry_l  b[i] = dry_r }
+        if alone {
+            l[i] = p
+            b[i] = q
+            if middle { l[i] = p + q  b[i] = p - q }
+        }
+    }
+    z[18] = w * 1.0
+}
+
+// The power of a side as the rider hears it.
+_weighed(z: float[], bands: int[], c: int, x: float) -> float {
+    v = eq.hear(z, TILT, z, PAST + 8 + c * 2, x)
+    for (k = 0; k < 4; k++) { if bands[k] == 1 { v = eq.hear(z, WEIGHT + k * SECTION, z, PAST + 12 + k * 4 + c * 2, v) } }
+    return v * v
+}
+
+_loud(z: float[], c: int, x: float, mean: float) -> float {
+    if mean > 0.0 { return db_of(math.sqrt(glide(z, MEAN + c, x * x, mean))) }
+    return db_of(math.abs_float(x))
+}
+
+_follow(z: float[], c: int, to: float, up: float, back: float, hold: float) -> float {
+    if to < z[GAIN + c] { glide(z, GAIN + c, to, up)  z[HOLD + c] = hold }
+    else if z[HOLD + c] > 0.0 { z[HOLD + c] = z[HOLD + c] - 1.0 }
+    else { glide(z, GAIN + c, to, back) }
+    return gain_of(z[GAIN + c])
+}
+
+_warmed(z: float[], c: int, four: float[], x: float, by: int, heat: float, lean: float, rest: float, even: float, dc: float) -> float {
+    dsp.times(z, OVER, c, x, by, four)
+    if heat > 0.001 { for (k = 0; k < by; k++) { four[k] = (dsp.squash(heat * (four[k] + lean)) - rest) * even } }
+    y = dsp.back(z, OVER, c, four, by)
+    if heat > 0.001 { return dsp.dc_block(z, DC + c * 2, y, dc) }
+    z[DC + c * 2] = y
+    z[DC + c * 2 + 1] = y
+    return y
+}
+
+// ── Character EQ ───────────────────────────────────────────────────────────
+
+const TWELVE_LATE: int = 40              // the valve's oversampler at four times, whatever it is at
+const TWELVE_LINE: int = 96
+const EVERY: int = 16
+const LEANS[] = [0.15, 0.6, 0.35, 0.1, 0.05, 0.45, 0.45, 0.3, 0.2, 0.5]
+// Where in a band's sixteen parameters its drive is, and what moves it by itself.
+const DRIVE: int = 9
+const MOVES: int = 10
+// In z: 1 to 3 glide, 4 the rings, 5 a countdown; the warmth's section and Listen's,
+// and their states; the DC blocks; what the auto gain was worked out for; then for
+// each band BAND_Z, the last of what it added to each side, and what listens for it;
+// for each tamer 40; and the valve.
+const WARM: int = 8
+const ALONE: int = 16
+const EAR_PAST: int = 24
+const VALVE_DC: int = 32
+const SET_AS: int = 36
+const FIRST: int = 40
+const EACH: int = 80
+const TAMES: int = 1000
+const VALVE: int = 1160
+const TWELVE_Z: int = 1670
+
+_log_cosh(x: float) -> float { a = math.abs_float(x)  return a + math.log(1.0 + math.exp(-2.0 * a)) - 0.6931471805599453 }
+
+character_eq(d: Device, z: float[], dl: float[], dr: float[], l: float[], b: float[], n: int, now: Now) {
+    rate = now.rate
+    bands = eq.bands_of(d)
+    start = d.params.len - bands.len * 16
+    solo = choice(d, "listen_band") - 1
+    aside = on(d, "bypass")
+    lean = 0.5 * LEANS[choice(d, "bank")]
+    warmth = val(d, "warmth_amount") / 100.0
+    if warmth > 0.0 {
+        slope = 6.0
+        if on(d, "warmth_slope") { slope = 12.0 }
+        eq.sections_of(z, WARM, eq.Band { on: true, shape: Shape.LowPass, hz: val(d, "warmth_tail"), db: 0.0, q: 0.7071067811865476, slope: slope, narrows: false, over: 0.0, cut: 0.0 }, 1.0, rate)
+    }
+    by = 2
+    if on(d, "oversampling") { by = 4 }
+    drive = val(d, "valve_trim") * 1.5
+    valve = 0.0
+    if on(d, "valve_enabled") && !aside { valve = val(d, "valve_mix") / 100.0 }
+    out = gain_of(val(d, "output_trim"))
+    first = fresh(z)
+    if first { dsp.over_design(z, VALVE) }
+    even = 1.0
+    if on(d, "auto_gain") {
+        key = _sum_of(bands)
+        if first || z[SET_AS] != key { z[SET_AS] = key  z[SET_AS + 1] = _evened(bands, rate) }
+        even = z[SET_AS + 1]
+    }
+    set(z, 1, out, first)
+    set(z, 2, even, first)
+    set(z, 3, valve, first)
+    taming = on(d, "tame_enabled")
+    slide = math.exp(-EVERY / (0.02 * rate))
+    a = pole(20.0, rate)
+    slow = pole(60.0, rate)
+    quick = pole(15.0, rate)
+    dc = math.exp(-TAU * 8.0 / rate)
+    four = make([]float, 4)
+    w = z[4] as int
+    for (i = 0; i < n; i++) {
+        if z[5] == 0.0 {
+            z[5] = EVERY * 1.0
+            for (k = 0; k < bands.len; k++) { _move(d, z, FIRST + k * EACH, start + k * 16, bands[k], slide, first, rate) }
+            for (k = 0; k < 4; k++) { _tame(d, z, k, taming, rate) }
+            if solo >= 0 { eq.section(z, ALONE, Shape.BandPass, bands[solo].hz, 0.0, clamp(bands[solo].q, 0.5, 8.0), rate) }
+        }
+        z[5] = z[5] - 1.0
+        x = l[i]
+        y = b[i]
+        if !aside {
+            for (k = 0; k < bands.len; k++) {
+                at = FIRST + k * EACH
+                if z[at + BAND_Z + 2] > 0.0 { _heed(z, at + BAND_Z, l[i], b[i]) }
+                hot = dsp.param(d, start + k * 16 + DRIVE) / 100.0
+                if z[at + 7] > 0.0 { x = _added(z, at, 0, x, hot, lean)  y = _added(z, at, 1, y, hot, lean) }
+            }
+            for (k = 0; k < 4; k++) {
+                at = TAMES + k * 40
+                if z[at + 38] > 0.0 { _weigh(z, at, x, y, rate) }
+                if z[at + 36] < 0.0 { x = eq.hear(z, at + 16, z, at + 32, x)  y = eq.hear(z, at + 16, z, at + 34, y) }
+            }
+            if warmth > 0.0 { x = _fuller(z, 0, x, warmth)  y = _fuller(z, 1, y, warmth) }
+            if solo >= 0 { x = eq.hear(z, ALONE, z, EAR_PAST + 4, l[i])  y = eq.hear(z, ALONE, z, EAR_PAST + 6, b[i]) }
+        }
+        put(dl, 0, 48, w, x)
+        next = put(dr, 0, 48, w, y)
+        m = glide(z, 3, valve, quick)
+        from = (next - TWELVE_LATE + 48) % 48
+        ol = dl[from]
+        or_ = dr[from]
+        if m > 0.00001 || valve > 0.0 {
+            vl = _valve(z, 0, four, x, by, drive, dc)
+            vr = _valve(z, 1, four, y, by, drive, dc)
+            put(dl, 48, 48, w, vl)
+            put(dr, 48, 48, w, vr)
+            if by == 2 { k = 48 + (next - 8 + 48) % 48  vl = dl[k]  vr = dr[k] }      // as late as at four times
+            ol = blend(ol, vl, m)
+            or_ = blend(or_, vr, m)
+        }
+        w = next
+        g = glide(z, 1, out, a) * glide(z, 2, even, slow)
+        if aside { g = 1.0 }
+        l[i] = ol * g
+        b[i] = or_ * g
+    }
+    z[4] = w * 1.0
+}
+
+// A band a step nearer to how it is set, and further by how loud the sound is where
+// it works. After its BAND_Z: 0 and 1 the last of what it added, 2 whether it
+// listens, 3 the loudness there, 4 its slow mean, 5 and 6 how fast up and down; the
+// ear's section and its states.
+_move(d: Device, z: float[], at: int, p: int, b: eq.Band, slide: float, first: bool, rate: float) {
+    ear = at + BAND_Z
+    if first { z[ear + 4] = -40.0 }
+    more = 0.0
+    z[ear + 2] = 0.0
+    if b.on && dsp.param(d, p + MOVES) >= 0.5 {
+        z[ear + 2] = 1.0
+        z[ear + 5] = pole(dsp.param(d, p + MOVES + 4), rate)
+        z[ear + 6] = pole(dsp.param(d, p + MOVES + 5), rate)
+        eq.section(z, ear + 8, Shape.BandPass, b.hz, 0.0, clamp(b.q, 0.3, 8.0), rate)
+        level = db_of(1.4142135623730951 * z[ear + 3])
+        if level > -80.0 { glide(z, ear + 4, level, math.exp(-EVERY / (1.5 * rate))) }
+        // By itself it goes by how much louder than of late, and otherwise by a mark.
+        over = (level - dsp.param(d, p + MOVES + 3)) / 12.0
+        if dsp.param(d, p + MOVES + 2) >= 0.5 { over = (level - z[ear + 4]) / 6.0 }
+        more = dsp.param(d, p + MOVES + 1) * clamp(over, 0.0, 1.0)
+    } else { z[ear + 3] = 0.0 }
+    eq.settle(z, at, b, more, slide, first, rate)
+}
+_heed(z: float[], ear: int, x: float, y: float) {
+    v = math.max_float(math.abs_float(eq.hear(z, ear + 8, z, ear + 16, x)), math.abs_float(eq.hear(z, ear + 8, z, ear + 18, y)))
+    r = z[ear + 6]
+    if v > z[ear + 3] { r = z[ear + 5] }
+    glide(z, ear + 3, v, r)
+}
+
+// A frame through a band; driven, only what the band adds is bent.
+_added(z: float[], at: int, c: int, x: float, hot: float, lean: float) -> float {
+    y = eq.through_band(z, at, c, x)
+    if hot <= 0.0 { return y }
+    k = 1.0 + 7.0 * hot * hot
+    u = k * (y - x)
+    s = at + BAND_Z + c
+    was = z[s]
+    z[s] = u
+    rest = dsp.tanh_(lean)
+    v = dsp.tanh_(0.5 * (u + was) + lean)
+    if math.abs_float(u - was) > 0.001 { v = (_log_cosh(u + lean) - _log_cosh(was + lean)) / (u - was) }
+    return x + (v - rest) / (k * (1.0 - rest * rest))
+}
+
+// A tamer: at 0 its narrow ear and at 8 its wide one, at 16 its cut; their states, for
+// each side, from 24; the power in each ear at 37 and 39, the cut in dB at 36, and
+// whether it is on at 38. What stands out of its neighbourhood is turned down.
+_tame(d: Device, z: float[], k: int, taming: bool, rate: float) {
+    at = TAMES + k * 40
+    name = "tame${k + 1}"
+    z[at + 38] = 0.0
+    to = 0.0
+    if taming && on(d, "${name}_enabled") {
+        z[at + 38] = 1.0
+        hz = val(d, "${name}_freq")
+        q = val(d, "${name}_q")
+        if z[at + 39] > 0.0000000001 {
+            rest = math.max_float(z[at + 39] - z[at + 37], 0.001 * z[at + 39])
+            // A flat sound has a third of it in the narrow one.
+            out = 4.342944819032518 * math.log(math.max_float(z[at + 37], 0.00000000000000000001) / rest) + 4.77
+            to = -clamp((out - 3.0) * val(d, "tame_amount") / 100.0, 0.0, 6.0 - val(d, "${name}_weight"))
+        }
+        eq.section(z, at, Shape.BandPass, hz, 0.0, q, rate)
+        eq.section(z, at + 8, Shape.BandPass, hz, 0.0, math.max_float(0.1, q * 0.25), rate)
+        eq.section(z, at + 16, Shape.Bell, hz, blend(to, z[at + 36], 0.5), q, rate)
+    }
+    z[at + 36] = blend(to, z[at + 36], 0.5)
+    if z[at + 36] > -0.01 { z[at + 36] = 0.0  for (i = 32; i < 36; i++) { z[at + i] = 0.0 } }
+}
+_weigh(z: float[], at: int, x: float, y: float, rate: float) {
+    nl = eq.hear(z, at, z, at + 24, x)
+    nr = eq.hear(z, at, z, at + 26, y)
+    wl = eq.hear(z, at + 8, z, at + 28, x)
+    wr = eq.hear(z, at + 8, z, at + 30, y)
+    _gather(z, at + 37, 0.5 * (nl * nl + nr * nr), rate)
+    _gather(z, at + 39, 0.5 * (wl * wl + wr * wr), rate)
+}
+_gather(z: float[], at: int, v: float, rate: float) {
+    k = 1.0 - 12.5 / rate                // 80 ms to fall, 5 to rise
+    if v > z[at] { k = 1.0 - 200.0 / rate }
+    glide(z, at, v, k)
+}
+
+// The lows bent a little, and the rest let by.
+_fuller(z: float[], c: int, x: float, much: float) -> float {
+    low = eq.hear(z, WARM, z, EAR_PAST + c * 2, x)
+    k = 1.0 + 3.0 * much
+    rest = 0.197375320224904
+    return x + much * ((dsp.tanh_(k * low + 0.2) - rest) / (k * (1.0 - rest * rest)) - low)
+}
+
+_valve(z: float[], c: int, four: float[], x: float, by: int, drive: float, dc: float) -> float {
+    dsp.times(z, VALVE, c, x, by, four)
+    if drive > 0.001 { for (k = 0; k < by; k++) { four[k] = (dsp.tanh_(drive * four[k] + 0.25) - 0.24491866240370913) / (drive * 0.9400148488063594) } }
+    return dsp.dc_block(z, VALVE_DC + c * 2, dsp.back(z, VALVE, c, four, by), dc)
+}
+
+// A number that is another when any band is set otherwise.
+_sum_of(bands: eq.Band[]) -> float {
+    sum = 0.0
+    for (k = 0; k < bands.len; k++) {
+        b = bands[k]
+        if b.on { sum = sum * 1.37 + b.hz + b.db * 3.1 + b.q * 7.7 + b.slope * 0.13 + b.over * 5.3 + b.cut * 11.9 + eq.band_db(b, 700.0, 48000.0) }
+    }
+    return sum
+}
+// The gain that undoes what the bands do on the whole, from 20 Hz to 20 kHz.
+_evened(bands: eq.Band[], rate: float) -> float {
+    sum = 0.0
+    for (i = 0; i < 32; i++) { for (k = 0; k < bands.len; k++) { sum = sum + eq.band_db(bands[k], 20.0 * math.pow(1000.0, i / 31.0), rate) } }
+    return gain_of(clamp(-sum / 32.0, -24.0, 24.0))
+}

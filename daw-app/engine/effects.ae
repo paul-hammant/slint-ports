@@ -6,19 +6,25 @@
 // `room_for` says how much that is, and all of it nothing is a device at rest.
 // The frames may come in pieces of any length: the sound is the same.
 
-exports ( Room, room_for, latency, listens, run )
+exports ( Room, room_for, latency, listens, readings, run )
 
 import core.model (Device)
+import engine.character
+import engine.circuits
 import engine.dsp (Now, on)
 import engine.dynamics
 import engine.echo
 import engine.eq
 import engine.grains
+import engine.lfo
 import engine.mastering
 import engine.modulation
+import engine.notes
 import engine.pitch
 import engine.restore
+import engine.shaper
 import engine.space
+import engine.spectrum
 import engine.tone
 
 // Floats for what it keeps, and for each side's delay lines.
@@ -46,6 +52,14 @@ room_for(kind: string, rate: float) -> Room {
     if kind == "declipper" { return Room { state: restore.CLIPPED_Z, line: restore.declipper_line(rate) } }
     if kind == "denoiser" { return Room { state: 4, line: restore.denoiser_line(rate) } }
     if kind == "grains" { return Room { state: grains.GRAINS_Z, line: grains.grains_line(rate) } }
+    if kind == "character-compressor" { return Room { state: character.PRESS_Z, line: character.compressor_line(rate) } }
+    if kind == "character-eq" { return Room { state: character.TWELVE_Z, line: character.TWELVE_LINE } }
+    if kind == "character-mod" { return Room { state: circuits.CIRCUITS_Z, line: circuits.circuits_line(rate) } }
+    if kind == "pitch-corrector" { return Room { state: notes.CORRECTOR_Z, line: notes.corrector_line(rate) } }
+    if kind == "tuner" { return Room { state: notes.TUNER_Z, line: notes.tuner_line(rate) } }
+    if kind == "spectrum" { return Room { state: spectrum.SPECTRUM_Z, line: spectrum.spectrum_line(rate) } }
+    if kind == "shaper" { return Room { state: shaper.SHAPER_Z, line: shaper.shaper_line(rate) } }
+    if kind == "lfo" { return Room { state: lfo.LFO_Z, line: 0 } }
     if kind == "delay" { return Room { state: space.DELAY_Z, line: space.delay_line(rate) } }
     if kind == "reverb" { return Room { state: space.REVERB_Z, line: space.reverb_line(rate) } }
     if kind == "pitch-shifter" { return Room { state: 4, line: pitch.shifter_line(rate) } }
@@ -63,9 +77,22 @@ latency(d: Device, rate: float) -> int {
     if kind == "soft-clipper" || kind == "tapesaturation" { return tone.CLIP_LATE }
     if kind == "pitch-shifter" { return pitch.shifter_late(rate) }
     if kind == "mastering-limiter" { return mastering.mastering_late(d, rate) }
+    if kind == "character-compressor" { return character.compressor_late(d, rate) }
+    if kind == "character-eq" { return character.TWELVE_LATE }
+    if kind == "pitch-corrector" { return notes.corrector_late(rate) }
+    if kind == "shaper" { return shaper.shaper_late(d, rate) }
     if kind == "declipper" { return restore.declipper_late(rate) }
     if kind == "denoiser" { return restore.denoiser_late(rate) }
     return 0
+}
+
+// What a device has to say to the window, for those that do: where in its state it
+// is, and how much.
+readings(kind: string) -> (int, int) {
+    if kind == "tuner" || kind == "pitch-corrector" { return notes.SAID, notes.SAYS }
+    if kind == "lfo" { return lfo.LFO_SAID, lfo.LFO_SAYS }
+    if kind == "spectrum" { return spectrum.LEVELS, 3 * spectrum.BANDS }
+    return 0, 0
 }
 
 // Whether it is to go by another track and not by its own sound: it has been given
@@ -73,7 +100,8 @@ latency(d: Device, rate: float) -> int {
 listens(d: Device) -> bool {
     if d.key == 0 { return false }
     if d.kind == "compressor" { return on(d, "sidechainEnable") }
-    if d.kind == "glue-compressor" { return on(d, "sidechain") }
+    if d.kind == "character-compressor" { return on(d, "sc_source") }
+    if d.kind == "glue-compressor" || d.kind == "shaper" { return on(d, "sidechain") }
     return d.kind == "echo" && on(d, "duck_key")
 }
 
@@ -111,4 +139,11 @@ run(d: Device, z: float[], dl: float[], dr: float[], kl: float[], kr: float[], l
     if d.kind == "declipper" { restore.declipper(d, z, dl, dr, l, b, n, now) }
     if d.kind == "denoiser" { restore.denoiser(d, z, dl, dr, l, b, n, now) }
     if d.kind == "grains" { grains.grains(d, z, dl, dr, l, b, n, now) }
+    if d.kind == "character-compressor" { character.character_compressor(d, z, dl, dr, kl, kr, l, b, n, now) }
+    if d.kind == "character-eq" { character.character_eq(d, z, dl, dr, l, b, n, now) }
+    if d.kind == "character-mod" { circuits.character_mod(d, z, dl, dr, l, b, n, now) }
+    if d.kind == "pitch-corrector" { notes.corrector(d, z, dl, dr, l, b, n, now) }
+    if d.kind == "tuner" { notes.tuner(d, z, dl, l, b, n, now) }
+    if d.kind == "spectrum" { spectrum.spectrum(d, z, dl, dr, l, b, n, now) }
+    if d.kind == "shaper" { shaper.shaper(d, z, dl, dr, kl, kr, l, b, n, now) }
 }

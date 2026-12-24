@@ -3,17 +3,20 @@
 // Ported to Aether from github.com/devicedaw/device at 2988be7.
 //
 // eq.ae: the sections an equaliser is made of, how each answers a frequency, and
-// the eight-band Channel EQ. The panel draws `band_db`, which is of the same
-// sections the sound goes through.
+// the bands of the two that have them, Channel EQ and Character EQ. The panel draws
+// `band_db`, which is of the same sections the sound goes through.
 
-exports ( Shape, SECTION, section, hear, answer_db, design, channel_eq, EQ_Z, EQ_BANDS, band_db, has_gain, shape_of )
+exports (
+    Shape, SECTION, section, hear, answer_db, Band, bands_of, band_names, sections_of, band_db, has_gain, BAND_Z, settle, through_band,
+    channel_eq, EQ_Z
+)
 
 import core.model (Device)
 import engine.dsp
 import engine.dsp (Now, TAU, val, choice, on, fresh, set, glide, pole, gain_of, clamp)
 import std.math
 
-enum Shape { Bell, LowShelf, HighShelf, Notch, HighPass, LowPass, BandPass }
+enum Shape { Bell, LowShelf, HighShelf, Notch, HighPass, LowPass, BandPass, DualLow }
 
 // A section is eight floats: its corner g and damping k, what it gives out of the
 // sound, the band and the low part, and the filter's three gains.
@@ -35,6 +38,7 @@ section(c: float[], at: int, shape: Shape, hz: float, db: float, q: float, rate:
         HighPass -> { m1 = -k  m2 = -1.0 }
         LowPass -> { m0 = 0.0  m2 = 1.0 }
         BandPass -> { m0 = 0.0  m1 = k }
+        DualLow -> { m0 = 1.0 }              // of two shelves: see sections_of
     }
     c[at] = g
     c[at + 1] = k
@@ -46,8 +50,25 @@ section(c: float[], at: int, shape: Shape, hz: float, db: float, q: float, rate:
     c[at + 7] = g * c[at + 6]
 }
 
+// One of a single pole, 6 dB an octave: its damping is 0, and it gives out of what
+// is above the corner and what is below.
+_single(c: float[], at: int, g: float, above: float, below: float) {
+    c[at] = g
+    c[at + 1] = 0.0
+    c[at + 2] = above
+    c[at + 3] = below
+    c[at + 4] = 0.0
+    c[at + 5] = g / (1.0 + g)
+}
+
 // One frame through the section at c[at], whose two floats are at z[s].
 hear(c: float[], at: int, z: float[], s: int, x: float) -> float {
+    if c[at + 1] == 0.0 {
+        v = (x - z[s]) * c[at + 5]
+        below = v + z[s]
+        z[s] = below + v
+        return c[at + 2] * (x - below) + c[at + 3] * below
+    }
     band, low = dsp.svf(z, s, x, c[at + 5], c[at + 6], c[at + 7])
     return c[at + 2] * x + c[at + 3] * band + c[at + 4] * low
 }
@@ -55,6 +76,7 @@ hear(c: float[], at: int, z: float[], s: int, x: float) -> float {
 // How much a section makes of a frequency, in dB.
 answer_db(c: float[], at: int, hz: float, rate: float) -> float {
     o = math.tan(TAU / 2.0 * clamp(hz / rate, 0.000001, 0.49)) / c[at]
+    if c[at + 1] == 0.0 { return 0.5 * dsp.db_of((c[at + 3] * c[at + 3] + c[at + 2] * c[at + 2] * o * o) / (1.0 + o * o)) }
     dr = 1.0 - o * o
     di = c[at + 1] * o
     nr = c[at + 2] * dr + c[at + 4]
@@ -62,71 +84,208 @@ answer_db(c: float[], at: int, hz: float, rate: float) -> float {
     return 0.5 * dsp.db_of((nr * nr + ni * ni) / (dr * dr + di * di))
 }
 
-has_gain(shape: Shape) -> bool { return shape == Shape.Bell || shape == Shape.LowShelf || shape == Shape.HighShelf }
+has_gain(shape: Shape) -> bool { return shape == Shape.Bell || shape == Shape.LowShelf || shape == Shape.HighShelf || shape == Shape.DualLow }
 
-// The sections of a band at c[at..], and how many: none for one that is flat,
-// and one more for each 12 dB an octave of a pass. `level` is how far in it is.
-design(c: float[], at: int, shape: Shape, hz: float, db: float, q: float, slopes: int, level: float, rate: float) -> int {
+// ── Bands ──────────────────────────────────────────────────────────────────
+
+// How one is set. `slope` is in dB an octave; `narrows` has a bell the sharper the
+// more it does; `over` is how far a shelf or a pass goes past its mark by its
+// corner, 0 to 1; `cut` is what a Dual Low takes under what it gives.
+struct Band { on: bool  shape: Shape  hz: float  db: float  q: float  slope: float  narrows: bool  over: float  cut: float }
+
+const DEEP: int = 4                      // the most sections to a band
+
+// The sections of a band at c[at..], and how many: none for one that is flat.
+// `level` is how far in it is, 0 to 1.
+sections_of(c: float[], at: int, b: Band, level: float, rate: float) -> int {
     if level <= 0.0 { return 0 }
-    if has_gain(shape) {
+    g = math.tan(TAU / 2.0 * clamp(b.hz / rate, 0.000001, 0.49))
+    db = b.db * level
+    low = b.shape == Shape.LowShelf
+    n = 0
+    if b.shape == Shape.Bell {
         if db == 0.0 { return 0 }
-        section(c, at, shape, hz, db * level, q, rate)
+        q = b.q
+        if b.narrows { q = q * math.pow(2.0, math.abs_float(db) / 12.0) }
+        section(c, at, Shape.Bell, b.hz, db, q, rate)
         return 1
     }
-    n = 1
-    if shape != Shape.Notch { n = slopes }
-    for (i = 0; i < n; i++) {
+    if b.shape == Shape.DualLow {
+        if db != 0.0 { section(c, at, Shape.LowShelf, b.hz, db, b.q, rate)  n = 1 }
+        if b.cut > 0.0 { section(c, at + n * SECTION, Shape.LowShelf, b.hz * 0.7, -b.cut * level, 0.5, rate)  n = n + 1 }
+        return n
+    }
+    if low || b.shape == Shape.HighShelf {
+        if db == 0.0 { return 0 }
+        // Each 12 dB an octave a section, and a single pole for an odd 6: they share the gain.
+        parts = math.max_int(1, math.min_int(4, (b.slope / 6.0 + 0.5) as int))
+        for (i = 0; i < parts / 2; i++) { section(c, at + n * SECTION, b.shape, b.hz, db * 2.0 / parts, b.q, rate)  n = n + 1 }
+        if parts % 2 == 1 {
+            full = gain_of(db / parts)
+            if low { _single(c, at + n * SECTION, g / math.sqrt(full), 1.0, full) } else { _single(c, at + n * SECTION, g * math.sqrt(full), full, 1.0) }
+            n = n + 1
+        }
+        if b.over > 0.0 {
+            by = b.hz / 1.6
+            if low { by = b.hz * 1.6 }
+            section(c, at + n * SECTION, Shape.Bell, by, -0.5 * b.over * db, 1.2, rate)
+            n = n + 1
+        }
+        return n
+    }
+    if b.shape == Shape.Notch || b.shape == Shape.BandPass { section(c, at, b.shape, b.hz, 0.0, b.q, rate)  n = 1 }
+    else {
         // A steep pass is a Butterworth's sections, the sharpest first and as sharp as Q says.
-        w = 0.7071067811865476
-        if shape != Shape.Notch { w = 1.0 / (2.0 * math.cos((2.0 * (n - i) - 1.0) * TAU / (8.0 * n))) }
-        if i == 0 { w = w * q  if shape != Shape.Notch { w = w / 0.7071067811865476 } else { w = q } }
+        order = math.max_int(1, math.min_int(8, (b.slope / 6.0 + 0.5) as int))
+        pairs = order / 2
+        for (i = 0; i < pairs; i++) {
+            angle = (2.0 * (pairs - i) - 1.0) * TAU / (4.0 * order)
+            if order % 2 == 1 { angle = (pairs - i) * TAU / (2.0 * order) }
+            w = 1.0 / (2.0 * math.cos(angle))
+            if i == 0 { w = w * b.q / 0.7071067811865476 * (1.0 + 2.0 * b.over) }
+            section(c, at + i * SECTION, b.shape, b.hz, 0.0, w, rate)
+        }
+        n = pairs
+        if order % 2 == 1 {
+            if b.shape == Shape.HighPass { _single(c, at + n * SECTION, g, 1.0, 0.0) } else { _single(c, at + n * SECTION, g, 0.0, 1.0) }
+            n = n + 1
+        }
+    }
+    for (i = 0; i < n; i++) {            // part of the way in: that much of it, and the rest let by
         s = at + i * SECTION
-        section(c, s, shape, hz, 0.0, w, rate)
         c[s + 2] = level * c[s + 2] + 1.0 - level
-        c[s + 3] = level * c[s + 3]
+        if c[s + 1] == 0.0 { c[s + 3] = level * c[s + 3] + 1.0 - level } else { c[s + 3] = level * c[s + 3] }
         c[s + 4] = level * c[s + 4]
     }
     return n
 }
 
-// ── Channel EQ ─────────────────────────────────────────────────────────────
+const CHANNEL_SHAPES[] = [Shape.Bell, Shape.LowShelf, Shape.HighShelf, Shape.Notch, Shape.HighPass, Shape.LowPass]
+const CHARACTER_SHAPES[] = [Shape.Bell, Shape.LowShelf, Shape.HighShelf, Shape.HighPass, Shape.LowPass, Shape.Notch, Shape.DualLow]
+const SLOPES[] = [6.0, 12.0, 18.0, 24.0, 36.0, 48.0]
+// The Character EQ's banks: how each scales Q, whether its bells narrow, how far past
+// the mark its shelves and passes go.
+const BANK_Q[] = [1.0, 0.8, 0.75, 1.0, 1.15, 0.9, 1.0, 1.4, 0.85, 0.7]
+const BANK_NARROWS[] = [0, 0, 1, 1, 0, 1, 0, 1, 0, 0]
+const BANK_OVER[] = [0.0, 0.3, 0.15, 0.05, 0.0, 0.0, 0.2, 0.1, 0.0, 0.1]
 
-const EQ_BANDS: int = 8
-const DEEP: int = 4                      // the most sections to a band
-const EVERY: int = 16                    // frames between designs while a band moves
-const FREQS[] = ["band0_freq", "band1_freq", "band2_freq", "band3_freq", "band4_freq", "band5_freq", "band6_freq", "band7_freq"]
-const GAINS[] = ["band0_gain2", "band1_gain2", "band2_gain2", "band3_gain2", "band4_gain2", "band5_gain2", "band6_gain2", "band7_gain2"]
-const QS[] = ["band0_q", "band1_q", "band2_q", "band3_q", "band4_q", "band5_q", "band6_q", "band7_q"]
-const ONS[] = ["band0_enabled", "band1_enabled", "band2_enabled", "band3_enabled", "band4_enabled", "band5_enabled", "band6_enabled", "band7_enabled"]
-const KINDS[] = ["band0_type", "band1_type", "band2_type", "band3_type", "band4_type", "band5_type", "band6_type", "band7_type"]
-const SHAPES[] = [Shape.Bell, Shape.LowShelf, Shape.HighShelf, Shape.Notch, Shape.HighPass, Shape.LowPass]
+// The parameters a band's point on the picture moves, and its switch: frequency,
+// gain, on.
+band_names(d: Device, k: int) -> (string, string, string) {
+    if d.kind == "character-eq" { return "band${k + 1}_freq", "band${k + 1}_gain", "band${k + 1}_enabled" }
+    return "band${k}_freq", "band${k}_gain2", "band${k}_enabled"
+}
 
-shape_of(d: Device, band: int) -> Shape { return SHAPES[choice(d, KINDS[band])] }
-
-_slopes(d: Device, shape: Shape) -> int {
-    if shape == Shape.HighPass { return choice(d, "hp_slope") + 1 }
-    if shape == Shape.LowPass { return choice(d, "lp_slope") + 1 }
-    return 1
+// Every band of an equaliser as it is set.
+bands_of(d: Device) -> Band[] {
+    Band[] out = []
+    if d.kind == "character-eq" {
+        // Sixteen parameters to a band, in the order core.devices has them.
+        bank = choice(d, "bank")
+        first = d.params.len - 12 * 16
+        for (k = 0; k < 12; k++) {
+            p = first + k * 16
+            shape = CHARACTER_SHAPES[(dsp.param(d, p + 1) + 0.5) as int]
+            narrows = dsp.param(d, p + 6) >= 0.5 || BANK_NARROWS[bank] == 1 && shape == Shape.Bell
+            over = dsp.param(d, p + 7) / 100.0
+            if shape == Shape.LowShelf || shape == Shape.HighShelf || shape == Shape.HighPass || shape == Shape.LowPass { over = math.min_float(1.0, over + BANK_OVER[bank]) }
+            out.push(Band { on: dsp.param(d, p) >= 0.5, shape: shape, hz: dsp.param(d, p + 2), db: dsp.param(d, p + 3), q: dsp.param(d, p + 4) * BANK_Q[bank],
+                slope: SLOPES[(dsp.param(d, p + 5) + 0.5) as int], narrows: narrows, over: over, cut: dsp.param(d, p + 8) })
+        }
+        return out
+    }
+    for (k = 0; k < 8; k++) {
+        shape = CHANNEL_SHAPES[choice(d, "band${k}_type")]
+        slope = 12.0
+        if shape == Shape.HighPass { slope = 12.0 * (choice(d, "hp_slope") + 1) }
+        if shape == Shape.LowPass { slope = 12.0 * (choice(d, "lp_slope") + 1) }
+        out.push(Band { on: on(d, "band${k}_enabled"), shape: shape, hz: val(d, "band${k}_freq"), db: val(d, "band${k}_gain2"), q: val(d, "band${k}_q"), slope: slope, narrows: false, over: 0.0, cut: 0.0 })
+    }
+    return out
 }
 
 // What one band makes of a frequency.
-band_db(d: Device, band: int, hz: float, rate: float) -> float {
-    if !on(d, ONS[band]) { return 0.0 }
+band_db(b: Band, hz: float, rate: float) -> float {
+    if !b.on { return 0.0 }
     c = make([]float, DEEP * SECTION)
-    shape = shape_of(d, band)
-    n = design(c, 0, shape, val(d, FREQS[band]), val(d, GAINS[band]), val(d, QS[band]), _slopes(d, shape), 1.0, rate)
+    n = sections_of(c, 0, b, 1.0, rate)
     sum = 0.0
     for (i = 0; i < n; i++) { sum = sum + answer_db(c, i * SECTION, hz, rate) }
     return sum
 }
 
-// In z: a band's settings as they move (pitch, gain, Q, how far in), its shape and
-// how many sections; then all the sections, their states, and Listen's own.
-const HOW: int = 8
-const MADE: int = 56                     // HOW + 6 x 8
-const KEPT: int = 312                    // MADE + 8 x 4 x SECTION
-const ALONE: int = 440                   // KEPT + 8 x 4 x 4
-const EQ_Z: int = 456
+// A band at work is BAND_Z floats: how it is as it moves to how it is set (pitch,
+// gain, Q, how far in, past its mark, its cut), what shape and how steep, how many
+// sections, what is added to its gain; then the sections, and their states.
+const BAND_Z: int = 60
+const MADE: int = 10
+const KEPT: int = 42
+
+// One step of `slide` nearer to `b`, and its sections made again if that moved it.
+settle(z: float[], at: int, b: Band, more: float, slide: float, first: bool, rate: float) {
+    want = make([]float, 6)
+    want[0] = math.log(b.hz)
+    want[1] = b.db
+    want[2] = math.log(b.q)
+    if b.on { want[3] = 1.0 }
+    want[4] = b.over
+    want[5] = b.cut
+    moved = first
+    for (j = 0; j < 6; j++) {
+        if first { z[at + j] = want[j] }
+        if z[at + j] != want[j] {
+            moved = true
+            if math.abs_float(glide(z, at + j, want[j], slide) - want[j]) < 0.0001 { z[at + j] = want[j] }
+        }
+    }
+    code = _code(b)
+    if z[at + 6] != code {
+        z[at + 6] = code
+        moved = true
+        for (j = 0; j < DEEP * 4; j++) { z[at + KEPT + j] = 0.0 }      // another shape: not its past
+    }
+    if math.abs_float(more - z[at + 8]) > 0.02 || more == 0.0 && z[at + 8] != 0.0 { z[at + 8] = more  moved = true }
+    if !moved { return }
+    now = b
+    now.hz = math.exp(z[at])
+    now.db = z[at + 1] + z[at + 8]
+    now.q = math.exp(z[at + 2])
+    now.over = z[at + 4]
+    now.cut = z[at + 5]
+    n = sections_of(z, at + MADE, now, z[at + 3], rate)
+    for (j = n * 4; j < DEEP * 4; j++) { z[at + KEPT + j] = 0.0 }
+    z[at + 7] = n * 1.0
+}
+_code(b: Band) -> float {
+    n = b.slope
+    if b.narrows { n = n + 1.0 }
+    match b.shape {
+        Bell -> {}
+        LowShelf -> { n = n + 100.0 }
+        HighShelf -> { n = n + 200.0 }
+        Notch -> { n = n + 300.0 }
+        HighPass -> { n = n + 400.0 }
+        LowPass -> { n = n + 500.0 }
+        BandPass -> { n = n + 600.0 }
+        DualLow -> { n = n + 700.0 }
+    }
+    return n
+}
+
+// One frame of side `c` through it.
+through_band(z: float[], at: int, c: int, x: float) -> float {
+    v = x
+    n = z[at + 7] as int
+    for (j = 0; j < n; j++) { v = hear(z, at + MADE + j * SECTION, z, at + KEPT + j * 4 + c * 2, v) }
+    return v
+}
+
+// ── Channel EQ ─────────────────────────────────────────────────────────────
+
+const EVERY: int = 16                    // frames between designs while a band moves
+const ALONE: int = 8                     // Listen's section and its states
+const FIRST: int = 24
+const EQ_Z: int = 504
 
 channel_eq(d: Device, z: float[], l: float[], b: float[], n: int, now: Now) {
     first = fresh(z)
@@ -135,68 +294,20 @@ channel_eq(d: Device, z: float[], l: float[], b: float[], n: int, now: Now) {
     a = pole(20.0, now.rate)
     slide = math.exp(-EVERY / (0.02 * now.rate))
     solo = choice(d, "listen") - 1
-    want = make([]float, 6 * EQ_BANDS)
-    for (k = 0; k < EQ_BANDS; k++) {
-        h = k * 6
-        shape = shape_of(d, k)
-        want[h] = math.log(val(d, FREQS[k]))
-        want[h + 1] = val(d, GAINS[k])
-        want[h + 2] = math.log(val(d, QS[k]))
-        if on(d, ONS[k]) { want[h + 3] = 1.0 }
-        want[h + 4] = choice(d, KINDS[k]) * 10.0 + _slopes(d, shape)
-        if first { for (j = 0; j < 5; j++) { z[HOW + h + j] = want[h + j] } }
-    }
+    bands = bands_of(d)
     for (i = 0; i < n; i++) {
         if z[2] == 0.0 {
             z[2] = EVERY * 1.0
-            for (k = 0; k < EQ_BANDS; k++) { _move(d, z, want, k, slide, first, now.rate) }
-            if solo >= 0 { section(z, ALONE, Shape.LowPass, math.exp(z[HOW + solo * 6]), 0.0, clamp(math.exp(z[HOW + solo * 6 + 2]), 0.5, 8.0), now.rate) }
+            for (k = 0; k < bands.len; k++) { settle(z, FIRST + k * BAND_Z, bands[k], 0.0, slide, first, now.rate) }
+            if solo >= 0 { section(z, ALONE, Shape.BandPass, bands[solo].hz, 0.0, clamp(bands[solo].q, 0.5, 8.0), now.rate) }
         }
         z[2] = z[2] - 1.0
         x = l[i]
         y = b[i]
-        if solo >= 0 {
-            // The band alone, as loud at its middle as it is.
-            band, _low = dsp.svf(z, ALONE + 8, x, z[ALONE + 5], z[ALONE + 6], z[ALONE + 7])
-            x = band * z[ALONE + 1]
-            band, _low = dsp.svf(z, ALONE + 10, y, z[ALONE + 5], z[ALONE + 6], z[ALONE + 7])
-            y = band * z[ALONE + 1]
-        } else {
-            for (k = 0; k < EQ_BANDS; k++) {
-                count = z[HOW + k * 6 + 5] as int
-                for (j = 0; j < count; j++) {
-                    c = MADE + (k * DEEP + j) * SECTION
-                    s = KEPT + (k * DEEP + j) * 4
-                    x = hear(z, c, z, s, x)
-                    y = hear(z, c, z, s + 2, y)
-                }
-            }
-        }
+        if solo >= 0 { x = hear(z, ALONE, z, ALONE + 8, x)  y = hear(z, ALONE, z, ALONE + 10, y) }
+        else { for (k = 0; k < bands.len; k++) { x = through_band(z, FIRST + k * BAND_Z, 0, x)  y = through_band(z, FIRST + k * BAND_Z, 1, y) } }
         g = glide(z, 1, out, a)
         l[i] = x * g
         b[i] = y * g
     }
-}
-
-// A band a step nearer to how it is set, and its sections made again if that moved it.
-_move(d: Device, z: float[], want: float[], k: int, slide: float, first: bool, rate: float) {
-    h = HOW + k * 6
-    moved = first
-    for (j = 0; j < 4; j++) {
-        to = want[k * 6 + j]
-        if z[h + j] != to {
-            moved = true
-            if math.abs_float(glide(z, h + j, to, slide) - to) < 0.0001 { z[h + j] = to }
-        }
-    }
-    if z[h + 4] != want[k * 6 + 4] {
-        z[h + 4] = want[k * 6 + 4]
-        moved = true
-        for (j = 0; j < DEEP * 4; j++) { z[KEPT + k * DEEP * 4 + j] = 0.0 }      // another shape: not its past
-    }
-    if !moved { return }
-    shape = shape_of(d, k)
-    n = design(z, MADE + k * DEEP * SECTION, shape, math.exp(z[h]), z[h + 1], math.exp(z[h + 2]), _slopes(d, shape), z[h + 3], rate)
-    for (j = n * 4; j < DEEP * 4; j++) { z[KEPT + k * DEEP * 4 + j] = 0.0 }
-    z[h + 5] = n * 1.0
 }

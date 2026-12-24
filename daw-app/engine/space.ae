@@ -46,7 +46,7 @@ delay_times(d: Device, bpm: float) -> (float, float) {
 _hold(x: float) -> float {
     a = math.abs_float(x)
     if a <= 1.0 { return x }
-    y = 1.0 + 0.5 * _squash((a - 1.0) * 2.0)
+    y = 1.0 + 0.5 * dsp.squash((a - 1.0) * 2.0)
     if x < 0.0 { return -y }
     return y
 }
@@ -154,7 +154,7 @@ _round(z: float[], c: int, bands: int[], x: float, mode: int, grit: float, drive
     if mode == DIGITAL { if grit > 0.0 { v = math.floor(v * steps + 0.5) / steps }  return _hold(v) }
     if mode == TAPE { v = glide(z, 20 + c, v, tone) }
     if mode == BBD { v = eq.hear(z, EQ + 7 * SECTION, z, past + 14, eq.hear(z, EQ + 6 * SECTION, z, past + 12, v)) }
-    if grit > 0.0 { v = blend(v, _squash(v * drive) / drive, grit) + hiss * dsp.random(z, 9) }
+    if grit > 0.0 { v = blend(v, dsp.squash(v * drive) / drive, grit) + hiss * dsp.random(z, 9) }
     return _hold(v)
 }
 
@@ -214,19 +214,6 @@ _sine(p: float) -> float {
     x = p * 2.0 - 1.0
     y = 4.0 * x * (1.0 - math.abs_float(x))
     return -y * (0.775 + 0.225 * math.abs_float(y))
-}
-
-_squash(x: float) -> float {
-    c = dsp.clamp(x, -3.0, 3.0)
-    return c * (27.0 + c * c) / (27.0 + 9.0 * c * c)
-}
-
-// An all-pass on a ring whose newest is at `w`: this frame goes at `next`.
-_smear(xs: float[], base: int, size: int, w: int, next: int, x: float, d: float, g: float) -> float {
-    old = tap_between(xs, base, size, w, d - 1.0)
-    v = x + g * old
-    xs[base + next] = v
-    return old - g * v
 }
 
 // A spring's chain: twelve stages that hold back the low more than the high.
@@ -365,8 +352,8 @@ reverb(d: Device, z: float[], dl: float[], dr: float[], l: float[], b: float[], 
         if shining { s = z[8] * shimmer * 0.55  il = il + s  ir = ir + s }
         for (k = 0; k < 4; k++) {
             base = pre + (16 + k) * ring
-            il = _smear(dl, base, ring, w, next, il, SMEARS[k] * smear_by, smear_g)
-            ir = _smear(dr, base, ring, w, next, ir, SMEARS[k] * smear_by * 1.031, smear_g)
+            il = dsp.smear(dl, base, ring, w, il, SMEARS[k] * smear_by, smear_g)
+            ir = dsp.smear(dr, base, ring, w, ir, SMEARS[k] * smear_by * 1.031, smear_g)
         }
         tl = 0.0
         tr = 0.0
@@ -375,8 +362,8 @@ reverb(d: Device, z: float[], dl: float[], dr: float[], l: float[], b: float[], 
             yl = glide(z, 14, tap_between(dl, base, ring, w, coil - 1.0), coil_lp)
             yr = glide(z, 15, tap_between(dr, base, ring, w, coil * 1.137 - 1.0), coil_lp)
             slot = next % 2
-            dl[base + next] = _chain(z, 0, slot, il + _squash(yl * coil_g), bend)
-            dr[base + next] = _chain(z, 1, slot, ir + _squash(yr * coil_g), bend)
+            dl[base + next] = _chain(z, 0, slot, il + dsp.squash(yl * coil_g), bend)
+            dr[base + next] = _chain(z, 1, slot, ir + dsp.squash(yr * coil_g), bend)
             tl = yl * 0.9
             tr = yr * 0.9
         }
@@ -403,8 +390,8 @@ reverb(d: Device, z: float[], dl: float[], dr: float[], l: float[], b: float[], 
             xl = z[GAVE + k] + il * g
             xr = z[GAVE + k + 1] + ir * g
             if loop_g > 0.0 {
-                xl = _smear(dl, base + 8 * ring, ring, w, next, xl, LOOPS[k] * rate / 1000.0, loop_g)
-                xr = _smear(dr, base + 8 * ring, ring, w, next, xr, LOOPS[k + 1] * rate / 1000.0, loop_g)
+                xl = dsp.smear(dl, base + 8 * ring, ring, w, xl, LOOPS[k] * rate / 1000.0, loop_g)
+                xr = dsp.smear(dr, base + 8 * ring, ring, w, xr, LOOPS[k + 1] * rate / 1000.0, loop_g)
             }
             dl[base + next] = xl
             dr[base + next] = xr
@@ -416,7 +403,7 @@ reverb(d: Device, z: float[], dl: float[], dr: float[], l: float[], b: float[], 
         if shining {
             s = pitch.shift(vl, win, mid, one, false)
             if second > 0 { s = 0.5 * (s + pitch.shift(vr, win, mid, two, false)) }
-            z[8] = _squash(s * 1.6) * 0.625
+            z[8] = dsp.squash(s * 1.6) * 0.625
         }
         side = 0.5 * (tl - tr) * glide(z, 2, width, a)
         tl = mid + side

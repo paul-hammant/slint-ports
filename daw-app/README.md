@@ -31,23 +31,30 @@ AGPL-3.0-or-later, see [LICENSE](LICENSE). The Inter typeface is under the
 - Tempo changes along the song: in the master's row choose Song › Tempo. A point holds its
   tempo, or by its right click ramps to the next. They are marked on the ruler, and the
   transport shows and sets the one at the playhead. Bars stay put and time stretches.
-- Devices: a simple synth and 31 of the effects, each with its panel and a drawing of what
-  it does.
+- Devices: a simple synth and all 39 of the effects, each with its panel and a drawing of
+  what it does.
   - Dynamics and utility: compressor, limiter, mastering limiter, gate, glue
-    compressor, multiband compressor, transient shaper, utility, stereo widener.
-  - Tone: Channel EQ, whose bands are dragged by their points; auto filter; distortion,
+    compressor, multiband compressor, character compressor (six circuits, and a rider that
+    keeps a level), transient shaper, utility, stereo widener.
+  - Tone: Channel EQ, and the twelve-band Character EQ, whose bands can move with the sound;
+    both are dragged by their points; auto filter; distortion,
     soft clipper, tape saturation, bit crusher.
-  - Movement: tremolo, auto-panner, chorus, flanger, phaser, ring mod; trance gate, whose
-    steps are clicked on and off. Rates can follow the song's tempo.
+  - Movement: tremolo, auto-panner, chorus, flanger, phaser, ring mod; the character mod's
+    eleven machines; trance gate, whose steps are clicked on and off; shaper, seven lines
+    over a cycle that are drawn on. Rates can follow the song's tempo.
   - Space and pitch: delay, echo (tape loop, drum, cartridge), reverb (room, hall, plate,
-    spring, shimmer, haze), grains, pitch shifter.
+    spring, shimmer, haze), grains, pitch shifter, pitch corrector.
   - Restoration: de-hummer, de-esser, de-noiser, de-clipper.
+  - Listening: tuner, and spectrum (as a line, a landscape, or over its past).
 
   Each has all of the original's parameters, but for the echo's own-placed heads.
-- Presets: the original's 353, from the name on a device's card or the arrows beside it. A
+- LFO: right-click a knob to have an LFO move it, by as much as its card says; an arc about
+  the knob shows how far. One LFO moves any number of knobs on its track, and a knob takes
+  three. They go by the song, or by themselves.
+- Presets: the original's 432, from the name on a device's card or the arrows beside it. A
   star says it has been changed since. As in the original, there are none of your own to
   save.
-- Sidechain: a compressor, a glue compressor or an echo's ducking can go by another track,
+- Sidechain: a compressor (plain, glue or character), a shaper or an echo's ducking can go by another track,
   as it leaves its fader. That track may be anywhere in the list; one that already hears
   this one is not offered.
 - Delay compensation: a device that sees ahead lets its sound out late, and the rest of the
@@ -59,9 +66,10 @@ AGPL-3.0-or-later, see [LICENSE](LICENSE). The Inter typeface is under the
 ## Not ported
 
 The bends and other controllers of a keyboard; choosing a keyboard or channel for a
-track; MIDI on other than Linux; AU, VST3 and CLAP plugins; the other effects (the
-character compressor, EQ and mod, pitch corrector, shaper, LFO, tuner, spectrum), the
-samplers and the larger synth, the rack and its saved chains; a search in the choice of a
+track; MIDI on other than Linux; AU, VST3 and CLAP plugins; the samplers and the
+larger synth; the rack, its macros and its saved chains; the large windows the character
+devices, the spectrum and the shaper open into, with their meters; automation of a shaper's
+points; a search in the choice of a
 lane, and the value of a point under the pointer; groups and warping; Smart Fill, the
 assistant and MCP; stems, MP3, MIDI and Ableton export; the settings panel and the light
 theme.
@@ -73,7 +81,9 @@ the engine shared the window's thread. Half of that is the card's: under the gea
 be asked to take 5 ms at a time, not 10, for 20 ms in all, from the next start. Here, with
 no graphics card and all the drawing done by the processor, 5 ms dropped 2% of the sound.
 What a device needs to see ahead (20 ms for a limiter or a gate, 6 for the
-mastering limiter, 21 for the de-noiser, 43 for the pitch shifter, 2 or less for the rest) is added to that for every track.
+mastering limiter, 21 for the de-noiser and the pitch corrector,
+20 for a shaper that shifts pitch, 43 for the pitch shifter, a character compressor's Lookahead,
+2 or less for the rest) is added to that for every track.
 The thread asks for no real-time priority, so a computer busy with other things can still
 make a gap. If a machine's sound card misreports itself, put takes right with Recording
 offset, under the gear.

@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// links.ae: what an LFO moves: parameters of the other devices on its track, each by
+// some share of its travel either way.
+
+exports ( Moved, MOST_SOURCES, START_AMOUNT, is_source, refusal, links_of, linked, amount_of, with_amount, moved_by, sources_of )
+
+import core.devices
+import core.model
+import core.model (Device, Link, Track)
+import std.math
+
+const MOST_SOURCES: int = 3              // of one parameter
+const START_AMOUNT: float = 0.25
+
+is_source(d: Device) -> bool { return d.kind == "lfo" }
+
+// Why one on a track may not move a parameter, "" when it may.
+refusal(t: Track, source: long, k: Link) -> string {
+    for d in t.devices {
+        if d.id == k.target {
+            if is_source(d) { return "an LFO is not moved by another" }
+            def = devices.find(d.kind)
+            i = devices.param_index(def, k.param)
+            if i < 0 { return "${d.name} has no ${k.param}" }
+            r = devices.param_at(def, i)
+            if !devices.may_move(def, r) { return "${d.name} ${r.label} is only set by hand" }
+            others = 0
+            for s in t.devices { if s.id != source { for o in s.links { if o.target == k.target && o.param == k.param { others = others + 1 } } } }
+            if others >= MOST_SOURCES { return "a parameter is moved by ${MOST_SOURCES} at most" }
+            return ""
+        }
+    }
+    return "an LFO moves only what is on its own track"
+}
+
+linked(ks: Link[], target: long, param: string) -> int {
+    for (i = 0; i < ks.len; i++) { if ks[i].target == target && ks[i].param == param { return i } }
+    return -1
+}
+// Those of an LFO whose devices are there: a device taken away keeps its own, for
+// when it is put back.
+links_of(t: Track, d: Device) -> Link[] {
+    Link[] out = []
+    for k in d.links { for o in t.devices { if o.id == k.target { out.push(k) } } }
+    return out
+}
+
+// How far either way, and one set to that: about the middle it had.
+amount_of(k: Link) -> float { return (k.hi - k.lo) / 2.0 }
+with_amount(k: Link, amount: float) -> Link {
+    n = k
+    mid = (k.lo + k.hi) / 2.0
+    n.lo = math.max_float(-1.0, math.min_float(1.0, mid - amount))
+    n.hi = math.max_float(-1.0, math.min_float(1.0, mid + amount))
+    return n
+}
+
+sources_of(t: Track, target: long, param: string) -> Device[] {
+    Device[] out = []
+    for d in t.devices { if linked(d.links, target, param) >= 0 { out.push(d) } }
+    return out
+}
+
+// A device's parameter, moved: how far, as a share of its travel.
+struct Moved { target: long  param: string  by: float }
+
+moved_by(ds: Device[], all: Moved[]) -> Device[] {
+    Device[] out = []
+    for d in ds {
+        n = d
+        touched = false
+        for m in all { if m.target == d.id { touched = true } }
+        if touched {
+            n = model.copy_device(d)
+            def = devices.find(d.kind)
+            for (i = 0; i < n.params.len; i++) {
+                by = 0.0
+                for m in all { if m.target == d.id && m.param == n.params[i].id { by = by + m.by } }
+                if by != 0.0 { r = devices.param_at(def, i)  n.params[i].value = devices.value_at(r, devices.norm_of(r, n.params[i].value) + by) }
+            }
+        }
+        out.push(n)
+    }
+    return out
+}

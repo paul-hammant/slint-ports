@@ -65,8 +65,6 @@ snapped(st: float, most: float, scale: int) -> float {
 
 _chance(z: float[]) -> float { return 0.5 * (dsp.random(z, 6) + 1.0) }
 
-_squash(x: float) -> float { c = dsp.clamp(x, -3.0, 3.0)  return c * (27.0 + c * c) / (27.0 + 9.0 * c * c) }
-
 grains(d: Device, z: float[], dl: float[], dr: float[], l: float[], b: float[], n: int, now: Now) {
     rate = now.rate
     size = _held(rate)
@@ -164,8 +162,8 @@ grains(d: Device, z: float[], dl: float[], dr: float[], l: float[], b: float[], 
         gl = gl * level
         gr = gr * level
         if kind == TAPE {
-            gl = _squash(glide(z, 18, gl, lp) * 1.4) / 1.4
-            gr = _squash(glide(z, 19, gr, lp) * 1.4) / 1.4
+            gl = dsp.squash(glide(z, 18, gl, lp) * 1.4) / 1.4
+            gr = dsp.squash(glide(z, 19, gr, lp) * 1.4) / 1.4
         }
         if kind == SAMPLER {             // twelve bits, at 26 kHz
             z[20] = z[20] + 26040.0 / rate
@@ -178,8 +176,8 @@ grains(d: Device, z: float[], dl: float[], dr: float[], l: float[], b: float[], 
             br = gr
             for (k = 0; k < 4; k++) {
                 far = BLURS[k] * rate / 1000.0 * (0.5 + blur)
-                bl = _smear(dl, size + k * ring, ring, bw, bl, far, 0.65 * blur)
-                br = _smear(dr, size + k * ring, ring, bw, br, far * 1.09, 0.65 * blur)
+                bl = dsp.smear(dl, size + k * ring, ring, bw, bl, far, 0.65 * blur)
+                br = dsp.smear(dr, size + k * ring, ring, bw, br, far * 1.09, 0.65 * blur)
             }
             bw = bw + 1
             if bw == ring { bw = 0 }
@@ -188,8 +186,8 @@ grains(d: Device, z: float[], dl: float[], dr: float[], l: float[], b: float[], 
         }
         gl = dsp.biquad(z, SHELVES + 5, PAST + 2, dsp.biquad(z, SHELVES, PAST, gl))
         gr = dsp.biquad(z, SHELVES + 5, PAST + 6, dsp.biquad(z, SHELVES, PAST + 4, gr))
-        z[11] = _squash(gl)
-        z[12] = _squash(gr)
+        z[11] = dsp.squash(gl)
+        z[12] = dsp.squash(gr)
         if space > 0.0 {                 // four delays that feed each other
             base = size + 4 * ring
             for (k = 0; k < 4; k++) {
@@ -236,13 +234,6 @@ _at(xs: float[], size: int, pos: float) -> float {
     c2 = ym - 2.5 * y0 + 2.0 * y1 - 0.5 * y2
     c3 = 0.5 * (y2 - ym) + 1.5 * (y0 - y1)
     return ((c3 * f + c2) * f + c1) * f + y0
-}
-
-_smear(xs: float[], base: int, size: int, w: int, x: float, d: float, g: float) -> float {
-    old = tap_between(xs, base, size, w, d - 1.0)
-    y = x + g * old
-    put(xs, base, size, w, y)
-    return old - g * y
 }
 
 // The most of what is held that one grain may read.
