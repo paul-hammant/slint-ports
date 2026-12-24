@@ -21,7 +21,8 @@ AGPL-3.0-or-later, see [LICENSE](LICENSE). The Inter typeface is under the
   clocks of both devices. A count-in of one or two bars (right-click the record button);
   round a loop, notes pile up in one clip and sound makes a take of each time round.
 - MIDI keyboards, found as they are plugged in: they play the tracks that are armed or
-  monitored (I), whether or not the song is playing.
+  monitored (I), whether or not the song is playing. The sustain pedal is heard; clips
+  record the keys only, as the original's do.
 - Automation: lanes for a track's volume, pan, mute, trim, width and mono, the synth's
   cutoff, resonance and output, every device parameter and its switch, and the master's
   volume. Click the line for a point, drag it, Shift-drag to bend, box, or draw with the
@@ -34,8 +35,7 @@ AGPL-3.0-or-later, see [LICENSE](LICENSE). The Inter typeface is under the
 
 ## Not ported
 
-The sustain pedal, bends and controllers of a
-keyboard; choosing a keyboard or channel for a track; MIDI on other than Linux; AU, VST3 and CLAP plugins; the other 39 or so devices and
+The bends and other controllers of a keyboard; choosing a keyboard or channel for a track; MIDI on other than Linux; AU, VST3 and CLAP plugins; the other 39 or so devices and
 the presets; tempo changes along the song, and so the tempo lane; a search in the choice
 of a lane, and the value of a point under the pointer; groups, warping and
 clip fades; Smart Fill, the assistant and MCP; stems, MP3, MIDI and Ableton export; the settings

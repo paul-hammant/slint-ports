@@ -83,6 +83,7 @@ keys(r: *Room) -> Keyboards {
         }
     }
 }
+pedal(r: *Room, value: int, ns: long) { r.presses.push(Press { any: true, msg: 0xb0 | (64 << 8) | (value << 16), ns: ns }) }
 press(r: *Room, pitch: int, velocity: int, ns: long) { r.presses.push(Press { any: true, msg: 0x90 | (pitch << 8) | (velocity << 16), ns: ns }) }
 
 desk(r: *Room) -> *Player {
@@ -244,6 +245,63 @@ main() {
             live(pl, p, r, 100)
             near(peak(r.out, tail, r.out.len), 0.0, 0.0001, "rung out")
             spec.assert_eq(pl.r.voices.len, 0, "and forgotten")
+        }
+        spec.it("sustains with its pedal down, until it is up") callback {
+            r = room()
+            p = model.default_project()
+            pl = desk(r)
+            p.tracks[1].monitor = true
+            pedal(r, 127, r.ns)
+            press(r, 69, 127, r.ns)
+            live(pl, p, r, 50)
+            press(r, 69, 0, r.ns)
+            live(pl, p, r, 1000)
+            tail = r.out.len
+            live(pl, p, r, 100)
+            spec.assert_true(peak(r.out, tail, r.out.len) > 0.05, "a second after the key came up")
+            press(r, 69, 127, r.ns)
+            live(pl, p, r, 500)
+            spec.assert_eq(pl.r.voices.len, 1, "struck again it takes the old one's place")
+            pedal(r, 20, r.ns)
+            live(pl, p, r, 500)
+            spec.assert_eq(pl.r.voices.len, 1, "the pedal lets go only of keys that are up")
+            press(r, 69, 0, r.ns)
+            live(pl, p, r, 600)
+            spec.assert_eq(pl.r.voices.len, 0, "and then it rings out")
+        }
+        spec.it("leaves no pedal down when it is unplugged") callback {
+            r = room()
+            p = model.default_project()
+            pl = desk(r)
+            p.tracks[1].monitor = true
+            pedal(r, 127, r.ns)
+            press(r, 69, 127, r.ns)
+            press(r, 69, 0, r.ns)
+            live(pl, p, r, 100)
+            render.let_go(pl.r)
+            live(pl, p, r, 600)
+            spec.assert_eq(pl.r.voices.len, 0, "silent")
+            press(r, 60, 127, r.ns)
+            press(r, 60, 0, r.ns)
+            live(pl, p, r, 600)
+            spec.assert_eq(pl.r.voices.len, 0, "and the next key as it would be")
+        }
+        spec.it("records its keys as they were played, whatever its pedal does") callback {
+            r = room()
+            p = model.default_project()
+            pl = desk(r)
+            p.tracks[1].arm = true
+            Reel[] none_ = []
+            long[] tracks = []
+            tracks.push(p.tracks[1].id)
+            live(pl, p, r, 50)
+            player.record(pl, p, none_, tracks, r.ns)
+            pedal(r, 127, r.ns)
+            press(r, 69, 100, r.ns)
+            live(pl, p, r, 200)
+            press(r, 69, 0, r.ns)
+            live(pl, p, r, 400)
+            spec.assert_eq(pl.rec.events.len, 2, "down and up")
         }
         spec.it("is kept further ahead of the card once it has run dry") callback {
             r = room()

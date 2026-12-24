@@ -9,7 +9,7 @@
 // anywhere and a loop needs nothing put back. Only what truly remembers (a
 // filter, a delay line, a compressor) has state, kept by device id.
 
-exports ( Renderer, new_renderer, load_sound, render_block, render_song, reset, level_of, BLOCK, note_hz, waveform, key, let_go, listens )
+exports ( Renderer, new_renderer, load_sound, render_block, render_song, reset, level_of, BLOCK, note_hz, waveform, key, pedal, let_go, listens )
 
 import core.model
 import core.automation
@@ -33,7 +33,7 @@ struct Memory {
 struct Loaded { asset: long  sound: Sound }
 // A key held down on a keyboard, or ringing on: when it went down and up by the
 // renderer's own count of frames, up -1 while it is held.
-struct Voice { track: long  pitch: int  velocity: int  down: long  up: long }
+struct Voice { track: long  pitch: int  velocity: int  down: long  up: long  held: bool }
 
 struct Level { id: long  l: float  r: float }
 
@@ -45,6 +45,7 @@ struct Renderer {
     click: bool          // the metronome
     // What comes in, for the next block
     voices: Voice[]
+    pedal: bool          // the sustain pedal is down
     count: long          // frames made since the beginning of things
     ear: float[]         // the microphone, interleaved, `ear_channels` wide; 0 for none
     ear_channels: int
@@ -130,14 +131,26 @@ _blep(t: float, dt: float) -> float {
 listens(t: Track) -> bool { return t.kind == TrackKind.Instrument && (t.arm || t.monitor) }
 
 // A key down, on every track that listens, from the next block; or up.
+// With the pedal down a key that comes up goes on sounding, until the pedal does
+// too or the key is struck again.
 key(r: *Renderer, p: *Project, pitch: int, velocity: int) {
-    for (i = 0; i < r.voices.len; i++) { if r.voices[i].pitch == pitch && r.voices[i].up < 0 { r.voices[i].up = r.count } }
+    for (i = 0; i < r.voices.len; i++) {
+        if r.voices[i].pitch == pitch && r.voices[i].up < 0 {
+            if velocity <= 0 && r.pedal { r.voices[i].held = true } else { r.voices[i].up = r.count }
+        }
+    }
     if velocity <= 0 { return }
     for t in p.tracks { if listens(t) { r.voices.push(Voice { track: t.id, pitch: pitch, velocity: velocity, down: r.count, up: -1 }) } }
 }
 
-// Every key let go: the keyboard is gone.
-let_go(r: *Renderer) { for (i = 0; i < r.voices.len; i++) { if r.voices[i].up < 0 { r.voices[i].up = r.count } } }
+pedal(r: *Renderer, down: bool) {
+    r.pedal = down
+    if down { return }
+    for (i = 0; i < r.voices.len; i++) { if r.voices[i].held && r.voices[i].up < 0 { r.voices[i].up = r.count } }
+}
+
+// Every key let go, and the pedal: the keyboard is gone.
+let_go(r: *Renderer) { r.pedal = false  for (i = 0; i < r.voices.len; i++) { if r.voices[i].up < 0 { r.voices[i].up = r.count } } }
 
 // A block on: those on tracks that no longer listen are let go, and those that
 // have rung out are forgotten.
