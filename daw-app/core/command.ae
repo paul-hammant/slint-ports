@@ -13,12 +13,13 @@ exports (
     AddClip, RemoveClip, MoveClip, TrimClip, SetClipEnabled, SetClipGain, SetClipTake,
     AddMidiClip, RemoveMidiClip, MoveMidiClip, ResizeMidiClip, SetMidiNotes,
     SetTempo, SetTimeSignature, SetLoop, SetProjectKey, SetSynth,
-    AddDevice, RemoveDevice, MoveDevice, SetDeviceEnabled, SetDeviceParam, SetSend, ClearSend, Batch,
+    AddDevice, RemoveDevice, MoveDevice, SetDeviceEnabled, SetDeviceParam, SetSend, ClearSend, SetLane, Batch,
     Flag, apply, label, coalesce_key, split_clip, duplicate_track, delete_clip, move_clip, MIN_CLIP
 )
 
+import core.automation
 import core.model
-import core.model (Project, Track, TrackKind, Clip, MidiClip, Note, Device, Param, Send, Section, Asset, Synth)
+import core.model (Project, Track, TrackKind, Clip, MidiClip, Note, Device, Param, Send, Section, Asset, Synth, Lane, Target)
 import std.string
 
 const MIN_CLIP: long = 60           // a sixty-fourth note
@@ -69,6 +70,10 @@ struct SetDeviceEnabled { device: long  enabled: bool }
 struct SetDeviceParam { device: long  param: string  value: float }
 struct SetSend { track: long  target: long  level: float }
 struct ClearSend { track: long  target: long }
+// A target's lane of automation, on a track or the master (0): there, or gone.
+// `index` is its place among the track's, -1 for the last. `written` is one that a
+// control moved while the song played.
+struct SetLane { track: long  target: Target  there: bool  lane: Lane  index: int  written: bool }
 struct Batch { label: string  commands: Command[] }
 
 type Command = AddTrack | RemoveTrack | RenameTrack | MoveTrack | SetTrackColor
@@ -78,7 +83,7 @@ type Command = AddTrack | RemoveTrack | RenameTrack | MoveTrack | SetTrackColor
     | AddMidiClip | RemoveMidiClip | MoveMidiClip | ResizeMidiClip | SetMidiNotes
     | SetTempo | SetTimeSignature | SetLoop | SetProjectKey | SetSynth
     | AddDevice | RemoveDevice | MoveDevice | SetDeviceEnabled | SetDeviceParam
-    | SetSend | ClearSend | Batch
+    | SetSend | ClearSend | SetLane | Batch
 
 // What Edit > Undo calls it.
 label(c: Command) -> string {
@@ -126,6 +131,7 @@ label(c: Command) -> string {
         SetDeviceParam -> "Device Parameter Change"
         SetSend -> "Send Level Change"
         ClearSend -> "Remove Send"
+        SetLane -> _lane_label(c)
         Batch -> c.label
     }
 }
@@ -135,6 +141,12 @@ _flag_label(f: Flag, on: bool) -> string {
     if f == Flag.Solo { if on { return "Solo Track" } return "Unsolo Track" }
     if f == Flag.Arm { if on { return "Arm Track" } return "Disarm Track" }
     return "Input Monitoring Change"
+}
+
+_lane_label(c: SetLane) -> string {
+    if c.written { return "Write Automation" }
+    if !c.there { return "Delete ${automation.name_of(c.target)} Automation" }
+    return "Edit ${automation.name_of(c.target)} Automation"
 }
 
 _enable_label(on: bool, what: string) -> string {
@@ -156,6 +168,7 @@ coalesce_key(c: Command) -> string {
         SetSynth -> "synth:${c.track}"
         SetDeviceParam -> "param:${c.device}:${c.param}"
         SetSend -> "send:${c.track}:${c.target}"
+        SetLane -> "lane:${c.track}:${c.written}:${automation.key_of(c.target)}"
         SetClipGain -> "clip-gain:${c.clip}"
         MoveClip -> "move:${c.clip}"
         TrimClip -> "trim:${c.clip}"
@@ -214,6 +227,7 @@ apply(p: *Project, c: Command) -> Command! {
         SetDeviceParam -> { return _set_device_param(p, c) }
         SetSend -> { return _set_send(p, c) }
         ClearSend -> { return _clear_send(p, c) }
+        SetLane -> { return _set_lane(p, c) }
         Batch -> { return _batch(p, c) }
     }
 }
@@ -696,6 +710,26 @@ _clear_send(p: *Project, c: ClearSend) -> Command! {
     return _refused("no such send")
 }
 
+_set_lane(p: *Project, c: SetLane) -> Command! {
+    i = model.track_index(p, c.track)
+    if c.track != 0 && i < 0 { return _refused("no track ${c.track}") }
+    if c.there { why = automation.fault(p, c.track, c.lane)  if why != "" { return _refused(why) } }
+    at = automation.find_lane(p, c.track, c.target)
+    was = automation.lane_of(p, c.track, c.target)
+    all = p.master_lanes
+    if c.track != 0 { all = p.tracks[i].lanes }
+    place = c.index
+    if at >= 0 { place = at }
+    if place < 0 || place > all.len { place = all.len }
+    Lane[] out = []
+    for (k = 0; k <= all.len; k++) {
+        if k == place && c.there { out.push(c.lane) }
+        if k < all.len && k != at { out.push(all[k]) }
+    }
+    if c.track == 0 { p.master_lanes = out } else { p.tracks[i].lanes = out }
+    return _done(SetLane { track: c.track, target: c.target, there: at >= 0, lane: was, index: at, written: c.written })
+}
+
 _batch(p: *Project, c: Batch) -> Command! {
     // Undone back to front. One refused part undoes those before it.
     Command[] undone = []
@@ -883,7 +917,15 @@ duplicate_track(p: *Project, track: long) -> Command! {
     d.synth = t.synth
     for c in t.clips { k = c  k.id = next  next = next + 1  d.clips.push(k) }
     for m in t.midi { k = m  k.id = next  next = next + 1  d.midi.push(k) }
-    for v in t.devices { k = v  k.id = next  next = next + 1  d.devices.push(k) }
+    for l in t.lanes { d.lanes.push(model.copy_lane(l)) }
+    for v in t.devices {
+        // Its lanes are the copy's device's now.
+        for (n = 0; n < d.lanes.len; n++) { if t.lanes[n].target.device == v.id { d.lanes[n].target.device = next } }
+        k = v
+        k.id = next
+        next = next + 1
+        d.devices.push(k)
+    }
     for s in t.sends { d.sends.push(s) }
     Command[] parts = []
     parts.push(AddTrack { index: i + 1, track: d })

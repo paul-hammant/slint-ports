@@ -3,7 +3,8 @@
 // Ported to Aether from github.com/devicedaw/device at 2988be7.
 //
 // widgets.ae: the controls the panels are made of. Each draws the value it is
-// given and reports what was asked of it; none keeps a value.
+// given and reports what was asked of it; none keeps a value. Those a lane can
+// move give back their touch area, for lanes.offer.
 
 exports ( panel, icon_button, pill, text_button, track_button, strip_button, knob, volume_slider, zoom_slider, switch_, readout, fader_strip, meter_bar, FADER_W )
 
@@ -63,7 +64,8 @@ text_button(_ctx: ptr, x: float, y: float, w: float, h: float, text: string, siz
     }
 }
 
-_state_button(_ctx: ptr, x: float, y: float, w: float, h: float, radius: float, text: string, size: float, on: bool, lit: int, label: string, press: @keep fn) {
+_state_button(_ctx: ptr, x: float, y: float, w: float, h: float, radius: float, text: string, size: float, on: bool, lit: int, label: string, press: @keep fn) -> ptr {
+    ptr hit = null
     element(_ctx, x, y, w, h) {
         ink = 0x9c9da0
         if on {
@@ -76,25 +78,27 @@ _state_button(_ctx: ptr, x: float, y: float, w: float, h: float, radius: float, 
             wash(0.0, 0.0, w, h, radius, tokens.WHITE, a)
         }
         text_in(text, size, paint.BOLD, paint.CENTER, ink)
-        touch_area(label) { clicked() callback { call(press) } }
+        hit = touch_area(label) { clicked() callback { call(press) } }
     }
+    return hit
 }
 
 // M S R I on a track's header.
-track_button(_ctx: ptr, x: float, y: float, text: string, on: bool, lit: int, label: string, press: @keep fn) {
-    _state_button(_ctx, x, y, 10.2, 10.2, 1.7, text, 6.8, on, lit, label, press)
+track_button(_ctx: ptr, x: float, y: float, text: string, on: bool, lit: int, label: string, press: @keep fn) -> ptr {
+    return _state_button(_ctx, x, y, 10.2, 10.2, 1.7, text, 6.8, on, lit, label, press)
 }
 
 // And, larger, on a channel strip or in the inspector.
-strip_button(_ctx: ptr, x: float, y: float, big: bool, text: string, on: bool, lit: int, label: string, press: @keep fn) {
-    if big { _state_button(_ctx, x, y, 18.7, 17.0, 2.5, text, 8.5, on, lit, label, press) }
-    else { _state_button(_ctx, x, y, 15.3, 13.6, 1.7, text, 7.2, on, lit, label, press) }
+strip_button(_ctx: ptr, x: float, y: float, big: bool, text: string, on: bool, lit: int, label: string, press: @keep fn) -> ptr {
+    if big { return _state_button(_ctx, x, y, 18.7, 17.0, 2.5, text, 8.5, on, lit, label, press) }
+    return _state_button(_ctx, x, y, 15.3, 13.6, 1.7, text, 7.2, on, lit, label, press)
 }
 
 // A knob `size` across, its value 0 to 1 and its arc from `origin`. Dragging up
 // or right turns it a full travel in 150 units; a double click puts it back.
 // `turn` is |norm: float, phase: int|.
-knob(_ctx: ptr, x: float, y: float, size: float, norm: float, origin: float, arc: int, label: string, turn: @keep fn, reset: @keep fn) {
+knob(_ctx: ptr, x: float, y: float, size: float, norm: float, origin: float, arc: int, label: string, turn: @keep fn, reset: @keep fn) -> ptr {
+    ptr hit = null
     element(_ctx, x, y, size, size) {
         mid = size / 2.0
         ring = size / 2.0 - 1.2
@@ -109,7 +113,7 @@ knob(_ctx: ptr, x: float, y: float, size: float, norm: float, origin: float, arc
         sx = sin(rad)
         cy = cos(rad)
         line_at(mid + body * 0.45 * sx, mid - body * 0.45 * cy, mid + body * 0.9 * sx, mid - body * 0.9 * cy, 1.3, tokens.WHITE, 1.0)
-        touch_area(label) {
+        hit = touch_area(label) {
             dragged() callback |phase: int, px: float, py: float| {
                 to = norm + ((px - mid) - (py - mid)) / KNOB_TRAVEL
                 if phase == scene.DRAG_START { to = norm }
@@ -118,6 +122,7 @@ knob(_ctx: ptr, x: float, y: float, size: float, norm: float, origin: float, arc
             double_clicked() callback { call(reset) }
         }
     }
+    return hit
 }
 
 const KNOB_TRAVEL: float = 150.0
@@ -132,19 +137,21 @@ _unit(v: float) -> float {
 }
 
 // The header's and the track rows' volume: a groove, the level under the
-// handle, and the handle. `move` is |pos: float, phase: int|.
-volume_slider(_ctx: ptr, x: float, y: float, w: float, pos: float, level_l: float, level_r: float, meter: int, label: string, move: @keep fn, reset: @keep fn) {
+// handle, and the handle in its colour. `move` is |pos: float, phase: int|.
+volume_slider(_ctx: ptr, x: float, y: float, w: float, pos: float, level_l: float, level_r: float, meter: int, handle: int, label: string, move: @keep fn, reset: @keep fn) -> ptr {
+    ptr hit = null
     element(_ctx, x, y, w, 13.6) {
         wash(0.0, 4.3, w, 5.0, 2.5, tokens.INSET, 1.0)
         tint(1.5, 9.0, w - 3.0, 0.5, tokens.INSET_BOTTOM, 0.6)
         if level_l > 0.0 { wash(0.5, 4.8, (w - 1.0) * level_l, 1.8, 0.9, meter, 0.9) }
         if level_r > 0.0 { wash(0.5, 7.0, (w - 1.0) * level_r, 1.8, 0.9, meter, 0.9) }
-        circle(3.5 + (w - 7.0) * pos, 6.8, 3.5, tokens.HANDLE)
-        touch_area(label) {
+        circle(3.5 + (w - 7.0) * pos, 6.8, 3.5, handle)
+        hit = touch_area(label) {
             dragged() callback |phase: int, px: float, _y: float| { call(move, _unit((px - 3.5) / (w - 7.0)), phase) }
             double_clicked() callback { call(reset) }
         }
     }
+    return hit
 }
 
 // The same without a meter, for the timeline's zooms.
@@ -157,15 +164,17 @@ zoom_slider(_ctx: ptr, x: float, y: float, w: float, pos: float, label: string, 
     }
 }
 
-switch_(_ctx: ptr, x: float, y: float, on: bool, lit: int, label: string, press: @keep fn) {
+switch_(_ctx: ptr, x: float, y: float, on: bool, lit: int, label: string, press: @keep fn) -> ptr {
+    ptr hit = null
     element(_ctx, x, y, 20.0, 11.0) {
         fill = 0x3a3b40
         at = 5.5
         if on { fill = lit  at = 14.5 }
         wash(0.0, 0.0, 20.0, 11.0, 5.5, fill, 1.0)
         circle(at, 5.5, 4.5, tokens.WHITE)
-        touch_area(label) { clicked() callback { call(press) } }
+        hit = touch_area(label) { clicked() callback { call(press) } }
     }
+    return hit
 }
 
 // A raised value box.
@@ -215,7 +224,8 @@ _band(_ctx: ptr, from: float, top: float, full: float, lo: float, hi: float, hex
 
 // Scale, rail, cap and two meters. `pos` and the levels run from 0 at the top
 // to 1 at the bottom; `move` is |pos: float, phase: int|.
-fader_strip(_ctx: ptr, x: float, y: float, h: float, pos: float, l: float, r: float, fill: int, label: string, move: @keep fn, reset: @keep fn) {
+fader_strip(_ctx: ptr, x: float, y: float, h: float, pos: float, l: float, r: float, fill: int, label: string, move: @keep fn, reset: @keep fn) -> ptr {
+    ptr hit = null
     element(_ctx, x, y, FADER_W, h) {
         rail_y = 6.0 * U
         rail_h = h - 8.0 * U
@@ -237,10 +247,11 @@ fader_strip(_ctx: ptr, x: float, y: float, h: float, pos: float, l: float, r: fl
         meter_bar(64.0 * U, rail_y, rail_h - 7.4 * U, l, l <= 0.0)
         meter_bar(71.0 * U, rail_y, rail_h - 7.4 * U, r, r <= 0.0)
         element(32.0 * U, 0.0, 26.0 * U, h) {
-            touch_area(label) {
+            hit = touch_area(label) {
                 dragged() callback |phase: int, _x: float, py: float| { call(move, _unit((py - top) / travel), phase) }
                 double_clicked() callback { call(reset) }
             }
         }
     }
+    return hit
 }

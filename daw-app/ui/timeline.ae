@@ -13,16 +13,20 @@ import scenekit.paint
 import scenekit.scene
 import scenekit.scene (within, element, rectangle, bordered, clipped, faded, text_at, text_in, text_elided, path_icon,
     tint, wash, line_at, touch_area, clicked, double_clicked, right_clicked, dragged, scrolled, width_of, height_of, hovering)
+import core.automation
 import core.command
 import core.command (SetTrackGain, SetTrackPan, SetTrackColor, SetSection, AddSection, RemoveSection, TrimClip, ResizeMidiClip,
     SetClipEnabled, SetLoop, MoveTrack, Flag)
 import core.model
-import core.model (Project, Track, TrackKind, Clip, MidiClip, Section)
+import core.model (Project, Track, TrackKind, Clip, MidiClip, Section, What)
 import core.taper
 import engine.desk
 import soundkit.wav
 import ui
+import ui.auto
 import ui.icons
+import ui.lanes
+import ui.lanes (offer, lane_pill)
 import ui.session
 import ui.studio
 import ui.studio (Studio)
@@ -42,7 +46,8 @@ timeline(_ctx: ptr, st: *Studio) {
     w = width_of(_ctx)
     h = height_of(_ctx)
     st.lanes_w = w - tokens.LANE_X
-    st.lanes_h = h - LANES - tokens.MASTER_H
+    foot = studio.master_h(st)
+    st.lanes_h = h - LANES - foot
     panel(_ctx, 0.0, 0.0, w, h) {
         _header_row(st, w)
         tint(0.0, 27.0, w, 0.5, tokens.SEPARATOR, 1.0)
@@ -58,8 +63,8 @@ timeline(_ctx: ptr, st: *Studio) {
         tint(0.0, 66.0, tokens.LANE_X, 0.5, tokens.SEPARATOR, 1.0)
         clipped(0.0, LANES, tokens.LANE_X, st.lanes_h) callback |box: ptr| { _headers(box, st) }
         tint(tokens.LANE_X - 0.5, TOP, 0.5, h - TOP, tokens.SEPARATOR, 1.0)
-        element(0.0, h - tokens.MASTER_H, tokens.LANE_X, tokens.MASTER_H) { _master_row(st) }
-        tint(0.0, h - tokens.MASTER_H - 0.5, w, 0.5, 0x5a5b60, 1.0)
+        element(0.0, h - foot, tokens.LANE_X, foot) { _master_row(st) }
+        tint(0.0, h - foot - 0.5, w, 0.5, 0x5a5b60, 1.0)
     }
 }
 
@@ -70,7 +75,14 @@ _header_row(_ctx: ptr, st: *Studio, w: float) {
         studio.changed(st)
     }
     right = w - 306.0
-    _minimap(_ctx, st, 200.0, 5.0, right - 210.0)
+    _minimap(_ctx, st, 200.0, 5.0, right - 254.0)
+    words = "Show automation lanes"
+    if st.auto.shown { words = "Hide automation lanes" }
+    icon_button(_ctx, right - 44.0, 3.5, 20.0, icons.AUTOMATION, 12.0, 1.2, 0x8e8f93, st.auto.shown, words) callback { studio.toggle_lanes(st) }
+    icon_button(_ctx, right - 22.0, 3.5, 20.0, icons.PENCIL, 12.0, 1.2, 0x8e8f93, st.auto.draw, "Draw automation") callback {
+        st.auto.draw = !st.auto.draw
+        studio.changed(st)
+    }
     cut = st.tool == 1
     icon_button(_ctx, right, 3.5, 20.0, icons.SCISSORS, 12.0, 1.2, 0x8e8f93, cut, "Scissors") callback {
         st.tool = 1 - st.tool
@@ -170,8 +182,10 @@ _lanes(_ctx: ptr, st: *Studio) {
             for (i = 0; i < p.tracks.len; i++) {
                 if st.returns_shown || p.tracks[i].kind != TrackKind.Return { _clips(st, i, w)  _growing(st, i, w) }
             }
+            if st.auto.shown { lanes.track_rows(st, w) }
         }
     }
+    if st.auto.shown { lanes.master_row(_ctx, st, lanes_y + st.lanes_h + 1.0, w) }
     _ruler(_ctx, st, w)
     x = studio.tick_to_x(st, studio.playhead(st))
     if x >= 0.0 && x <= w {
@@ -606,6 +620,14 @@ _growing(_ctx: ptr, st: *Studio, i: int, w: float) {
     }
 }
 
+const PILL_ROW: float = 56.0         // the least height with room for the pill
+
+// The colour of a volume's handle: its lane's, when that is what moves it.
+_handle(st: *Studio, track: long) -> int {
+    if studio.is_automated(st, track, automation.target(What.Volume)) { gold, _dim = automation.hue_of(automation.target(What.Volume))  return gold }
+    return tokens.HANDLE
+}
+
 // ── Track headers ──────────────────────────────────────────────────────────
 
 _headers(_ctx: ptr, st: *Studio) {
@@ -616,12 +638,13 @@ _headers(_ctx: ptr, st: *Studio) {
         if p.tracks[i].kind == TrackKind.Return { name = paint.letter(letter)  letter = letter + 1 }
         if st.returns_shown || p.tracks[i].kind != TrackKind.Return {
             element(_ctx, 0.0, studio.row_top(st, i) - st.scroll_y, tokens.LANE_X - 0.5, st.row_h) { _header(st, i, name) }
+            lanes.extra_headers(_ctx, st, i, studio.row_top(st, i) - st.scroll_y + st.row_h)
         }
     }
 }
 
 _header(_ctx: ptr, st: *Studio, i: int, number: string) {
-    t = st.doc.project.tracks[i]
+    t = studio.track_now(st, i)
     id = t.id
     h = st.row_h
     hex = model.track_color(t.color)
@@ -640,6 +663,20 @@ _header(_ctx: ptr, st: *Studio, i: int, number: string) {
     minimal = h < 28.0
     top = h / 2.0 - 16.0
     if minimal { top = (h - 13.6) / 2.0 }
+    // With the lanes shown, a row tall enough has the name of its own under it.
+    if st.auto.shown && h >= PILL_ROW {
+        top = (h - 55.0) / 2.0
+        if t.kind != TrackKind.Return {
+            fold = "Show lanes of track ${id}"
+            arrow = icons.CHEVRON_RIGHT
+            if auto.is_open(st.auto, id) { fold = "Hide lanes of track ${id}"  arrow = icons.CHEVRON_DOWN }
+            icon_button(_ctx, 23.8, top + 39.0, 13.6, arrow, 10.2, 1.3, tokens.ICON, false, fold) callback {
+                auto.fold(st.auto, st.doc.project, id)
+                studio.scroll_rows(st, 0.0, 0.0)
+            }
+        }
+        lane_pill(_ctx, st, 40.8, top + 37.5, tokens.LANE_X - 47.6, id, auto.shown_on(st.auto, id), -1)
+    }
     element(_ctx, 8.5, (h - 13.6) / 2.0, 13.6, 13.6) { text_in(number, 8.5, paint.BOLD, paint.CENTER, tokens.WHITE) }
     icon = icons.TRACK_AUDIO
     stroke = 1.1
@@ -649,25 +686,28 @@ _header(_ctx: ptr, st: *Studio, i: int, number: string) {
     text_elided(_ctx, 43.4, top + 6.8, 140.0, t.name, 9.35, paint.BOLD, tokens.TEXT)
     if minimal { return }
     y = top + 20.0
-    track_button(_ctx, 28.0, y, "M", t.mute, tokens.ACCENT, "Mute track ${id}") callback { studio.toggle_flag(st, id, Flag.Mute) }
+    mute = track_button(_ctx, 28.0, y, "M", t.mute, tokens.ACCENT, "Mute track ${id}") callback { studio.toggle_flag(st, id, Flag.Mute) }
+    offer(mute, st, id, automation.target(What.Mute))
     track_button(_ctx, 41.6, y, "S", t.solo, tokens.SOLO_ON, "Solo track ${id}") callback { studio.toggle_flag(st, id, Flag.Solo) }
     if t.kind != TrackKind.Return {
         track_button(_ctx, 55.2, y, "R", t.arm, tokens.ARM_ON, "Arm track ${id}") callback { session.arm(st, id) }
         track_button(_ctx, 68.8, y, "I", t.monitor, tokens.MONITOR_ON, "Monitor track ${id}") callback { studio.toggle_flag(st, id, Flag.Monitor) }
     }
-    knob(_ctx, 84.0, y - 5.0, 21.0, (t.pan + 1.0) / 2.0, 0.5, hex, "Pan of track ${id}",
+    pan = knob(_ctx, 84.0, y - 5.0, 21.0, (t.pan + 1.0) / 2.0, 0.5, hex, "Pan of track ${id}",
         |v: float, phase: int| {
             studio.run(st, SetTrackPan { track: id, pan: v * 2.0 - 1.0 })
             if phase == scene.DRAG_END { studio.end_gesture(st) }
         },
         || { studio.run(st, SetTrackPan { track: id, pan: 0.0 })  studio.end_gesture(st) })
+    offer(pan, st, id, automation.target(What.Pan))
     l, r = desk.level_of(st.desk, id)
-    volume_slider(_ctx, 112.0, y - 1.5, 70.0, taper.slider_from_gain(t.gain), taper.header_meter(l), taper.header_meter(r), hex, "Volume of track ${id}",
+    volume = volume_slider(_ctx, 112.0, y - 1.5, 70.0, taper.slider_from_gain(t.gain), taper.header_meter(l), taper.header_meter(r), hex, _handle(st, id), "Volume of track ${id}",
         |v: float, phase: int| {
             studio.set_gain(st, id, taper.gain_from_slider(v))
             if phase == scene.DRAG_END { studio.end_gesture(st) }
         },
         || { studio.set_gain(st, id, 1.0)  studio.end_gesture(st) })
+    offer(volume, st, id, automation.target(What.Volume))
 }
 
 // Let go over another row: the track goes there.
@@ -696,15 +736,17 @@ _track_menu(st: *Studio, id: long, x: float, y: float) {
 }
 
 _master_row(_ctx: ptr, st: *Studio) {
-    tint(_ctx, 0.0, 0.0, tokens.LANE_X - 0.5, tokens.MASTER_H, tokens.PANEL, 1.0)
-    wash(_ctx, 0.0, 5.0, 5.1, tokens.MASTER_H - 10.0, 2.0, tokens.MASTER, 1.0)
+    tint(_ctx, 0.0, 0.0, tokens.LANE_X - 0.5, studio.master_h(st), tokens.PANEL, 1.0)
+    wash(_ctx, 0.0, 5.0, 5.1, studio.master_h(st) - 10.0, 2.0, tokens.MASTER, 1.0)
     path_icon(_ctx, icons.MASTER, 24.0, 8.5, 13.6, 1.2, tokens.TERTIARY)
     text_at(_ctx, 43.4, 15.3, "Master", 9.35, paint.BOLD, tokens.TEXT)
+    if st.auto.shown { lane_pill(_ctx, st, 40.8, 38.0, tokens.LANE_X - 47.6, 0, automation.target(What.Volume), -1) }
     l, r = desk.level_of(st.desk, 0)
-    volume_slider(_ctx, 112.0, 8.5, 70.0, taper.slider_from_gain(st.doc.project.master_gain), taper.header_meter(l), taper.header_meter(r), 0xabfcb6, "Master level",
+    volume = volume_slider(_ctx, 112.0, 8.5, 70.0, taper.slider_from_gain(studio.master_now(st)), taper.header_meter(l), taper.header_meter(r), 0xabfcb6, _handle(st, 0), "Master level",
         |v: float, phase: int| {
             studio.set_gain(st, 0, taper.gain_from_slider(v))
             if phase == scene.DRAG_END { studio.end_gesture(st) }
         },
         || { studio.set_gain(st, 0, 1.0)  studio.end_gesture(st) })
+    offer(volume, st, 0, automation.target(What.Volume))
 }

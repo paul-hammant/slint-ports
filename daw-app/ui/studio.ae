@@ -16,22 +16,27 @@ exports (
     set_param, set_param_norm, toggle_play, rewind, seek, playhead, tap_tempo, tempo_drag, toggle_loop,
     open_menu, close_menu, ask, answer, cancel_ask, rename_track, edit_tempo,
     new_song, open_song, save_song, save_as, import_audio, import_at, export_mix, adopt, title,
+    track_now, master_now, is_automated, put_lane, automate, power_lane, toggle_arm_lanes, toggle_lanes, keep_writing, master_h, open_extras, EXTRA_H,
     snap_ticks, snap_text, snap_to, SNAP_COUNT, tick_to_x, x_to_tick, zoom_by, set_hzoom, set_vzoom, fit_song,
     row_height, row_top, tracks_height, row_at, scroll_rows, asset_sound, hold_sound, note_tool, set_notes, song_folder, now, follow
 )
 
+import core.automation
 import core.command
 import core.command (Command, AddTrack, RemoveTrack, RenameTrack, SetTrackGain, SetTrackPan, SetTrackFlag, SetMasterGain,
-    AddAsset, AddClip, AddMidiClip, SetMidiNotes, ResizeMidiClip, SetTempo, SetLoop, AddDevice, SetDeviceParam, SetSend, Batch, Flag)
+    AddAsset, AddClip, AddMidiClip, SetMidiNotes, ResizeMidiClip, SetTempo, SetLoop, AddDevice, SetDeviceParam, SetSend, Batch, Flag, SetLane, SetTrackTrim, SetTrackWidth, SetTrackMono, SetDeviceEnabled, SetSynth)
 import core.devices
 import core.document
 import core.document (Document)
 import core.model
-import core.model (Project, TrackKind, Clip, MidiClip, Note, Asset, Param)
+import core.model (Project, TrackKind, Clip, MidiClip, Note, Asset, Param, Lane, Target, Point, What)
 import core.notes
 import core.persist
 import core.taper
 import engine.desk
+import ui.auto
+import ui.auto (Auto, Doing)
+import ui.tokens
 import engine.desk (Desk)
 import core.prefs
 import core.prefs (Prefs)
@@ -127,6 +132,7 @@ struct Studio {
     lanes_surface: *Surface
     taps: long[]
     tempo_from: float
+    auto: *Auto          // see auto.ae and lanes.ae
     // Recording: see session.ae
     prefs: *Prefs
     ports: Port[]        // the keyboards of the last look
@@ -165,6 +171,7 @@ new_studio(p: @keep *Project, d: @keep *Desk, host: @keep Host) -> *Studio {
     st.menu = menu.new_menu()
     st.asking = question.new_question()
     st.prefs = prefs.new_prefs()
+    st.auto = auto.new_auto()
     st.key_trouble = ""
     st.mic_trouble = ""
     st.watchers = watchers.new_watchers()
@@ -187,15 +194,188 @@ say(st: *Studio, what: string) { st.status = what }
 // The engine plays the song as it was last told it.
 _edited(st: *Studio) { desk.score(st.desk, st.doc.project)  changed(st) }
 
-// Every edit goes through here. A refusal is said in the status line.
-run(st: *Studio, c: Command) -> bool {
+// Every edit goes through here. A refusal is said in the status line. One that
+// moves a control that automation moves is not that edit: see _taken.
+run(st: *Studio, c: Command) -> bool { return _taken(st, c) || _do(st, c) }
+
+_do(st: *Studio, c: Command) -> bool {
     err = document.execute(st.doc, c, now(st))
     st.status = err
     _edited(st)
     return err == ""
 }
 
-end_gesture(st: *Studio) { document.end_gesture(st.doc) }
+end_gesture(st: *Studio) {
+    if st.auto.writing { _end_writing(st) }
+    document.end_gesture(st.doc)
+}
+
+// ── Automation ─────────────────────────────────────────────────────────────
+
+_here(st: *Studio) -> long { long at = playhead(st)  if at < 0 { return 0 } return at }
+
+// A track, and the master's volume, as they are heard at the playhead: what the
+// controls show.
+track_now(st: *Studio, i: int) -> Track { return automation.track_at(st.doc.project, i, _here(st) * 1.0) }
+master_now(st: *Studio) -> float { return automation.master_at(st.doc.project, _here(st) * 1.0) }
+is_automated(st: *Studio, track: long, t: Target) -> bool { return automation.is_active(automation.lane_of(st.doc.project, track, t)) }
+
+// A lane as it is to be, and undone as one step with what the drag did before.
+put_lane(st: *Studio, track: long, l: Lane) -> bool { return _do(st, SetLane { track: track, target: l.target, there: true, lane: l, index: -1, written: false }) }
+
+// Show the lanes, and on this track's row that parameter's.
+automate(st: *Studio, track: long, t: Target) {
+    auto.show_on(st.auto, track, t)
+    st.auto.shown = true
+    changed(st)
+}
+
+toggle_lanes(st: *Studio) { st.auto.shown = !st.auto.shown  auto.clear_selection(st.auto)  scroll_rows(st, 0.0, 0.0) }
+
+toggle_arm_lanes(st: *Studio) {
+    st.auto.armed = !st.auto.armed
+    if st.auto.armed { say(st, "Automation armed: controls moved while the song plays are written") } else { end_gesture(st)  say(st, "Automation disarmed") }
+    changed(st)
+}
+
+// A lane off, its points kept, or on again.
+power_lane(st: *Studio, track: long, t: Target) {
+    l = automation.lane_of(st.doc.project, track, t)
+    if l.points.len == 0 { say(st, "No ${automation.name_of(t)} automation yet: click the line to add a point")  changed(st)  return }
+    end_gesture(st)
+    l.on = !l.on
+    put_lane(st, track, l)
+    end_gesture(st)
+}
+
+_number(on: bool) -> float { if on { return 1.0 } return 0.0 }
+
+// The control a command moves, and to what; false for one that moves none.
+_control(p: *Project, c: Command) -> (long, Target, float, bool) {
+    none_ = automation.target(What.Volume)
+    match c {
+        SetTrackGain -> { return c.track, automation.target(What.Volume), automation.db_of(c.gain), true }
+        SetMasterGain -> { return 0, automation.target(What.Volume), automation.db_of(c.gain), true }
+        SetTrackPan -> { return c.track, automation.target(What.Pan), c.pan, true }
+        SetTrackTrim -> { return c.track, automation.target(What.Trim), c.trim, true }
+        SetTrackWidth -> { return c.track, automation.target(What.Width), c.width, true }
+        SetTrackMono -> { return c.track, automation.target(What.Mono), _number(c.mono), true }
+        SetTrackFlag -> { return c.track, automation.target(What.Mute), _number(c.on), c.flag == Flag.Mute }
+        SetDeviceEnabled -> {
+            i, j = model.find_device(p, c.device)
+            if i >= 0 { return p.tracks[i].id, automation.on_target(p.tracks[i].devices[j]), _number(c.enabled), true }
+        }
+        SetDeviceParam -> {
+            i, j = model.find_device(p, c.device)
+            if i >= 0 { return p.tracks[i].id, automation.param_target(p.tracks[i].devices[j], c.param), c.value, true }
+        }
+        SetSynth -> {
+            i = model.track_index(p, c.track)
+            if i >= 0 {
+                s = p.tracks[i].synth
+                if c.synth.cutoff != s.cutoff { return c.track, automation.synth_target("filter_cutoff"), c.synth.cutoff, true }
+                if c.synth.resonance != s.resonance { return c.track, automation.synth_target("filter_resonance"), c.synth.resonance, true }
+            }
+        }
+        _ -> { return 0, none_, 0.0, false }
+    }
+    return 0, none_, 0.0, false
+}
+
+// Whether automation had this move of a control: written, when it is armed and
+// the song plays; or else, when a lane has the control, only told why not.
+_taken(st: *Studio, c: Command) -> bool {
+    p = st.doc.project
+    track, t, value, any = _control(p, c)
+    if !any { return false }
+    was, by_lane = automation.value_now(p, track, t, _here(st) * 1.0)
+    if st.auto.armed && desk.is_playing(st.desk) {
+        to = automation.within(t, value)
+        // A switch turns from what it is now, which its own setting may not be.
+        if t.what == What.Mute || t.what == What.Mono || t.what == What.DeviceOn { to = 1.0 - was }
+        if automation.is_stepped(t) { _write_step(st, track, t, was, to) } else { _write(st, track, t, to) }
+        return true
+    }
+    if !by_lane { return false }
+    name = automation.name_of(t)
+    if track == 0 { name = "Master volume" }
+    say(st, "${name} is automated: arm automation to write, or switch its lane off")
+    changed(st)
+    return true
+}
+
+// From here to the lane's next point.
+_write_step(st: *Studio, track: long, t: Target, was: float, to: float) {
+    long at = _here(st)
+    l = automation.lane_of(st.doc.project, track, t)
+    Point[] ps = []
+    if l.points.len == 0 && at > 0 { ps.push(Point { at: 0, value: was, curve: 0.0 }) }
+    for q in l.points { if q.at != at { ps.push(q) } }
+    document.end_gesture(st.doc)
+    put_lane(st, track, Lane { target: t, on: true, points: automation.with_point(ps, Point { at: at, value: to, curve: 0.0 }) })
+    document.end_gesture(st.doc)
+}
+
+// While a control is held the lane is kept written this far past the playhead, so
+// that what was there before is not heard under it.
+const AHEAD: long = 3840
+
+_write(st: *Studio, track: long, t: Target, value: float) {
+    a = st.auto
+    long at = _here(st)
+    fresh = !a.writing
+    if a.writing {
+        n = a.w_points.len
+        // Another control, or round the loop: that much is done.
+        if a.w_track != track || !automation.same(a.w_base.target, t) || at < a.w_points[n - 1].at { _end_writing(st)  fresh = true }
+    }
+    if fresh {
+        document.hold(st.doc)
+        a.writing = true
+        a.w_track = track
+        a.w_base = automation.lane_of(st.doc.project, track, t)
+        Point[] none_ = []
+        a.w_points = none_
+    }
+    n = a.w_points.len
+    if n > 0 { if a.w_points[n - 1].at == at { a.w_points[n - 1].value = value } else { a.w_points.push(Point { at: at, value: value, curve: 0.0 }) } }
+    else { a.w_points.push(Point { at: at, value: value, curve: 0.0 }) }
+    Point[] ps = []
+    for q in a.w_points { ps.push(q) }
+    ps.push(Point { at: at + AHEAD, value: value, curve: 0.0 })
+    _put_written(st, automation.touch_merge(a.w_base, ps))
+}
+
+_put_written(st: *Studio, l: Lane) { _do(st, SetLane { track: st.auto.w_track, target: l.target, there: true, lane: l, index: -1, written: true }) }
+
+_end_writing(st: *Studio) {
+    a = st.auto
+    a.writing = false
+    _put_written(st, automation.touch_merge(a.w_base, automation.thin(a.w_base.target, a.w_points)))
+}
+
+// Often: a control held still goes on being written, until the song stops.
+keep_writing(st: *Studio) {
+    a = st.auto
+    if !a.writing { return }
+    if !desk.is_playing(st.desk) { end_gesture(st)  return }
+    last = a.w_points[a.w_points.len - 1]
+    long at = _here(st)
+    if at < last.at || at > last.at + AHEAD / 2 { _write(st, a.w_track, a.w_base.target, last.value) }
+}
+
+// The points that are selected go, in one step.
+_delete_points(st: *Studio) -> bool {
+    a = st.auto
+    if !a.shown || a.sel.len == 0 { return false }
+    l = automation.lane_of(st.doc.project, a.sel_track, a.sel_target)
+    l.points = automation.without(l.points, a.sel)
+    auto.clear_selection(a)
+    end_gesture(st)
+    put_lane(st, a.sel_track, l)
+    end_gesture(st)
+    return true
+}
 
 undo(st: *Studio) {
     name = document.undo_label(st.doc)
@@ -215,6 +395,7 @@ redo(st: *Studio) {
 
 // Nothing stays selected that is not there.
 _forget_gone(st: *Studio) {
+    auto.clear_selection(st.auto)
     p = st.doc.project
     i, _j = model.find_clip(p, st.clip)
     m, _n = model.find_midi(p, st.clip)
@@ -307,8 +488,9 @@ rename_track(st: *Studio, track: long) {
     }
 }
 
-// The selected clip, or with none the selected track.
+// The selected points, or clip, or with none the selected track.
 delete_selected(st: *Studio) {
+    if _delete_points(st) { return }
     if st.clip > 0 {
         id = st.clip
         st.clip = 0
@@ -487,14 +669,29 @@ fit_song(st: *Studio) {
     changed(st)
 }
 
-row_height(st: *Studio, _i: int) -> float { return st.row_h }
+const EXTRA_H: float = 40.0            // a row of automation under its track
+const MASTER_AUTO_H: float = 64.6
+
+// The parameters of the rows showing under a track.
+open_extras(st: *Studio, i: int) -> Target[] {
+    Target[] none_ = []
+    id = st.doc.project.tracks[i].id
+    if !st.auto.shown || !auto.is_open(st.auto, id) { return none_ }
+    return auto.extras_of(st.auto, st.doc.project, id)
+}
+row_height(st: *Studio, i: int) -> float {
+    if !st.auto.shown { return st.row_h }
+    under = open_extras(st, i)
+    return st.row_h + under.len * (EXTRA_H + 0.5)
+}
+master_h(st: *Studio) -> float { if st.auto.shown { return MASTER_AUTO_H } return tokens.MASTER_H }
 
 _shown(st: *Studio, i: int) -> bool { return st.returns_shown || st.doc.project.tracks[i].kind != TrackKind.Return }
 
 // Where a row starts, before scrolling.
 row_top(st: *Studio, i: int) -> float {
     y = 0.0
-    for (k = 0; k < i; k++) { if _shown(st, k) { y = y + st.row_h } }
+    for (k = 0; k < i; k++) { if _shown(st, k) { y = y + row_height(st, k) } }
     return y
 }
 
@@ -505,7 +702,7 @@ row_at(st: *Studio, y: float) -> int {
     for (i = 0; i < st.doc.project.tracks.len; i++) {
         if _shown(st, i) {
             top = row_top(st, i) - st.scroll_y
-            if y >= top && y < top + st.row_h { return i }
+            if y >= top && y < top + row_height(st, i) { return i }
         }
     }
     return -1
@@ -583,6 +780,7 @@ adopt(st: *Studio, p: @keep *Project, folder: string) {
     st.track = 0
     st.scroll_x = 0.0
     st.scroll_y = 0.0
+    auto.reset(st.auto)
     if p.tracks.len > 0 { st.track = p.tracks[0].id }
     desk.score(st.desk, p)
     desk.locate(st.desk, 0)

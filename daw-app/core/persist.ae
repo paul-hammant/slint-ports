@@ -11,7 +11,8 @@
 exports ( to_json, from_json, left_out, save, load, FORMAT, PROJECT_FILE, EXTENSION )
 
 import core.model
-import core.model (Project, Track, TrackKind, Clip, MidiClip, Note, Device, Param, Send, Section, Asset, Synth)
+import core.model (Project, Track, TrackKind, Clip, MidiClip, Note, Device, Param, Send, Section, Asset, Synth, Lane, Target, Point, What)
+import core.automation
 import core.devices
 import std.fs
 import std.json
@@ -143,6 +144,34 @@ _device(d: Device) -> ptr {
     return o
 }
 
+const WHATS[] = ["volume", "pan", "mute", "trim", "width", "mono", "device_on", "synth", "builtin"]
+
+_lanes(ls: Lane[]) -> ptr {
+    out = json.arr()
+    for l in ls {
+        g = json.obj()
+        json.set(g, "kind", json.str(WHATS[l.target.what as int]))
+        if l.target.what == What.Synth { json.set(g, "param", json.str(l.target.param)) }
+        if l.target.what == What.DeviceOn || l.target.what == What.Builtin { json.set(g, "device", json.from_int(l.target.device)) }
+        if l.target.what == What.DeviceOn { json.set(g, "name", json.str(l.target.name)) }
+        if l.target.what == What.Builtin { json.set(g, "device_type", json.str(l.target.kind))  json.set(g, "param", json.str(l.target.param)) }
+        ps = json.arr()
+        for q in l.points {
+            k = json.obj()
+            json.set(k, "time", json.from_int(q.at))
+            json.set(k, "value", json.num(q.value))
+            json.set(k, "curve", json.num(q.curve))
+            json.push(ps, k)
+        }
+        o = json.obj()
+        json.set(o, "target", g)
+        json.set(o, "enabled", _b(l.on))
+        json.set(o, "points", ps)
+        json.push(out, o)
+    }
+    return out
+}
+
 _track(t: Track) -> ptr {
     o = json.obj()
     json.set(o, "id", json.from_int(t.id))
@@ -186,6 +215,7 @@ _track(t: Track) -> ptr {
         json.push(sends, k)
     }
     json.set(o, "sends", sends)
+    if t.lanes.len > 0 { json.set(o, "automation", _lanes(t.lanes)) }
     return o
 }
 
@@ -214,6 +244,7 @@ to_json(p: *Project) -> string {
     json.set(o, "transport", t)
     json.set(o, "master_gain", json.num(p.master_gain))
     if p.master_mute { json.set(o, "master_mute", _b(true)) }
+    if p.master_lanes.len > 0 { json.set(o, "master_automation", _lanes(p.master_lanes)) }
     tracks = json.arr()
     for tr in p.tracks { json.push(tracks, _track(tr)) }
     json.set(o, "tracks", tracks)
@@ -279,6 +310,47 @@ _read_synth(o: ptr) -> Synth {
     return s
 }
 
+// What a lane in the file moves; false when it is nothing this port has.
+_read_target(o: ptr) -> (Target, bool) {
+    out = automation.target(What.Volume)
+    g = _get(o, "target")
+    if g == null { return out, false }
+    kind = _str(g, "kind")
+    for w in [What.Volume, What.Pan, What.Mute, What.Trim, What.Width, What.Mono] { if WHATS[w as int] == kind { return automation.target(w), true } }
+    if kind == "synth" {
+        out = automation.synth_target(_str(g, "param"))
+        return out, automation.name_of(out) != out.param
+    }
+    out.device = _long(g, "device", 0)
+    if kind == "device_on" { out.what = What.DeviceOn  out.name = _str(g, "name")  return out, true }
+    if kind == "builtin" {
+        out.what = What.Builtin
+        out.kind = _str(g, "device_type")
+        out.param = _str(g, "param")
+        d = devices.find(out.kind)
+        if d >= 0 { return out, devices.param_index(d, out.param) >= 0 }
+    }
+    return out, false
+}
+
+// One to a target; the first there is.
+_read_lanes(a: ptr, master: bool) -> Lane[] {
+    Lane[] out = []
+    for (i = 0; i < _len(a); i++) {
+        o = _at(a, i)
+        t, ok = _read_target(o)
+        if master && t.what != What.Volume { ok = false }
+        for l in out { if automation.same(l.target, t) { ok = false } }
+        if ok {
+            Point[] ps = []
+            qs = _get(o, "points")
+            for (j = 0; j < _len(qs); j++) { q = _at(qs, j)  ps.push(Point { at: _long(q, "time", 0), value: _num(q, "value", 0.0), curve: _num(q, "curve", 0.0) }) }
+            out.push(Lane { target: t, on: _bool(o, "enabled"), points: automation.repair(t, ps) })
+        }
+    }
+    return out
+}
+
 _read_track(o: ptr) -> Track {
     kind = TrackKind.Audio
     k = _str(o, "kind")
@@ -342,6 +414,7 @@ _read_track(o: ptr) -> Track {
         s = _at(ss, i)
         t.sends.push(Send { target: _long(s, "target", 0), level: _num(s, "level", 1.0), pre: _bool(s, "pre_fader") })
     }
+    t.lanes = _read_lanes(_get(o, "automation"), false)
     return t
 }
 
@@ -369,6 +442,7 @@ from_json(text: string) -> *Project! {
     }
     p.master_gain = _num(o, "master_gain", 1.0)
     p.master_mute = _bool(o, "master_mute")
+    p.master_lanes = _read_lanes(_get(o, "master_automation"), true)
     ts = _get(o, "tracks")
     for (i = 0; i < _len(ts); i++) { p.tracks.push(_read_track(_at(ts, i))) }
     fs_ = _get(o, "assets")
@@ -428,9 +502,26 @@ _unknown(o: ptr, out: string) -> string {
         k, v, _e = json.object_entry(o, i)
         lost = string.contains(KNOWN, " ${k} ") == 0
         // Known to be there, and still not kept.
-        if k == "automation" || k == "instrument_plugin" || k == "master_automation" || k == "output" { lost = true }
+        if k == "instrument_plugin" || k == "output" { lost = true }
         if k == "output" && json.type(v) == json.JSON_NUMBER { lost = true }
         if lost && _says(v) { found = _note(found, string.replace_all(k, "_", " ")) }
+    }
+    return found
+}
+
+// The lanes that move something this port has not got, by what it is called there.
+_lost_lanes(a: ptr, out: string) -> string {
+    found = out
+    for (i = 0; i < _len(a); i++) {
+        _t, ok = _read_target(_at(a, i))
+        g = _get(_at(a, i), "target")
+        if !ok && g == null { found = _note(found, "automation of nothing") }
+        if !ok && g != null {
+            name = _str(g, "param")
+            if name == "" { name = _str(g, "name") }
+            if name == "" { name = _str(g, "kind") }
+            found = _note(found, "automation of ${string.replace_all(name, "_", " ")}")
+        }
     }
     return found
 }
@@ -444,6 +535,7 @@ left_out(text: string) -> string {
     o = _get(env, "project")
     if o == null { return "" }
     out = _unknown(o, "")
+    out = _lost_lanes(_get(o, "master_automation"), out)
     t = _get(o, "transport")
     if t != null { tempo = _get(t, "tempo")  if _len(tempo) > 0 { out = _note(out, "tempo changes") } }
     ts = _get(o, "tracks")
@@ -451,6 +543,7 @@ left_out(text: string) -> string {
         k = _at(ts, i)
         if _str(k, "kind") == "group" { out = _note(out, "groups (kept as audio tracks)") }
         out = _unknown(k, out)
+        out = _lost_lanes(_get(k, "automation"), out)
         cs = _get(k, "clips")
         for (j = 0; j < _len(cs); j++) { out = _unknown(_at(cs, j), out) }
         ms = _get(k, "midi_clips")

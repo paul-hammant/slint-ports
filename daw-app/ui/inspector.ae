@@ -12,11 +12,13 @@ import scenekit.paint
 import scenekit.scene
 import scenekit.scene (element, text_at, text_in, text_elided, path_icon, tint, wash, touch_area, clicked, double_clicked, height_of, hovering)
 import core.command (SetTrackPan, SetTrackTrim, SetTrackWidth, SetTrackMono, Flag)
+import core.automation
 import core.model
-import core.model (Track, TrackKind)
+import core.model (Track, TrackKind, What)
 import core.taper
 import engine.desk
 import ui.icons
+import ui.lanes (offer)
 import ui.session
 import ui.studio
 import ui.studio (Studio)
@@ -38,7 +40,7 @@ inspector(_ctx: ptr, st: *Studio) {
         text_at(_ctx, 37.0, 14.0, "No track selected", 10.0, paint.BOLD, tokens.BRIGHT)
         return
     }
-    t = st.doc.project.tracks[i]
+    t = studio.track_now(st, i)
     id = t.id
     hex = model.track_color(t.color)
     ink = paint.mix(hex, 0x7d7e80, 0.62)
@@ -73,7 +75,8 @@ inspector(_ctx: ptr, st: *Studio) {
     }
 
     foot = 275.0
-    strip_button(_ctx, 42.5, foot, true, "M", t.mute, 0x1253ff, "Mute selected track") callback { studio.toggle_flag(st, id, Flag.Mute) }
+    mute = strip_button(_ctx, 42.5, foot, true, "M", t.mute, 0x1253ff, "Mute selected track") callback { studio.toggle_flag(st, id, Flag.Mute) }
+    offer(mute, st, id, automation.target(What.Mute))
     strip_button(_ctx, 64.6, foot, true, "S", t.solo, tokens.SOLO_ON, "Solo selected track") callback { studio.toggle_flag(st, id, Flag.Solo) }
     if t.kind != TrackKind.Return {
         strip_button(_ctx, 86.7, foot, true, "R", t.arm, tokens.ARM_ON, "Arm selected track") callback { session.arm(st, id) }
@@ -81,12 +84,13 @@ inspector(_ctx: ptr, st: *Studio) {
     }
     l, r = desk.level_of(st.desk, id)
     readout(_ctx, 185.3, 37.8, 59.5, 17.0, taper.db_text(taper.gain_to_db(t.gain)), true, 0xcfcfd1)
-    fader_strip(_ctx, 166.6, 60.0, 210.8, fader_of(t.gain), level_at(l), level_at(r), hex, "Volume of selected track",
+    fader = fader_strip(_ctx, 166.6, 60.0, 210.8, fader_of(t.gain), level_at(l), level_at(r), hex, "Volume of selected track",
         |pos: float, phase: int| {
             studio.set_gain(st, id, taper.db_to_gain(taper.db_from_fader(pos)))
             if phase == scene.DRAG_END { studio.end_gesture(st) }
         },
         || { studio.set_gain(st, id, 1.0)  studio.end_gesture(st) })
+    offer(fader, st, id, automation.target(What.Volume))
     loud = l
     if r > loud { loud = r }
     readout(_ctx, 185.3, 275.8, 59.5, 17.0, taper.db_short(taper.gain_to_db(loud)), true, 0x9a9b9d)
@@ -99,28 +103,32 @@ _cell(_ctx: ptr, x: float, y: float, value: string, name: string, ink: int) {
 
 _strip(_ctx: ptr, st: *Studio, t: Track, ink: int) {
     id = t.id
-    knob(_ctx, 28.0, 82.0, 38.0, (t.trim + model.MAX_TRIM) / (model.MAX_TRIM * 2.0), 0.5, ink, "Trim",
+    trim = knob(_ctx, 28.0, 82.0, 38.0, (t.trim + model.MAX_TRIM) / (model.MAX_TRIM * 2.0), 0.5, ink, "Trim",
         |v: float, phase: int| {
             studio.run(st, SetTrackTrim { track: id, trim: v * model.MAX_TRIM * 2.0 - model.MAX_TRIM })
             if phase == scene.DRAG_END { studio.end_gesture(st) }
         },
         || { studio.run(st, SetTrackTrim { track: id, trim: 0.0 })  studio.end_gesture(st) })
+    offer(trim, st, id, automation.target(What.Trim))
     _cell(_ctx, 10.0, 122.0, "${taper.fixed(t.trim, 1)} dB", "Trim", ink)
-    knob(_ctx, 104.0, 82.0, 38.0, t.width / 2.0, 0.0, ink, "Width",
+    width = knob(_ctx, 104.0, 82.0, 38.0, t.width / 2.0, 0.0, ink, "Width",
         |v: float, phase: int| {
             studio.run(st, SetTrackWidth { track: id, width: v * 2.0 })
             if phase == scene.DRAG_END { studio.end_gesture(st) }
         },
         || { studio.run(st, SetTrackWidth { track: id, width: 1.0 })  studio.end_gesture(st) })
+    offer(width, st, id, automation.target(What.Width))
     _cell(_ctx, 86.0, 122.0, "${(t.width * 100.0 + 0.5) as int}%", "Width", ink)
-    knob(_ctx, 28.0, 174.0, 38.0, (t.pan + 1.0) / 2.0, 0.5, ink, "Pan",
+    pan = knob(_ctx, 28.0, 174.0, 38.0, (t.pan + 1.0) / 2.0, 0.5, ink, "Pan",
         |v: float, phase: int| {
             studio.run(st, SetTrackPan { track: id, pan: v * 2.0 - 1.0 })
             if phase == scene.DRAG_END { studio.end_gesture(st) }
         },
         || { studio.run(st, SetTrackPan { track: id, pan: 0.0 })  studio.end_gesture(st) })
+    offer(pan, st, id, automation.target(What.Pan))
     _cell(_ctx, 10.0, 214.0, taper.pan_text(t.pan), "Pan", ink)
-    switch_(_ctx, 113.0, 188.0, t.mono, tokens.VALUE_BLUE, "Mono") callback { studio.run(st, SetTrackMono { track: id, mono: !t.mono }) }
+    mono = switch_(_ctx, 113.0, 188.0, t.mono, tokens.VALUE_BLUE, "Mono") callback { studio.run(st, SetTrackMono { track: id, mono: !t.mono }) }
+    offer(mono, st, id, automation.target(What.Mono))
     on = "Off"
     if t.mono { on = "On" }
     _cell(_ctx, 86.0, 214.0, on, "Mono", ink)

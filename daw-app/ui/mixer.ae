@@ -11,12 +11,14 @@ import scenekit.scene
 import scenekit.scene (within, element, clipped, text_in, text_at, text_elided, path_icon, tint, wash, touch_area, clicked,
     dragged, double_clicked, scrolled, width_of, height_of, hovering)
 import core.command (SetTrackPan, SetMasterMute, Flag)
+import core.automation
 import core.model
-import core.model (Track, TrackKind)
+import core.model (Track, TrackKind, What)
 import core.taper
 import engine.desk
 import ui.icons
 import ui.inspector
+import ui.lanes (offer)
 import ui.studio
 import ui.studio (Studio)
 import ui.tokens
@@ -72,7 +74,7 @@ _name_bar(_ctx: ptr, name: string, hex: int, ink: int) {
 
 _strip(_ctx: ptr, st: *Studio, i: int) {
     p = st.doc.project
-    t = p.tracks[i]
+    t = studio.track_now(st, i)
     id = t.id
     h = height_of(_ctx)
     hex = model.track_color(t.color)
@@ -95,21 +97,24 @@ _strip(_ctx: ptr, st: *Studio, i: int) {
     }
     // The first return is set off from the tracks before it.
     if t.kind == TrackKind.Return && i > 0 { if p.tracks[i - 1].kind != TrackKind.Return { tint(_ctx, 0.0, 0.0, 1.7, h, 0x5a5b60, 1.0) } }
-    knob(_ctx, 5.0, gain_y + 3.0, 34.0, (t.pan + 1.0) / 2.0, 0.5, tokens.WHITE, "Pan of strip ${id}",
+    pan = knob(_ctx, 5.0, gain_y + 3.0, 34.0, (t.pan + 1.0) / 2.0, 0.5, tokens.WHITE, "Pan of strip ${id}",
         |v: float, phase: int| {
             studio.run(st, SetTrackPan { track: id, pan: v * 2.0 - 1.0 })
             if phase == scene.DRAG_END { studio.end_gesture(st) }
         },
         || { studio.run(st, SetTrackPan { track: id, pan: 0.0 })  studio.end_gesture(st) })
+    offer(pan, st, id, automation.target(What.Pan))
     readout(_ctx, 49.3, gain_y + 14.0, 34.0, 15.3, taper.db_short(taper.gain_to_db(t.gain)), true, 0xcfcfd1)
     l, r = desk.level_of(st.desk, id)
-    fader_strip(_ctx, 6.8, canvas, 170.0, inspector.fader_of(t.gain), inspector.level_at(l), inspector.level_at(r), hex, "Fader ${id}",
+    fader = fader_strip(_ctx, 6.8, canvas, 170.0, inspector.fader_of(t.gain), inspector.level_at(l), inspector.level_at(r), hex, "Fader ${id}",
         |pos: float, phase: int| {
             studio.set_gain(st, id, taper.db_to_gain(taper.db_from_fader(pos)))
             if phase == scene.DRAG_END { studio.end_gesture(st) }
         },
         || { studio.set_gain(st, id, 1.0)  studio.end_gesture(st) })
-    strip_button(_ctx, 13.6, foot, false, "M", t.mute, 0x1253ff, "Mute strip ${id}") callback { studio.toggle_flag(st, id, Flag.Mute) }
+    offer(fader, st, id, automation.target(What.Volume))
+    mute = strip_button(_ctx, 13.6, foot, false, "M", t.mute, 0x1253ff, "Mute strip ${id}") callback { studio.toggle_flag(st, id, Flag.Mute) }
+    offer(mute, st, id, automation.target(What.Mute))
     strip_button(_ctx, 32.3, foot, false, "S", t.solo, 0xf1f607, "Solo strip ${id}") callback { studio.toggle_flag(st, id, Flag.Solo) }
     _peak(_ctx, foot, l, r)
     tint(_ctx, STRIP_W - 0.85, 0.0, 0.85, h, tokens.WHITE, 0.08)
@@ -123,19 +128,21 @@ _peak(_ctx: ptr, foot: float, l: float, r: float) {
 
 _master(_ctx: ptr, st: *Studio) {
     p = st.doc.project
+    level = studio.master_now(st)
     h = height_of(_ctx)
     tint(_ctx, 0.0, 0.0, STRIP_W, h, tokens.PANEL, 1.0)
     tint(_ctx, 0.0, 0.0, 0.85, h, tokens.WHITE, 0.08)
     _name_bar(_ctx, "Master", tokens.MASTER, 0x111215)
     foot = h - 26.0 * U
-    readout(_ctx, 49.3, h - 280.0 * U + 14.0, 34.0, 15.3, taper.db_short(taper.gain_to_db(p.master_gain)), true, 0xcfcfd1)
+    readout(_ctx, 49.3, h - 280.0 * U + 14.0, 34.0, 15.3, taper.db_short(taper.gain_to_db(level)), true, 0xcfcfd1)
     l, r = desk.level_of(st.desk, 0)
-    fader_strip(_ctx, 6.8, h - 234.0 * U, 170.0, inspector.fader_of(p.master_gain), inspector.level_at(l), inspector.level_at(r), tokens.MASTER, "Master fader",
+    fader = fader_strip(_ctx, 6.8, h - 234.0 * U, 170.0, inspector.fader_of(level), inspector.level_at(l), inspector.level_at(r), tokens.MASTER, "Master fader",
         |pos: float, phase: int| {
             studio.set_gain(st, 0, taper.db_to_gain(taper.db_from_fader(pos)))
             if phase == scene.DRAG_END { studio.end_gesture(st) }
         },
         || { studio.set_gain(st, 0, 1.0)  studio.end_gesture(st) })
+    offer(fader, st, 0, automation.target(What.Volume))
     strip_button(_ctx, 13.6, foot, false, "M", p.master_mute, 0x1253ff, "Mute master") callback { studio.run(st, SetMasterMute { mute: !p.master_mute }) }
     _peak(_ctx, foot, l, r)
 }

@@ -1,0 +1,254 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// Lanes of automation: their value, their place on a row, and editing them. No
+// window and no sound.
+import core.automation
+import core.command
+import core.command (Command, SetLane, AddDevice, RemoveDevice, SetTrackGain)
+import core.devices
+import core.document
+import core.model
+import core.model (Project, Track, TrackKind, Lane, Target, Point, What)
+import core.persist
+import std.math
+import std.spec
+import std.string
+
+near(a: float, b: float, by: float, what: string) { spec.assert_true(math.abs_float(a - b) <= by, "${what}: ${a} is about ${b}") }
+
+// Points as "tick:value" or "tick:value:curve", spaces between them.
+pts(s: string) -> Point[] {
+    Point[] out = []
+    rest = s
+    while rest != "" {
+        w, more = _cut(rest, " ")
+        at, tail = _cut(w, ":")
+        v, c = _cut(tail, ":")
+        out.push(Point { at: (string.to_float(at) or 0.0) as long, value: string.to_float(v) or 0.0, curve: string.to_float(c) or 0.0 })
+        rest = more
+    }
+    return out
+}
+_cut(s: string, by: string) -> (string, string) {
+    i = string.index_of(s, by)
+    if i < 0 { return s, "" }
+    return string.substring(s, 0, i), string.substring(s, i + 1, string.length(s))
+}
+lane(t: Target, ps: @keep Point[]) -> Lane { return Lane { target: t, on: true, points: ps } }
+volume(ps: @keep Point[]) -> Lane { return lane(automation.target(What.Volume), ps) }
+put(track: long, l: Lane) -> Command { return SetLane { track: track, target: l.target, there: true, lane: l, index: -1 } }
+gone(track: long, t: Target) -> Command { Point[] none_ = []  return SetLane { track: track, target: t, there: false, lane: lane(t, none_), index: -1 } }
+
+// An audio track 1, an instrument track 2 with an Auto Filter 9.
+song() -> *Project {
+    p = model.default_project()
+    p.tracks[1].devices.push(devices.new_device(9, devices.find("auto-filter")))
+    p.next_id = 10
+    return p
+}
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "a lane's value") {
+        spec.it("holds its ends and goes straight between points") callback {
+            l = volume(pts("100:-12.0 200:0.0 200:-6.0"))
+            near(automation.value_at(l, 0.0), -12.0, 0.0001, "before")
+            near(automation.value_at(l, 150.0), -6.0, 0.0001, "half way")
+            near(automation.value_at(l, 200.0), -6.0, 0.0001, "of two at one tick, the later")
+            near(automation.value_at(l, 9000.0), -6.0, 0.0001, "after")
+        }
+        spec.it("bends as its curve says, and meets both ends") callback {
+            near(automation.shape(0.5, 0.0), 0.5, 0.0001, "straight")
+            spec.assert_true(automation.shape(0.5, 1.0) < 0.1 && automation.shape(0.5, -1.0) > 0.9, "late, and early")
+            for c in [-1.0, -0.3, 0.4, 1.0] { spec.assert_true(automation.shape(0.0, c) == 0.0 && automation.shape(1.0, c) == 1.0, "ends at ${c}") }
+        }
+        spec.it("is by ratio for a frequency") callback {
+            l = lane(automation.synth_target("filter_cutoff"), pts("0:100.0 100:10000.0"))
+            near(automation.value_at(l, 50.0), 1000.0, 0.5, "half way up")
+        }
+        spec.it("holds each of a switch's, or a choice's, until the next") callback {
+            p = song()
+            d = p.tracks[1].devices[0]
+            for t in [automation.target(What.Mute), automation.on_target(d), automation.param_target(d, "filter_type")] {
+                l = lane(t, pts("0:0.0 100:1.0"))
+                spec.assert_true(automation.value_at(l, 99.0) == 0.0 && automation.value_at(l, 100.0) == 1.0, automation.name_of(t))
+            }
+        }
+    }
+    spec.describe(fw, "a track at a moment") {
+        spec.it("has each active lane's value in its control's place") callback {
+            p = song()
+            d = p.tracks[1].devices[0]
+            p.tracks[1].gain = 0.25
+            for l in [volume(pts("0:0.0 960:-60.0")), lane(automation.target(What.Pan), pts("0:-1.0")), lane(automation.on_target(d), pts("0:1.0 960:0.0")),
+                lane(automation.param_target(d, "frequency"), pts("0:440.0")), lane(automation.synth_target("output"), pts("0:0.5"))] { p.tracks[1].lanes.push(l) }
+            a = automation.track_at(p, 1, 0.0)
+            near(a.gain, 1.0, 0.0001, "0 dB")
+            spec.assert_true(a.pan == -1.0 && a.devices[0].enabled && a.synth.output == 0.5, "the rest")
+            near(model.param_value(a.devices[0], "frequency", 0.0), 440.0, 0.001, "a device's")
+            z = automation.track_at(p, 1, 960.0)
+            spec.assert_true(z.gain == 0.0 && !z.devices[0].enabled, "silence, and off")
+            spec.assert_true(p.tracks[1].gain == 0.25 && p.tracks[1].devices[0].enabled, "the song itself is as it was")
+        }
+        spec.it("has its own where a lane is off or empty") callback {
+            p = song()
+            l = volume(pts("0:-60.0"))
+            l.on = false
+            p.tracks[0].lanes.push(l)
+            Point[] none_ = []
+            p.tracks[0].lanes.push(lane(automation.target(What.Pan), none_))
+            t = automation.track_at(p, 0, 0.0)
+            spec.assert_true(t.gain == 1.0 && t.pan == 0.0 && !automation.any_active(p), "neither plays")
+        }
+        spec.it("says what is in force, and whether a lane says so") callback {
+            p = song()
+            p.master_gain = 0.5
+            v, by_lane = automation.value_now(p, 0, automation.target(What.Volume), 0.0)
+            near(v, -6.02, 0.01, "the fader")
+            spec.assert_false(by_lane, "the fader's own")
+            p.master_lanes.push(volume(pts("0:-3.0")))
+            w, lane_now = automation.value_now(p, 0, automation.target(What.Volume), 0.0)
+            spec.assert_true(w == -3.0 && lane_now, "the lane's")
+        }
+    }
+    spec.describe(fw, "a row") {
+        spec.it("puts 0 dB half way up, and comes back to each value") callback {
+            t = automation.target(What.Volume)
+            near(automation.norm_of(t, 0.0), 0.501, 0.002, "0 dB")
+            for db in [-48.0, -12.0, 0.0, 3.0, 6.0] { near(automation.value_of(t, automation.norm_of(t, db)), db, 0.02, "${db} dB") }
+            spec.assert_true(automation.value_of(t, 0.0) == -60.0, "the bottom is silence")
+            near(automation.value_of(automation.synth_target("filter_cutoff"), 0.5), 632.46, 1.0, "a frequency's middle")
+        }
+        spec.it("says a value as its control does") callback {
+            p = song()
+            d = p.tracks[1].devices[0]
+            spec.assert_str_eq(automation.text_of(automation.target(What.Volume), -60.0), "−∞", "silence")
+            spec.assert_str_eq(automation.text_of(automation.target(What.Volume), -1.5), "−1.5", "dB")
+            spec.assert_str_eq(automation.text_of(automation.target(What.Pan), -0.5), "50L", "pan")
+            spec.assert_str_eq(automation.text_of(automation.target(What.Mute), 1.0), "Muted", "mute")
+            spec.assert_str_eq(automation.text_of(automation.target(What.Trim), 3.0), "+3.0 dB", "trim")
+            spec.assert_str_eq(automation.text_of(automation.synth_target("filter_cutoff"), 2000.0), "2.0 kHz", "cutoff")
+            spec.assert_str_eq(automation.text_of(automation.param_target(d, "filter_type"), 1.0), "HP", "a choice")
+        }
+        spec.it("has one colour for a parameter, gold for volume") callback {
+            gold, _dim = automation.hue_of(automation.target(What.Volume))
+            spec.assert_eq(gold, 0xebc542, "volume")
+            d1 = devices.new_device(3, devices.find("delay"))
+            d2 = devices.new_device(4, devices.find("delay"))
+            a, _x = automation.hue_of(automation.param_target(d1, "mix"))
+            b, _y = automation.hue_of(automation.param_target(d2, "mix"))
+            spec.assert_eq(a, b, "whichever delay it is")
+        }
+    }
+    spec.describe(fw, "editing a lane") {
+        spec.it("makes, changes and takes it away, each undone to its place") callback {
+            p = song()
+            d = document.new_document(p)
+            spec.assert_str_eq(document.execute(d, put(1, volume(pts("0:-6.0"))), 0), "", "made")
+            document.end_gesture(d)
+            spec.assert_str_eq(document.execute(d, put(1, lane(automation.target(What.Pan), pts("0:0.5"))), 0), "", "another")
+            document.end_gesture(d)
+            spec.assert_str_eq(document.undo_label(d), "Edit Pan Automation", "named")
+            spec.assert_str_eq(document.execute(d, gone(1, automation.target(What.Volume)), 0), "", "gone")
+            spec.assert_str_eq(document.undo_label(d), "Delete Volume Automation", "named")
+            spec.assert_eq(automation.find_lane(p, 1, automation.target(What.Pan)), 0, "one left")
+            document.undo(d)
+            spec.assert_eq(automation.find_lane(p, 1, automation.target(What.Volume)), 0, "back before the other")
+            document.undo(d)
+            document.undo(d)
+            ls = p.tracks[0].lanes
+            spec.assert_eq(ls.len, 0, "as at first")
+            document.redo(d)
+            spec.assert_eq(automation.find_lane(p, 1, automation.target(What.Volume)), 0, "and again")
+        }
+        spec.it("refuses one the track cannot have") callback {
+            p = song()
+            d = document.new_document(p)
+            stray = devices.new_device(77, 0)
+            for (k = 0; k < 7; k++) {
+                c = put(1, volume(pts("0:12.0")))
+                if k == 1 { c = put(1, volume(pts("100:0.0 50:0.0"))) }
+                if k == 2 { c = put(1, volume(pts("0:0.0:2.0"))) }
+                if k == 3 { c = put(1, lane(automation.synth_target("output"), pts("0:1.0"))) }
+                if k == 4 { c = put(2, lane(automation.param_target(stray, "gain"), pts("0:1.0"))) }
+                if k == 5 { c = put(0, lane(automation.target(What.Pan), pts("0:0.0"))) }
+                if k == 6 { c = put(55, volume(pts("0:0.0"))) }
+                spec.assert_true(document.execute(d, c, 0) != "", "refused ${k}")
+            }
+            spec.assert_false(document.can_undo(d), "nothing done")
+        }
+        spec.it("is one step of undo while it is held, however long it is still") callback {
+            p = song()
+            d = document.new_document(p)
+            document.hold(d)
+            for (i = 0; i < 4; i++) { document.execute(d, put(1, volume(pts("0:${-1.0 * i}"))), i * 5000) }
+            document.end_gesture(d)
+            spec.assert_eq(d.done.len, 1, "one")
+            document.execute(d, put(1, volume(pts("0:-9.0"))), 15001)
+            spec.assert_eq(d.done.len, 2, "and the next is another")
+        }
+        spec.it("outlives its device, and goes with a copy of the track") callback {
+            p = song()
+            f = p.tracks[1].devices[0]
+            p.tracks[1].lanes.push(lane(automation.param_target(f, "frequency"), pts("0:440.0")))
+            d = document.new_document(p)
+            c, _e = command.duplicate_track(p, 2)
+            document.execute(d, c, 0)
+            k = p.tracks[2]
+            spec.assert_true(k.lanes[0].target.device == k.devices[0].id && k.devices[0].id != 9, "on the copy's own filter")
+            document.execute(d, RemoveDevice { device: 9 }, 0)
+            spec.assert_eq(automation.find_lane(p, 2, automation.param_target(f, "frequency")), 0, "kept")
+            t = automation.track_at(p, 1, 0.0)
+            spec.assert_eq(t.devices.len, 0, "and moves nothing")
+        }
+    }
+    spec.describe(fw, "drawing and writing") {
+        spec.it("leaves out points that the line goes through anyway") callback {
+            t = automation.target(What.Pan)
+            kept = automation.thin(t, pts("0:-1.0 10:-0.5 20:0.0 30:1.0"))
+            spec.assert_true(kept.len == 3 && kept[1].at == 20, "only the corner")
+        }
+        spec.it("writes over what it passed, and leaves the rest as it was") callback {
+            l = lane(automation.target(What.Pan), pts("0:-1.0 1000:1.0"))
+            m = automation.touch_merge(l, pts("250:0.8 500:0.8"))
+            near(automation.value_at(m, 100.0), automation.value_at(l, 100.0), 0.0001, "before")
+            near(automation.value_at(m, 249.0), automation.value_at(l, 249.0), 0.0001, "up to it")
+            near(automation.value_at(m, 400.0), 0.8, 0.0001, "during")
+            near(automation.value_at(m, 750.0), automation.value_at(l, 750.0), 0.0001, "after")
+        }
+        spec.it("draws in either direction, over what was under it") callback {
+            l = lane(automation.target(What.Pan), pts("0:0.0 500:1.0 900:0.0"))
+            m = automation.freehand(l, pts("600:-1.0 500:0.0 400:-1.0"))
+            spec.assert_true(m.points.len == 5 && m.points[1].at == 400 && m.points[3].at == 600, "the point under it is gone")
+        }
+    }
+    spec.describe(fw, "the file") {
+        spec.it("keeps every kind of lane") callback {
+            p = song()
+            f = p.tracks[1].devices[0]
+            p.master_lanes.push(volume(pts("0:-3.0 960:0.0:0.5")))
+            for l in [volume(pts("0:-6.0")), lane(automation.on_target(f), pts("0:1.0")), lane(automation.param_target(f, "frequency"), pts("0:440.0")),
+                lane(automation.synth_target("filter_cutoff"), pts("0:500.0")), lane(automation.target(What.Mono), pts("0:1.0"))] { p.tracks[1].lanes.push(l) }
+            p.tracks[1].lanes[0].on = false
+            text = persist.to_json(p)
+            spec.assert_str_eq(persist.left_out(text), "", "all of it known")
+            q, err = persist.from_json(text)
+            spec.assert_ok(err, "read")
+            spec.assert_true(q.master_lanes[0].points[1].curve == 0.5 && q.master_lanes[0].points[1].at == 960, "the master's")
+            spec.assert_false(q.tracks[1].lanes[0].on, "one that is off")
+            for (i = 0; i < 5; i++) { spec.assert_true(automation.same(q.tracks[1].lanes[i].target, p.tracks[1].lanes[i].target), "lane ${i}") }
+            spec.assert_str_eq(persist.to_json(q), text, "and written the same")
+        }
+        spec.it("puts right what is out of order or reach, and names what it cannot keep") callback {
+            src = "{\"format\":\"device-studio-project\",\"schema_version\":1,\"project\":{\"name\":\"x\",\"transport\":{\"bpm\":100},\"tracks\":[{\"id\":1,\"kind\":\"instrument\",\"name\":\"a\",\"color\":1,\"automation\":[{\"target\":{\"kind\":\"volume\"},\"enabled\":true,\"points\":[{\"time\":900,\"value\":99},{\"time\":-5,\"value\":0,\"curve\":7}]},{\"target\":{\"kind\":\"synth\",\"param\":\"lfo_rate\"},\"enabled\":true,\"points\":[]}]}]}}"
+            p, err = persist.from_json(src)
+            spec.assert_ok(err, "read")
+            l = p.tracks[0].lanes[0]
+            spec.assert_true(p.tracks[0].lanes.len == 1 && l.points[0].at == 0 && l.points[0].curve == 1.0 && l.points[1].value == 6.0, "put right")
+            spec.assert_str_eq(persist.left_out(src), "automation of lfo rate", "named")
+        }
+    }
+    return spec.run_summary(fw)
+}

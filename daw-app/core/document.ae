@@ -7,7 +7,7 @@
 
 exports (
     Document, new_document, execute, undo, redo, can_undo, can_redo, undo_label, redo_label,
-    is_dirty, mark_saved, end_gesture, COALESCE_MS
+    is_dirty, mark_saved, hold, end_gesture, COALESCE_MS
 )
 
 import core.model (Project)
@@ -28,6 +28,7 @@ struct Document {
     mark: int            // the state it is in
     marks: int           // how many have been given out
     saved: int           // the state that was saved
+    held: bool           // a gesture goes on, however long it is still
 }
 
 new_document(p: *Project) -> *Document {
@@ -49,7 +50,7 @@ execute(d: *Document, c: Command, now: long) -> string {
     key = command.coalesce_key(c)
     n = d.done.len
     if key != "" && n > 0 {
-        if d.done[n - 1].key == key && now - d.done[n - 1].at <= COALESCE_MS {
+        if d.done[n - 1].key == key && (d.held || now - d.done[n - 1].at <= COALESCE_MS) {
             d.done[n - 1].redo = c
             d.done[n - 1].at = now
             d.done[n - 1].after = d.mark
@@ -65,8 +66,12 @@ execute(d: *Document, c: Command, now: long) -> string {
     return ""
 }
 
+// A gesture that may pause is under way: one step of undo until it is ended.
+hold(d: *Document) { d.held = true }
+
 // The gesture is over: the next edit is a step of its own, however soon.
 end_gesture(d: *Document) {
+    d.held = false
     n = d.done.len
     if n > 0 { d.done[n - 1].key = "" }
 }

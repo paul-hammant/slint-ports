@@ -1,0 +1,512 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// automation.ae: parameters that move along the song. A lane belongs to a track,
+// or to the master (track 0), and moves one target; its points hold values in
+// that target's own unit. What a control shows, what the engine plays and what a
+// lane draws all come from `value_at`, so they agree.
+
+exports (
+    VOLUME_MIN, VOLUME_MAX, target, on_target, synth_target, param_target, same, key_of, category_of, name_of,
+    range_of, is_stepped, is_log, shape, between, value_at, is_active, find_lane, lane_of, db_of, within, fault, repair, points_fault,
+    norm_of, value_of, text_of, hue_of, GREY, value_now, static_value, track_at, master_at, any_active,
+    thin, touch_merge, freehand, with_point, without, targets_of, MOST_TICKS
+)
+
+import core.devices
+import core.devices (ParamDef, Taper, Format)
+import core.model
+import core.model (Project, Track, TrackKind, Device, Param, Synth, Lane, Target, Point, What)
+import core.taper
+import std.math
+import std.string
+
+const VOLUME_MIN: float = -60.0         // and this is silence
+const VOLUME_MAX: float = 6.0
+const MOST_TICKS: long = 1000000000000
+
+// ── Targets ────────────────────────────────────────────────────────────────
+
+// One of the track's own: volume, pan, mute, trim, width or mono.
+target(what: What) -> Target { return Target { what: what, device: 0, kind: "", param: "", name: "" } }
+on_target(d: Device) -> Target { return Target { what: What.DeviceOn, device: d.id, kind: "", param: "", name: d.name } }
+param_target(d: Device, param: string) -> Target { return Target { what: What.Builtin, device: d.id, kind: d.kind, param: param, name: "" } }
+// Of the synth, by the original's names. It moves these and not the envelope.
+synth_target(param: string) -> Target { return Target { what: What.Synth, device: 0, kind: "", param: param, name: "" } }
+
+const SYNTH_IDS[] = ["filter_cutoff", "filter_resonance", "output"]
+const SYNTH_NAMES[] = ["Cutoff", "Resonance", "Output"]
+const SYNTH_LO[] = [20.0, 0.0, 0.0]
+const SYNTH_HI[] = [20000.0, 1.0, 2.0]
+
+_synth_index(param: string) -> int {
+    for (i = 0; i < 3; i++) { if SYNTH_IDS[i] == param { return i } }
+    return -1
+}
+
+// A track has at most one lane for a target, whatever name it was given.
+same(a: Target, b: Target) -> bool { return a.what == b.what && a.device == b.device && a.param == b.param }
+
+key_of(t: Target) -> string { return "${category_of(t)}:${t.device}:${name_of(t)}" }
+
+// Its definition, for a device's parameter: where its kind and the parameter are known.
+_def(t: Target) -> (ParamDef, bool) {
+    d = devices.find(t.kind)
+    if d >= 0 { k = devices.param_index(d, t.param)  if k >= 0 { return devices.param_at(d, k), true } }
+    return devices.param_at(0, 0), false
+}
+
+category_of(t: Target) -> string {
+    if t.what == What.Synth { return "Synth" }
+    if t.what == What.DeviceOn { return t.name }
+    if t.what == What.Builtin {
+        d = devices.find(t.kind)
+        if d >= 0 { return devices.name_of(d) }
+        return "Device"
+    }
+    return "Track"
+}
+
+name_of(t: Target) -> string {
+    return match t.what {
+        What.Volume -> "Volume"
+        What.Pan -> "Pan"
+        What.Mute -> "Mute"
+        What.Trim -> "Trim"
+        What.Width -> "Width"
+        What.Mono -> "Mono"
+        What.DeviceOn -> "On"
+        What.Synth -> _synth_name(t.param)
+        What.Builtin -> _param_name(t)
+    }
+}
+_synth_name(param: string) -> string { i = _synth_index(param)  if i < 0 { return param } return SYNTH_NAMES[i] }
+_param_name(t: Target) -> string { r, ok = _def(t)  if ok { return r.label } return t.param }
+
+range_of(t: Target) -> (float, float) {
+    if t.what == What.Volume { return VOLUME_MIN, VOLUME_MAX }
+    if t.what == What.Pan { return -1.0, 1.0 }
+    if t.what == What.Trim { return -model.MAX_TRIM, model.MAX_TRIM }
+    if t.what == What.Width { return 0.0, 2.0 }
+    if t.what == What.Synth { i = _synth_index(t.param)  if i >= 0 { return SYNTH_LO[i], SYNTH_HI[i] } }
+    if t.what == What.Builtin { r, ok = _def(t)  if ok { return r.lo, r.hi } }
+    return 0.0, 1.0
+}
+
+// A switch or a choice holds each point's value until the next.
+is_stepped(t: Target) -> bool {
+    if t.what == What.Mute || t.what == What.Mono || t.what == What.DeviceOn { return true }
+    if t.what == What.Builtin { r, ok = _def(t)  return ok && r.format == Format.Choice }
+    return false
+}
+
+// What is heard by its ratio is moved by it.
+is_log(t: Target) -> bool {
+    if t.what == What.Synth { return t.param == "filter_cutoff" }
+    if t.what == What.Builtin { r, ok = _def(t)  return ok && r.taper == Taper.Log }
+    return false
+}
+
+// ── A lane's value ─────────────────────────────────────────────────────────
+
+// 0 to 1 over 0 to 1: straight at 0, late to rise above it, early below.
+shape(t: float, curve: float) -> float {
+    if t <= 0.0 { return 0.0 }
+    if t >= 1.0 { return 1.0 }
+    if curve > 0.000001 { return math.pow(t, 1.0 + 3.0 * curve) }
+    if curve < -0.000001 { return 1.0 - math.pow(1.0 - t, 1.0 - 3.0 * curve) }
+    return t
+}
+
+// The value `at` ticks, from point `a` to the one after it.
+between(t: Target, a: Point, b: Point, at: float) -> float {
+    if is_stepped(t) { return a.value }
+    if b.at <= a.at { return b.value }
+    s = shape((at - a.at) / (b.at - a.at), a.curve)
+    if is_log(t) && a.value > 0.0 && b.value > 0.0 { return math.exp(math.log(a.value) + (math.log(b.value) - math.log(a.value)) * s) }
+    return a.value + (b.value - a.value) * s
+}
+
+// How many of its points are at or before a tick.
+_upto(ps: Point[], at: float) -> int {
+    lo = 0
+    hi = ps.len
+    while lo < hi {
+        mid = (lo + hi) / 2
+        if ps[mid].at <= at { lo = mid + 1 } else { hi = mid }
+    }
+    return lo
+}
+
+// The first point's value before it and the last's after it; of two at one tick
+// the later. A lane with none has no value: ask `is_active` first.
+value_at(l: Lane, at: float) -> float {
+    n = l.points.len
+    if n == 0 { return 0.0 }
+    i = _upto(l.points, at)
+    if i == 0 { return l.points[0].value }
+    if i == n { return l.points[n - 1].value }
+    return between(l.target, l.points[i - 1], l.points[i], at)
+}
+
+// On, and with something to say: then it is played and the control follows it.
+is_active(l: Lane) -> bool { return l.on && l.points.len > 0 }
+
+_lanes(p: *Project, track: long) -> Lane[] {
+    if track == 0 { return p.master_lanes }
+    i = model.track_index(p, track)
+    if i >= 0 { return p.tracks[i].lanes }
+    Lane[] none_ = []
+    return none_
+}
+
+find_lane(p: *Project, track: long, t: Target) -> int {
+    ls = _lanes(p, track)
+    for (i = 0; i < ls.len; i++) { if same(ls[i].target, t) { return i } }
+    return -1
+}
+
+// The lane there is, or a new one with no points.
+lane_of(p: *Project, track: long, t: Target) -> Lane {
+    ls = _lanes(p, track)
+    i = find_lane(p, track, t)
+    if i >= 0 { return ls[i] }
+    Point[] none_ = []
+    return Lane { target: t, on: true, points: none_ }
+}
+
+any_active(p: *Project) -> bool {
+    for l in p.master_lanes { if is_active(l) { return true } }
+    for t in p.tracks { for l in t.lanes { if is_active(l) { return true } } }
+    return false
+}
+
+// ── What is played ─────────────────────────────────────────────────────────
+
+// A gain in dB, as a volume lane has it.
+db_of(gain: float) -> float {
+    db = taper.gain_to_db(gain)
+    if db < VOLUME_MIN { return VOLUME_MIN }
+    if db > VOLUME_MAX { return VOLUME_MAX }
+    return db
+}
+_gain_of(db: float) -> float { if db <= VOLUME_MIN { return 0.0 } return taper.db_to_gain(db) }
+_as_number(on: bool) -> float { if on { return 1.0 } return 0.0 }
+
+// A track as it is at a moment: each active lane's value in its control's place.
+track_at(p: *Project, i: int, at: float) -> Track {
+    t = p.tracks[i]
+    for l in p.tracks[i].lanes {
+        if is_active(l) {
+            v = value_at(l, at)
+            w = l.target.what
+            if w == What.Volume { t.gain = _gain_of(v) }
+            if w == What.Pan { t.pan = v }
+            if w == What.Mute { t.mute = v >= 0.5 }
+            if w == What.Trim { t.trim = v }
+            if w == What.Width { t.width = v }
+            if w == What.Mono { t.mono = v >= 0.5 }
+            if w == What.Synth { t.synth = _with_synth(t.synth, l.target.param, v) }
+            if w == What.DeviceOn || w == What.Builtin { t.devices = _with_device(t.devices, l.target, v) }
+        }
+    }
+    return t
+}
+
+master_at(p: *Project, at: float) -> float {
+    for l in p.master_lanes { if is_active(l) && l.target.what == What.Volume { return _gain_of(value_at(l, at)) } }
+    return p.master_gain
+}
+
+_with_synth(s: Synth, param: string, v: float) -> Synth {
+    n = s
+    if param == "filter_cutoff" { n.cutoff = v }
+    if param == "filter_resonance" { n.resonance = v }
+    if param == "output" { n.output = v }
+    return n
+}
+
+_with_device(ds: Device[], t: Target, v: float) -> Device[] {
+    Device[] out = []
+    for d in ds {
+        n = d
+        if d.id == t.device && t.what == What.DeviceOn { n.enabled = v >= 0.5 }
+        if d.id == t.device && t.what == What.Builtin {
+            Param[] ps = []
+            for q in d.params { if q.id == t.param { ps.push(Param { id: q.id, value: v }) } else { ps.push(q) } }
+            n.params = ps
+        }
+        out.push(n)
+    }
+    return out
+}
+
+// The control's own value, that plays when no lane does.
+static_value(p: *Project, track: long, t: Target) -> float {
+    if track == 0 { return db_of(p.master_gain) }
+    i = model.track_index(p, track)
+    if i < 0 { return 0.0 }
+    k = p.tracks[i]
+    if t.what == What.Volume { return db_of(k.gain) }
+    if t.what == What.Pan { return k.pan }
+    if t.what == What.Mute { return _as_number(k.mute) }
+    if t.what == What.Trim { return k.trim }
+    if t.what == What.Width { return k.width }
+    if t.what == What.Mono { return _as_number(k.mono) }
+    if t.what == What.Synth {
+        if t.param == "filter_cutoff" { return k.synth.cutoff }
+        if t.param == "filter_resonance" { return k.synth.resonance }
+        return k.synth.output
+    }
+    r, _ok = _def(t)
+    for d in k.devices {
+        if d.id == t.device {
+            if t.what == What.DeviceOn { return _as_number(d.enabled) }
+            return model.param_value(d, t.param, r.start)
+        }
+    }
+    if t.what == What.DeviceOn { return 1.0 }
+    return r.start
+}
+
+// The value in force at a tick, and whether a lane is what says so.
+value_now(p: *Project, track: long, t: Target, at: float) -> (float, bool) {
+    l = lane_of(p, track, t)
+    if is_active(l) { return value_at(l, at), true }
+    return static_value(p, track, t), false
+}
+
+// ── On the row ─────────────────────────────────────────────────────────────
+
+_unit(v: float) -> float { if v < 0.0 { return 0.0 } if v > 1.0 { return 1.0 } return v }
+_round(v: float, by: float) -> float { return math.floor(v * by + 0.5) / by }
+
+// A value's height on its row, 0 to 1: loudness by amplitude, frequencies by ratio.
+norm_of(t: Target, v: float) -> float {
+    if t.what == What.Volume {
+        if v <= VOLUME_MIN { return 0.0 }
+        return _unit(taper.db_to_gain(v) / taper.db_to_gain(VOLUME_MAX))
+    }
+    lo, hi = range_of(t)
+    if is_log(t) { x = v  if x < lo { x = lo }  return _unit(math.log(x / lo) / math.log(hi / lo)) }
+    return _unit((v - lo) / (hi - lo))
+}
+
+// And the value at a height, to the step its control has.
+value_of(t: Target, norm: float) -> float {
+    n = _unit(norm)
+    if t.what == What.Volume {
+        a = n * taper.db_to_gain(VOLUME_MAX)
+        if a <= taper.db_to_gain(VOLUME_MIN) { return VOLUME_MIN }
+        return within(t, _round(taper.gain_to_db(a), 100.0))
+    }
+    if t.what == What.Pan { return _round(n * 2.0 - 1.0, 1000.0) }
+    if t.what == What.Trim { return _round(n * 48.0 - 24.0, 10.0) }
+    if t.what == What.Width { return _round(n * 2.0, 100.0) }
+    lo, hi = range_of(t)
+    if is_stepped(t) { return within(t, _round(lo + (hi - lo) * n, 1.0)) }
+    if is_log(t) { return within(t, lo * math.pow(hi / lo, n)) }
+    return within(t, lo + (hi - lo) * n)
+}
+
+// The nearest value the target can have.
+within(t: Target, v: float) -> float {
+    lo, hi = range_of(t)
+    if v < lo { return lo }
+    if v > hi { return hi }
+    return v
+}
+
+_signed(v: float) -> string {
+    r = _round(v, 10.0)
+    if r >= 0.0 { return "+${taper.fixed(r, 1)}" }
+    return "−${taper.fixed(-r, 1)}"
+}
+
+// A value as its control would say it.
+text_of(t: Target, v: float) -> string {
+    if t.what == What.Volume { if v <= VOLUME_MIN + 0.001 { return "−∞" } return _signed(v) }
+    if t.what == What.Pan { return taper.pan_text(v) }
+    if t.what == What.Mute { if v >= 0.5 { return "Muted" } return "Unmuted" }
+    if t.what == What.Mono || t.what == What.DeviceOn { if v >= 0.5 { return "On" } return "Off" }
+    if t.what == What.Trim { if _round(v, 10.0) == 0.0 { return "0.0 dB" } return "${_signed(v)} dB" }
+    if t.what == What.Width { return "${(v * 100.0 + 0.5) as int}%" }
+    if t.what == What.Synth {
+        if t.param == "filter_cutoff" { r = devices.param_at(1, devices.param_index(1, "frequency"))  return devices.value_text(r, v) }
+        if t.param == "output" { if v <= 0.0001 { return "−∞ dB" } return "${taper.fixed(taper.gain_to_db(v), 1)} dB" }
+        return "${(v * 100.0 + 0.5) as int}%"
+    }
+    r2, ok = _def(t)
+    if ok { return devices.value_text(r2, v) }
+    return taper.fixed(v, 2)
+}
+
+// Each parameter's colour, the same on every track: a bright one for a lane that
+// plays and a dim one for a lane that has no points. Six are fixed; the rest take
+// one of eight by the hash of "<device>/<parameter>".
+const GREY: int = 0x55565a                                    // a lane that is off
+const BRIGHTS[] = [0x65bce3, 0xcb62b3, 0x7aca8a, 0x8f78e4, 0xdd9336, 0xd56e5f, 0x65c9b8, 0x6285ec]
+const DIMS[] = [0x30525f, 0x55314e, 0x395641, 0x41395f, 0x5c431d, 0x593531, 0x2f5651, 0x313f62]
+
+hue_of(t: Target) -> (int, int) {
+    if t.what == What.Volume { return 0xebc542, 0x61551f }
+    i = -1
+    if t.what == What.Pan { i = 0 }
+    if t.what == What.Mute { i = 1 }
+    if t.what == What.Trim { i = 2 }
+    if t.what == What.Width { i = 3 }
+    if t.what == What.Mono { i = 4 }
+    if i < 0 {
+        long h = 0x811c9dc5
+        k = "${category_of(t)}/${name_of(t)}"
+        for (c = 0; c < string.length(k); c++) { h = ((h ^ string.char_at(k, c)) * 0x01000193) & 0xffffffff }
+        i = (h % 8) as int
+    }
+    return BRIGHTS[i], DIMS[i]
+}
+
+// Every target a track has, in the order they are offered; the master's is its
+// volume.
+targets_of(p: *Project, track: long) -> Target[] {
+    Target[] out = []
+    out.push(target(What.Volume))
+    i = model.track_index(p, track)
+    if track == 0 || i < 0 { return out }
+    out.push(target(What.Pan))
+    out.push(target(What.Mute))
+    out.push(target(What.Trim))
+    out.push(target(What.Width))
+    out.push(target(What.Mono))
+    if p.tracks[i].kind == TrackKind.Instrument { for id in SYNTH_IDS { out.push(synth_target(id)) } }
+    for d in p.tracks[i].devices {
+        def = devices.find(d.kind)
+        if def >= 0 { for (k = 0; k < devices.param_count(def); k++) { r = devices.param_at(def, k)  out.push(param_target(d, r.id)) } }
+        out.push(on_target(d))
+    }
+    return out
+}
+
+// ── Checking ───────────────────────────────────────────────────────────────
+
+points_fault(t: Target, ps: Point[]) -> string {
+    lo, hi = range_of(t)
+    long last = 0
+    for q in ps {
+        if q.at < last { return "a lane's points are in order, from bar 1" }
+        if q.at > MOST_TICKS { return "that point is past the end of time" }
+        if !(q.value >= lo - 0.000001 && q.value <= hi + 0.000001) { return "${name_of(t)} is ${text_of(t, lo)} to ${text_of(t, hi)}" }
+        if !(q.curve >= -1.0 && q.curve <= 1.0) { return "a curve is -1 to 1" }
+        last = q.at
+    }
+    return ""
+}
+
+// Why a track cannot have this lane, "" when it can.
+fault(p: *Project, track: long, l: Lane) -> string {
+    t = l.target
+    if track == 0 {
+        if t.what != What.Volume { return "only the master's volume is automated" }
+        return points_fault(t, l.points)
+    }
+    i = model.track_index(p, track)
+    if i < 0 { return "no track ${track}" }
+    if t.what == What.Synth {
+        if p.tracks[i].kind != TrackKind.Instrument { return "only an instrument track has a synth" }
+        if _synth_index(t.param) < 0 { return "the synth has no ${t.param} to automate" }
+    }
+    if t.what == What.Builtin || t.what == What.DeviceOn {
+        there = false
+        for d in p.tracks[i].devices { if d.id == t.device && (t.what == What.DeviceOn || d.kind == t.kind) { there = true } }
+        if !there { return "no device ${t.device} on that track" }
+        _r, ok = _def(t)
+        if t.what == What.Builtin && !ok { return "${category_of(t)} has no parameter ${t.param}" }
+    }
+    return points_fault(t, l.points)
+}
+
+// Points from a file, put right: in order, and within what the target takes.
+repair(t: Target, ps: Point[]) -> Point[] {
+    Point[] out = []
+    for q in ps {
+        k = Point { at: q.at, value: within(t, q.value), curve: q.curve }
+        if k.at < 0 { k.at = 0 }
+        if k.at > MOST_TICKS { k.at = MOST_TICKS }
+        if k.curve < -1.0 { k.curve = -1.0 }
+        if k.curve > 1.0 { k.curve = 1.0 }
+        out = with_point(out, k)
+    }
+    return out
+}
+
+// ── Editing ────────────────────────────────────────────────────────────────
+
+// With another, after any at the same tick.
+with_point(ps: Point[], q: Point) -> Point[] {
+    at = _upto(ps, q.at * 1.0)
+    Point[] out = []
+    for (i = 0; i <= ps.len; i++) {
+        if i == at { out.push(q) }
+        if i < ps.len { out.push(ps[i]) }
+    }
+    return out
+}
+
+without(ps: Point[], gone: int[]) -> Point[] {
+    Point[] out = []
+    for (i = 0; i < ps.len; i++) {
+        keep_it = true
+        for g in gone { if g == i { keep_it = false } }
+        if keep_it { out.push(ps[i]) }
+    }
+    return out
+}
+
+// How far, of the row's height, a drawn or written point may be from the line
+// through its neighbours and still be left out.
+const THIN: float = 0.004
+
+thin(t: Target, ps: Point[]) -> Point[] {
+    if ps.len <= 2 { return ps }
+    Point[] out = []
+    out.push(ps[0])
+    for (i = 1; i < ps.len - 1; i++) {
+        a = out[out.len - 1]
+        b = ps[i]
+        c = ps[i + 1]
+        from = norm_of(t, a.value)
+        line = from
+        if c.at > a.at { line = from + (norm_of(t, c.value) - from) * (b.at - a.at) / (c.at - a.at) }
+        if math.abs_float(norm_of(t, b.value) - line) > THIN || b.at == a.at { out.push(b) }
+    }
+    out.push(ps[ps.len - 1])
+    return out
+}
+
+// `fresh` in place of what the lane had from its first to its last. Outside them
+// the old curve is kept: its value at each end is pinned there.
+touch_merge(l: Lane, fresh: Point[]) -> Lane {
+    if fresh.len == 0 { return l }
+    long from = fresh[0].at
+    long to = fresh[fresh.len - 1].at
+    Point[] out = []
+    for q in l.points { if q.at < from { out.push(q) } }
+    if l.points.len > 0 { out.push(Point { at: from, value: value_at(l, from * 1.0), curve: 0.0 }) }
+    for q in fresh { out.push(q) }
+    if l.points.len > 0 { out.push(Point { at: to, value: value_at(l, to * 1.0), curve: 0.0 }) }
+    for q in l.points { if q.at > to { out.push(q) } }
+    return Lane { target: l.target, on: true, points: out }
+}
+
+// `drawn`, in any order, in place of what the lane had under it.
+freehand(l: Lane, drawn: Point[]) -> Lane {
+    Point[] sorted_ = []
+    for q in drawn { sorted_ = with_point(sorted_, q) }
+    long from = sorted_[0].at
+    long to = sorted_[sorted_.len - 1].at
+    Point[] out = []
+    for q in l.points { if q.at < from { out.push(q) } }
+    for q in thin(l.target, sorted_) { out.push(q) }
+    for q in l.points { if q.at > to { out.push(q) } }
+    return Lane { target: l.target, on: l.on, points: out }
+}

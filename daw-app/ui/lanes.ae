@@ -1,0 +1,514 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// lanes.ae: automation on the timeline. A row over each track's lane, rows of
+// its other parameters under it, and one for the master; the drags that move
+// points, bend a line, box points and draw; and the pill that names a row.
+
+exports ( track_rows, master_row, lane_pill, extra_headers, offer, draw_row )
+
+import core.automation
+import core.command (SetLane)
+import core.document
+import core.model
+import core.model (Project, TrackKind, Lane, Target, Point, What)
+import scenekit.menu
+import scenekit.menu (MenuItem)
+import scenekit.paint
+import scenekit.scene
+import scenekit.scene (element, clipped, within, rectangle, bordered, text_at, text_in, text_elided, path_icon, circle, line_at, tint,
+    touch_area, clicked, double_clicked, right_clicked, dragged, width_of, height_of, hovering)
+import ui.auto
+import ui.auto (Auto, Row, Doing)
+import ui.icons
+import ui.studio
+import ui.studio (Studio)
+import ui.tokens
+
+// The value range on a row: a little under its top to its bottom.
+const PAD_T: float = 0.12
+const PAD_B: float = 0.006
+const HIT: float = 5.0               // how near a point or the line takes hold
+const BEND: float = 40.0             // units up or down for all of a curve
+
+_y_of(row: Row, norm: float) -> float { return row.h * (PAD_T + (1.0 - norm) * (1.0 - PAD_T - PAD_B)) }
+_norm_at(row: Row, y: float) -> float {
+    n = 1.0 - (y / row.h - PAD_T) / (1.0 - PAD_T - PAD_B)
+    if n < 0.0 { return 0.0 }
+    if n > 1.0 { return 1.0 }
+    return n
+}
+_point_y(row: Row, v: float) -> float { return _y_of(row, automation.norm_of(row.target, v)) }
+
+// What the row's line is at a tick: the lane's, or with no points the control's.
+_value(st: *Studio, row: Row, l: Lane, at: float) -> float {
+    if l.points.len > 0 { return automation.value_at(l, at) }
+    return automation.static_value(st.doc.project, row.track, row.target)
+}
+
+_name(st: *Studio, row: Row) -> string {
+    what = automation.name_of(row.target)
+    if row.track == 0 { return "Automation of the master" }
+    return "Automation of ${row.track} ${automation.category_of(row.target)} ${what}"
+}
+
+// ── Drawing ────────────────────────────────────────────────────────────────
+
+// The rows of every track that shows, over its clips.
+track_rows(_ctx: ptr, st: *Studio, w: float) {
+    p = st.doc.project
+    for (i = 0; i < p.tracks.len; i++) {
+        if st.returns_shown || p.tracks[i].kind != TrackKind.Return {
+            id = p.tracks[i].id
+            y = studio.row_top(st, i) - st.scroll_y
+            draw_row(_ctx, st, Row { track: id, target: auto.shown_on(st.auto, id), y: y, h: st.row_h - 0.5, extra: -1 }, w)
+            under = studio.open_extras(st, i)
+            for (k = 0; k < under.len; k++) {
+                draw_row(_ctx, st, Row { track: id, target: under[k], y: y + st.row_h + k * (studio.EXTRA_H + 0.5), h: studio.EXTRA_H, extra: k }, w)
+            }
+        }
+    }
+}
+
+master_row(_ctx: ptr, st: *Studio, y: float, w: float) {
+    draw_row(_ctx, st, Row { track: 0, target: automation.target(What.Volume), y: y, h: studio.master_h(st) - 1.0, extra: -1 }, w)
+}
+
+draw_row(_ctx: ptr, st: *Studio, row: Row, w: float) {
+    if row.y > st.lanes_h + 100.0 || row.y + row.h < 0.0 { return }
+    l = automation.lane_of(st.doc.project, row.track, row.target)
+    bright, dim = automation.hue_of(row.target)
+    ink = bright
+    if l.points.len == 0 { ink = dim } else if !l.on { ink = automation.GREY }
+    element(_ctx, 0.0, row.y, w, row.h) {
+        if row.extra >= 0 { tint(0.0, 0.0, w, row.h, 0x17181b, 1.0)  tint(0.0, 0.0, w, 0.85, tokens.WHITE, 0.05) }
+        else if row.track > 0 { tint(0.0, 0.0, w, row.h, 0x17181a, 0.672) }
+        else { tint(0.0, 0.0, w, row.h, tokens.LANE, 1.0) }
+        _line(st, row, l, w, ink)
+        chosen = auto.selected_in(st.auto, row.track, row.target)
+        for (i = 0; i < l.points.len; i++) {
+            x = studio.tick_to_x(st, l.points[i].at)
+            if x > -4.0 && x < w + 4.0 {
+                y = _point_y(row, l.points[i].value)
+                circle(x, y, 3.4, ink)
+                picked = false
+                for k in chosen { if k == i { picked = true } }
+                if picked { circle(x, y, 2.3, tokens.WHITE) } else { circle(x, y, 1.9, 0x17181a) }
+                if picked && chosen.len == 1 { _readout(row, x, y, l.points[i].value, bright) }
+            }
+        }
+        // What it is at the left of the view, just over the line.
+        v = _value(st, row, l, studio.x_to_tick(st, 0.0) * 1.0)
+        ly = _point_y(row, v) - 9.5
+        if ly < 7.5 { ly = 7.5 }
+        if ly > row.h - 7.0 { ly = row.h - 7.0 }
+        text_at(1.5, ly, automation.text_of(row.target, v), 9.25, paint.BOLD, ink)
+        a = st.auto
+        if a.doing == Doing.Boxing && a.row.track == row.track && automation.same(a.row.target, row.target) {
+            bx = _low(a.grab_x, a.to_x)
+            by = _low(a.grab_y, a.to_y)
+            bw = _high(a.grab_x, a.to_x) - bx
+            bh = _high(a.grab_y, a.to_y) - by
+            tint(bx, by, bw, bh, tokens.WHITE, 0.06)
+            bordered(bx, by, bw, bh, 0.0, 1.0, tokens.WHITE, 0.35)
+        }
+        touch_area(_name(st, row)) {
+            dragged() callback |phase: int, x: float, y: float| { _gesture(st, row, phase, x, y) }
+            double_clicked() callback { _double(st, row) }
+        }
+    }
+}
+
+_low(a: float, b: float) -> float { if a < b { return a } return b }
+_high(a: float, b: float) -> float { if a > b { return a } return b }
+
+_readout(_ctx: ptr, row: Row, x: float, y: float, v: float, ink: int) {
+    at = y - 11.0
+    if at < 6.0 { at = y + 11.0 }
+    text_at(_ctx, x + 5.0, at, automation.text_of(row.target, v), 9.25, paint.BOLD, ink)
+}
+
+// Straight where the row's own scale leaves it straight, in short pieces where
+// it bends, and only what is in view.
+_line(_ctx: ptr, st: *Studio, row: Row, l: Lane, w: float, ink: int) {
+    n = l.points.len
+    if n == 0 {
+        y = _point_y(row, _value(st, row, l, 0.0))
+        line_at(_ctx, 0.0, y, w, y, 1.4, ink, 1.0)
+        x0 = studio.tick_to_x(st, 0)
+        if x0 > -3.0 { circle(_ctx, x0, y, 2.4, ink) }
+        return
+    }
+    xa = studio.tick_to_x(st, l.points[0].at)
+    ya = _point_y(row, l.points[0].value)
+    if xa > 0.0 { line_at(_ctx, 0.0, ya, _low(xa, w), ya, 1.4, ink, 1.0) }
+    for (i = 1; i < n; i++) {
+        a = l.points[i - 1]
+        b = l.points[i]
+        xb = studio.tick_to_x(st, b.at)
+        yb = _point_y(row, b.value)
+        if xb >= 0.0 && xa <= w {
+            if automation.is_stepped(row.target) {
+                line_at(_ctx, _high(xa, 0.0), ya, _low(xb, w), ya, 1.4, ink, 1.0)
+                line_at(_ctx, xb, ya, xb, yb, 1.4, ink, 1.0)
+            } else {
+                step = w + xb - xa
+                if a.curve != 0.0 || row.target.what == What.Volume { step = 3.0 }
+                x = _high(xa, 0.0)
+                y = ya
+                if xa < 0.0 { y = _on(st, row, a, b, xa, xb, 0.0) }
+                stop = _low(xb, w)
+                while x < stop {
+                    nx = _low(x + step, stop)
+                    ny = _on(st, row, a, b, xa, xb, nx)
+                    line_at(_ctx, x, y, nx, ny, 1.4, ink, 1.0)
+                    x = nx
+                    y = ny
+                }
+                if xb <= xa { line_at(_ctx, xb, ya, xb, yb, 1.4, ink, 1.0) }
+            }
+        }
+        xa = xb
+        ya = yb
+    }
+    if xa < w { line_at(_ctx, _high(xa, 0.0), ya, w, ya, 1.4, ink, 1.0) }
+}
+// The line's height at `x` between two points at `xa` and `xb`.
+_on(st: *Studio, row: Row, a: Point, b: Point, xa: float, xb: float, x: float) -> float {
+    if xb <= xa { return _point_y(row, b.value) }
+    return _point_y(row, automation.between(row.target, a, b, a.at + (b.at - a.at) * (x - xa) / (xb - xa)))
+}
+
+// ── Drags ──────────────────────────────────────────────────────────────────
+
+// To the beat, as the original's points go whatever the clips snap to; or not.
+_tick_at(st: *Studio, x: float, beat: bool) -> long {
+    long t = studio.x_to_tick(st, x)
+    if beat { return (t + model.PPQ / 2) / model.PPQ * model.PPQ }
+    return t
+}
+
+_point_near(st: *Studio, row: Row, l: Lane, x: float, y: float) -> int {
+    best = -1
+    near = HIT * HIT
+    for (i = 0; i < l.points.len; i++) {
+        dx = studio.tick_to_x(st, l.points[i].at) - x
+        dy = _point_y(row, l.points[i].value) - y
+        if dx * dx + dy * dy <= near { near = dx * dx + dy * dy  best = i }
+    }
+    return best
+}
+
+_has(xs: int[], v: int) -> bool { for x in xs { if x == v { return true } } return false }
+
+_one(i: int) -> int[] { int[] out = []  out.push(i)  return out }
+
+_gesture(st: *Studio, row: Row, phase: int, x: float, y: float) {
+    if phase == scene.DRAG_START { _press(st, row, x, y) }
+    if phase == scene.DRAG_MOVE || phase == scene.DRAG_END { _move(st, x, y) }
+    if phase == scene.DRAG_END { _release(st) }
+    studio.changed(st)
+}
+
+_press(st: *Studio, row: Row, x: float, y: float) {
+    a = st.auto
+    mods = scene.modifiers_of(st.lanes_surface)
+    shift = (mods & 1) != 0
+    if row.track > 0 { st.track = row.track }
+    st.clip = 0
+    studio.end_gesture(st)
+    document.hold(st.doc)
+    l = automation.lane_of(st.doc.project, row.track, row.target)
+    a.row = row
+    a.base = l
+    a.grab_x = x
+    a.grab_y = y
+    a.to_x = x
+    a.to_y = y
+    a.free = (mods & 4) != 0
+    a.made = false
+    a.doing = Doing.Nothing
+    if a.draw {
+        auto.clear_selection(a)
+        Point[] drawn = []
+        drawn.push(Point { at: _tick_at(st, x, !a.free), value: automation.value_of(row.target, _norm_at(row, y)), curve: 0.0 })
+        a.drawn = drawn
+        a.doing = Doing.Drawing
+        return
+    }
+    hit = _point_near(st, row, l, x, y)
+    if hit >= 0 {
+        sel = auto.selected_in(a, row.track, row.target)
+        if shift {
+            int[] next = []
+            for k in sel { if k != hit { next.push(k) } }
+            if !_has(sel, hit) { next.push(hit) }
+            sel = next
+        } else if !_has(sel, hit) { sel = _one(hit) }
+        _select(a, row, sel)
+        a.grab_at = l.points[hit].at
+        if _has(sel, hit) { a.doing = Doing.Moving }
+        return
+    }
+    long t = _tick_at(st, x, false)
+    line = _point_y(row, _value(st, row, l, t * 1.0))
+    on_line = y - line <= HIT && line - y <= HIT
+    if on_line && shift && !automation.is_stepped(row.target) {
+        for (i = 1; i < l.points.len; i++) {
+            if l.points[i - 1].at <= t && t < l.points[i].at {
+                a.segment = i - 1
+                a.bent = l.points[i - 1].curve
+                a.up = -1.0
+                if automation.norm_of(row.target, l.points[i].value) >= automation.norm_of(row.target, l.points[i - 1].value) { a.up = 1.0 }
+                a.doing = Doing.Bending
+                auto.clear_selection(a)
+                return
+            }
+        }
+    }
+    if on_line && !shift {
+        // A new point, on the line at that beat.
+        t = _tick_at(st, x, !a.free)
+        fresh = Point { at: t, value: automation.within(row.target, _value(st, row, l, t * 1.0)), curve: 0.0 }
+        k = 0
+        for q in l.points { if q.at <= t { k = k + 1 } }
+        l.points = automation.with_point(l.points, fresh)
+        l.on = l.on || a.base.points.len == 0
+        a.base = l
+        a.grab_at = t
+        a.made = true
+        a.doing = Doing.Moving
+        _select(a, row, _one(k))
+        studio.put_lane(st, row.track, l)
+        return
+    }
+    int[] had = []
+    if shift { for k in auto.selected_in(a, row.track, row.target) { had.push(k) } }
+    a.had = had
+    if !shift { auto.clear_selection(a) }
+    a.doing = Doing.Boxing
+}
+
+_select(a: *Auto, row: Row, sel: @keep int[]) { a.sel_track = row.track  a.sel_target = row.target  a.sel = sel }
+
+_move(st: *Studio, x: float, y: float) {
+    a = st.auto
+    row = a.row
+    if a.doing == Doing.Moving { _move_points(st, x, y) }
+    if a.doing == Doing.Bending {
+        l = model.copy_lane(a.base)
+        c = a.bent - a.up * (a.grab_y - y) / BEND
+        if c < -1.0 { c = -1.0 }
+        if c > 1.0 { c = 1.0 }
+        l.points[a.segment].curve = c
+        _put(st, l)
+    }
+    if a.doing == Doing.Drawing {
+        at = _tick_at(st, x, false)
+        n = a.drawn.len
+        v = automation.value_of(row.target, _norm_at(row, y))
+        // A click alone stays on its beat.
+        if n == 1 && x == a.grab_x && y == a.grab_y { return }
+        if a.drawn[n - 1].at == at { a.drawn[n - 1].value = v } else { a.drawn.push(Point { at: at, value: v, curve: 0.0 }) }
+        _put(st, automation.freehand(a.base, a.drawn))
+    }
+    if a.doing == Doing.Boxing {
+        a.to_x = x
+        a.to_y = y
+        l = automation.lane_of(st.doc.project, row.track, row.target)
+        int[] sel = []
+        for (i = 0; i < l.points.len; i++) {
+            px = studio.tick_to_x(st, l.points[i].at)
+            py = _point_y(row, l.points[i].value)
+            inside = px >= _low(a.grab_x, x) && px <= _high(a.grab_x, x) && py >= _low(a.grab_y, y) && py <= _high(a.grab_y, y)
+            if inside || _has(a.had, i) { sel.push(i) }
+        }
+        _select(a, row, sel)
+    }
+}
+
+// The points selected, by as much as the one taken hold of, none past a point
+// that stays where it is.
+_move_points(st: *Studio, x: float, y: float) {
+    a = st.auto
+    if x == a.grab_x && y == a.grab_y { return }
+    ps = a.base.points
+    long to = a.grab_at + ((x - a.grab_x) / st.px_per_tick) as long
+    if to < 0 { to = 0 }
+    if !a.free { to = (to + model.PPQ / 2) / model.PPQ * model.PPQ }
+    long by = to - a.grab_at
+    for i in a.sel {
+        if i >= ps.len { return }
+        long lo = 0
+        long hi = automation.MOST_TICKS
+        for (k = 0; k < ps.len; k++) {
+            if !_has(a.sel, k) {
+                if k < i && ps[k].at > lo { lo = ps[k].at }
+                if k > i && ps[k].at < hi { hi = ps[k].at }
+            }
+        }
+        if by < lo - ps[i].at { by = lo - ps[i].at }
+        if by > hi - ps[i].at { by = hi - ps[i].at }
+    }
+    up = _norm_at(a.row, y) - _norm_at(a.row, a.grab_y)
+    l = model.copy_lane(a.base)
+    for i in a.sel {
+        l.points[i].at = ps[i].at + by
+        if up != 0.0 { l.points[i].value = automation.value_of(l.target, automation.norm_of(l.target, ps[i].value) + up) }
+    }
+    _put(st, l)
+}
+
+// Unless that is how it is: a drag that comes to nothing is no step of undo.
+_put(st: *Studio, l: Lane) {
+    now = automation.lane_of(st.doc.project, st.auto.row.track, l.target)
+    if now.points.len == l.points.len {
+        alike = true
+        for (i = 0; i < l.points.len; i++) {
+            if l.points[i].at != now.points[i].at || l.points[i].value != now.points[i].value || l.points[i].curve != now.points[i].curve { alike = false }
+        }
+        if alike { return }
+    }
+    studio.put_lane(st, st.auto.row.track, l)
+}
+
+_release(st: *Studio) {
+    a = st.auto
+    if a.doing == Doing.Drawing && a.drawn.len == 1 {
+        l = model.copy_lane(a.base)
+        l.points = automation.with_point(l.points, a.drawn[0])
+        _put(st, l)
+    }
+    a.doing = Doing.Nothing
+    studio.end_gesture(st)
+}
+
+// A point clicked twice goes; one that the first click made stays.
+_double(st: *Studio, row: Row) {
+    a = st.auto
+    if a.made || a.draw { return }
+    l = automation.lane_of(st.doc.project, row.track, row.target)
+    hit = _point_near(st, row, l, a.grab_x, a.grab_y)
+    if hit < 0 { return }
+    l.points = automation.without(l.points, _one(hit))
+    auto.clear_selection(a)
+    studio.put_lane(st, row.track, l)
+    studio.end_gesture(st)
+    studio.changed(st)
+}
+
+// ── The pill ───────────────────────────────────────────────────────────────
+
+// A row's name: its power, what it moves, and the choice of another.
+lane_pill(_ctx: ptr, st: *Studio, x: float, y: float, w: float, track: long, t: Target, extra: int) {
+    l = automation.lane_of(st.doc.project, track, t)
+    live = automation.is_active(l)
+    who = "${track}"
+    if extra >= 0 { who = "${track} row ${extra + 1}" }
+    name = "Automation parameter ${who}"
+    alpha = 0.45
+    if hovering(_ctx, name) { alpha = 0.8 }
+    if live { alpha = 1.0 }
+    bright, _dim = automation.hue_of(t)
+    from = automation.category_of(t)
+    if track == 0 { from = "Master" }
+    out = scene.faded(_ctx, alpha)
+    rectangle(out, x, y, w, 17.0, 8.5, tokens.CONTROL) {
+        bordered(0.0, 0.0, w, 17.0, 8.5, 0.5, tokens.WHITE, 0.15)
+        wide = paint.text_width(from, 8.5)
+        text_at(17.0, 8.5, from, 8.5, paint.BOLD, 0x7d7e82)
+        text_elided(17.0 + wide + 4.25, 8.5, w - 38.0 - wide, automation.name_of(t), 8.5, paint.BOLD, bright)
+        path_icon(icons.CHEVRON_DOWN, w - 15.3, 1.7, 13.6, 1.3, 0x81838a)
+        mx, my = menu.window_xy(0.0, 19.0)
+        touch_area(name) {
+            clicked() callback { _pick_group(st, track, extra, mx, my) }
+            right_clicked() callback |_x: float, _y: float| { if extra >= 0 { _row_menu(st, track, t, extra, mx, my) } }
+        }
+        element(0.85, 0.0, 15.3, 17.0) {
+            ink = 0x909195
+            if live { ink = 0xe6e6e6 }
+            path_icon(icons.POWER, 2.5, 3.4, 10.2, 1.3, ink)
+            touch_area("Automation power ${who}") { clicked() callback { studio.power_lane(st, track, t) } }
+        }
+    }
+}
+
+// First whose parameter, then which: the track's own, the synth's, each device's.
+_pick_group(st: *Studio, track: long, extra: int, x: float, y: float) {
+    ts = automation.targets_of(st.doc.project, track)
+    if track == 0 { return }
+    MenuItem[] items = []
+    last = ""
+    for (i = 0; i < ts.len; i++) {
+        group = "${automation.category_of(ts[i])} ${ts[i].device}"
+        if group != last { items.push(menu.item(i, "${automation.category_of(ts[i])} ›", "", false)) }
+        last = group
+    }
+    studio.open_menu(st, items, x, y) callback |i: int| { _pick_param(st, track, extra, ts[i], x, y) }
+}
+
+_pick_param(st: *Studio, track: long, extra: int, first: Target, x: float, y: float) {
+    ts = automation.targets_of(st.doc.project, track)
+    now = auto.shown_on(st.auto, track)
+    if extra >= 0 { have = auto.extras_of(st.auto, st.doc.project, track)  if extra < have.len { now = have[extra] } }
+    MenuItem[] items = []
+    for (i = 0; i < ts.len; i++) {
+        if automation.category_of(ts[i]) == automation.category_of(first) && ts[i].device == first.device { items.push(menu.item(i, automation.name_of(ts[i]), "", automation.same(ts[i], now))) }
+    }
+    studio.open_menu(st, items, x, y) callback |i: int| {
+        if extra < 0 { studio.automate(st, track, ts[i]) } else { auto.swap_extra(st.auto, st.doc.project, track, extra, ts[i])  studio.changed(st) }
+    }
+}
+
+_row_menu(st: *Studio, track: long, t: Target, extra: int, x: float, y: float) {
+    MenuItem[] items = []
+    l = automation.lane_of(st.doc.project, track, t)
+    if l.points.len > 0 { items.push(menu.item(0, "Delete ${automation.name_of(t)} automation", "", false)) }
+    items.push(menu.item(1, "Close lane", "", false))
+    studio.open_menu(st, items, x, y) callback |i: int| {
+        if i == 0 {
+            auto.keep_extras(st.auto, st.doc.project, track)
+            studio.run(st, SetLane { track: track, target: t, there: false, lane: l, index: -1, written: false })
+            studio.end_gesture(st)
+        }
+        if i == 1 { auto.close_extra(st.auto, st.doc.project, track, extra)  studio.changed(st) }
+    }
+}
+
+// The header's side of the rows under a track, from `y`.
+extra_headers(_ctx: ptr, st: *Studio, i: int, y: float) {
+    id = st.doc.project.tracks[i].id
+    under = studio.open_extras(st, i)
+    for (k = 0; k < under.len; k++) {
+        element(_ctx, 0.0, y + k * (studio.EXTRA_H + 0.5), tokens.LANE_X - 0.5, studio.EXTRA_H) {
+            tint(0.0, 0.0, tokens.LANE_X, studio.EXTRA_H, 0x17181b, 1.0)
+            tint(0.0, 0.0, tokens.LANE_X, 0.85, tokens.WHITE, 0.05)
+            lane_pill(st, 40.8, 11.5, tokens.LANE_X - 47.6, id, under[k], k)
+            _small(22.1, 0.0, icons.CLOSE, "Close lane ${k + 1} of track ${id}") callback { auto.close_extra(st.auto, st.doc.project, id, k)  studio.changed(st) }
+            _small(22.1, 26.0, icons.PLUS, "Add lane after ${k + 1} of track ${id}") callback { auto.add_extra(st.auto, st.doc.project, id, k)  studio.changed(st) }
+        }
+    }
+}
+
+_small(_ctx: ptr, x: float, y: float, icon: string, label: string, press: @keep fn) {
+    element(_ctx, x, y, 17.0, 14.0) {
+        ink = 0x5c5d61
+        if hovering(label) { ink = 0xe6e6e6 }
+        path_icon(icon, 4.2, 2.8, 8.5, 1.4, ink)
+        touch_area(label) { clicked() callback { call(press) } }
+    }
+}
+
+// ── From a control ─────────────────────────────────────────────────────────
+
+// A control's other button: "Automate Pan" shows that lane on its track's row.
+// `_ctx` is the control's own touch area.
+offer(_ctx: ptr, st: *Studio, track: long, t: Target) {
+    mx, my = menu.window_xy(_ctx, 0.0, 0.0)
+    right_clicked(_ctx) callback |x: float, y: float| {
+        MenuItem[] items = []
+        items.push(menu.item(0, "Automate ${automation.name_of(t)}", "", false))
+        studio.open_menu(st, items, mx + x, my + y) callback |_i: int| { studio.automate(st, track, t) }
+    }
+}

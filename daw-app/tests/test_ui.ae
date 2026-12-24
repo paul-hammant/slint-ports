@@ -1,10 +1,13 @@
 // The components, built with no window over a real document. The world outside
 // is a mock Host: each test says what it answers and checks what it was asked.
+import core.command (SetTrackPan, Flag)
 import core.demo
+import core.devices
 import core.document
 import core.model
-import core.model (Project, TrackKind)
+import core.model (Project, TrackKind, Target, Lane, Point, What)
 import core.persist
+import core.automation
 import core.prefs
 import core.takes
 import engine.desk
@@ -20,9 +23,10 @@ import soundkit.wav (Sound)
 import scenekit.menu
 import scenekit.menu (menu_layer, Skin)
 import scenekit.scene
-import scenekit.scene (Surface, headless, press, press_double, press_right, drag_to, wheel, has_touch, shows, refresh, pointer_down, pointer_up, pointer_move, touch_box)
+import scenekit.scene (Surface, headless, press, press_double, press_right, press_right_at, drag_to, wheel, has_touch, shows, refresh, pointer_down, pointer_up, pointer_move, touch_box)
 import std.spec
 import std.string
+import ui.auto
 import ui.bottom (bottom_panel)
 import ui.browser (browser, FileRow)
 import ui.header (header)
@@ -164,6 +168,44 @@ show_menu(st: @keep *Studio) -> *Surface {
 near(a: float, b: float, by: float, what: string) {
     spec.assert_true(a - b < by && b - a < by, "${what}: ${a} is about ${b}")
 }
+
+// A song with its lanes shown, 48 units to a beat, and the timeline and what
+// each lane's row is called.
+const VOLUME_1: string = "Automation of 1 Track Volume"
+with_lanes(st: *Studio) -> *Surface {
+    st.px_per_tick = 0.05
+    t = show_timeline(st)
+    press(t, "Show automation lanes")
+    return t
+}
+// A place on a row: a beat across, and a height from 0 to 1.
+spot(st: *Studio, t: *Surface, row: string, beat: float, norm: float) -> (float, float) {
+    x, y, _w, h = touch_box(t, row)
+    return x + beat * 960.0 * st.px_per_tick - st.scroll_x, y + h * (0.12 + (1.0 - norm) * 0.874)
+}
+// The value of a lane at a beat; and how many points it has.
+lane_at(st: *Studio, track: long, w: Target, beat: float) -> float { return automation.value_at(automation.lane_of(st.doc.project, track, w), beat * 960.0) }
+points_in(st: *Studio, track: long, w: Target) -> int { l = automation.lane_of(st.doc.project, track, w)  return l.points.len }
+pan() -> Target { return automation.target(What.Pan) }
+volume() -> Target { return automation.target(What.Volume) }
+// A click on a row, or a drag from one place on it to another.
+click_at(st: *Studio, t: *Surface, row: string, beat: float, norm: float) { x, y = spot(st, t, row, beat, norm)  pointer_down(t, x, y)  pointer_up(t, x, y) }
+drag_on(st: *Studio, t: *Surface, row: string, b1: float, n1: float, b2: float, n2: float) {
+    x, y = spot(st, t, row, b1, n1)
+    x2, y2 = spot(st, t, row, b2, n2)
+    pointer_down(t, x, y)
+    pointer_move(t, (x + x2) / 2.0, (y + y2) / 2.0)
+    pointer_move(t, x2, y2)
+    pointer_up(t, x2, y2)
+}
+put_lane(st: *Studio, track: long, w: Target, a: float, b: float) {
+    Point[] ps = []
+    ps.push(Point { at: 0, value: a, curve: 0.0 })
+    ps.push(Point { at: 3840, value: b, curve: 0.0 })
+    studio.put_lane(st, track, Lane { target: w, on: true, points: ps })
+    studio.end_gesture(st)
+}
+close(a: float, b: float, by: float) -> bool { return a - b <= by && b - a <= by }
 
 main() {
     fw = spec.init()
@@ -317,15 +359,15 @@ main() {
             st = fresh()
             t = show_timeline(st)
             m = show_menu(st)
-            press_right(t, "Track 1")
+            press_right_at(t, "Track 1", 60.0, 16.0)
             press(m, "Menu Rename…")
             studio.answer(st, "Drums")
             spec.assert_true(shows(t, "Drums"), "renamed")
             was = st.doc.project.tracks[0].color
-            press_right(t, "Track 1")
+            press_right_at(t, "Track 1", 60.0, 16.0)
             press(m, "Menu Next colour")
             spec.assert_eq(st.doc.project.tracks[0].color, was + 1, "recoloured")
-            press_right(t, "Track 1")
+            press_right_at(t, "Track 1", 60.0, 16.0)
             press(m, "Menu Delete track")
             spec.assert_eq(st.doc.project.tracks.len, 1, "gone")
             spec.assert_eq_long(st.track, 2, "another is selected")
@@ -530,11 +572,11 @@ main() {
         spec.it("open what was saved, and says what it cannot keep") callback {
             w = world()
             w.folder = "/songs/A.dsproj"
-            w.text = string.replace_all(persist.to_json(demo.demo_song()), "\"tracks\": [", "\"master_automation\": [1], \"tracks\": [")
+            w.text = string.replace_all(persist.to_json(demo.demo_song()), "\"tracks\": [", "\"markers_on\": true, \"tracks\": [")
             st = studio_with(model.default_project(), w)
             studio.open_song(st)
             spec.assert_str_eq(st.doc.project.name, "Night Bus", "opened")
-            spec.assert_contains(st.status, "master automation", "and warned")
+            spec.assert_contains(st.status, "markers on", "and warned")
             w.text = ""
             studio.open_song(st)
             spec.assert_contains(st.status, "no project", "an empty folder")
@@ -815,6 +857,229 @@ main() {
             press(m, "Menu Recording offset…")
             studio.answer(st, "900")
             spec.assert_true(st.prefs.offset == 12.5, "and not by that much: ${st.status}")
+        }
+    }
+    spec.describe(fw, "automation") {
+        spec.it("shows a row on each track and the master, and hides them") callback {
+            st = fresh()
+            t = with_lanes(st)
+            spec.assert_true(has_touch(t, VOLUME_1) && has_touch(t, "Automation of the master"), "rows")
+            spec.assert_true(has_touch(t, "Automation parameter 1") && shows(t, "+0.0"), "named, with its value")
+            press(t, "Hide automation lanes")
+            spec.assert_false(has_touch(t, VOLUME_1), "and gone")
+        }
+        spec.it("puts a point on the line, at the beat, in one step") callback {
+            st = fresh()
+            t = with_lanes(st)
+            steps = st.doc.done.len
+            click_at(st, t, VOLUME_1, 4.1, 0.501)
+            spec.assert_true(points_in(st, 1, volume()) == 1 && close(lane_at(st, 1, volume(), 4.0), 0.0, 0.01), "0 dB, where the fader is")
+            l = automation.lane_of(st.doc.project, 1, volume())
+            spec.assert_eq_long(l.points[0].at, 3840, "beat 5 of the song")
+            spec.assert_eq(st.doc.done.len, steps + 1, "one step")
+            spec.assert_str_eq(st.doc.done[steps].label, "Edit Volume Automation", "named")
+            studio.undo(st)
+            spec.assert_eq(points_in(st, 1, volume()), 0, "undone")
+        }
+        spec.it("moves a point to a beat and a value, never past the next") callback {
+            st = fresh()
+            t = with_lanes(st)
+            put_lane(st, 1, volume(), 0.0, 0.0)
+            steps = st.doc.done.len
+            drag_on(st, t, VOLUME_1, 4.0, 0.501, 6.2, 0.0)
+            l = automation.lane_of(st.doc.project, 1, volume())
+            spec.assert_true(l.points[1].at == 5760 && l.points[1].value == -60.0, "beat 7, silent: ${l.points[1].at} ${l.points[1].value}")
+            spec.assert_eq(st.doc.done.len, steps + 1, "one step")
+            spec.assert_true(shows(t, "−∞"), "read out")
+            drag_on(st, t, VOLUME_1, 0.0, 0.501, 9.0, 0.501)
+            l = automation.lane_of(st.doc.project, 1, volume())
+            spec.assert_eq_long(l.points[0].at, 5760, "as far as its neighbour")
+            t.mods = 4
+            drag_on(st, t, VOLUME_1, 6.0, 0.0, 6.5, 0.0)
+            l = automation.lane_of(st.doc.project, 1, volume())
+            spec.assert_eq_long(l.points[1].at, 6240, "off the beat with Alt")
+        }
+        spec.it("does nothing for a press that moves nothing") callback {
+            st = fresh()
+            t = with_lanes(st)
+            put_lane(st, 1, volume(), 0.0, 0.0)
+            steps = st.doc.done.len
+            click_at(st, t, VOLUME_1, 4.0, 0.501)
+            spec.assert_true(st.doc.done.len == steps && st.auto.sel.len == 1, "only selected")
+            studio.delete_selected(st)
+            spec.assert_true(points_in(st, 1, volume()) == 1 && st.doc.project.tracks.len == 2, "and then deleted, not its track")
+        }
+        spec.it("takes a point away with a double click") callback {
+            st = fresh()
+            t = with_lanes(st)
+            put_lane(st, 1, volume(), 0.0, 0.0)
+            x, y = spot(st, t, VOLUME_1, 4.0, 0.501)
+            pointer_down(t, x, y)
+            pointer_up(t, x, y)
+            press_double(t, VOLUME_1)
+            spec.assert_eq(points_in(st, 1, volume()), 1, "gone")
+        }
+        spec.it("bends the line with Shift") callback {
+            st = fresh()
+            t = with_lanes(st)
+            auto.show_on(st.auto, 1, pan())
+            put_lane(st, 1, pan(), -1.0, 1.0)
+            t.mods = 1
+            drag_on(st, t, "Automation of 1 Track Pan", 2.0, 0.5, 2.0, 0.9)
+            l = automation.lane_of(st.doc.project, 1, pan())
+            spec.assert_true(l.points[0].curve < -0.2 && lane_at(st, 1, pan(), 2.0) > 0.2, "up sooner: ${l.points[0].curve}")
+        }
+        spec.it("boxes points, to move or delete together") callback {
+            st = fresh()
+            t = with_lanes(st)
+            put_lane(st, 1, volume(), 0.0, 0.0)
+            drag_on(st, t, VOLUME_1, 3.0, 0.9, 5.0, 0.2)
+            spec.assert_true(st.auto.sel.len == 1 && st.auto.sel[0] == 1, "the one in it")
+            t.mods = 1
+            click_at(st, t, VOLUME_1, 0.0, 0.501)
+            spec.assert_eq(st.auto.sel.len, 2, "and another with Shift")
+            t.mods = 0
+            drag_on(st, t, VOLUME_1, 4.0, 0.501, 5.0, 0.501)
+            l = automation.lane_of(st.doc.project, 1, volume())
+            spec.assert_true(l.points[0].at == 960 && l.points[1].at == 4800, "both a beat on")
+            studio.delete_selected(st)
+            spec.assert_eq(points_in(st, 1, volume()), 0, "both gone")
+        }
+        spec.it("draws with the pencil, in one step") callback {
+            st = fresh()
+            t = with_lanes(st)
+            press(t, "Draw automation")
+            steps = st.doc.done.len
+            drag_on(st, t, VOLUME_1, 1.0, 0.9, 5.0, 0.2)
+            spec.assert_true(points_in(st, 1, volume()) >= 2 && lane_at(st, 1, volume(), 1.0) > lane_at(st, 1, volume(), 5.0) + 6.0, "as it was drawn")
+            spec.assert_eq(st.doc.done.len, steps + 1, "one step")
+        }
+        spec.it("chooses a parameter by whose it is, then which") callback {
+            st = fresh()
+            studio.select_track(st, 2)
+            studio.add_device(st, devices.find("delay"))
+            t = with_lanes(st)
+            m = show_menu(st)
+            press(t, "Automation parameter 2")
+            spec.assert_true(has_touch(m, "Menu Track ›") && has_touch(m, "Menu Synth ›"), "whose")
+            press(m, "Menu Delay ›")
+            press(m, "Menu Feedback")
+            spec.assert_true(has_touch(t, "Automation of 2 Delay Feedback") && shows(t, "50%"), "its row, in its own units")
+        }
+        spec.it("switches a lane off and on, its points kept") callback {
+            st = fresh()
+            t = with_lanes(st)
+            press(t, "Automation power 1")
+            spec.assert_contains(st.status, "No Volume automation yet", "nothing to switch")
+            put_lane(st, 1, volume(), -6.0, -6.0)
+            press(t, "Automation power 1")
+            spec.assert_false(studio.is_automated(st, 1, volume()), "off")
+            spec.assert_eq(points_in(st, 1, volume()), 2, "kept")
+            press(t, "Automation power 1")
+            spec.assert_true(studio.is_automated(st, 1, volume()), "on")
+        }
+        spec.it("opens more rows under a track, adds, swaps and closes them") callback {
+            st = fresh()
+            t = with_lanes(st)
+            m = show_menu(st)
+            tall = studio.tracks_height(st)
+            press(t, "Show lanes of track 1")
+            spec.assert_true(has_touch(t, "Automation of 1 Track Pan") && studio.tracks_height(st) > tall + 40.0, "the next parameter")
+            press(t, "Add lane after 1 of track 1")
+            spec.assert_true(has_touch(t, "Automation of 1 Track Mute"), "and the one after")
+            press(t, "Automation parameter 1 row 2")
+            press(m, "Menu Track ›")
+            press(m, "Menu Trim")
+            spec.assert_true(has_touch(t, "Automation of 1 Track Trim") && !has_touch(t, "Automation of 1 Track Mute"), "swapped")
+            put_lane(st, 1, pan(), 0.0, 1.0)
+            press_right(t, "Automation parameter 1 row 1")
+            press(m, "Menu Delete Pan automation")
+            spec.assert_true(points_in(st, 1, pan()) == 0 && has_touch(t, "Automation of 1 Track Pan"), "the lane goes, the row stays")
+            press(t, "Close lane 1 of track 1")
+            press(t, "Close lane 1 of track 1")
+            spec.assert_true(has_touch(t, "Show lanes of track 1") && studio.tracks_height(st) == tall, "with the last, shut")
+        }
+        spec.it("is offered by each control's other button") callback {
+            st = fresh()
+            t = show_timeline(st)
+            b = show_bottom(st)
+            m = show_menu(st)
+            studio.select_track(st, 1)
+            press_right(t, "Pan of track 1")
+            press(m, "Menu Automate Pan")
+            spec.assert_true(st.auto.shown && has_touch(t, "Automation of 1 Track Pan"), "shown")
+            press_right(b, "Mono")
+            press(m, "Menu Automate Mono")
+            spec.assert_true(has_touch(t, "Automation of 1 Track Mono"), "the inspector's")
+            studio.select_track(st, 2)
+            press_right(b, "Synth Cutoff")
+            press(m, "Menu Automate Cutoff")
+            spec.assert_true(has_touch(t, "Automation of 2 Synth Cutoff"), "the synth's")
+            studio.add_device(st, devices.find("utility"))
+            press_right(b, "Utility on")
+            press(m, "Menu Automate On")
+            spec.assert_true(has_touch(t, "Automation of 2 Utility On"), "a device's switch")
+        }
+        spec.it("has the controls, which show it and say why they do not move") callback {
+            st = fresh()
+            studio.select_track(st, 1)
+            put_lane(st, 1, volume(), -6.0, -6.0)
+            put_lane(st, 1, automation.target(What.Mute), 1.0, 0.0)
+            b = show_bottom(st)
+            spec.assert_true(shows(b, "−6.00"), "the lane's, not the fader's")
+            steps = st.doc.done.len
+            drag_to(b, "Volume of selected track", 0.0, 40.0)
+            spec.assert_true(st.doc.project.tracks[0].gain == 1.0 && st.doc.done.len == steps, "not moved")
+            spec.assert_contains(st.status, "Volume is automated", "and why")
+            press(b, "Mute selected track")
+            spec.assert_contains(st.status, "Mute is automated", "a switch too")
+            drag_to(b, "Pan", 0.0, -30.0)
+            spec.assert_true(st.doc.project.tracks[0].pan > 0.1, "one with no lane moves as ever")
+        }
+        spec.it("writes what a control does while the song plays, in one step") callback {
+            w = world()
+            st = studio_with(model.default_project(), w)
+            put_lane(st, 1, pan(), -1.0, -1.0)
+            h = show_header(st)
+            press(h, "Automation arm")
+            steps = st.doc.done.len
+            studio.toggle_play(st)
+            pass_(st, w, 500)
+            studio.run(st, SetTrackPan { track: 1, pan: 0.5 })
+            pass_(st, w, 3000)                                    // held, longer than it is written ahead
+            spec.assert_true(close(lane_at(st, 1, pan(), studio.playhead(st) / 960.0), 0.5, 0.001), "still held")
+            studio.run(st, SetTrackPan { track: 1, pan: 0.8 })
+            studio.end_gesture(st)
+            spec.assert_true(st.doc.done.len == steps + 1 && st.doc.done[steps].label == "Write Automation", "one step")
+            spec.assert_true(lane_at(st, 1, pan(), 0.5) == -1.0 && close(lane_at(st, 1, pan(), 4.0), 0.5, 0.01) && lane_at(st, 1, pan(), 9.0) == -1.0, "over what it passed, and no more")
+            spec.assert_true(st.doc.project.tracks[0].pan == 0.0, "the knob's own setting is as it was")
+            studio.undo(st)
+            spec.assert_eq(points_in(st, 1, pan()), 2, "undone")
+        }
+        spec.it("writes a switch as a step, and ends with the song") callback {
+            w = world()
+            st = studio_with(model.default_project(), w)
+            studio.toggle_arm_lanes(st)
+            studio.toggle_play(st)
+            pass_(st, w, 1000)
+            studio.toggle_flag(st, 1, Flag.Mute)
+            mute = automation.target(What.Mute)
+            at = studio.playhead(st) / 960.0
+            spec.assert_true(lane_at(st, 1, mute, at - 0.1) == 0.0 && lane_at(st, 1, mute, at + 1.0) == 1.0, "muted from here")
+            studio.toggle_flag(st, 1, Flag.Mute)
+            spec.assert_true(lane_at(st, 1, mute, at + 1.0) == 0.0, "and turned back")
+            studio.set_gain(st, 1, 0.5)
+            spec.assert_true(st.auto.writing, "held")
+            studio.toggle_play(st)
+            pass_(st, w, 10)
+            spec.assert_false(st.auto.writing, "let go when the song stops")
+        }
+        spec.it("is forgotten with the song it was about") callback {
+            st = fresh()
+            t = with_lanes(st)
+            studio.automate(st, 1, pan())
+            studio.new_song(st)
+            spec.assert_true(st.auto.shown && has_touch(t, VOLUME_1), "still shown, from the beginning")
         }
     }
     return spec.run_summary(fw)

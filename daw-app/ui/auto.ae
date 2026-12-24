@@ -1,0 +1,181 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// auto.ae: what the window remembers of automation and the song does not:
+// whether the lanes are shown, which parameter each track's row shows and which
+// rows are open under it, the points selected, and the drag under way.
+
+exports ( Auto, Row, Doing, new_auto, reset, shown_on, show_on, extras_of, is_open, fold, add_extra, close_extra, swap_extra, keep_extras, clear_selection, selected_in )
+
+import core.automation
+import core.model (Project, Lane, Target, Point, What)
+
+struct Chosen { track: long  target: Target }
+
+// The rows under a track. Until they are changed by hand (`own`) they are its
+// other lanes that have points.
+struct Extras { track: long  open: bool  own: bool  targets: Target[] }
+
+// A lane's row on the timeline: `y` in the lanes, `extra` its place under the
+// track, -1 for the track's own row. Track 0 is the master.
+struct Row { track: long  target: Target  y: float  h: float  extra: int }
+
+enum Doing { Nothing, Moving, Bending, Boxing, Drawing }
+
+struct Auto {
+    shown: bool
+    draw: bool           // the pencil: a drag draws
+    armed: bool          // a control moved while the song plays is written
+    chosen: Chosen[]
+    extras: Extras[]
+    // The points selected, by their places in a lane
+    sel_track: long
+    sel_target: Target
+    sel: int[]
+    // A drag, since it was pressed at (grab_x, grab_y) of `row`
+    doing: Doing
+    row: Row
+    base: Lane           // as it was then
+    grab_x: float
+    grab_y: float
+    grab_at: long
+    to_x: float
+    to_y: float
+    free: bool           // Alt: not to the beat
+    made: bool           // the press made the point it took hold of
+    segment: int
+    bent: float
+    up: float            // whether the bent stretch rises or falls
+    had: int[]           // selected before a box began, when it adds
+    drawn: Point[]
+    // A control being written: where, over what, and so far
+    writing: bool
+    w_track: long
+    w_base: Lane
+    w_points: Point[]
+}
+
+new_auto() -> *Auto {
+    a = heap.new(Auto)
+    a.doing = Doing.Nothing
+    a.sel_target = automation.target(What.Volume)
+    return a
+}
+
+// Another song: none of what was about the last one's tracks.
+reset(a: *Auto) {
+    Chosen[] c = []
+    Extras[] e = []
+    a.chosen = c
+    a.extras = e
+    a.doing = Doing.Nothing
+    a.writing = false
+    clear_selection(a)
+}
+
+clear_selection(a: *Auto) { int[] none_ = []  a.sel = none_ }
+
+selected_in(a: *Auto, track: long, t: Target) -> int[] {
+    if a.sel_track == track && automation.same(a.sel_target, t) { return a.sel }
+    int[] none_ = []
+    return none_
+}
+
+// The parameter a track's own row shows: its volume until another is chosen.
+shown_on(a: *Auto, track: long) -> Target {
+    for c in a.chosen { if c.track == track { return c.target } }
+    return automation.target(What.Volume)
+}
+show_on(a: *Auto, track: long, t: Target) {
+    clear_selection(a)
+    for (i = 0; i < a.chosen.len; i++) { if a.chosen[i].track == track { a.chosen[i].target = t  return } }
+    a.chosen.push(Chosen { track: track, target: t })
+}
+
+_place(a: *Auto, track: long) -> int {
+    for (i = 0; i < a.extras.len; i++) { if a.extras[i].track == track { return i } }
+    Target[] none_ = []
+    a.extras.push(Extras { track: track, open: false, own: false, targets: none_ })
+    return a.extras.len - 1
+}
+
+is_open(a: *Auto, track: long) -> bool { for e in a.extras { if e.track == track { return e.open } } return false }
+
+// The parameters of the rows under a track, whether or not it is open; never the
+// one its own row shows.
+extras_of(a: *Auto, p: *Project, track: long) -> Target[] {
+    Target[] out = []
+    top = shown_on(a, track)
+    for e in a.extras {
+        if e.track == track && e.own {
+            for t in e.targets { if !automation.same(t, top) { out.push(t) } }
+            return out
+        }
+    }
+    for t in p.tracks {
+        if t.id == track { for l in t.lanes { if l.points.len > 0 && !automation.same(l.target, top) { out.push(l.target) } } }
+    }
+    return out
+}
+
+// The first parameter that no row of the track shows yet.
+_next_free(a: *Auto, p: *Project, track: long) -> (Target, bool) {
+    used = extras_of(a, p, track)
+    top = shown_on(a, track)
+    for t in automation.targets_of(p, track) {
+        free_ = !automation.same(t, top)
+        for u in used { if automation.same(t, u) { free_ = false } }
+        if free_ { return t, true }
+    }
+    return top, false
+}
+
+_set(a: *Auto, track: long, ts: @keep Target[]) {
+    i = _place(a, track)
+    a.extras[i].own = true
+    a.extras[i].targets = ts
+    clear_selection(a)
+}
+
+// Open or shut. One opened with nothing to show shows its next parameter.
+fold(a: *Auto, p: *Project, track: long) {
+    i = _place(a, track)
+    a.extras[i].open = !a.extras[i].open
+    have = extras_of(a, p, track)
+    if a.extras[i].open && have.len == 0 { add_extra(a, p, track, -1) }
+}
+
+// A row for the next parameter, after row `at`.
+add_extra(a: *Auto, p: *Project, track: long, at: int) {
+    t, any = _next_free(a, p, track)
+    if !any { return }
+    have = extras_of(a, p, track)
+    Target[] out = []
+    if at < 0 { out.push(t) }
+    for (i = 0; i < have.len; i++) { out.push(have[i])  if i == at { out.push(t) } }
+    _set(a, track, out)
+}
+
+// The row goes and its lane stays; with the last the track is shut.
+close_extra(a: *Auto, p: *Project, track: long, at: int) {
+    have = extras_of(a, p, track)
+    Target[] out = []
+    for (i = 0; i < have.len; i++) { if i != at { out.push(have[i]) } }
+    left = out.len
+    _set(a, track, out)
+    if left == 0 { i = _place(a, track)  a.extras[i].open = false  a.extras[i].own = false }
+}
+
+// Row `at` shows another, unless a row of the track shows that already.
+swap_extra(a: *Auto, p: *Project, track: long, at: int, t: Target) {
+    have = extras_of(a, p, track)
+    if automation.same(t, shown_on(a, track)) { return }
+    for u in have { if automation.same(t, u) { return } }
+    Target[] out = []
+    for (i = 0; i < have.len; i++) { if i == at { out.push(t) } else { out.push(have[i]) } }
+    _set(a, track, out)
+}
+
+// The rows are to stay as they are whatever becomes of their lanes.
+keep_extras(a: *Auto, p: *Project, track: long) { _set(a, track, extras_of(a, p, track)) }

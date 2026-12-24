@@ -13,6 +13,7 @@ import scenekit.scene
 import scenekit.scene (within, element, rectangle, bordered, clipped, faded, text_at, text_in, text_elided, path_icon,
     tint, wash, line_at, touch_area, clicked, scrolled, width_of, height_of, hovering)
 import core.command (RemoveDevice, MoveDevice, SetDeviceEnabled, SetSynth)
+import core.automation
 import core.devices
 import core.devices (ParamDef, Format)
 import core.model
@@ -21,6 +22,7 @@ import core.taper
 import engine.render
 import std.math
 import ui.icons
+import ui.lanes (offer)
 import ui.studio
 import ui.studio (Studio)
 import ui.tokens
@@ -35,7 +37,8 @@ device_panel(_ctx: ptr, st: *Studio) {
     w = width_of(_ctx)
     i = studio.selected_track(st)
     if i < 0 { return }
-    t = st.doc.project.tracks[i]
+    t = studio.track_now(st, i)
+    id = t.id
     hex = model.track_color(t.color)
     clipped(_ctx, 0.0, 0.0, w, height_of(_ctx)) callback |box: ptr| {
         within(box) {
@@ -47,8 +50,8 @@ device_panel(_ctx: ptr, st: *Studio) {
                 }
             }
             x = 8.0 - st.chain_x
-            if t.kind == TrackKind.Instrument { x = x + _synth_card(st, t, x, hex) + 8.0 }
-            for (k = 0; k < t.devices.len; k++) { x = x + _card(st, t.devices[k], k, t.devices.len, x, hex) + 8.0 }
+            if t.kind == TrackKind.Instrument { x = x + _synth_card(st, t.synth, st.doc.project.tracks[i], x, hex) + 8.0 }
+            for (k = 0; k < t.devices.len; k++) { x = x + _card(st, id, t.devices[k], k, t.devices.len, x, hex) + 8.0 }
             _add_card(st, x)
         }
     }
@@ -62,29 +65,30 @@ _frame(_ctx: ptr, x: float, w: float) -> ptr {
 }
 
 // The knob, its value and its name.
-_knob_cell(_ctx: ptr, st: *Studio, x: float, y: float, d: Device, r: ParamDef, hex: int) {
+_knob_cell(_ctx: ptr, st: *Studio, track: long, x: float, y: float, d: Device, r: ParamDef, hex: int) {
     v = model.param_value(d, r.id, r.start)
     id = d.id
     param = r.id
     if r.format == Format.Choice {
-        _choice(_ctx, st, x, y, d, r, v, hex)
+        _choice(_ctx, st, track, x, y, d, r, v, hex)
     } else {
         // A range that goes both ways is drawn from its middle.
         origin = 0.0
         if r.lo < 0.0 && r.hi > 0.0 { origin = devices.norm_of(r, 0.0) }
-        knob(_ctx, x + 15.0, y, 34.0, devices.norm_of(r, v), origin, hex, "${d.name} ${r.label}",
+        turned = knob(_ctx, x + 15.0, y, 34.0, devices.norm_of(r, v), origin, hex, "${d.name} ${r.label}",
             |norm: float, phase: int| {
                 studio.set_param_norm(st, id, param, norm)
                 if phase == scene.DRAG_END { studio.end_gesture(st) }
             },
             || { studio.set_param(st, id, param, r.start)  studio.end_gesture(st) })
+        offer(turned, st, track, automation.param_target(d, param))
         element(_ctx, x - 4.0, y + 37.0, CELL + 8.0, 14.0) { text_in(devices.value_text(r, v), 9.6, paint.BOLD, paint.CENTER, tokens.TEXT) }
     }
     element(_ctx, x - 4.0, y + 52.0, CELL + 8.0, 14.0) { text_in(r.label, 9.4, paint.REGULAR, paint.CENTER, 0xa6a8ad) }
 }
 
 // Two or three values side by side, the chosen one lit.
-_choice(_ctx: ptr, st: *Studio, x: float, y: float, d: Device, r: ParamDef, v: float, hex: int) {
+_choice(_ctx: ptr, st: *Studio, track: long, x: float, y: float, d: Device, r: ParamDef, v: float, hex: int) {
     n = (r.hi - r.lo) as int + 1
     w = (CELL - 4.0) / n
     id = d.id
@@ -97,12 +101,13 @@ _choice(_ctx: ptr, st: *Studio, x: float, y: float, d: Device, r: ParamDef, v: f
             ink = 0x8d8e92
             if on { wash(0.0, 0.0, w, 17.0, 8.5, hex, 1.0)  ink = 0x17181b }
             text_in(name, 8.6, paint.BOLD, paint.CENTER, ink)
-            touch_area("${d.name} ${r.label} ${name}") { clicked() callback { studio.set_param(st, id, param, i * 1.0) } }
+            hit = touch_area("${d.name} ${r.label} ${name}") { clicked() callback { studio.set_param(st, id, param, i * 1.0) } }
+            offer(hit, st, track, automation.param_target(d, param))
         }
     }
 }
 
-_card(_ctx: ptr, st: *Studio, d: Device, at: int, count: int, x: float, hex: int) -> float {
+_card(_ctx: ptr, st: *Studio, track: long, d: Device, at: int, count: int, x: float, hex: int) -> float {
     def = devices.find(d.kind)
     n = devices.param_count(def)
     cols = (n + 1) / 2
@@ -110,7 +115,8 @@ _card(_ctx: ptr, st: *Studio, d: Device, at: int, count: int, x: float, hex: int
     if w < 190.0 { w = 190.0 }
     id = d.id
     box = _frame(_ctx, x, w)
-    switch_(box, 8.0, 7.5, d.enabled, hex, "${d.name} on") callback { studio.run(st, SetDeviceEnabled { device: id, enabled: !d.enabled }) }
+    power = switch_(box, 8.0, 7.5, d.enabled, hex, "${d.name} on") callback { studio.run(st, SetDeviceEnabled { device: id, enabled: !d.enabled }) }
+    offer(power, st, track, automation.on_target(d))
     text_at(box, 34.0, 13.0, d.name, 10.2, paint.BOLD, tokens.BRIGHT)
     if at > 0 { icon_button(box, w - 62.0, 4.0, 18.0, icons.CHEVRON_LEFT, 11.0, 1.4, 0x8e8f93, false, "Move ${d.name} left") callback { studio.run(st, MoveDevice { device: id, index: at - 1 }) } }
     if at < count - 1 { icon_button(box, w - 44.0, 4.0, 18.0, icons.CHEVRON_RIGHT, 11.0, 1.4, 0x8e8f93, false, "Move ${d.name} right") callback { studio.run(st, MoveDevice { device: id, index: at + 1 }) } }
@@ -119,7 +125,7 @@ _card(_ctx: ptr, st: *Studio, d: Device, at: int, count: int, x: float, hex: int
     if !d.enabled { inner = faded(box, 0.5) }
     _face(inner, d, 10.0, 34.0, w - 20.0, 70.0, hex)
     for (k = 0; k < n; k++) {
-        _knob_cell(inner, st, 12.0 + (k % cols) * CELL, 114.0 + (k / cols) * 74.0, d, devices.param_at(def, k), hex)
+        _knob_cell(inner, st, track, 12.0 + (k % cols) * CELL, 114.0 + (k / cols) * 74.0, d, devices.param_at(def, k), hex)
     }
     return w
 }
@@ -191,16 +197,16 @@ _clamp(v: float) -> float {
 
 // ── The synth ──────────────────────────────────────────────────────────────
 
-_synth_card(_ctx: ptr, st: *Studio, t: Track, x: float, hex: int) -> float {
+// `s` is the synth as it is heard; what a knob writes starts from the track's own.
+_synth_card(_ctx: ptr, st: *Studio, s: Synth, t: Track, x: float, hex: int) -> float {
     w = 412.0
     box = _frame(_ctx, x, w)
     path_icon(box, icons.KEYS, 9.0, 7.0, 12.0, 1.2, hex)
     text_at(box, 28.0, 13.0, "Synth", 10.2, paint.BOLD, tokens.BRIGHT)
-    s = t.synth
     id = t.id
     for (i = 0; i < 4; i++) {
         text_button(box, 14.0 + i * 52.0, 36.0, 48.0, 15.0, WAVES[i], 9.5, s.wave == i, "Wave ${WAVES[i]}") callback {
-            n = s
+            n = t.synth
             n.wave = i
             studio.run(st, SetSynth { track: id, synth: n })
             studio.end_gesture(st)
@@ -235,7 +241,7 @@ _ms(v: float) -> string {
 _synth_knob(_ctx: ptr, st: *Studio, t: Track, x: float, which: int, name: string, v: float, lo: float, hi: float, log: bool, text: string, hex: int) {
     norm = (v - lo) / (hi - lo)
     if log { norm = math.log(v / lo) / math.log(hi / lo) }
-    knob(_ctx, x + 13.0, 154.0, 38.0, norm, 0.0, hex, "Synth ${name}",
+    turned = knob(_ctx, x + 13.0, 154.0, 38.0, norm, 0.0, hex, "Synth ${name}",
         |to: float, phase: int| {
             value = lo + (hi - lo) * to
             if log { value = lo * math.pow(hi / lo, to) }
@@ -247,6 +253,8 @@ _synth_knob(_ctx: ptr, st: *Studio, t: Track, x: float, which: int, name: string
             _set_synth(st, t, which, _field(fresh, which))
             studio.end_gesture(st)
         })
+    if which == 0 { offer(turned, st, t.id, automation.synth_target("filter_cutoff")) }
+    if which == 1 { offer(turned, st, t.id, automation.synth_target("filter_resonance")) }
     element(_ctx, x, 194.0, CELL, 14.0) { text_in(text, 9.6, paint.BOLD, paint.CENTER, tokens.TEXT) }
     element(_ctx, x, 209.0, CELL, 14.0) { text_in(name, 9.4, paint.REGULAR, paint.CENTER, 0xa6a8ad) }
 }

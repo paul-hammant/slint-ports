@@ -6,6 +6,8 @@ Each is a commit of its own; [vendor/README.md](vendor/README.md) describes them
 
 ## Not fixed, and worked round
 
+- **Aether**: an array literal sliced where it is passed, `total([1, 2][..])`, emits C that
+  does not compile. Naming the array first does.
 - **A push into a borrowed struct's slice is lost, silently.** This prints 0:
 
       struct Lane { xs: int[] }
