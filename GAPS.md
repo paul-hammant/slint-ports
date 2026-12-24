@@ -1,7 +1,7 @@
 # Gaps met in Aether and aether-ui
 
 Any that is met goes in this file, and comes out of it when it is fixed. In aether-ui at
-`6ab7fbe`, which needs no change here, none is known. In Aether at 0.1027.0, with [the
+`6ab7fbe`, which needs no change here, none is known. In Aether at 0.1029.0, with [the
 changes made to it here](vendor/README.md), there are two:
 
 ## A loop's variable takes the type of another of that name
