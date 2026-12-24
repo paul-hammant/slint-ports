@@ -11,12 +11,14 @@ exports (
     PPQ, TrackKind, Send, Param, Device, Link, Sample, Slice, Note, MidiClip, Clip, Synth, What, Target, Point, Lane, Track, Section, Asset, Project,
     new_track, new_synth, new_project, default_project, copy_project, alloc_id,
     copy_midi, copy_device, copy_sample, sample_in, called, track_index, find_clip, find_midi, find_device, find_section, asset_of,
-    clip_length, clip_fades, ticks_to_seconds, seconds_to_ticks, seconds_of, ticks_of, bpm_at, seconds_between, ticks_per_bar, ticks_per_beat, project_end,
+    clip_length, clip_fades, clip_source_at, clip_ticks_at, asset_rate, ticks_to_seconds, seconds_to_ticks, seconds_of, ticks_of, bpm_at, seconds_between, ticks_per_bar, ticks_per_beat, project_end,
     track_color, next_track_color, PALETTE_LEN, MAX_SEND, MAX_TRIM, section_start, param_value, is_bus, MAX_BUSES, feeds, Edge, edges_into, copy_lane
 )
 
 import core.tempo
 import core.tempo (TempoPoint)
+import core.warp
+import core.warp (Warp)
 import std.math
 
 const PPQ: long = 960
@@ -84,6 +86,7 @@ struct Clip {
                              // is in the file from source_offset; the 0 is what plays
     fade_in: long            // ticks from its start, and back from its end, that it comes
     fade_out: long           // up from silence and goes down to it: see clip_fades
+    warp: Warp               // how it follows the song, and how fast and high it plays
 }
 
 struct Synth {
@@ -362,11 +365,46 @@ ticks_per_bar(p: *Project) -> long { return ticks_per_beat(p) * p.sig_num }
 // An audio clip plays its file at its own speed, so how many ticks it covers
 // follows the tempo under it.
 clip_length(p: *Project, c: Clip) -> long {
-    a = asset_of(p, c.asset)
-    rate = 48000.0
-    if a >= 0 { rate = p.assets[a].rate }
-    if p.tempo.len == 0 { return seconds_to_ticks(p, c.source_length / rate) }
-    return seconds_to_ticks(p, ticks_to_seconds(p, c.start) + c.source_length / rate) - c.start
+    rate = asset_rate(p, c.asset)
+    if c.warp.on { return math.floor(_beats(c, rate) * PPQ + 0.5) as long }
+    fast = rate * warp.varispeed(c.warp)
+    if p.tempo.len == 0 { return seconds_to_ticks(p, c.source_length / fast) }
+    return seconds_to_ticks(p, ticks_to_seconds(p, c.start) + c.source_length / fast) - c.start
+}
+asset_rate(p: *Project, asset: long) -> float {
+    a = asset_of(p, asset)
+    if a < 0 { return 48000.0 }
+    return p.assets[a].rate
+}
+// A warped clip's length in beats of the song.
+_beats(c: Clip, rate: float) -> float {
+    return (warp.beat_at(c.warp, (c.source_offset + c.source_length) * 1.0, rate) - warp.beat_at(c.warp, c.source_offset * 1.0, rate)) / warp.speed_of(c.warp)
+}
+
+// The frame of the file, whole or not and in the clip or not, that is `ticks` after its
+// start; and how long after it a frame is. One that plays backwards begins at the end.
+clip_source_at(p: *Project, c: Clip, ticks: float) -> float {
+    rate = asset_rate(p, c.asset)
+    long end = c.source_offset + c.source_length
+    if c.warp.on {
+        b = ticks / PPQ
+        if c.warp.reverse { b = _beats(c, rate) - b }
+        return warp.source_at(c.warp, warp.beat_at(c.warp, c.source_offset * 1.0, rate) + b * warp.speed_of(c.warp), rate)
+    }
+    by = (seconds_of(p, c.start + ticks) - ticks_to_seconds(p, c.start)) * rate * warp.varispeed(c.warp)
+    if c.warp.reverse { return end - by }
+    return c.source_offset + by
+}
+clip_ticks_at(p: *Project, c: Clip, source: float) -> float {
+    rate = asset_rate(p, c.asset)
+    if c.warp.on {
+        b = (warp.beat_at(c.warp, source, rate) - warp.beat_at(c.warp, c.source_offset * 1.0, rate)) / warp.speed_of(c.warp)
+        if c.warp.reverse { b = _beats(c, rate) - b }
+        return b * PPQ
+    }
+    by = source - c.source_offset
+    if c.warp.reverse { by = c.source_length - by }
+    return ticks_of(p, ticks_to_seconds(p, c.start) + by / rate / warp.varispeed(c.warp)) - c.start
 }
 
 // Its fades as they are played: within the clip, the fade-out giving way. The clip

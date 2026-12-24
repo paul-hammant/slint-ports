@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// wave_view.ae: a clip's sound as it is heard, to be drawn: how loud it is over each unit.
+
+exports ( heard_peaks )
+
+import core.model
+import core.model (Project, Clip)
+import soundkit.wav
+import soundkit.wav (Sound)
+
+// Of the units from `a` to `b` across, `scale` of them to a tick from its start.
+heard_peaks(p: *Project, c: Clip, s: Sound, a: int, b: int, scale: float) -> float[] {
+    if b <= a { float[] none_ = []  return none_ }
+    out = make([]float, b - a)
+    f = model.clip_source_at(p, c, a / scale)
+    for (i = a; i < b; i++) {
+        g = model.clip_source_at(p, c, (i + 1) / scale)
+        long lo = f as long
+        long hi = g as long
+        if g < f { lo = g as long  hi = f as long }
+        one = wav.peaks(s, lo, hi - lo, 1)
+        out[i - a] = one[0]
+        f = g
+    }
+    return out
+}

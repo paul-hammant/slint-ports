@@ -1,6 +1,6 @@
 // The components, built with no window over a real document. The world outside
 // is a mock Host: each test says what it answers and checks what it was asked.
-import core.command (SetTrackPan, Flag)
+import core.command (SetTrackPan, AddClip, Flag)
 import core.demo
 import core.curves
 import core.curves (Dot)
@@ -9,7 +9,8 @@ import core.links
 import core.routes
 import core.document
 import core.model
-import core.model (Asset, Project, TrackKind, Target, Lane, Point, What)
+import core.warp
+import core.model (Asset, Clip, Project, TrackKind, Target, Lane, Point, What)
 import core.persist
 import core.automation
 import core.prefs
@@ -46,7 +47,7 @@ import ui.studio (Studio, Host, Heard, Reeled)
 import ui.timeline (timeline)
 
 // What the mock was asked for, a word each; and what it is to answer.
-struct World { asked: string  folder: string  file: string  save_to: string  text: string  frames: int  clock: long  refuse: string
+struct World { asked: string  folder: string  file: string  save_to: string  text: string  frames: int  clock: long  mods: int  refuse: string
     // For recording: the time, what the card was pushed and since when, what is
     // played, what is plugged in, and what went on tape.
     ns: long  pushed: long  began: long  presses: Press[]  given: int  ports: Port[]  heard: string  deaf: bool  read: long
@@ -121,6 +122,7 @@ mock(w: @keep *World) -> Host {
             w.asked = "${w.asked}write:${to}:${l.len}:${rate}:${bits} "
             return w.refuse
         },
+        modifiers: || { return w.mods },
         write_bytes: |to: string, data: int[]| { w.asked = "${w.asked}bytes:${to}:${data.len} "  return w.refuse },
         new_folder: |under: string, name: string| { w.asked = "${w.asked}new:${under}/${name} "  return "${under}/${name}" },
         load: |dir: string| { w.asked = "${w.asked}load:${dir} "  return w.text },
@@ -245,6 +247,36 @@ order(st: *Studio) -> string {
         if h >= 0 && links.chain_end(ds, h) == i + 1 { out = "${out})" }
     }
     return out
+}
+
+// Twelve hits at 100 to the minute, as a file imported and open.
+hits(w: @keep *World) -> *Studio {
+    st = studio_with(model.default_project(), w)
+    n = 28800 * 12
+    xs = make([]float, n)
+    for (k = 0; k < 12; k++) { for (i = 0; i < 1500; i++) { xs[k * 28800 + i] = 0.8 * math.sin(i * 0.2) * math.exp(-i / 200.0) } }
+    p = st.doc.project
+    p.assets.push(Asset { id: 90, path: "/x/h.wav", relative: "", rate: 48000.0, channels: 1, frames: n })
+    p.next_id = 95
+    studio.hold_sound(st, 90, Sound { rate: 48000, channels: 1, frames: n, samples: xs })
+    studio.run(st, AddClip { track: 1, clip: Clip { id: 91, asset: 90, name: "h", start: 0, source_offset: 0, source_length: n, gain: 1.0, disabled: false } })
+    studio.end_gesture(st)
+    st.tab = 0
+    studio.select_clip(st, 91)
+    return st
+}
+clip_now(st: *Studio) -> Clip { i, j = model.find_clip(st.doc.project, st.clip)  return st.doc.project.tracks[i].clips[j] }
+// A click, or two, at a place; and a drag from one to the right.
+tap(s: *Surface, x: float, y: float, twice: bool) {
+    pointer_down(s, x, y)
+    pointer_up(s, x, y)
+    if twice { press_double(s, scene.pointer_at(s, x, y)) }
+}
+pull(s: *Surface, x: float, y: float, by: float) {
+    pointer_down(s, x, y)
+    pointer_move(s, x + by / 2.0, y)
+    pointer_move(s, x + by, y)
+    pointer_up(s, x + by, y)
 }
 
 main() {
@@ -555,6 +587,125 @@ main() {
             spec.assert_true(st.doc.project.master_mute, "silence")
             press(b, "Back to clip and devices")
             spec.assert_true(has_touch(b, "Clip tab"), "and back")
+        }
+    }
+    spec.describe(fw, "a clip of sound, open") {
+        spec.it("is warped, sped up, set a mode and turned round by its fields") callback {
+            w = world()
+            st = hits(w)
+            b = show_bottom(st)
+            m = show_menu(st)
+            spec.assert_true(has_touch(b, "Clip wave") && shows(b, "120.00"), "its editor, at the song's tempo")
+            while studio.hunt_on(st, 500) { }
+            spec.assert_true(shows(b, "100.00") && studio.transients_found(st, clip_now(st).asset).len == 11, "then at its own")
+            press(b, "Warp")
+            c = clip_now(st)
+            spec.assert_true(c.warp.on && c.warp.bpm == 100.0, "warped by it")
+            near(model.clip_length(st.doc.project, c) / 960.0, 12.0, 0.01, "twelve beats of the song")
+            press(b, "Clip speed")
+            press(m, "Menu 2x")
+            press(b, "Warp mode")
+            press(m, "Menu Drums")
+            press(b, "Reverse")
+            c = clip_now(st)
+            spec.assert_true(c.warp.speed == 2.0 && c.warp.mode == warp.DRUMS && c.warp.reverse, "all of them")
+            for (i = 0; i < 4; i++) { studio.undo(st) }
+            spec.assert_true(warp.is_plain(clip_now(st).warp), "each a step")
+        }
+        spec.it("takes a tempo and a pitch dragged or typed") callback {
+            st = hits(world())
+            b = show_bottom(st)
+            press_double(b, "Original BPM")
+            studio.answer(st, "93.5")
+            spec.assert_true(clip_now(st).warp.on && clip_now(st).warp.bpm == 93.5, "typed, it is warped by it")
+            drag_to(b, "Original BPM", 10.0, 0.0)
+            near(clip_now(st).warp.bpm, 104.0, 0.001, "ten more than the whole one")
+            press_double(b, "Original BPM")
+            studio.answer(st, "")
+            spec.assert_false(clip_now(st).warp.on, "cleared, it is not")
+            drag_to(b, "Clip transpose", 0.0, -25.0)
+            spec.assert_true(clip_now(st).warp.transpose == 6 && shows(b, "+6 st"), "a quarter of a semitone to each")
+            press_double(b, "Clip transpose")
+            studio.answer(st, "-3")
+            spec.assert_true(shows(b, "-3 st"), "typed")
+            drag_to(b, "Clip gain", 0.0, 60.0)
+            near(clip_now(st).gain, 0.5012, 0.001, "6 dB down")
+        }
+        spec.it("shows a marker at each end, and has them pulled, put in and taken out") callback {
+            w = world()
+            st = hits(w)
+            b = show_bottom(st)
+            x, y, wide, _h = touch_box(b, "Warp markers")
+            row = y + 6.0
+            tap(b, x + wide / 2.0, row, true)
+            spec.assert_eq(clip_now(st).warp.markers.len, 0, "not while it is not warped")
+            press_double(b, "Original BPM")
+            studio.answer(st, "120")
+            tap(b, x + wide / 2.0, row, false)
+            spec.assert_eq(clip_now(st).warp.markers.len, 0, "nor by one click")
+            tap(b, x + wide / 2.0, row, true)
+            spec.assert_eq(clip_now(st).warp.markers.len, 3, "one more, and the ends its own")
+            long at = clip_now(st).warp.markers[1].source
+            pull(b, x + wide / 2.0, row, wide / 8.0)
+            c = clip_now(st)
+            spec.assert_eq_long(c.warp.markers[1].source, at, "the same sound")
+            long len = model.clip_length(st.doc.project, c)
+            near(model.clip_ticks_at(st.doc.project, c, at * 1.0) / len, 0.625, 0.01, "later")
+            studio.undo(st)
+            near(model.clip_ticks_at(st.doc.project, clip_now(st), at * 1.0) / len, 0.5, 0.01, "in one step")
+            w.mods = 1
+            pull(b, x + wide / 2.0, row, wide / 8.0)
+            w.mods = 0
+            c = clip_now(st)
+            spec.assert_true(c.warp.markers[1].source > at + 1000, "with Shift, other sound at the same place")
+            near(model.clip_ticks_at(st.doc.project, c, c.warp.markers[1].source * 1.0) / len, 0.5, 0.01, "which it still is")
+            press_right_at(b, "Warp markers", wide / 2.0, 6.0)
+            spec.assert_eq(clip_now(st).warp.markers.len, 2, "out again")
+        }
+        spec.it("has a marker put on a hit and pulled, and its transients changed") callback {
+            st = hits(world())
+            b = show_bottom(st)
+            m = show_menu(st)
+            while studio.hunt_on(st, 500) { }
+            press(b, "Warp")
+            c = clip_now(st)
+            p = st.doc.project
+            found = studio.transients_found(st, c.asset)
+            x, y, wide, _h = touch_box(b, "Warp markers")
+            scale = wide / model.clip_length(p, c)
+            hit = x + model.clip_ticks_at(p, c, found[2].source * 1.0) * scale
+            pull(b, hit, y + 8.0, wide / 32.0)
+            c = clip_now(st)
+            spec.assert_true(c.warp.markers.len == 3 && c.warp.markers[1].source == found[2].source, "on the very frame")
+            studio.undo(st)
+            spec.assert_eq(clip_now(st).warp.markers.len, 0, "put there and pulled in one step")
+            _x, ly, _w, _h = touch_box(b, "Clip wave")
+            pull(b, hit, ly + 30.0, 40.0)
+            spec.assert_true(clip_now(st).warp.added.len == 1 && clip_now(st).warp.removed.len == 1, "in the wave, the transient itself")
+            studio.undo(st)
+            tap(b, hit, ly + 30.0, true)
+            spec.assert_true(clip_now(st).warp.removed.len == 1, "twice, and it is gone")
+            press_right_at(b, "Clip wave", hit - x, 30.0)
+            press(m, "Menu Insert Transient")
+            spec.assert_true(clip_now(st).warp.removed.len == 0 || clip_now(st).warp.added.len == 1, "and put back")
+        }
+        spec.it("warped, is trimmed and split on the timeline by what is heard there") callback {
+            st = hits(world())
+            b = show_bottom(st)
+            t = show_timeline(st)
+            press_double(b, "Original BPM")
+            studio.answer(st, "60")
+            st.snap = studio.SNAP_COUNT - 1
+            c = clip_now(st)
+            long len = model.clip_length(st.doc.project, c)
+            studio.fit_song(st)
+            drag_to(t, "End of clip ${c.id}", -len * st.px_per_tick / 2.0, 0.0)
+            near(clip_now(st).source_length / (c.source_length * 1.0), 0.5, 0.02, "half of it")
+            press(b, "Reverse")
+            drag_to(t, "Start of clip ${c.id}", len * st.px_per_tick / 4.0, 0.0)
+            k = clip_now(st)
+            spec.assert_true(k.source_offset == c.source_offset && k.start > c.start, "backwards, its start is the end of the file's part")
+            near(k.source_length / (c.source_length * 1.0), 0.25, 0.02, "and less of that")
         }
     }
     spec.describe(fw, "devices") {

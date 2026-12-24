@@ -13,7 +13,7 @@ exports (
     run, undo, redo, end_gesture, say,
     select_track, select_clip, selected_track, set_gain, set_flag, toggle_flag, add_track, delete_selected,
     place_clip, split_at, split_at_playhead, duplicate_selected, add_midi_clip, set_send_level, add_return, group_selected, ungroup_selected, set_output, move_track, row_shown, is_folded, toggle_fold, add_device,
-    set_param, set_param_norm, set_params, link, unlink, set_link, link_new, said_by, load_preset, step_preset, listen_to, may_listen, page_of, turn_page, band_of, turn_band, laid_out, Laid, layer_of, turn_layer, read_file, make_halves, view_of, toggle_play, rewind, seek, playhead, tap_tempo, tempo_drag, toggle_loop,
+    set_param, set_param_norm, set_params, link, unlink, set_link, link_new, said_by, load_preset, step_preset, listen_to, may_listen, page_of, turn_page, band_of, turn_band, laid_out, Laid, layer_of, turn_layer, read_file, make_halves, transients_found, tempo_found, hunt_on, modifiers, Pull, Pulling, view_of, toggle_play, rewind, seek, playhead, tap_tempo, tempo_drag, toggle_loop,
     open_menu, close_menu, ask, answer, cancel_ask, rename_track, edit_tempo,
     new_song, open_song, open_from, save_song, save_as, import_audio, import_at, export_mix, export_stems, export_midi, adopt, title,
     track_now, master_now, bpm_now,  is_automated, put_lane, automate, power_lane, toggle_arm_lanes, toggle_lanes, keep_writing, master_h, open_extras, EXTRA_H,
@@ -37,6 +37,8 @@ import core.notes
 import core.persist
 import core.taper
 import core.tempo
+import core.warp
+import core.warp (Warp, Transient)
 import engine.desk
 import ui.auto
 import ui.readouts
@@ -51,6 +53,8 @@ import core.smf
 import core.stems
 import engine.render
 import engine.render (Renderer)
+import engine.onsets
+import engine.onsets (Hunt)
 import engine.voices
 import soundkit.keyboard (Port)
 import soundkit.microphone (Input)
@@ -73,6 +77,7 @@ struct Host {
     choose_save: fn      // |title, name| -> string
     read_sound: fn       // |path| -> Sound, 0 frames when it cannot be read
     write_sound: fn      // |path, left, right, frames, rate, bits| -> string, "" or why not
+    modifiers: fn        // || -> int: 1 Shift, 2 Ctrl, 4 Alt, that are down
     write_bytes: fn      // |path, int[]| -> string, "" or why not
     new_folder: fn       // |dir, name| -> string: one that was not there, "" when it cannot be
     load: fn             // |dir| -> string, the project file's text, "" when there is none
@@ -96,7 +101,24 @@ struct Reeled { tape: ptr  path: string  error: string }
 // A chain of the user's own.
 struct Kept { name: string  devices: Device[] }
 
-struct Held { asset: long  sound: Sound  halves: Sound[] }
+// `tempo` is 0 while none is known.
+struct Held { asset: long  sound: Sound  halves: Sound[]  hunted: bool  transients: Transient[]  tempo: float }
+
+// What the editor of a clip of sound has hold of: a marker, or the sound under one; a
+// transient, to be moved, or for a marker to be put on it, and on those beside it.
+enum Pulling { Nothing, Marker, Slide, Transient, Pin, PinThree }
+struct Pull {
+    kind: Pulling
+    source: long         // which
+    to: long             // where a transient is so far
+    warp: Warp           // as it was when it was taken hold of
+    x: float             // where it was pressed
+    scale: float         // units to a tick, as it was then
+    moved: bool
+    placed: bool         // the marker is a new one
+    over: long           // under the pointer: a marker, or a transient; -1 for none
+    ghost: long
+}
 
 // A kind of device's pages, and how many bands each is of.
 struct Laid { def: int  pages: string[]  bands: int[] }
@@ -125,6 +147,9 @@ struct Studio {
     inspector_tab: int   // 0 input, 1 sends
     sends_open: bool
     returns_shown: bool
+    pull: *Pull
+    hunt: *Hunt          // for transients, while it goes on, and in which file
+    hunt_in: long
     folded: long[]       // groups whose tracks' rows are put away
     collapsed: bool
     // The timeline's view
@@ -194,6 +219,9 @@ new_studio(p: @keep *Project, d: @keep *Desk, host: @keep Host) -> *Studio {
     st.browser = true
     st.tab = 1
     st.returns_shown = true
+    st.pull = heap.new(Pull)
+    st.pull.over = -1
+    st.pull.ghost = -1
     st.px_per_tick = 25.0 / 3840.0
     st.row_h = START_ROW
     st.snap = 0
@@ -1126,10 +1154,46 @@ make_halves(st: *Studio) {
     } } }
 }
 
+// ── Transients ─────────────────────────────────────────────────────────────
+
+transients_found(st: *Studio, asset: long) -> Transient[] {
+    for h in st.sounds { if h.asset == asset { return h.transients } }
+    Transient[] none_ = []
+    return none_
+}
+tempo_found(st: *Studio, asset: long) -> float { for h in st.sounds { if h.asset == asset { return h.tempo } } return 0.0 }
+
+// Goes on looking, `looks` more of them, in the file of a clip that is warped, or open,
+// and has not been looked through. Whether there is more to do.
+hunt_on(st: *Studio, looks: int) -> bool {
+    if st.hunt == null {
+        for t in st.doc.project.tracks { for c in t.clips {
+            if !c.warp.on && c.id != st.clip { continue }
+            for h in st.sounds { if h.asset == c.asset && !h.hunted && h.sound.frames > 0 && st.hunt == null { st.hunt = onsets.hunt(h.sound)  st.hunt_in = h.asset } }
+        } }
+        if st.hunt == null { return false }
+    }
+    if !onsets.go_on(st.hunt, looks) { return true }
+    for (i = 0; i < st.sounds.len; i++) {
+        if st.sounds[i].asset != st.hunt_in { continue }
+        st.sounds[i].hunted = true
+        st.sounds[i].transients = st.hunt.found
+        st.sounds[i].tempo = warp.estimate_bpm(st.hunt.found, st.sounds[i].sound.rate * 1.0)
+        Transient[] theirs = []
+        for t in st.hunt.found { theirs.push(t) }
+        desk.load_transients(st.desk, st.hunt_in, theirs)
+    }
+    heap.free(st.hunt)
+    st.hunt = null
+    changed(st)
+    return true
+}
+
+modifiers(st: *Studio) -> int { f = st.host.modifiers  int m = call(f)  return m }
+
 // A file's sound, to be drawn here and played there.
 hold_sound(st: *Studio, id: long, s: @keep Sound) {
-    Sound[] none_ = []
-    st.sounds.push(Held { asset: id, sound: s, halves: none_ })
+    st.sounds.push(Held { asset: id, sound: s })
     desk.load_sound(st.desk, id, s)
 }
 

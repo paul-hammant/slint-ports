@@ -1,0 +1,229 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// clip_sound.ae: the editor of a clip of sound: its wave as it is heard, the markers that
+// pin it to the beat, its transients, and how it follows the song.
+
+exports ( clip_sound )
+
+import core.command (SetClipGain)
+import core.model
+import core.model (Clip)
+import core.taper
+import core.warp
+import scenekit.menu
+import scenekit.menu (MenuItem)
+import scenekit.paint
+import scenekit.scene
+import scenekit.scene (within, element, clipped, faded, text_at, text_in, tint, wash, touch_area, clicked, double_clicked, right_clicked, dragged,
+    moved_over, line_at, path_icon, width_of, height_of, hovering)
+import soundkit.wav
+import std.math
+import std.string
+import ui.studio
+import ui.studio (Studio, Pulling)
+import ui.tokens
+import ui.warping
+import ui.widgets (opener, text_button)
+import ui.wave_view
+
+const ROW_Y: float = 42.0                // the markers', under the bars' numbers
+const ROW_H: float = 12.0
+const LANE_Y: float = 54.0
+const FOOT_H: float = 40.0
+const PIN: string = "M4 1h8v8l-4 6-4-6z"
+
+clip_sound(_ctx: ptr, st: *Studio, c: Clip) {
+    w = width_of(_ctx)
+    h = height_of(_ctx)
+    p = st.doc.project
+    i, _j = model.find_clip(p, c.id)
+    hex = model.track_color(p.tracks[i].color)
+    _tools(_ctx, st, c)
+    tint(_ctx, 0.0, 26.5, w, 0.5, tokens.SEPARATOR, 1.0)
+    long len = model.clip_length(p, c)
+    if len < 1 { len = 1 }
+    scale = w / len
+    // While a marker is pulled the clip may be longer or shorter, and the view holds still.
+    if st.pull.kind != Pulling.Nothing { scale = st.pull.scale }
+    lane_h = h - LANE_Y - FOOT_H
+    clipped(_ctx, 0.0, 27.0, w, h - 27.0 - FOOT_H) callback |box: ptr| {
+        within(box) {
+            _bars(st, c, len, w, h - 27.0 - FOOT_H, scale)
+            element(0.0, LANE_Y - 27.0, w, lane_h) { _lane(st, c, len, scale, w, lane_h, hex) }
+            element(0.0, ROW_Y - 27.0, w, ROW_H) { _row(st, c, scale, w, lane_h, hex) }
+            x = (studio.playhead(st) - c.start) * scale
+            if x >= 0.0 && x < w { tint(x, 0.0, 1.0, h, tokens.WHITE, 0.7) }
+        }
+    }
+    element(_ctx, 0.0, h - FOOT_H, w, FOOT_H) { _foot(st, c, len, hex) }
+}
+
+_tools(_ctx: ptr, st: *Studio, c: Clip) {
+    text_button(_ctx, 7.0, 6.0, 50.0, 14.0, "Reverse", 9.75, c.warp.reverse, "Reverse") callback { warping.toggle_reverse(st, c) }
+    text_at(_ctx, 70.0, 13.0, "Original BPM", 9.75, paint.REGULAR, 0x8a8b90)
+    bpm = warping.bpm_shown(st, c)
+    text_at(_ctx, 134.0, 13.0, taper.fixed(bpm, 2), 9.75, paint.BOLD, tokens.BRIGHT)
+    element(_ctx, 68.0, 6.0, 104.0, 15.0) {
+        touch_area("Original BPM") {
+            dragged() callback |phase: int, x: float, y: float| {
+                if phase == scene.DRAG_START { st.grab_x = x - y  st.grab_y = math.floor(bpm + 0.5)  st.grabbed = false  studio.end_gesture(st)  return }
+                by = x - y - st.grab_x
+                if !st.grabbed && math.abs_float(by) <= 2.0 { return }
+                st.grabbed = true
+                if phase == scene.DRAG_MOVE { warping.set_bpm(st, c, st.grab_y + math.floor(by + 0.5), false) }
+                if phase == scene.DRAG_END { studio.end_gesture(st) }
+            }
+            double_clicked() callback { _ask_bpm(st, c, bpm) }
+        }
+    }
+    text_at(_ctx, 186.0, 13.0, "Speed", 9.75, paint.REGULAR, 0x8a8b90)
+    opener(_ctx, 218.0, 5.5, 50.0, warp.speed_text(_speed(c)), "Clip speed") callback |x: float, y: float| {
+        MenuItem[] items = []
+        for (k = 0; k < warp.SPEEDS.len; k++) { items.push(menu.item(k, warp.speed_text(warp.SPEEDS[k]), "", warp.SPEEDS[k] == _speed(c))) }
+        studio.open_menu(st, items, x, y) callback |k: int| { warping.pick_speed(st, c, warp.SPEEDS[k]) }
+    }
+    text_at(_ctx, 282.0, 13.0, "Warp", 9.75, paint.REGULAR, 0x8a8b90)
+    words = "Off"
+    if c.warp.on { words = "On" }
+    text_button(_ctx, 312.0, 6.0, 30.0, 14.0, words, 9.75, c.warp.on, "Warp") callback { warping.pick_on(st, c, !c.warp.on) }
+    text_at(_ctx, 352.0, 13.0, "Mode", 9.75, paint.REGULAR, 0x8a8b90)
+    opener(faded(_ctx, _dim(c.warp.on)), 380.0, 5.5, 72.0, warp.MODES[c.warp.mode], "Warp mode") callback |x: float, y: float| {
+        if !c.warp.on { return }
+        MenuItem[] items = []
+        for (k = 0; k < warp.MODES.len; k++) { items.push(menu.item(k, warp.MODES[k], "", k == c.warp.mode)) }
+        studio.open_menu(st, items, x, y) callback |k: int| { warping.pick_mode(st, c, k) }
+    }
+}
+_dim(on: bool) -> float { if on { return 1.0 } return 0.4 }
+_speed(c: Clip) -> float { if c.warp.on { return warp.speed_of(c.warp) } return 1.0 }
+
+_ask_bpm(st: *Studio, c: Clip, bpm: float) {
+    was = taper.fixed(bpm, 2)
+    studio.ask(st, "Original BPM", was) callback |text: string| {
+        v, err = string.to_float(string.trim(text))
+        if err != "" { warping.pick_on(st, c, false)  return }      // cleared: it has none
+        if text == was && c.warp.on { return }
+        warping.set_bpm(st, c, v, true)
+        studio.end_gesture(st)
+    }
+}
+
+_bars(_ctx: ptr, st: *Studio, c: Clip, len: long, w: float, h: float, scale: float) {
+    p = st.doc.project
+    long beat = model.ticks_per_beat(p)
+    long bar = model.ticks_per_bar(p)
+    // By the song's bars, wherever in one the clip begins.
+    long t = (c.start + beat - 1) / beat * beat
+    long upto = c.start + (w / scale) as long
+    while beat * scale < 7.0 { beat = beat * 2 }
+    while t <= upto {
+        x = (t - c.start) * scale
+        a = 0.10
+        if t % bar == 0 { a = 0.3  text_at(_ctx, x + 4.0, 7.0, "${t / bar + 1}", 7.75, paint.BOLD, 0xbdbdbd) }
+        tint(_ctx, x, 0.0, 0.5, h, tokens.WHITE, a)
+        t = t + beat
+    }
+    element(_ctx, 0.0, 0.0, w, ROW_Y - 27.0) {
+        touch_area("Clip ruler") { dragged() callback |_phase: int, x: float, _y: float| { _seek(st, c, x / scale) } }
+    }
+}
+_seek(st: *Studio, c: Clip, ticks: float) { long at = c.start + math.max_float(0.0, ticks) as long  studio.seek(st, at) }
+
+_lane(_ctx: ptr, st: *Studio, c: Clip, len: long, scale: float, w: float, h: float, hex: int) {
+    p = st.doc.project
+    s = studio.asset_sound(st, c.asset)
+    wide = math.min_float(w, len * scale)
+    wash(_ctx, 0.0, 0.0, wide, h, 0.0, hex, 0.10)
+    if s.frames > 0 {
+        pk = wave_view.heard_peaks(p, c, s, 0, wide as int, scale)
+        for (i = 0; i < pk.len; i++) { v = math.max_float(0.6, pk[i] * (h - 8.0))  tint(_ctx, i * 1.0, (h - v) / 2.0, 0.8, v, hex, 0.9) }
+    }
+    if c.warp.on { for t in warping.transients_in(st, c) { tint(_ctx, model.clip_ticks_at(p, c, t * 1.0) * scale, 0.0, 0.7, h, tokens.WHITE, 0.28) } }
+    mx, my = menu.window_xy(_ctx, 0.0, 0.0)
+    touch_area(_ctx, "Clip wave") {
+        dragged() callback |phase: int, x: float, _y: float| {
+            if phase == scene.DRAG_START { if !warping.press_lane(st, c, x, scale) { _seek(st, c, x / scale) }  return }
+            if st.pull.kind != Pulling.Transient { return }
+            if phase == scene.DRAG_MOVE { warping.pull_to(st, c, x) } else { warping.let_go_of(st, c) }
+        }
+        double_clicked() callback { warping.double_lane(st, c, scale) }
+        right_clicked() callback |x: float, y: float| { warping.right_lane(st, c, x, scale, mx + x, my + y) }
+    }
+}
+
+// The markers, as pins, and ticks where the transients are.
+_row(_ctx: ptr, st: *Studio, c: Clip, scale: float, w: float, lane_h: float, hex: int) {
+    p = st.doc.project
+    tint(_ctx, 0.0, 0.0, w, ROW_H, 0x17181b, 1.0)
+    if c.warp.on { for t in warping.transients_in(st, c) { tint(_ctx, model.clip_ticks_at(p, c, t * 1.0) * scale, ROW_H - 4.0, 1.0, 4.0, tokens.WHITE, 0.45) } }
+    out = faded(_ctx, _dim(c.warp.on))
+    for m in warping.markers_of(st, c) {
+        x = model.clip_ticks_at(p, c, m.source * 1.0) * scale
+        ink = hex
+        if (m.source == st.pull.over && st.pull.kind == Pulling.Nothing) || (m.source == st.pull.source && (st.pull.kind == Pulling.Marker || st.pull.kind == Pulling.Slide)) {
+            ink = paint.mix(hex, 0xffffff, 0.5)
+            tint(out, x - 0.35, ROW_H, 0.7, lane_h, ink, 0.8)
+        }
+        path_icon(out, PIN, x - 5.0, 0.5, 10.0, 0.0, ink)
+    }
+    if st.pull.ghost >= 0 && st.pull.kind == Pulling.Nothing { path_icon(_ctx, PIN, model.clip_ticks_at(p, c, st.pull.ghost * 1.0) * scale - 5.0, 0.5, 10.0, 0.0, 0x8e8f93) }
+    mx, my = menu.window_xy(_ctx, 0.0, 0.0)
+    touch_area(_ctx, "Warp markers") {
+        moved_over() callback |x: float, _y: float| { warping.over_row(st, c, x, scale) }
+        dragged() callback |phase: int, x: float, _y: float| {
+            if phase == scene.DRAG_START { warping.press_row(st, c, x, scale, studio.modifiers(st))  return }
+            if phase == scene.DRAG_MOVE { warping.pull_to(st, c, x) } else { warping.let_go_of(st, c) }
+        }
+        double_clicked() callback { warping.double_row(st, c, scale) }
+        right_clicked() callback |x: float, y: float| { warping.right_row(st, c, x, scale, mx + x, my + y) }
+    }
+}
+
+_foot(_ctx: ptr, st: *Studio, c: Clip, len: long, hex: int) {
+    p = st.doc.project
+    long beat = model.ticks_per_beat(p)
+    tint(_ctx, 0.0, 0.0, width_of(_ctx), 0.5, tokens.SEPARATOR, 1.0)
+    text_at(_ctx, 13.5, 11.0, "Clip", 10.0, paint.BOLD, tokens.BRIGHT)
+    _pair(_ctx, 13.5, "Start", taper.bar_text(c.start, beat, p.sig_num), 29.0, hex)
+    _pair(_ctx, 96.0, "End", taper.bar_text(c.start + len, beat, p.sig_num), 24.0, hex)
+    text_at(_ctx, 200.0, 11.0, "Mix", 10.0, paint.BOLD, tokens.BRIGHT)
+    db = taper.gain_to_db(c.gain)
+    _pair(_ctx, 200.0, "Gain", taper.db_text(db), 28.0, hex)
+    _drag(_ctx, 200.0, "Clip gain", db, 0.1,
+        |v: float| { studio.run(st, SetClipGain { clip: c.id, gain: math.min_float(taper.db_to_gain(6.0), taper.db_to_gain(v)) }) },
+        |st_: *Studio| { return }, st)
+    text_at(_ctx, 310.0, 11.0, "Tune", 10.0, paint.BOLD, tokens.BRIGHT)
+    ink = hex
+    if !warping.may_transpose(c) { ink = 0x6a6c72 }
+    _pair(_ctx, 310.0, "Transpose", warping.transpose_text(st, c), 54.0, ink)
+    if warping.may_transpose(c) {
+        _drag(_ctx, 310.0, "Clip transpose", c.warp.transpose * 1.0, 0.24,
+            |v: float| { warping.set_transpose(st, c, v) },
+            |st_: *Studio| { _ask_transpose(st_, c) }, st)
+    }
+}
+_ask_transpose(st: *Studio, c: Clip) {
+    studio.ask(st, "Transpose, in semitones", "${c.warp.transpose}") callback |text: string| {
+        v, err = string.to_float(string.trim(text))
+        if err == "" { warping.set_transpose(st, c, v)  studio.end_gesture(st) }
+    }
+}
+// Right or up for more, `per` to a unit; `typed` is |st| { } for a double click.
+_drag(_ctx: ptr, x: float, label: string, now: float, per: float, turn: @keep fn, typed: @keep fn, st: *Studio) {
+    element(_ctx, x, 18.0, 92.0, 18.0) {
+        touch_area(label) {
+            dragged() callback |phase: int, px: float, py: float| {
+                if phase == scene.DRAG_START { st.grab_x = px - py  st.grab_y = now  return }
+                if phase == scene.DRAG_MOVE { call(turn, st.grab_y + (px - py - st.grab_x) * per) }
+                if phase == scene.DRAG_END { studio.end_gesture(st) }
+            }
+            double_clicked() callback { call(typed, st) }
+        }
+    }
+}
+_pair(_ctx: ptr, x: float, name: string, value: string, gap: float, hex: int) {
+    text_at(_ctx, x, 27.0, name, 9.75, paint.REGULAR, 0x8a8b90)
+    text_at(_ctx, x + gap, 27.0, value, 10.0, paint.BOLD, hex)
+}

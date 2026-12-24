@@ -15,6 +15,10 @@ In Aether, met in writing the apps and first worked round in them:
 
 ## Not fixed, and worked round
 
+- **A struct parameter used in a `callback` inside a closure given as an argument** once
+  compiled to C that passes a pointer where the struct is wanted (`_ask_transpose` in
+  `daw-app/ui/clip_sound.ae` is a function of its own for that). Not reduced: smaller
+  programs of the same shape compile.
 - **aether-ui's driver cuts an accessible description at 512 bytes**, so a canvas
   cannot describe itself through one. The canvases use `/canvas/{id}/nodes`.
 - **An SVG path is read by regular expressions each time it is drawn.** `scene-kit`

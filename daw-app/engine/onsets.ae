@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// onsets.ae: where the hits in a sound are: found by how much louder its spectrum gets,
+// a part at a time, so that whoever waits for it can do something else between.
+
+exports ( Hunt, hunt, go_on, onsets_of )
+
+import core.warp (Transient)
+import engine.fft
+import soundkit.wav (Sound)
+import std.math
+
+const LOW: float = 30.0
+const HIGH: float = 16000.0
+
+struct Hunt {
+    sound: Sound
+    size: int            // of a look, and a quarter of it to the next
+    done: int            // looks taken, of all
+    all: int
+    rise: float[]        // how much louder each was than the one before
+    window: float[]
+    turns: float[]
+    was: float[]         // the last one's loudnesses
+    found: Transient[]   // once it is over
+}
+
+hunt(s: Sound) -> *Hunt {
+    h = heap.new(Hunt)
+    h.sound = s
+    h.size = 1024
+    if s.rate > 64000 { h.size = 2048 }
+    hop = h.size / 4
+    if s.frames >= h.size { h.all = (s.frames + hop - 1) / hop }
+    h.rise = make([]float, h.all)
+    h.window = make([]float, h.size)
+    for (i = 0; i < h.size; i++) { h.window[i] = 0.5 - 0.5 * math.cos(6.283185307179586 * i / h.size) }
+    h.turns = make([]float, h.size)
+    fft.turns(h.turns, h.size)
+    h.was = make([]float, h.size / 2 + 2)
+    return h
+}
+
+_mono(s: Sound, i: int) -> float {
+    if i < 0 || i >= s.frames { return 0.0 }
+    a = s.samples[i * s.channels]
+    if s.channels < 2 { return a }
+    return 0.5 * (a + s.samples[i * s.channels + 1])
+}
+
+// `most` looks more; whether that was the last of it.
+go_on(h: *Hunt, most: int) -> bool {
+    n = h.size
+    re = make([]float, n)
+    im = make([]float, n)
+    mag = make([]float, n / 2 + 2)
+    lo = math.max_int(1, (LOW / h.sound.rate * n) as int)
+    hi = math.min_int(n / 2, (HIGH / h.sound.rate * n) as int)
+    for (left = most; left > 0 && h.done < h.all; left--) {
+        first = h.done * (n / 4) - n / 2
+        for (i = 0; i < n; i++) { re[i] = _mono(h.sound, first + i) * h.window[i]  im[i] = 0.0 }
+        fft.transform(re, im, h.turns, n, -1.0)
+        up = 0.0
+        for (k = lo; k <= hi; k++) {
+            mag[k] = math.log(1.0 + 400.0 / n * math.sqrt(re[k] * re[k] + im[k] * im[k]))
+            // Against the loudest near it, so that a vibrato is no hit.
+            than = math.max_float(h.was[k], math.max_float(h.was[k - 1], h.was[k + 1]))
+            if mag[k] > than { up = up + mag[k] - than }
+        }
+        for (k = lo; k <= hi; k++) { h.was[k] = mag[k] }
+        if h.done > 0 { h.rise[h.done] = up }
+        h.done = h.done + 1
+    }
+    if h.done < h.all { return false }
+    h.found = _picked(h)
+    return true
+}
+
+// All at once.
+onsets_of(s: Sound) -> Transient[] {
+    h = hunt(s)
+    while !go_on(h, 1000) { }
+    out = h.found
+    heap.free(h)
+    return out
+}
+
+_energy(s: Sound, a: int, b: int) -> float { e = 0.0  for (i = a; i < b; i++) { x = _mono(s, i)  e = e + x * x } return e }
+
+const BLOCK: int = 64
+
+_picked(h: *Hunt) -> Transient[] {
+    Transient[] out = []
+    s = h.sound
+    rate = s.rate * 1.0
+    n = h.size
+    hop = n / 4
+    odf = h.rise
+    top = 0.0
+    for v in odf { top = math.max_float(top, v) }
+    if top <= 0.0 { return out }
+    // The most of what is 16 ms round it, more than is usual there, 30 ms from the last.
+    near = _looks(0.016, rate, hop)
+    before = _looks(0.05, rate, hop)
+    after_ = _looks(0.035, rate, hop)
+    gap = _looks(0.03, rate, hop)
+    last = -gap
+    int[] picks = []
+    for (j = 1; j < odf.len; j++) {
+        v = odf[j] / top
+        if v < 0.04 || j - last < gap { continue }
+        most = true
+        for (k = math.max_int(0, j - near); k <= math.min_int(odf.len - 1, j + near) && most; k++) { if odf[k] > odf[j] { most = false } }
+        if !most { continue }
+        sum = 0.0
+        m = 0
+        for (k = math.max_int(0, j - before); k <= math.min_int(odf.len - 1, j + after_); k++) { sum = sum + odf[k] / top  m = m + 1 }
+        if v < sum / m + 0.06 { continue }
+        picks.push(j)
+        last = j
+    }
+    // Each goes back to where its attack begins: the block that rises the most.
+    for j in picks {
+        mid = j * hop
+        a = math.max_int(0, mid - n / 2)
+        b = math.min_int(s.frames, mid + n / 2 + hop)
+        loudest = 0.0
+        for (at = a; at < b; at = at + BLOCK) { loudest = math.max_float(loudest, _energy(s, at, at + BLOCK)) }
+        if loudest <= 0.0 { continue }
+        best = mid
+        rise = 0.0
+        was = _energy(s, a - BLOCK, a)
+        for (at = a; at < b; at = at + BLOCK) {
+            e = _energy(s, at, at + BLOCK)
+            r = (e + 0.000000001) / (was + 0.000000001)
+            if e >= 0.1 * loudest && r > rise { rise = r  best = at }
+            was = e
+        }
+        at = math.max_int(0, best - BLOCK)
+        if out.len > 0 { if at - out[out.len - 1].source < 0.02 * rate { continue } }
+        out.push(Transient { source: at, strength: odf[j] / top, percussive: false })
+    }
+    // A hit is what soon dies away; and as most of those round it are.
+    raw = make([]bool, out.len)
+    for (i = 0; i < out.len; i++) {
+        a = out[i].source as int
+        b = s.frames
+        if i + 1 < out.len { b = out[i + 1].source as int }
+        len = math.min_int(b - a, (0.3 * rate) as int)
+        head = math.min_int((0.03 * rate) as int, math.max_int(1, len / 3))
+        from = a + len * 6 / 10
+        raw[i] = _rms(s, from, a + len) < 0.25 * _rms(s, a, a + head)
+    }
+    for (i = 0; i < out.len; i++) {
+        votes = 0
+        of = 0
+        for (k = math.max_int(0, i - 2); k <= math.min_int(out.len - 1, i + 2); k++) { of = of + 1  if raw[k] { votes = votes + 1 } }
+        out[i].percussive = 2 * votes > of
+    }
+    return out
+}
+_looks(seconds: float, rate: float, hop: int) -> int { return math.max_int(1, (seconds * rate / hop + 0.5) as int) }
+_rms(s: Sound, a: int, b: int) -> float { if b <= a { return 0.0 } return math.sqrt(_energy(s, a, b) / (b - a)) }

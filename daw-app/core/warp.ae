@@ -1,0 +1,307 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// warp.ae: how a clip of sound follows the song: the tempo it was made at, the markers
+// that pin a frame of it to a beat, how fast and how high it plays, and its transients.
+
+exports (
+    Marker, Warp, Transient, MODES, AUTO, DRUMS, MELODY, VOCAL, REPITCH, SPEEDS, MIN_BPM, MAX_BPM, MOST_TRANSPOSE,
+    bpm_of, speed_of, is_plain, is_untimed, beat_at, source_at, varispeed, fault, transients, near_to, add_transient, remove_transient, move_transient,
+    set_marker, has_marker, slide_marker, remove_marker, anchored, between_neighbours, estimate_bpm, semitones_text, speed_text
+)
+
+import std.math
+import std.string
+
+// A frame of the file at a beat of its own, before `speed`.
+struct Marker { source: long  beat: float }
+
+// Nothing of this said is a clip that plays its file as it is. With `on` it is placed in
+// beats: a second of the file is bpm / 60 of them, or what the markers make of it. `bpm`
+// and `speed` are 0 until they are set; see bpm_of and speed_of. Without, `transpose`
+// plays it as much faster. The transients are those found, `added` to, less `removed`.
+struct Warp {
+    on: bool
+    mode: int
+    bpm: float
+    speed: float
+    markers: Marker[]        // rising, both ways
+    added: long[]            // rising
+    removed: long[]
+    reverse: bool
+    transpose: int
+}
+struct Transient { source: long  strength: float  percussive: bool }
+
+const AUTO: int = 0
+const DRUMS: int = 1
+const MELODY: int = 2
+const VOCAL: int = 3
+const REPITCH: int = 4
+const MODES[] = ["Auto", "Drums", "Melody", "Vocal", "Re-pitch"]
+const SPEEDS[] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
+const MIN_BPM: float = 20.0
+const MAX_BPM: float = 300.0
+const MIN_SPEED: float = 0.125
+const MAX_SPEED: float = 8.0
+const MOST_TRANSPOSE: int = 24
+const SAME: float = 0.001                // seconds: two transients nearer than this are one
+
+bpm_of(w: Warp) -> float { if w.bpm <= 0.0 { return 120.0 } return w.bpm }
+speed_of(w: Warp) -> float { if w.speed <= 0.0 { return 1.0 } return w.speed }
+
+// Its timing never touched; and nothing of it.
+is_untimed(w: Warp) -> bool {
+    return !w.on && w.mode == AUTO && bpm_of(w) == 120.0 && speed_of(w) == 1.0 && w.markers.len == 0 && w.added.len == 0 && w.removed.len == 0
+}
+is_plain(w: Warp) -> bool { return is_untimed(w) && !w.reverse && w.transpose == 0 }
+
+// ── The map ────────────────────────────────────────────────────────────────
+
+// Straight between the markers, and on past the outer ones as it was between them; with
+// one, or none, at the file's own tempo.
+beat_at(w: Warp, source: float, rate: float) -> float {
+    n = w.markers.len
+    if n < 2 {
+        slope = bpm_of(w) / 60.0 / rate
+        if n == 0 { return source * slope }
+        return w.markers[0].beat + (source - w.markers[0].source) * slope
+    }
+    i = 1
+    while i < n - 1 && w.markers[i].source <= source { i = i + 1 }
+    a = w.markers[i - 1]
+    b = w.markers[i]
+    return a.beat + (source - a.source) * (b.beat - a.beat) / (b.source - a.source)
+}
+source_at(w: Warp, beat: float, rate: float) -> float {
+    n = w.markers.len
+    if n < 2 {
+        slope = bpm_of(w) / 60.0 / rate
+        if n == 0 { return beat / slope }
+        return w.markers[0].source + (beat - w.markers[0].beat) / slope
+    }
+    i = 1
+    while i < n - 1 && w.markers[i].beat <= beat { i = i + 1 }
+    a = w.markers[i - 1]
+    b = w.markers[i]
+    return a.source + (beat - a.beat) * (b.source - a.source) / (b.beat - a.beat)
+}
+
+// How fast one plays that is not warped.
+varispeed(w: Warp) -> float { if w.on || w.transpose == 0 { return 1.0 } return math.pow(2.0, w.transpose / 12.0) }
+
+fault(w: Warp, frames: long) -> string {
+    if bpm_of(w) < MIN_BPM || bpm_of(w) > MAX_BPM { return "the original tempo is 20 to 300 BPM" }
+    if speed_of(w) < MIN_SPEED || speed_of(w) > MAX_SPEED { return "a clip's speed is an eighth to 8 times" }
+    if w.mode < 0 || w.mode >= MODES.len { return "no warp mode ${w.mode}" }
+    if w.transpose < -MOST_TRANSPOSE || w.transpose > MOST_TRANSPOSE { return "a clip is transposed by 24 semitones at the most" }
+    for (i = 0; i < w.markers.len; i++) {
+        if w.markers[i].source < 0 || w.markers[i].source > frames { return "a warp marker is in the file" }
+        if i > 0 && (w.markers[i].source <= w.markers[i - 1].source || w.markers[i].beat <= w.markers[i - 1].beat) { return "warp markers do not cross" }
+    }
+    if !_rises(w.added, frames) || !_rises(w.removed, frames) { return "transients are in the file, in order" }
+    return ""
+}
+_rises(xs: long[], frames: long) -> bool {
+    for (i = 0; i < xs.len; i++) { if xs[i] < 0 || xs[i] >= frames { return false }  if i > 0 && xs[i] <= xs[i - 1] { return false } }
+    return true
+}
+
+// ── Markers ────────────────────────────────────────────────────────────────
+
+// Each of these leaves what it is given as it was, and says whether it did anything.
+_with(w: Warp, ms: @keep Marker[]) -> Warp { out = w  out.markers = ms  return out }
+
+has_marker(w: Warp, source: long) -> bool { for m in w.markers { if m.source == source { return true } } return false }
+
+// One at `source`, instead of any there. Not past its neighbours.
+set_marker(w: Warp, source: long, beat: float) -> (Warp, bool) {
+    Marker[] ms = []
+    put_ = false
+    for m in w.markers {
+        if m.source == source { continue }
+        if m.source < source && m.beat >= beat { return w, false }
+        if m.source > source {
+            if m.beat <= beat { return w, false }
+            if !put_ { ms.push(Marker { source: source, beat: beat })  put_ = true }
+        }
+        ms.push(m)
+    }
+    if !put_ { ms.push(Marker { source: source, beat: beat }) }
+    return _with(w, ms), true
+}
+remove_marker(w: Warp, source: long) -> (Warp, bool) {
+    Marker[] ms = []
+    for m in w.markers { if m.source != source { ms.push(m) } }
+    gone = ms.len < w.markers.len
+    return _with(w, ms), gone
+}
+
+// The sound under the marker at `source` moved, so that `to` is what is at its beat. One
+// that plays backwards begins at the end of what it plays, which so is pinned first.
+slide_marker(w: Warp, source: long, to: long, end: long, rate: float) -> (Warp, bool) {
+    was = w
+    long at = to
+    if w.reverse {
+        if !has_marker(w, end) { was, _ok = set_marker(w, end, beat_at(w, end * 1.0, rate)) }
+        if source < end && at > end - 1 { at = end - 1 }
+    }
+    Marker[] ms = []
+    done = false
+    for m in was.markers {
+        if m.source == source { ms.push(Marker { source: at, beat: m.beat })  done = true } else { ms.push(m) }
+    }
+    for (i = 1; i < ms.len; i++) { if ms[i].source <= ms[i - 1].source { return w, false } }
+    return _with(was, ms), done
+}
+
+// With a marker at each end of what the clip plays, where they are now: a clip that has
+// none shows these, and an edit makes them its own.
+anchored(w: Warp, from: long, to: long, rate: float) -> Warp {
+    out = w
+    for s in [from, to] { if !has_marker(out, s) { out, _ok = set_marker(out, s, beat_at(w, s * 1.0, rate)) } }
+    return out
+}
+
+// The beat, as near as the markers either side leave room for.
+between_neighbours(w: Warp, source: long, beat: float) -> float {
+    v = beat
+    for m in w.markers {
+        if m.source < source && v < m.beat + 0.001 { v = m.beat + 0.001 }
+        if m.source > source && v > m.beat - 0.001 { return m.beat - 0.001 }
+    }
+    return v
+}
+
+// ── Transients ─────────────────────────────────────────────────────────────
+
+near_to(a: long, b: long, rate: float) -> bool { return math.abs_float((a - b) * 1.0) <= SAME * rate + 0.5 }
+_near_any(xs: long[], v: long, rate: float) -> int { for (i = 0; i < xs.len; i++) { if near_to(xs[i], v, rate) { return i } } return -1 }
+
+// Those found, with the person's own changes. One added is as the passage that it is in.
+transients(w: Warp, found: Transient[], rate: float) -> Transient[] {
+    Transient[] out = []
+    for t in found { if _near_any(w.removed, t.source, rate) < 0 { out.push(t) } }
+    for a in w.added {
+        there = false
+        percussive = true
+        for t in out { if near_to(t.source, a, rate) { there = true } }
+        for t in found { if t.source <= a { percussive = t.percussive } }
+        if !there { out.push(Transient { source: a, strength: 1.0, percussive: percussive }) }
+    }
+    for (i = 1; i < out.len; i++) {
+        one = out[i]
+        k = i
+        while k > 0 && out[k - 1].source > one.source { out[k] = out[k - 1]  k = k - 1 }
+        out[k] = one
+    }
+    return out
+}
+
+_put_in(xs: long[], v: long) -> long[] {
+    long[] out = []
+    put_ = false
+    for x in xs { if !put_ && x > v { out.push(v)  put_ = true }  out.push(x) }
+    if !put_ { out.push(v) }
+    return out
+}
+_less(xs: long[], at: int) -> long[] { long[] out = []  for (i = 0; i < xs.len; i++) { if i != at { out.push(xs[i]) } } return out }
+
+add_transient(w: Warp, found: Transient[], source: long, rate: float) -> (Warp, bool) {
+    for t in transients(w, found, rate) { if near_to(t.source, source, rate) { return w, false } }
+    out = w
+    i = _near_any(w.removed, source, rate)
+    if i >= 0 { out.removed = _less(w.removed, i) } else { out.added = _put_in(w.added, source) }
+    return out, true
+}
+remove_transient(w: Warp, found: Transient[], source: long, rate: float) -> (Warp, bool) {
+    for t in transients(w, found, rate) {
+        if near_to(t.source, source, rate) {
+            out = w
+            i = _near_any(w.added, t.source, rate)
+            if i >= 0 { out.added = _less(w.added, i) } else { out.removed = _put_in(w.removed, t.source) }
+            return out, true
+        }
+    }
+    return w, false
+}
+move_transient(w: Warp, found: Transient[], from: long, to: long, rate: float) -> (Warp, bool) {
+    a, ok = remove_transient(w, found, from, rate)
+    if !ok { return w, false }
+    b, ok = add_transient(a, found, to, rate)
+    if !ok { return w, false }
+    return b, true
+}
+
+// ── The tempo of a file ────────────────────────────────────────────────────
+
+const SLOWEST: float = 80.0              // an octave, so that no tempo is in it twice
+const FASTEST: float = 160.0
+const NEAR: float = 0.012                // seconds that two may be off a beat
+
+// How well what is up to eight beats apart falls on beats of that tempo.
+_fits(at: float[], loud: float[], bpm: float) -> float {
+    period = 60.0 / bpm
+    sum = 0.0
+    for (i = 0; i < at.len; i++) {
+        for (j = i + 1; j < at.len; j++) {
+            d = at[j] - at[i]
+            if d > 8.0 * period { break }
+            k = math.floor(d / period + 0.5)
+            if k < 1.0 { continue }
+            e = d - k * period
+            sum = sum + loud[i] * loud[j] * math.exp(-e * e / (2.0 * NEAR * NEAR))
+        }
+    }
+    return sum / (8.0 * period)
+}
+
+// By its transients: 0 when there are too few, or no steady beat in them.
+estimate_bpm(ts: Transient[], rate: float) -> float {
+    if ts.len < 8 || rate <= 0.0 { return 0.0 }
+    at = make([]float, ts.len)
+    loud = make([]float, ts.len)
+    for (i = 0; i < ts.len; i++) { at[i] = ts[i].source / rate  loud[i] = math.max_float(0.05, math.min_float(1.0, ts[i].strength)) }
+    best = 0.0
+    top = 0.0
+    sum = 0.0
+    n = ((FASTEST - SLOWEST) * 2.0) as int + 1
+    for (i = 0; i < n; i++) {
+        v = _fits(at, loud, SLOWEST + i * 0.5)
+        sum = sum + v
+        if v > top { top = v  best = SLOWEST + i * 0.5 }
+    }
+    if top <= 0.0 || top < 1.5 * sum / n { return 0.0 }
+    fine = best
+    top = 0.0
+    for (i = 0; i <= 20; i++) {
+        b = best - 0.5 + i * 0.05
+        if b < SLOWEST || b > FASTEST { continue }
+        v = _fits(at, loud, b)
+        if v > top { top = v  fine = b }
+    }
+    whole = math.floor(fine + 0.5)
+    if math.abs_float(fine - whole) <= 0.15 { return whole }
+    return math.floor(fine * 100.0 + 0.5) / 100.0
+}
+
+// ── In words ───────────────────────────────────────────────────────────────
+
+_short(v: float, places: int) -> string {
+    ten = math.pow(10.0, places * 1.0)
+    n = (math.abs_float(v) * ten + 0.5) as int
+    whole = n / (ten as int)
+    rest = n % (ten as int)
+    if rest == 0 { return "${whole}" }
+    tail = "${rest}"
+    while string.length(tail) < places { tail = "0${tail}" }
+    while string.ends_with(tail, "0") == 1 { tail = string.substring(tail, 0, string.length(tail) - 1) }
+    return "${whole}.${tail}"
+}
+semitones_text(st: float) -> string {
+    if math.abs_float(st) < 0.05 { return "0 st" }
+    if st > 0.0 { return "+${_short(st, 1)} st" }
+    return "-${_short(st, 1)} st"
+}
+speed_text(v: float) -> string { return "${_short(v, 2)}x" }

@@ -1,0 +1,304 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// warping.ae: a clip's warp as its editor changes it: its fields, markers and transients.
+// Each is one step of undo, and so is a whole drag.
+
+exports (
+    set_warp, clip_of, warp_on, pick_on, pick_speed, pick_mode, toggle_reverse, may_transpose, transpose_text, set_transpose, set_bpm, bpm_shown,
+    markers_of, transients_in, marker_at, transient_at, press_row, press_lane, pull_to, let_go_of, double_row, double_lane, right_row, right_lane, over_row
+)
+
+import core.command (SetClipWarp)
+import core.model
+import core.model (Project, Clip)
+import core.warp
+import core.warp (Warp, Marker, Transient)
+import scenekit.menu
+import scenekit.menu (MenuItem)
+import std.math
+import ui.studio
+import ui.studio (Studio, Pull, Pulling)
+
+const REACH: float = 6.0                 // units that a marker is taken within
+const TICK_REACH: float = 4.0            // and a transient
+const SNAP: float = 8.0                  // or, for a marker to be put on it
+
+// The clip that is open, by a copy; false when there is none of sound.
+clip_of(st: *Studio) -> (Clip, bool) {
+    p = st.doc.project
+    i, j = model.find_clip(p, st.clip)
+    if i < 0 { return Clip { id: 0 }, false }
+    return p.tracks[i].clips[j], true
+}
+_rate(st: *Studio, c: Clip) -> float { return model.asset_rate(st.doc.project, c.asset) }
+_with(c: Clip, w: Warp) -> Clip { k = c  k.warp = w  return k }
+
+set_warp(st: *Studio, c: Clip, w: Warp, label: string) { studio.run(st, SetClipWarp { clip: c.id, warp: w, label: label }) }
+_once(st: *Studio, c: Clip, w: Warp, label: string) { studio.end_gesture(st)  set_warp(st, c, w, label)  studio.end_gesture(st) }
+
+// ── Its fields ─────────────────────────────────────────────────────────────
+
+// Switched on for the first time it is at the tempo its transients tell, or the song's.
+warp_on(st: *Studio, c: Clip) -> Warp {
+    w = c.warp
+    if !w.on && warp.is_untimed(w) {
+        w.bpm = studio.tempo_found(st, c.asset)
+        if w.bpm <= 0.0 { w.bpm = model.bpm_at(st.doc.project, c.start) }
+        w.bpm = math.max_float(warp.MIN_BPM, math.min_float(warp.MAX_BPM, w.bpm))
+    }
+    w.on = true
+    return w
+}
+bpm_shown(st: *Studio, c: Clip) -> float {
+    if !warp.is_untimed(c.warp) { return warp.bpm_of(c.warp) }
+    v = studio.tempo_found(st, c.asset)
+    if v > 0.0 { return v }
+    return model.bpm_at(st.doc.project, c.start)
+}
+
+pick_on(st: *Studio, c: Clip, on: bool) {
+    if on == c.warp.on { return }
+    if on { _once(st, c, warp_on(st, c), "Set clip warp mode")  return }
+    w = c.warp
+    label = "Set clip warp mode"
+    if warp.speed_of(w) != 1.0 { label = "Reset clip speed" }
+    w.on = false
+    w.speed = 1.0
+    _once(st, c, w, label)
+}
+pick_speed(st: *Studio, c: Clip, speed: float) { w = warp_on(st, c)  w.speed = speed  _once(st, c, w, "Set clip speed") }
+pick_mode(st: *Studio, c: Clip, mode: int) { if c.warp.on { w = c.warp  w.mode = mode  _once(st, c, w, "Set clip mode") } }
+toggle_reverse(st: *Studio, c: Clip) { w = c.warp  w.reverse = !w.reverse  _once(st, c, w, "Toggle clip reverse") }
+
+// In Re-pitch the pitch goes by the speed.
+may_transpose(c: Clip) -> bool { return !(c.warp.on && c.warp.mode == warp.REPITCH) }
+transpose_text(st: *Studio, c: Clip) -> string {
+    if may_transpose(c) { return warp.semitones_text(c.warp.transpose * 1.0) }
+    return warp.semitones_text(12.0 * math.log(model.bpm_at(st.doc.project, c.start) * warp.speed_of(c.warp) / warp.bpm_of(c.warp)) / math.log(2.0))
+}
+set_transpose(st: *Studio, c: Clip, st_: float) {
+    w = c.warp
+    w.transpose = math.floor(math.max_float(-24.0, math.min_float(24.0, st_)) + 0.5) as int
+    if w.transpose != c.warp.transpose { set_warp(st, c, w, "Set clip pitch shift") }
+}
+// Typed, it is to be warped by: `on`.
+set_bpm(st: *Studio, c: Clip, bpm: float, on: bool) {
+    w = c.warp
+    if on { w = warp_on(st, c) }
+    w.bpm = math.floor(math.max_float(warp.MIN_BPM, math.min_float(warp.MAX_BPM, bpm)) * 100.0 + 0.5) / 100.0
+    set_warp(st, c, w, "Set original BPM")
+}
+
+// ── What is shown ──────────────────────────────────────────────────────────
+
+_end(c: Clip) -> long { return c.source_offset + c.source_length }
+_inside(c: Clip, s: long) -> bool { return s >= c.source_offset && s <= _end(c) }
+
+markers_of(st: *Studio, c: Clip) -> Marker[] { w = warp.anchored(c.warp, c.source_offset, _end(c), _rate(st, c))  return w.markers }
+
+// Those in what the clip plays; one that is being moved where it is so far.
+transients_in(st: *Studio, c: Clip) -> long[] {
+    long[] out = []
+    for t in warp.transients(c.warp, studio.transients_found(st, c.asset), _rate(st, c)) {
+        long s = t.source
+        if st.pull.kind == Pulling.Transient && s == st.pull.source { s = st.pull.to }
+        if s >= c.source_offset && s < _end(c) { out.push(s) }
+    }
+    return out
+}
+
+// The one of `all` nearest to x, no further than `reach`; -1 for none.
+_nearest(st: *Studio, c: Clip, all: long[], x: float, scale: float, reach: float) -> long {
+    long best = -1
+    near = reach
+    for s in all {
+        d = math.abs_float(model.clip_ticks_at(st.doc.project, c, s * 1.0) * scale - x)
+        if d <= near { near = d  best = s }
+    }
+    return best
+}
+marker_at(st: *Studio, c: Clip, x: float, scale: float) -> long {
+    long[] all = []
+    for m in markers_of(st, c) { all.push(m.source) }
+    return _nearest(st, c, all, x, scale, REACH)
+}
+transient_at(st: *Studio, c: Clip, x: float, scale: float, reach: float) -> long { return _nearest(st, c, transients_in(st, c), x, scale, reach) }
+_source_at(st: *Studio, c: Clip, x: float, scale: float) -> long { return math.floor(model.clip_source_at(st.doc.project, c, x / scale) + 0.5) as long }
+
+// The pointer over the row of markers: what is under it, a marker or a transient that a
+// drag would put one on.
+over_row(st: *Studio, c: Clip, x: float, scale: float) {
+    long m = -1
+    long t = -1
+    if c.warp.on { m = marker_at(st, c, x, scale)  if m < 0 { t = transient_at(st, c, x, scale, TICK_REACH) } }
+    if m != st.pull.over || t != st.pull.ghost { st.pull.over = m  st.pull.ghost = t  studio.changed(st) }
+}
+
+// ── By the pointer ─────────────────────────────────────────────────────────
+
+_begin(st: *Studio, c: Clip, kind: Pulling, source: long, w: Warp, x: float, scale: float) {
+    st.pull.kind = kind
+    st.pull.source = source
+    st.pull.to = source
+    st.pull.warp = w
+    st.pull.x = x
+    st.pull.scale = scale
+    st.pull.placed = false
+    studio.changed(st)
+}
+
+// On a marker, it is taken hold of; on a transient, one will be as soon as it is moved.
+press_row(st: *Studio, c: Clip, x: float, scale: float, mods: int) {
+    studio.end_gesture(st)
+    st.pull.kind = Pulling.Nothing
+    st.pull.x = x
+    st.pull.ghost = -1
+    if !c.warp.on { return }
+    long m = marker_at(st, c, x, scale)
+    if m >= 0 {
+        kind = Pulling.Marker
+        if (mods & SHIFT) != 0 { kind = Pulling.Slide }
+        _begin(st, c, kind, m, warp.anchored(c.warp, c.source_offset, _end(c), _rate(st, c)), x, scale)
+        return
+    }
+    if (mods & ALT) != 0 { return }
+    long t = transient_at(st, c, x, scale, SNAP)
+    if t < 0 { return }
+    kind = Pulling.Pin
+    if (mods & CTRL) != 0 { kind = Pulling.PinThree }
+    _begin(st, c, kind, t, c.warp, x, scale)
+}
+const SHIFT: int = 1
+const CTRL: int = 2
+const ALT: int = 4
+const PLACE: string = "Add warp marker at transient"
+
+// False when there is nothing there to take, and the press is for the playhead.
+press_lane(st: *Studio, c: Clip, x: float, scale: float) -> bool {
+    studio.end_gesture(st)
+    st.pull.kind = Pulling.Nothing
+    st.pull.x = x
+    if !c.warp.on { return false }
+    long t = transient_at(st, c, x, scale, TICK_REACH)
+    if t < 0 { return false }
+    _begin(st, c, Pulling.Transient, t, c.warp, x, scale)
+    return true
+}
+
+pull_to(st: *Studio, now: Clip, x: float) {
+    k = st.pull.kind
+    if k == Pulling.Nothing { return }
+    if math.abs_float(x - st.pull.x) < 1.0 && k != Pulling.Transient && !st.pull.moved { return }
+    st.pull.moved = true
+    rate = _rate(st, now)
+    long s = st.pull.source
+    if k == Pulling.Pin || k == Pulling.PinThree {
+        w = warp.anchored(now.warp, now.source_offset, _end(now), rate)
+        all = transients_in(st, now)
+        for (i = 0; i < all.len; i++) {
+            near = all[i] == s
+            if k == Pulling.PinThree { if i > 0 { if all[i - 1] == s { near = true } }  if i + 1 < all.len { if all[i + 1] == s { near = true } } }
+            if near && all[i] > now.source_offset && all[i] < _end(now) { w, _ok = warp.set_marker(w, all[i], warp.beat_at(now.warp, all[i] * 1.0, rate)) }
+        }
+        if !warp.has_marker(w, s) { st.pull.kind = Pulling.Nothing  return }
+        st.pull.warp = w
+        st.pull.kind = Pulling.Marker
+        st.pull.placed = true
+        k = Pulling.Marker
+    }
+    // By the map it had when it was taken hold of.
+    c = _with(now, st.pull.warp)
+    ticks = x / st.pull.scale
+    at = model.clip_source_at(st.doc.project, c, ticks)
+    if k == Pulling.Transient {
+        st.pull.to = math.floor(math.max_float(c.source_offset * 1.0, math.min_float(_end(c) - 1.0, at)) + 0.5) as long
+        studio.changed(st)
+        return
+    }
+    if k == Pulling.Marker {
+        w, ok = warp.set_marker(st.pull.warp, s, warp.between_neighbours(st.pull.warp, s, warp.beat_at(st.pull.warp, at, rate)))
+        label = "Move warp marker"
+        if st.pull.placed { label = PLACE }
+        if ok { set_warp(st, now, w, label) }
+        return
+    }
+    // The sound slides under it, as fast as it goes by there.
+    t0 = model.clip_ticks_at(st.doc.project, c, s * 1.0)
+    slope = model.clip_source_at(st.doc.project, c, t0) - model.clip_source_at(st.doc.project, c, t0 - 1.0)
+    lo = c.source_offset * 1.0
+    hi = _end(c) * 1.0
+    for m in st.pull.warp.markers {
+        if m.source < s { lo = m.source + 1.0 }
+        if m.source > s { hi = m.source - 1.0  break }
+    }
+    to = math.max_float(lo, math.min_float(math.max_float(lo, hi), s + (ticks - t0) * slope))
+    w, ok = warp.slide_marker(st.pull.warp, s, math.floor(to + 0.5) as long, _end(c), rate)
+    if ok { set_warp(st, now, w, "Move warp marker") }
+}
+
+let_go_of(st: *Studio, now: Clip) {
+    k = st.pull.kind
+    st.pull.kind = Pulling.Nothing
+    if k == Pulling.Transient && st.pull.to != st.pull.source {
+        w, ok = warp.move_transient(now.warp, studio.transients_found(st, now.asset), st.pull.source, st.pull.to, _rate(st, now))
+        if ok { _once(st, now, w, "Move transient") }
+    }
+    if st.pull.moved { studio.end_gesture(st) }
+    st.pull.moved = false
+    studio.changed(st)
+}
+
+// On a marker, it is taken out; elsewhere one is put in, on a transient when that is near.
+double_row(st: *Studio, c: Clip, scale: float) {
+    if !c.warp.on { return }
+    st.pull.kind = Pulling.Nothing
+    long m = marker_at(st, c, st.pull.x, scale)
+    if m >= 0 { _take_out(st, c, m)  return }
+    rate = _rate(st, c)
+    long s = transient_at(st, c, st.pull.x, scale, SNAP)
+    label = PLACE
+    if s < 0 { s = _source_at(st, c, st.pull.x, scale)  label = "Add warp marker" }
+    if !_inside(c, s) { return }
+    w, ok = warp.set_marker(warp.anchored(c.warp, c.source_offset, _end(c), rate), s, warp.beat_at(c.warp, s * 1.0, rate))
+    if ok { _once(st, c, w, label) }
+}
+_take_out(st: *Studio, c: Clip, m: long) {
+    w, ok = warp.remove_marker(warp.anchored(c.warp, c.source_offset, _end(c), _rate(st, c)), m)
+    st.pull.over = -1
+    if ok { _once(st, c, w, "Remove warp marker") }
+}
+double_lane(st: *Studio, c: Clip, scale: float) {
+    if !c.warp.on { return }
+    st.pull.kind = Pulling.Nothing
+    long t = transient_at(st, c, st.pull.x, scale, TICK_REACH)
+    _change(st, c, t, _source_at(st, c, st.pull.x, scale))
+}
+// The transient `t` taken out, or with none one put in at `s`.
+_change(st: *Studio, c: Clip, t: long, s: long) {
+    found = studio.transients_found(st, c.asset)
+    if t >= 0 {
+        w, ok = warp.remove_transient(c.warp, found, t, _rate(st, c))
+        if ok { _once(st, c, w, "Remove transient") }
+        return
+    }
+    if s < c.source_offset || s >= _end(c) { return }
+    w, ok = warp.add_transient(c.warp, found, s, _rate(st, c))
+    if ok { _once(st, c, w, "Add transient") }
+}
+
+right_row(st: *Studio, c: Clip, x: float, scale: float, mx: float, my: float) {
+    if !c.warp.on { return }
+    long m = marker_at(st, c, x, scale)
+    if m >= 0 { _take_out(st, c, m)  return }
+    right_lane(st, c, x, scale, mx, my)
+}
+right_lane(st: *Studio, c: Clip, x: float, scale: float, mx: float, my: float) {
+    if !c.warp.on { return }
+    long t = transient_at(st, c, x, scale, TICK_REACH)
+    long s = _source_at(st, c, x, scale)
+    MenuItem[] items = []
+    if t >= 0 { items.push(menu.item(0, "Delete Transient", "", false)) } else { items.push(menu.item(0, "Insert Transient", "", false)) }
+    studio.open_menu(st, items, mx, my) callback |_i: int| { _change(st, c, t, s) }
+}

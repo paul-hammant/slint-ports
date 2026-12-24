@@ -16,6 +16,13 @@ AGPL-3.0-or-later, see [LICENSE](LICENSE). The Inter typeface is under the
   duplicated; markers, loop, snapping, zoom.
 - Piano roll: draw, move, resize, velocity, quantise.
 - Mixer: faders, pan, sends, mute, solo, meters.
+- Warping: a clip of sound opened in the Clip tab follows the song's tempo, from its own,
+  which is found by its transients; at another speed, higher or lower, or backwards. Double
+  click the row of pins to pin a beat, and drag it; Shift slides the sound under it. Drums
+  plays each hit as it was recorded, Melody and Vocal stretch, Auto does whichever suits a
+  passage, and in Re-pitch the pitch goes with the speed. The stretcher is this port's own
+  (`engine/warping.ae`): the original uses signalsmith-stretch, and the two will not sound
+  quite the same. A warped clip can be split here, which the original refuses.
 - Groups: `Ctrl+G` puts the selected track in one, and Out, in its strip, puts others in.
   A group has a fader, devices and sends of its own, folds away its tracks in the timeline
   and the mixer, and moves with them.
@@ -90,7 +97,7 @@ AGPL-3.0-or-later, see [LICENSE](LICENSE). The Inter typeface is under the
 
 MIDI on other than Linux; AU, VST3 and CLAP plugins; the large windows the character
 devices, the spectrum and the shaper open into, with their meters; automation of a shaper's
-points; warping; Smart Fill, the
+points; Smart Fill, the
 assistant and MCP; MP3 and Ableton export; the settings panel and the light
 theme.
 

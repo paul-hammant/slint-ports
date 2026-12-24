@@ -12,11 +12,13 @@
 // A device that sees ahead lets its sound out late. The rest then wait for it, so
 // that all of the song stays together: everything is heard `latency` late.
 
-exports ( Renderer, new_renderer, load_sound, load_halves, render_block, render_song, reset, latency, level_of, readings, BLOCK, note_hz, waveform, key, press, pedal, control, let_go, listens )
+exports ( Renderer, new_renderer, load_sound, load_halves, load_transients, render_block, render_song, reset, latency, level_of, readings, BLOCK, note_hz, waveform, key, press, pedal, control, let_go, listens )
 
 import core.groups
 import core.groups (Paths)
 import core.model
+import core.warp
+import core.warp (Transient)
 import core.automation
 import core.devices
 import core.links
@@ -30,6 +32,8 @@ import engine.polysynth
 import engine.sampler
 import engine.sampler (Hit)
 import engine.voices
+import engine.warping
+import engine.warping (Points, Cut)
 import engine.voices (Kit, Source)
 import soundkit.wav
 import soundkit.wav (Sound)
@@ -46,6 +50,7 @@ struct Memory {
     dl: float[]          // delay lines
     dr: float[]
 }
+const OF_CLIP: int = -1              // a clip that is stretched
 const OF_DEVICE: int = 0
 const OF_SYNTH: int = 1
 const OF_BYPASS: int = 2             // a device that is off, passing the time
@@ -55,7 +60,12 @@ const OF_KEY: int = 5                // what one of them does listen to, waiting
 const OF_SEND: int = 6               // and a send: this and up, one each
 
 // A file's sound, and for one that an instrument plays its halves: see voices.
-struct Loaded { asset: long  sound: Sound  halves: Sound[] }
+// A sound, and what has been made out about it: its halves, for a sampler, and its
+// transients, for a clip that is warped.
+struct Loaded { asset: long  sound: Sound  halves: Sound[]  transients: Transient[] }
+
+// A clip's map, and what it was worked out from.
+struct Mapped { clip: long  sign: float[]  points: *Points  cuts: Cut[] }
 // A key held down on a keyboard, or ringing on: when it went down and up by the
 // renderer's own count of frames, up -1 while it is held. One that was `asked` for is
 // on its track whether or not that listens.
@@ -67,6 +77,7 @@ struct Renderer {
     rate: int
     memory: Memory[]
     loaded: Loaded[]
+    mapped: Mapped[]     // of the clips that are warped
     levels: Level[]      // each track's loudest sample in the last block; id 0 is the master
     click: bool          // the metronome
     // What comes in, for the next block
@@ -92,13 +103,17 @@ new_renderer(rate: int) -> *Renderer {
     return r
 }
 
-load_sound(r: *Renderer, asset: long, s: Sound) { Sound[] none_ = []  r.loaded.push(Loaded { asset: asset, sound: s, halves: none_ }) }
+load_sound(r: *Renderer, asset: long, s: Sound) { r.loaded.push(Loaded { asset: asset, sound: s }) }
+load_transients(r: *Renderer, asset: long, ts: Transient[]) { for (i = 0; i < r.loaded.len; i++) { if r.loaded[i].asset == asset { r.loaded[i].transients = ts } } }
 load_halves(r: *Renderer, asset: long, hs: Sound[]) { for (i = 0; i < r.loaded.len; i++) { if r.loaded[i].asset == asset { r.loaded[i].halves = hs } } }
 
 // Forget every tail and echo: playback starts from silence.
 reset(r: *Renderer) {
     Memory[] none_ = []
     r.memory = none_
+    for m in r.mapped { heap.free(m.points) }
+    Mapped[] gone = []
+    r.mapped = gone
     Level[] quiet = []
     r.levels = quiet
 }
@@ -393,6 +408,77 @@ _svf(z: float[], at: int, x: float[], n: int, cutoff: float, q: float, mode: int
 
 // ── Audio clips ────────────────────────────────────────────────────────────
 
+// Everything that a clip's map comes from.
+_sign(p: *Project, k: Clip, ts: Transient[]) -> float[] {
+    float[] out = []
+    w = k.warp
+    for v in [k.start * 1.0, k.source_offset * 1.0, k.source_length * 1.0, _one(w.on), w.mode * 1.0, w.bpm, w.speed, _one(w.reverse), w.transpose * 1.0, ts.len * 1.0, p.bpm] { out.push(v) }
+    for m in w.markers { out.push(m.source * 1.0)  out.push(m.beat) }
+    out.push(-1.0)
+    for v in w.added { out.push(v * 1.0) }
+    out.push(-1.0)
+    for v in w.removed { out.push(v * 1.0) }
+    out.push(-1.0)
+    for q in p.tempo { out.push(q.at * 1.0)  out.push(q.bpm)  out.push(_one(q.ramp)) }
+    return out
+}
+_one(v: bool) -> float { if v { return 1.0 } return 0.0 }
+_same(a: float[], b: float[]) -> bool {
+    if a.len != b.len { return false }
+    for (i = 0; i < a.len; i++) { if a[i] != b[i] { return false } }
+    return true
+}
+
+_map_of(p: *Project, r: *Renderer, k: Clip, found: int) -> int {
+    sign = _sign(p, k, r.loaded[found].transients)
+    at = -1
+    for (i = 0; i < r.mapped.len; i++) { if r.mapped[i].clip == k.id { at = i } }
+    if at >= 0 { if _same(r.mapped[at].sign, sign) { return at } }
+    ps = warping.points_of(p, k, r.rate * 1.0)
+    Cut[] cs = []
+    if k.warp.on && (k.warp.mode == warp.DRUMS || k.warp.mode == warp.AUTO) { cs = warping.cuts_of(p, k, ps, r.loaded[found].transients, r.loaded[found].sound.frames) }
+    m = Mapped { clip: k.id, sign: sign, points: ps, cuts: cs }
+    if at < 0 { r.mapped.push(m)  return r.mapped.len - 1 }
+    heap.free(r.mapped[at].points)
+    r.mapped[at] = m
+    // What it was stretching was another sound.
+    i = _memory(r, k.id, OF_CLIP, warping.STRETCH_Z, warping.STRETCH_LINE)
+    r.memory[i].z[3] = 0.0
+    return at
+}
+
+_play_warped(p: *Project, r: *Renderer, k: Clip, found: int, from: long, l: float[], b: float[], n: int) {
+    rate = r.rate * 1.0
+    // Far from it there is nothing to work out.
+    long start = _first_frame(p, r, k.start)
+    if from + n < start - 1 { return }
+    i = _map_of(p, r, k, found)
+    ps = r.mapped[i].points
+    a = 0
+    if ps.first > from { a = (ps.first - from) as int }
+    z = n
+    if ps.last < from + n { z = (ps.last - from) as int }
+    if z <= a { return }
+    m = _memory(r, k.id, OF_CLIP, warping.STRETCH_Z, warping.STRETCH_LINE)
+    wl = make([]float, z - a)
+    wr = make([]float, z - a)
+    warping.play_warped(r.kit.sinc, r.loaded[found].sound, k.warp, ps, r.mapped[i].cuts, r.memory[m].z, r.memory[m].dl, r.memory[m].dr, rate, from + a, wl, wr, z - a)
+    fi, fo = model.clip_fades(p, k)
+    up = 0.0
+    down = 0.0
+    if fi > 0 { up = model.seconds_between(p, k.start, k.start + fi) * rate }
+    if fo > 0 { long end = k.start + model.clip_length(p, k)  down = model.seconds_between(p, end - fo, end) * rate }
+    for (j = 0; j < z - a; j++) {
+        at = (from + a + j - ps.first) * 1.0
+        left = (ps.last - from - a - j) * 1.0
+        level = k.gain
+        if at < up { level = level * at / up }
+        if left < down { level = level * left / down }
+        l[a + j] = l[a + j] + wl[j] * level
+        b[a + j] = b[a + j] + wr[j] * level
+    }
+}
+
 _play_clips(p: *Project, r: *Renderer, ti: int, from: long, l: float[], b: float[], n: int) {
     rate = r.rate * 1.0
     clips = p.tracks[ti].clips
@@ -400,6 +486,7 @@ _play_clips(p: *Project, r: *Renderer, ti: int, from: long, l: float[], b: float
         k = clips[c]
         found = -1
         for (i = 0; i < r.loaded.len; i++) { if r.loaded[i].asset == k.asset { found = i } }
+        if !k.disabled && found >= 0 && !warp.is_plain(k.warp) { _play_warped(p, r, k, found, from, l, b, n)  continue }
         if !k.disabled && found >= 0 {
             snd = r.loaded[found].sound
             xs = snd.samples

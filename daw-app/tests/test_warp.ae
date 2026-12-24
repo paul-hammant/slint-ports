@@ -1,0 +1,317 @@
+// A clip that follows the song: its map and markers, what is found in its sound, and
+// what is heard of it.
+import core.command
+import core.command (Command, SetClipWarp, SetTempo, Batch)
+import core.model
+import core.model (Project, Clip, Asset)
+import core.persist
+import core.tempo
+import core.tempo (TempoPoint)
+import core.warp
+import core.warp (Warp, Marker, Transient)
+import engine.onsets
+import engine.render
+import engine.render (Renderer)
+import soundkit.wav (Sound)
+import std.math
+import std.spec
+import tests.bench (TAU, SECOND, near, tone, hiss, loud, at_hz, peak, db)
+
+const FILE: long = 9
+const CLIP: long = 8
+
+_mono(xs: float[]) -> Sound { return Sound { rate: 48000, channels: 1, frames: xs.len, samples: xs } }
+_plain() -> Warp { return Warp { on: false } }
+_on(mode: int, bpm: float) -> Warp { return Warp { on: true, mode: mode, bpm: bpm, speed: 1.0 } }
+
+// All of a sound at bar 1, warped so, at 120.
+_song(s: Sound, w: Warp) -> (*Project, *Renderer) {
+    p = model.default_project()
+    p.assets.push(Asset { id: FILE, path: "x", relative: "", rate: s.rate * 1.0, channels: s.channels, frames: s.frames })
+    p.tracks[0].clips.push(Clip { id: CLIP, asset: FILE, name: "x", start: 0, source_offset: 0, source_length: s.frames, gain: 1.0, disabled: false, warp: w })
+    p.next_id = 100
+    r = render.new_renderer(48000)
+    render.load_sound(r, FILE, s)
+    return p, r
+}
+_play(p: *Project, r: *Renderer, from: int, n: int, size: int) -> float[] {
+    render.reset(r)
+    l = make([]float, n)
+    b = make([]float, n)
+    done = 0
+    while done < n {
+        k = math.min_int(size, n - done)
+        render.render_block(r, p, from + done, k, l[done..done + k], b[done..done + k])
+        done = done + k
+    }
+    return l
+}
+// A click of 5 ms each `every` frames, from the first.
+_clicks(count: int, every: int) -> float[] {
+    xs = make([]float, count * every)
+    for (k = 0; k < count; k++) { for (i = 0; i < 1440; i++) { xs[k * every + i] = 0.8 * math.sin(TAU * 1500.0 * i / 48000.0) * math.exp(-i / 200.0) } }
+    return xs
+}
+// Where in xs each click begins: after a quiet.
+_starts(xs: float[]) -> int[] {
+    int[] out = []
+    quiet = 100000
+    for (i = 0; i < xs.len; i++) {
+        if math.abs_float(xs[i]) > 0.1 { if quiet > 4000 { out.push(i) }  quiet = 0 } else { quiet = quiet + 1 }
+    }
+    return out
+}
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "a warped clip") {
+        spec.it("lasts as many beats as it had at its own tempo") callback {
+            p, _r = _song(_mono(make([]float, 96000)), _on(warp.AUTO, 90.0))
+            c = p.tracks[0].clips[0]
+            spec.assert_eq_long(model.clip_length(p, c), 2880, "2 s at 90 are 3 beats")
+            c.warp.speed = 2.0
+            spec.assert_eq_long(model.clip_length(p, c), 1440, "and half that at double speed")
+            c.warp = _plain()
+            c.warp.transpose = 12
+            spec.assert_eq_long(model.clip_length(p, c), 1920, "not warped, an octave up is twice as fast")
+            c.warp.reverse = true
+            near(model.clip_source_at(p, c, 0.0), 96000.0, 0.001, "backwards from its end")
+            near(model.clip_ticks_at(p, c, 48000.0), 960.0, 0.001, "half-way half-way")
+        }
+        spec.it("goes there and back along its markers, forwards or not") callback {
+            Marker[] ms = []
+            ms.push(Marker { source: 10000, beat: 0.5 })
+            ms.push(Marker { source: 30000, beat: 1.5 })
+            ms.push(Marker { source: 90000, beat: 3.0 })
+            w = _on(warp.AUTO, 120.0)
+            w.markers = ms
+            p, _r = _song(_mono(make([]float, 96000)), w)
+            for way in [false, true] {
+                c = p.tracks[0].clips[0]
+                c.warp.reverse = way
+                for at in [0.0, 5000.0, 30000.0, 60000.0, 95000.0] { near(model.clip_source_at(p, c, model.clip_ticks_at(p, c, at)), at, 0.001, "frame ${at}") }
+            }
+        }
+        spec.it("is undone, kept in the file, and refused when it cannot be") callback {
+            p, _r = _song(_mono(make([]float, 96000)), _plain())
+            was = persist.to_json(p)
+            Marker[] ms = []
+            ms.push(Marker { source: 100, beat: 0.25 })
+            long[] added = []
+            added.push(500)
+            w = Warp { on: true, mode: warp.DRUMS, bpm: 93.5, speed: 1.5, markers: ms, added: added, reverse: true, transpose: -5 }
+            back, err = command.apply(p, SetClipWarp { clip: CLIP, warp: w, label: "Set clip mode" })
+            spec.assert_str_eq(err, "", "taken")
+            text = persist.to_json(p)
+            q, _e = persist.from_json(text)
+            spec.assert_str_eq(persist.to_json(q), text, "kept")
+            v = q.tracks[0].clips[0].warp
+            spec.assert_true(v.on && v.mode == warp.DRUMS && v.markers[0].source == 100 && v.added[0] == 500 && v.reverse && v.transpose == -5, "all of it")
+            _, _ = command.apply(p, back)
+            spec.assert_str_eq(persist.to_json(p), was, "undone")
+            w.bpm = 5.0
+            _, err = command.apply(p, SetClipWarp { clip: CLIP, warp: w, label: "" })
+            spec.assert_contains(err, "20 to 300", "no such tempo")
+        }
+        spec.it("is cut in two where it is heard, and sounds the same") callback {
+            for way in [false, true] {
+                w = _on(warp.REPITCH, 90.0)
+                w.reverse = way
+                p, r = _song(_mono(tone(330.0, 0.3, 96000)), w)
+                whole = _play(p, r, 0, 60000, 512)
+                cut_, err = command.split_clip(p, CLIP, 960)
+                spec.assert_str_eq(err, "", "cut")
+                _, _ = command.apply(p, cut_)
+                two = _play(p, r, 0, 60000, 512)
+                far = 0.0
+                for (i = 0; i < 60000; i++) { if i < 23990 || i > 24010 { far = math.max_float(far, math.abs_float(whole[i] - two[i])) } }
+                spec.assert_true(far < 0.03, "backwards ${way}: ${far} apart")
+            }
+        }
+    }
+    spec.describe(fw, "its markers") {
+        spec.it("do not cross, and stay where they are pinned") callback {
+            w = warp.anchored(_on(warp.AUTO, 120.0), 0, 96000, 48000.0)
+            spec.assert_eq(w.markers.len, 2, "one at each end")
+            near(w.markers[1].beat, 4.0, 0.0001, "where they were")
+            w, ok = warp.set_marker(w, 48000, 2.5)
+            spec.assert_true(ok, "one between")
+            near(warp.beat_at(w, 24000.0, 48000.0), 1.25, 0.0001, "slower before it")
+            _v, ok = warp.set_marker(w, 60000, 2.2)
+            spec.assert_false(ok, "none past another")
+            near(warp.between_neighbours(w, 48000, 9.0), 3.999, 0.0001, "as far as the next")
+            v, ok = warp.slide_marker(w, 48000, 40000, 96000, 48000.0)
+            spec.assert_true(ok && v.markers[1].source == 40000 && v.markers[1].beat == 2.5, "the sound moved under it")
+            _v, ok = warp.slide_marker(w, 48000, 96000, 96000, 48000.0)
+            spec.assert_false(ok, "not onto the next")
+            v, ok = warp.remove_marker(w, 48000)
+            spec.assert_true(ok && v.markers.len == 2 && w.markers.len == 3, "gone, and the one before as it was")
+        }
+    }
+    spec.describe(fw, "its transients") {
+        spec.it("are found where they are, and the tempo by them") callback {
+            // 100 to the minute.
+            ts = onsets.onsets_of(_mono(_clicks(16, 28800)))
+            // Nothing is louder than what was before the first.
+            spec.assert_eq(ts.len, 15, "all but the first")
+            for (i = 0; i < ts.len; i++) { near(ts[i].source * 1.0, (i + 1) * 28800.0, 130.0, "the ${i + 2}th")  spec.assert_true(ts[i].percussive, "a hit") }
+            near(warp.estimate_bpm(ts, 48000.0), 100.0, 0.0, "100 BPM")
+            spec.assert_eq(onsets.onsets_of(_mono(make([]float, 48000))).len, 0, "none in silence")
+            spec.assert_eq(onsets.onsets_of(_mono(make([]float, 100))).len, 0, "nor in next to nothing")
+        }
+        spec.it("a part at a time are the same") callback {
+            s = _mono(_clicks(8, 24000))
+            h = onsets.hunt(s)
+            n = 1
+            while !onsets.go_on(h, 37) { n = n + 1 }
+            all = onsets.onsets_of(s)
+            spec.assert_true(n > 3 && h.found.len == all.len, "in ${n} parts")
+            for (i = 0; i < all.len; i++) { spec.assert_eq_long(h.found[i].source, all[i].source, "each") }
+        }
+        spec.it("are added to, taken from and moved") callback {
+            Transient[] found = []
+            found.push(Transient { source: 1000, strength: 1.0, percussive: false })
+            found.push(Transient { source: 9000, strength: 1.0, percussive: true })
+            w, ok = warp.add_transient(_plain(), found, 5000, 48000.0)
+            ts = warp.transients(w, found, 48000.0)
+            spec.assert_true(ok && ts.len == 3 && ts[1].source == 5000 && !ts[1].percussive, "between, as what it is in")
+            _v, ok = warp.add_transient(w, found, 5020, 48000.0)
+            spec.assert_false(ok, "not twice")
+            w, ok = warp.remove_transient(w, found, 1000, 48000.0)
+            spec.assert_eq(warp.transients(w, found, 48000.0).len, 2, "one found, taken")
+            w, ok = warp.add_transient(w, found, 1000, 48000.0)
+            spec.assert_true(w.removed.len == 0 && w.added.len == 1, "and let be again")
+            w, ok = warp.move_transient(w, found, 5000, 6000, 48000.0)
+            spec.assert_true(ok && w.added[0] == 6000, "moved")
+        }
+        spec.it("say things as the original does") callback {
+            spec.assert_str_eq("${warp.semitones_text(0.0)} ${warp.semitones_text(3.0)} ${warp.semitones_text(-1.52)}", "0 st +3 st -1.5 st", "semitones")
+            spec.assert_str_eq("${warp.speed_text(2.0)} ${warp.speed_text(0.75)} ${warp.speed_text(1.333)}", "2x 0.75x 1.33x", "speeds")
+        }
+    }
+    spec.describe(fw, "stretching") {
+        spec.it("at its own speed is the very sound") callback {
+            xs = hiss(48000)
+            for way in [false, true] {
+                w = _on(warp.MELODY, 120.0)
+                w.reverse = way
+                p, r = _song(_mono(xs), w)
+                l = _play(p, r, 0, 48000, 512)
+                for (i = 100; i < 47900; i = i + 97) {
+                    want = xs[i]
+                    if way { want = xs[48000 - i] }
+                    near(l[i], want, 0.000001, "frame ${i}, backwards ${way}")
+                }
+            }
+        }
+        spec.it("keeps the pitch, whatever the tempo, and lasts as long as it is told") callback {
+            for bpm in [80.0, 100.0, 170.0, 240.0] {
+                p, r = _song(_mono(tone(440.0, 0.3, 96000)), _on(warp.MELODY, bpm))
+                n = (96000 * bpm / 120.0) as int
+                l = _play(p, r, 0, n + 9600, 512)
+                near(at_hz(l, 440.0, 9600, n - 9600), 0.3, 0.01, "made at ${bpm}")
+                near(loud(l, 9600, n - 9600), 0.3, 0.01, "and nothing else")
+                spec.assert_true(loud(l, n + 10, n + 9600) == 0.0, "and then it is over")
+            }
+        }
+        spec.it("keeps a chord's notes, and is transposed without being any longer") callback {
+            xs = tone(220.0, 0.15, 144000)
+            for hz in [277.18, 329.63, 1318.5] { ys = tone(hz, 0.15, 144000)  for (i = 0; i < 144000; i++) { xs[i] = xs[i] + ys[i] } }
+            p, r = _song(_mono(xs), _on(warp.MELODY, 90.0))
+            l = _play(p, r, 0, 96000, 512)
+            for hz in [220.0, 277.18, 329.63, 1318.5] { near(at_hz(l, hz, 9600, 86400), 0.15, 0.02, "${hz} Hz") }
+            for st in [-12, 7, 12] {
+                p.tracks[0].clips[0].warp.transpose = st
+                long len = model.clip_length(p, p.tracks[0].clips[0])
+                l = _play(p, r, 0, 96000, 512)
+                up = math.pow(2.0, st / 12.0)
+                for hz in [220.0, 329.63] { near(at_hz(l, hz * up, 9600, 86400), 0.15, 0.03, "${hz} Hz by ${st}") }
+                spec.assert_eq_long(len, 4320, "as long")
+            }
+        }
+        spec.it("keeps one side to the other") callback {
+            xs = make([]float, 192000)
+            a = hiss(96000)
+            for (i = 0; i < 96000; i++) { xs[i * 2] = a[i]  xs[i * 2 + 1] = -0.5 * a[i] }
+            p, r = _song(Sound { rate: 48000, channels: 2, frames: 96000, samples: xs }, _on(warp.MELODY, 90.0))
+            l = make([]float, 48000)
+            b = make([]float, 48000)
+            render.render_block(r, p, 0, 48000, l, b)
+            for (i = 1000; i < 47000; i = i + 91) { near(b[i], -0.5 * l[i], 0.000001, "frame ${i}") }
+        }
+        spec.it("is the same whatever blocks it is asked in, and from the middle as loud") callback {
+            p, r = _song(_mono(tone(300.0, 0.3, 96000)), _on(warp.MELODY, 100.0))
+            a = _play(p, r, 0, 40000, 512)
+            b = _play(p, r, 0, 40000, 77)
+            far = 0.0
+            for (i = 0; i < 40000; i++) { far = math.max_float(far, math.abs_float(a[i] - b[i])) }
+            spec.assert_true(far < 0.000000001, "${far} apart")
+            c = _play(p, r, 30000, 9600, 512)
+            near(loud(c, 0, 960), 0.3, 0.01, "at once")
+        }
+        spec.it("of a file at another rate is on time and in tune") callback {
+            xs = make([]float, 88200)
+            for (i = 0; i < 88200; i++) { xs[i] = 0.3 * math.sin(TAU * 440.0 * i / 44100.0) }
+            p, r = _song(Sound { rate: 44100, channels: 1, frames: 88200, samples: xs }, _on(warp.MELODY, 90.0))
+            l = _play(p, r, 0, 72000, 512)
+            near(at_hz(l, 440.0, 9600, 62400), 0.3, 0.01, "440 Hz still")
+        }
+    }
+    spec.describe(fw, "the modes") {
+        spec.it("Re-pitch goes higher as it goes faster") callback {
+            p, r = _song(_mono(tone(440.0, 0.3, 96000)), _on(warp.REPITCH, 60.0))
+            l = _play(p, r, 0, 48000, 512)
+            near(at_hz(l, 880.0, 4800, 43200), 0.3, 0.005, "an octave, twice as fast")
+        }
+        spec.it("not warped, a clip is transposed, and played backwards") callback {
+            w = _plain()
+            w.transpose = 12
+            p, r = _song(_mono(tone(440.0, 0.3, 96000)), w)
+            l = _play(p, r, 0, 60000, 512)
+            spec.assert_true(at_hz(l, 880.0, 4800, 43200) > 0.29 && loud(l, 48010, 60000) == 0.0, "half as long")
+            xs = hiss(4800)
+            w = _plain()
+            w.reverse = true
+            p, r = _song(_mono(xs), w)
+            l = _play(p, r, 0, 4800, 512)
+            for (i = 1; i < 4800; i = i + 7) { near(l[i], xs[4800 - i], 0.0000001, "frame ${i}") }
+        }
+        spec.it("Drums and Auto put each hit on its beat, as it was recorded") callback {
+            xs = _clicks(16, 28800)          // 100, played at 120
+            s = _mono(xs)
+            for mode in [warp.DRUMS, warp.AUTO] {
+                p, r = _song(s, _on(mode, 100.0))
+                render.load_transients(r, FILE, onsets.onsets_of(s))
+                l = _play(p, r, 0, 384000, 512)
+                at = _starts(l)
+                spec.assert_eq(at.len, 16, "sixteen of them")
+                for (i = 1; i < at.len; i++) { near((at[i] - at[0]) * 1.0, i * 24000.0, 130.0, "on the beat") }
+                near(peak(l, 0, 384000), peak(xs, 0, xs.len), 0.01, "as sharp")
+            }
+        }
+        spec.it("a marker puts what it pins on its beat, and a change of tempo keeps it there") callback {
+            s = _mono(_clicks(4, 28800))
+            w = warp.anchored(_on(warp.DRUMS, 100.0), 0, 115200, 48000.0)
+            w, _ok = warp.set_marker(w, 28800, 1.5)
+            p, r = _song(s, w)
+            render.load_transients(r, FILE, onsets.onsets_of(s))
+            at = _starts(_play(p, r, 0, 96000, 512))
+            near((at[1] - at[0]) * 1.0, 36000.0, 200.0, "the second on beat 2.5")
+            TempoPoint[] ps = []
+            ps.push(TempoPoint { at: 0, bpm: 120.0, ramp: false, seconds: 0.0 })
+            ps.push(TempoPoint { at: 960, bpm: 60.0, ramp: false, seconds: 0.0 })
+            p.tempo = tempo.timed(ps)
+            at = _starts(_play(p, r, 0, 144000, 512))
+            near((at[1] - at[0]) * 1.0, 48000.0, 200.0, "a beat, and half a slow one")
+        }
+        spec.it("fades are of what is heard") callback {
+            p, r = _song(_mono(tone(440.0, 0.4, 96000)), _on(warp.MELODY, 90.0))
+            p.tracks[0].clips[0].fade_in = 960
+            p.tracks[0].clips[0].fade_out = 960
+            l = _play(p, r, 0, 72000, 512)
+            near(loud(l, 11520, 12480) / loud(l, 30000, 40000), 0.5, 0.03, "half-way up in half a beat")
+            near(loud(l, 59520, 60480) / loud(l, 30000, 40000), 0.5, 0.03, "and down")
+        }
+    }
+    return spec.run_summary(fw)
+}

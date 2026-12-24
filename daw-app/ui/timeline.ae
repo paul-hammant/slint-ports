@@ -37,6 +37,7 @@ import ui.sampling
 import ui.studio
 import ui.studio (Studio)
 import ui.tokens
+import ui.wave_view
 import ui.widgets
 import ui.widgets (panel, icon_button, pill, knob, track_button, volume_slider, zoom_slider)
 
@@ -555,15 +556,17 @@ _trim(st: *Studio, c: Clip, head: long, tail: long, phase: int) {
     p = st.doc.project
     a = model.asset_of(p, c.asset)
     if a < 0 || phase == scene.DRAG_START { return }
-    rate = p.assets[a].rate
-    long end = c.start + model.clip_length(p, c)
-    long skip = (model.seconds_between(p, c.start, c.start + head) * rate) as long
-    long more = (model.seconds_between(p, end, end + tail) * rate) as long
-    if c.source_offset + skip < 0 { skip = -c.source_offset }
-    long off = c.source_offset + skip
-    long len = c.source_length - skip + more
-    if off + len > p.assets[a].frames { len = p.assets[a].frames - off }
-    long start = model.seconds_to_ticks(p, model.ticks_to_seconds(p, c.start) + skip / rate)
+    // What is at each end after it, in the file and no further.
+    top = p.assets[a].frames * 1.0
+    first = math.max_float(0.0, math.min_float(top, model.clip_source_at(p, c, head * 1.0)))
+    last = math.max_float(0.0, math.min_float(top, model.clip_source_at(p, c, (model.clip_length(p, c) + tail) * 1.0)))
+    if head == 0 { first = c.source_offset * 1.0  if c.warp.reverse { first = c.source_offset + c.source_length * 1.0 } }
+    if tail == 0 { last = c.source_offset + c.source_length * 1.0  if c.warp.reverse { last = c.source_offset * 1.0 } }
+    long start = c.start
+    if head != 0 { start = c.start + math.floor(model.clip_ticks_at(p, c, first) + 0.5) as long }
+    if c.warp.reverse { was = first  first = last  last = was }
+    long off = math.floor(first + 0.5) as long
+    long len = math.floor(last + 0.5) as long - off
     if len > 0 && start >= 0 { studio.run(st, TrimClip { clip: c.id, start: start, source_offset: off, source_length: len }) }
     if phase == scene.DRAG_END { studio.end_gesture(st) }
 }
@@ -686,32 +689,13 @@ _wave(_ctx: ptr, st: *Studio, c: Clip, w: float, hex: int) {
     if x0 + w > st.lanes_w { b = (st.lanes_w - x0) as int + 1 }
     if b > n { b = n }
     if b <= a { return }
-    long from = c.source_offset + c.source_length * a / n
-    long count = c.source_length * (b - a) / n
-    pk = wav.peaks(s, from, count, b - a)
-    if st.doc.project.tempo.len > 0 { pk = _stretched(st, c, s, a, b) }
+    pk = wave_view.heard_peaks(st.doc.project, c, s, a, b, st.px_per_tick)
     ink = paint.darker(hex, 4.5)
     for (i = 0; i < b - a; i++) {
         v = pk[i] * h
         if v < 0.6 { v = 0.6 }
         tint(_ctx, (a + i) * 1.0, top + (h - v) / 2.0, 0.8, v, ink, 0.9)
     }
-}
-
-// The same where the tempo changes, and so how much of the file goes to a unit.
-_stretched(st: *Studio, c: Clip, s: Sound, a: int, b: int) -> float[] {
-    p = st.doc.project
-    rate = s.rate * 1.0
-    out = make([]float, b - a)
-    from = model.ticks_to_seconds(p, c.start)
-    long f = c.source_offset + ((model.seconds_of(p, c.start + a / st.px_per_tick) - from) * rate) as long
-    for (i = a; i < b; i++) {
-        long g = c.source_offset + ((model.seconds_of(p, c.start + (i + 1) / st.px_per_tick) - from) * rate) as long
-        one = wav.peaks(s, f, g - f, 1)
-        out[i - a] = one[0]
-        f = g
-    }
-    return out
 }
 
 // A MIDI clip's notes in miniature.

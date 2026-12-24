@@ -1,0 +1,385 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// warping.ae: a clip of sound played along the song: what frame of its file is heard at
+// each of the song's, the slices that hits are played by, and the stretching of the rest.
+//
+// The stretcher makes a grain each HOP frames of the song, of the sound as it is round
+// the one it is to be at. The phases of a grain go on from the last one's as the sound
+// goes on in the file, HOP frames further, whatever it was stretched by; the bins round a
+// peak keep to the peak, and one side to the other. At its own speed that is no change
+// at all, and gives back the sound itself.
+
+exports ( Points, Cut, points_of, frame_at_source, cuts_of, play_warped, STRETCH_Z, STRETCH_LINE )
+
+import core.model
+import core.model (Project, Clip)
+import core.warp
+import core.warp (Warp, Transient)
+import engine.fft
+import engine.voices
+import soundkit.wav (Sound)
+import std.math
+
+// ── The map ────────────────────────────────────────────────────────────────
+
+// The frames of the song, rising, and that of the file at each: straight between them,
+// and past the ends as beside them.
+struct Points { frames: long[]  sources: float[]  first: long  last: long }
+
+_push(ps: *Points, f: long, s: float) {
+    n = ps.frames.len
+    if n > 0 { if f <= ps.frames[n - 1] { return } }
+    ps.frames.push(f)
+    ps.sources.push(s)
+}
+
+// Its ends and its markers, and where the tempo changes, by sixteenths in a ramp.
+points_of(p: *Project, c: Clip, rate: float) -> *Points {
+    ps = heap.new(Points)
+    long len = model.clip_length(p, c)
+    float[] at = []
+    at.push(0.0)
+    long end = c.source_offset + c.source_length
+    if c.warp.on {
+        for m in c.warp.markers { if m.source > c.source_offset && m.source < end { at.push(model.clip_ticks_at(p, c, m.source * 1.0)) } }
+        for (i = 0; i < p.tempo.len; i++) {
+            q = p.tempo[i]
+            if q.at > c.start && q.at < c.start + len { at.push((q.at - c.start) * 1.0) }
+            if q.ramp {
+                long to = c.start + len
+                if i + 1 < p.tempo.len { if p.tempo[i + 1].at < to { to = p.tempo[i + 1].at } }
+                long t = q.at
+                if t < c.start { t = c.start }
+                t = (t / 240 + 1) * 240
+                while t < to { at.push((t - c.start) * 1.0)  t = t + 240 }
+            }
+        }
+    }
+    // Its very end, not the tick it is nearest to.
+    last = end * 1.0
+    if c.warp.reverse { last = c.source_offset * 1.0 }
+    at.push(model.clip_ticks_at(p, c, last))
+    for (i = 1; i < at.len; i++) {
+        v = at[i]
+        k = i
+        while k > 0 && at[k - 1] > v { at[k] = at[k - 1]  k = k - 1 }
+        at[k] = v
+    }
+    for v in at { _push(ps, _frame(p, c.start + v, rate), model.clip_source_at(p, c, v)) }
+    if ps.frames.len < 2 { _push(ps, ps.frames[0] + 1, ps.sources[0] + 1.0) }
+    ps.first = ps.frames[0]
+    ps.last = ps.frames[ps.frames.len - 1]
+    return ps
+}
+_frame(p: *Project, tick: float, rate: float) -> long { return math.floor(model.seconds_of(p, tick) * rate + 0.5) as long }
+
+// Which stretch of the map a frame is in; and there, the file's frame and how many go by.
+_part(ps: *Points, f: float) -> int {
+    i = 0
+    while i + 2 < ps.frames.len && ps.frames[i + 1] <= f { i = i + 1 }
+    return i
+}
+_slope(ps: *Points, i: int) -> float { return (ps.sources[i + 1] - ps.sources[i]) / (ps.frames[i + 1] - ps.frames[i]) }
+_source(ps: *Points, f: float) -> float { i = _part(ps, f)  return ps.sources[i] + (f - ps.frames[i]) * _slope(ps, i) }
+
+// When a frame of the file is heard.
+frame_at_source(ps: *Points, s: float) -> float {
+    i = 0
+    down = ps.sources[1] < ps.sources[0]
+    while i + 2 < ps.frames.len && ((!down && ps.sources[i + 1] <= s) || (down && ps.sources[i + 1] >= s)) { i = i + 1 }
+    return ps.frames[i] + (s - ps.sources[i]) / _slope(ps, i)
+}
+
+// ── Slices ─────────────────────────────────────────────────────────────────
+
+// From frame `start` of the song on, the file from `source`, as far as `end`. One of a hit
+// is played as it was recorded; the others may be stretched.
+struct Cut { start: long  source: float  end: float  hit: bool }
+
+cuts_of(p: *Project, c: Clip, ps: *Points, found: Transient[], frames: int) -> Cut[] {
+    Cut[] out = []
+    rate = model.asset_rate(p, c.asset)
+    all = warp.transients(c.warp, found, rate)
+    if c.warp.mode == warp.AUTO && all.len == 0 { return out }
+    long end = c.source_offset + c.source_length
+    float[] at = []
+    bool[] hits = []
+    head = true
+    for t in all { if t.source <= c.source_offset { head = t.percussive } }
+    at.push(c.source_offset * 1.0)
+    hits.push(head)
+    for t in all { if t.source > c.source_offset && t.source < end { at.push(t.source * 1.0)  hits.push(t.percussive) } }
+    n = at.len
+    for (i = 0; i < n; i++) {
+        // Backwards, each begins where the next one would have, and ends where it began.
+        k = i
+        if c.warp.reverse { k = n - 1 - i }
+        to = frames * 1.0
+        if k + 1 < n { to = at[k + 1] } else if c.warp.reverse { to = end * 1.0 }
+        from = at[k]
+        if c.warp.reverse { from = to  to = at[k] }
+        one = Cut { start: math.floor(frame_at_source(ps, from) + 0.5) as long, source: from, end: to, hit: hits[k] }
+        if out.len > 0 { if out[out.len - 1].start == one.start { out[out.len - 1] = one  continue } }
+        out.push(one)
+    }
+    return out
+}
+
+const FADE: float = 0.002                // seconds a slice goes out over, and is crossed in
+const CROSS: float = 0.003               // and between slices and stretching
+
+_cut_at(cs: Cut[], f: long) -> int {
+    lo = 0
+    hi = cs.len
+    if hi == 0 || cs[0].start > f { return -1 }
+    while hi - lo > 1 { mid = (lo + hi) / 2  if cs[mid].start <= f { lo = mid } else { hi = mid } }
+    return lo
+}
+// Adds one slice at frame f, `level` of it.
+_read_cut(sinc: float[], s: Sound, c: Cut, f: long, step: float, cut: int, level: float, one: float[], y: float[]) {
+    way = 1.0
+    if c.end < c.source { way = -1.0 }
+    pos = c.source + (f - c.start) * step * way
+    left = (c.end - pos) * way
+    if left <= 0.0 { return }
+    voices.read_frame(sinc, cut, s, pos, one)
+    v = level
+    if left < FADE * s.rate { v = v * left / (FADE * s.rate) }
+    y[0] = y[0] + one[0] * v
+    y[1] = y[1] + one[1] * v
+}
+_sliced(sinc: float[], s: Sound, cs: Cut[], k: int, f: long, step: float, cut: int, rate: float, one: float[], y: float[]) {
+    if k < 0 { return }
+    _read_cut(sinc, s, cs[k], f, step, cut, 1.0, one, y)
+    into = (f - cs[k].start) * 1.0
+    if k > 0 && into < FADE * rate { _read_cut(sinc, s, cs[k - 1], f, step, cut, 1.0 - (into + 1.0) / (FADE * rate + 1.0), one, y) }
+}
+
+// ── Stretching ─────────────────────────────────────────────────────────────
+
+// Long enough to tell the low notes of a chord apart.
+const SIZE: int = 4096
+const HALF: int = 2048
+const HOP: int = 1024
+const BINS: int = 2049
+// In z: 1 the frame it is to give next, counted from the clip's first, 2 the next grain,
+// 3 whether it has been begun and 4 whether there is a grain before; then the window, what
+// the transform turns by, and the last grain's spectrum, a side at a time.
+const NEXT: int = 1
+const GRAIN: int = 2
+const GOING: int = 3
+const AFTER: int = 4
+const MADE: int = 5
+const WINDOW: int = 8
+const TURNS: int = 4104
+const LAST: int = 8200                   // re and im of the left, and of the right
+const WORK: int = 16396                   // this grain's, the sound's HOP before it, and what each bin is turned by
+const STRETCH_Z: int = 49176
+const STRETCH_LINE: int = 8192           // a ring that the grains are added into
+
+// Two sides of the sound round `at`, `step` frames at a time, into the two halves of a
+// complex spectrum, and that taken apart into theirs.
+_spectrum(sinc: float[], s: Sound, z: float[], at: float, step: float, cut: int, to: float[], re: float[], im: float[], one: float[]) {
+    for (i = 0; i < SIZE; i++) {
+        voices.read_frame(sinc, cut, s, at + (i - HALF) * step, one)
+        w = z[WINDOW + i]
+        re[i] = one[0] * w
+        im[i] = one[1] * w
+    }
+    fft.transform(re, im, z[TURNS..TURNS + SIZE], SIZE, -1.0)
+    for (k = 0; k < BINS; k++) {
+        j = (SIZE - k) % SIZE
+        to[k] = 0.5 * (re[k] + re[j])
+        to[BINS + k] = 0.5 * (im[k] - im[j])
+        to[2 * BINS + k] = 0.5 * (im[k] + im[j])
+        to[3 * BINS + k] = 0.5 * (re[j] - re[k])
+    }
+}
+
+_begin(z: float[], dl: float[], dr: float[], from: long) {
+    if z[MADE] == 0.0 {
+        z[MADE] = 1.0
+        for (i = 0; i < SIZE; i++) { z[WINDOW + i] = 0.5 - 0.5 * math.cos(6.283185307179586 * i / SIZE) }
+        fft.turns(z[TURNS..TURNS + SIZE], SIZE)
+    }
+    for (i = 0; i < STRETCH_LINE; i++) { dl[i] = 0.0  dr[i] = 0.0 }
+    z[NEXT] = from * 1.0
+    z[GRAIN] = math.floor((from - HALF) / (HOP * 1.0)) + 1.0
+    z[GOING] = 1.0
+    z[AFTER] = 0.0
+}
+
+// The next grain: its middle at HOP times its number, from the clip's first frame.
+_grain(sinc: float[], s: Sound, ps: *Points, z: float[], dl: float[], dr: float[], pitch: float) {
+    mid = z[GRAIN] * HOP
+    f = ps.first + mid
+    at = _source(ps, f)
+    step = pitch * s.rate / _out_rate(z)
+    if ps.sources[1] < ps.sources[0] { step = -step }
+    if step == 1.0 || step == -1.0 { at = math.floor(at + 0.5) }      // on the frames, and so exactly them
+    cut = voices.cut_for(step)
+    re = z[WORK + 12 * BINS..WORK + 12 * BINS + SIZE]
+    im = z[WORK + 12 * BINS + SIZE..WORK + 12 * BINS + 2 * SIZE]
+    now = z[WORK..WORK + 4 * BINS]
+    was = z[WORK + 4 * BINS..WORK + 8 * BINS]
+    last = z[LAST..LAST + 4 * BINS]
+    cos_ = z[WORK + 8 * BINS..WORK + 9 * BINS]
+    sin_ = z[WORK + 9 * BINS..WORK + 10 * BINS]
+    power = z[WORK + 10 * BINS..WORK + 11 * BINS]
+    one = make([]float, 2)
+    _spectrum(sinc, s, z, at, step, cut, now, re, im, one)
+    for (k = 0; k < BINS; k++) { cos_[k] = 1.0  sin_[k] = 0.0 }
+    if z[AFTER] > 0.0 {
+        _spectrum(sinc, s, z, at - HOP * step, step, cut, was, re, im, one)
+        for (k = 0; k < BINS; k++) { power[k] = now[k] * now[k] + now[BINS + k] * now[BINS + k] + now[2 * BINS + k] * now[2 * BINS + k] + now[3 * BINS + k] * now[3 * BINS + k] }
+        _turn_by_peaks(now, was, last, power, cos_, sin_)
+    }
+    z[AFTER] = 1.0
+    for (k = 0; k < BINS; k++) {
+        c = cos_[k]
+        d = sin_[k]
+        for (side = 0; side < 4 * BINS; side = side + 2 * BINS) {
+            a = now[side + k] * c - now[side + BINS + k] * d
+            b = now[side + k] * d + now[side + BINS + k] * c
+            last[side + k] = a
+            last[side + BINS + k] = b
+        }
+        // The two real sides as one complex sound's spectrum.
+        re[k] = last[k] - last[3 * BINS + k]
+        im[k] = last[BINS + k] + last[2 * BINS + k]
+        if k > 0 && k < HALF {
+            re[SIZE - k] = last[k] + last[3 * BINS + k]
+            im[SIZE - k] = last[2 * BINS + k] - last[BINS + k]
+        } else { re[k] = last[k]  im[k] = last[2 * BINS + k] }       // the ends are of real numbers only
+    }
+    fft.transform(re, im, z[TURNS..TURNS + SIZE], SIZE, 1.0)
+    // Four of the squares of the window at any frame come to one and a half.
+    long first = (mid - HALF) as long
+    for (i = 0; i < SIZE; i++) {
+        w = z[WINDOW + i] / (1.5 * SIZE)
+        o = _ring(first + i)
+        dl[o] = dl[o] + re[i] * w
+        dr[o] = dr[o] + im[i] * w
+    }
+    z[GRAIN] = z[GRAIN] + 1.0
+}
+_ring(f: long) -> int { return ((f % STRETCH_LINE + STRETCH_LINE) % STRETCH_LINE) as int }
+_out_rate(z: float[]) -> float { return z[0] }
+
+// What each bin is turned by, so that its peak goes on from the last grain as far as the
+// sound itself does in HOP frames.
+_turn_by_peaks(now: float[], was: float[], last: float[], power: float[], cos_: float[], sin_: float[]) {
+    from = 0                             // the first bin that no peak has taken yet
+    peak = -1
+    for (k = 0; k <= BINS; k++) {
+        is_peak = k < BINS
+        if is_peak {
+            v = power[k]
+            if v <= 0.0 { is_peak = false }
+            for (j = k - 1; j <= k + 1 && is_peak; j++) { if j >= 0 && j < BINS && j != k { if power[j] > v || (power[j] == v && j < k) { is_peak = false } } }
+        }
+        if !is_peak && k < BINS { continue }
+        if peak >= 0 {
+            // As far as the lowest between the two; the last to the top.
+            to = BINS
+            if k < BINS { to = peak + 1  for (j = peak + 1; j < k; j++) { if power[j] < power[to] { to = j } } }
+            c, d = _turn_of(now, was, last, peak)
+            for (j = from; j < to; j++) { cos_[j] = c  sin_[j] = d }
+            from = to
+        }
+        peak = k
+    }
+}
+
+// Of a bin: the way it went in HOP frames of the sound, from where it was left.
+_turn_of(now: float[], was: float[], last: float[], k: int) -> (float, float) {
+    ar = 0.0                             // now by was: how far it goes
+    ai = 0.0
+    br = 0.0                             // now by last: how far it is from there
+    bi = 0.0
+    for (side = 0; side < 4 * BINS; side = side + 2 * BINS) {
+        x = now[side + k]
+        y = now[side + BINS + k]
+        ar = ar + x * was[side + k] + y * was[side + BINS + k]
+        ai = ai + y * was[side + k] - x * was[side + BINS + k]
+        br = br + x * last[side + k] + y * last[side + BINS + k]
+        bi = bi + y * last[side + k] - x * last[side + BINS + k]
+    }
+    c = ar * br + ai * bi
+    d = ai * br - ar * bi
+    m = math.sqrt(c * c + d * d)
+    if m <= 0.000000000000000000001 { return 1.0, 0.0 }
+    return c / m, d / m
+}
+
+// `n` frames of the clip from `from`, counted from its first, to l and b. One asked for out
+// of turn begins anew.
+_stretched(sinc: float[], s: Sound, ps: *Points, z: float[], dl: float[], dr: float[], pitch: float, rate: float, from: long, l: float[], b: float[], n: int) {
+    z[0] = rate
+    if z[GOING] == 0.0 || z[NEXT] != from { _begin(z, dl, dr, from) }
+    for (i = 0; i < n; i++) {
+        long f = from + i
+        while z[GRAIN] * HOP - HALF <= f { _grain(sinc, s, ps, z, dl, dr, pitch) }
+        o = _ring(f)
+        l[i] = dl[o]
+        b[i] = dr[o]
+        dl[o] = 0.0
+        dr[o] = 0.0
+    }
+    z[NEXT] = (from + n) * 1.0
+}
+
+// ── A clip ─────────────────────────────────────────────────────────────────
+
+// Adds `n` frames of it from the song's `from`, none of them outside it, to l and b. `z`,
+// `dl` and `dr` are the stretcher's, for this clip alone.
+play_warped(sinc: float[], s: Sound, w: Warp, ps: *Points, cs: Cut[], z: float[], dl: float[], dr: float[], rate: float, from: long, l: float[], b: float[], n: int) {
+    one = make([]float, 2)
+    y = make([]float, 2)
+    if !w.on || w.mode == warp.REPITCH {
+        for (i = 0; i < n; i++) {
+            k = _part(ps, (from + i) * 1.0)
+            step = _slope(ps, k)
+            voices.read_frame(sinc, voices.cut_for(step), s, ps.sources[k] + (from + i - ps.frames[k]) * step, y)
+            l[i] = l[i] + y[0]
+            b[i] = b[i] + y[1]
+        }
+        return
+    }
+    pitch = math.pow(2.0, w.transpose / 12.0)
+    step = pitch * s.rate / rate
+    cut = voices.cut_for(step)
+    drums = w.mode == warp.DRUMS && cs.len > 0
+    // How much of each frame is slices, and whether any is not.
+    much = make([]float, n)
+    any = false
+    k = _cut_at(cs, from)
+    first = k
+    for (i = 0; i < n; i++) {
+        while k + 1 < cs.len && cs[k + 1].start <= from + i { k = k + 1 }
+        if drums { much[i] = 1.0  continue }
+        if w.mode == warp.AUTO && k >= 0 {
+            v = _of(cs[k].hit)
+            into = (from + i - cs[k].start) / (CROSS * rate)
+            if into < 1.0 { was = 0.0  if k > 0 { was = _of(cs[k - 1].hit) }  v = was + (v - was) * into }
+            much[i] = v
+        }
+        if much[i] < 1.0 { any = true }
+    }
+    sl = make([]float, n)
+    sr = make([]float, n)
+    if any { _stretched(sinc, s, ps, z, dl, dr, pitch, rate, from - ps.first, sl, sr, n) } else { z[GOING] = 0.0 }
+    k = first
+    for (i = 0; i < n; i++) {
+        while k + 1 < cs.len && cs[k + 1].start <= from + i { k = k + 1 }
+        m = much[i]
+        y[0] = 0.0
+        y[1] = 0.0
+        if m > 0.0 { _sliced(sinc, s, cs, k, from + i, step, cut, rate, one, y) }
+        l[i] = l[i] + sl[i] + (y[0] - sl[i]) * m
+        b[i] = b[i] + sr[i] + (y[1] - sr[i]) * m
+    }
+}
+_of(v: bool) -> float { if v { return 1.0 } return 0.0 }

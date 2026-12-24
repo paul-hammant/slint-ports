@@ -8,7 +8,7 @@
 // grains; and has two envelopes, a filter and a wave of its own.
 
 exports (
-    Source, Kit, Region, Manner, VOICE, sinc_table, halves, source, manner, clear_voices, begin, move_to, let_go, sound, place_of, is_on, is_going,
+    Source, Kit, Region, Manner, VOICE, sinc_table, read_frame, cut_for, halves, source, manner, clear_voices, begin, move_to, let_go, sound, place_of, is_on, is_going,
     any_on, ON, HELD, NOTE, AGE, SLOT, POOL, LIVE, LEVEL, GLIDE, STAGE, RELEASE
 )
 
@@ -55,6 +55,14 @@ sinc_table() -> float[] {
     return out
 }
 
+// Which of the CUTS to read through, `step` frames at a time.
+cut_for(step: float) -> int {
+    v = math.abs_float(step)
+    k = 0
+    while k < CUTS.len - 1 && CUTS[k] * v > 1.02 { k = k + 1 }
+    return k
+}
+
 const OCTAVES: int = 4
 
 // The sound at half the rate, and half that, and so on: what is read when it is
@@ -99,7 +107,7 @@ struct Kit { sinc: float[]  rate: float }
 source(id: long, s: Sound, hs: Sound[]) -> Source { return Source { id: id, sound: s, halves: hs } }
 
 // One frame at `pos` of it, through the CUTS' `k`th, to y. Nothing is outside it.
-_read(sinc: float[], k: int, s: Sound, pos: float, y: float[]) {
+read_frame(sinc: float[], k: int, s: Sound, pos: float, y: float[]) {
     fl = math.floor(pos)
     i = fl as int
     ch = s.channels
@@ -423,7 +431,7 @@ _look(z: float[], v: int, m: Manner, s: Source) {
 _at_source(sinc: float[], z: float[], v: int, s: Source, at: float, y: float[]) {
     pos = _source_at(z, v, at)
     oct = z[v + OCT] as int
-    if oct == 0 { _read(sinc, z[v + CUT] as int, s.sound, pos, y) } else { _read(sinc, z[v + CUT] as int, s.halves[oct - 1], pos / (1 << oct), y) }
+    if oct == 0 { read_frame(sinc, z[v + CUT] as int, s.sound, pos, y) } else { read_frame(sinc, z[v + CUT] as int, s.halves[oct - 1], pos / (1 << oct), y) }
 }
 
 // Adds `n` frames of a voice to l and b.
