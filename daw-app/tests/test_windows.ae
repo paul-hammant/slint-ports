@@ -1,0 +1,111 @@
+// The devices' large windows: what is laid out in them, and how their meters move.
+import core.devices
+import core.meters
+import core.meters (Meters)
+import core.model (Device)
+import core.windows
+import core.windows (Group, Row)
+import std.spec
+
+groups(d: Device, at: int, band: int) -> Group[] {
+    def = devices.find(d.kind)
+    pages = devices.pages_of(def)
+    int[] bands = []
+    for p in pages { bands.push(devices.page_bands(def, p)) }
+    return windows.groups_of(d, def, pages, bands, at, band)
+}
+count_of(gs: Group[]) -> int { n = 0  for g in gs { n = n + g.cells.len }  return n }
+near(a: float, b: float, by: float, what: string) { spec.assert_true(a - b < by && b - a < by, "${what}: ${a} is about ${b}") }
+all_of(v: float) -> float[] { out = make([]float, 4)  for (i = 0; i < 4; i++) { out[i] = v }  return out }
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "a device's large window") {
+        spec.it("is had by every effect, and by no instrument or chain") callback {
+            for (i = 0; i < devices.DEVICE_COUNT; i++) {
+                kind = devices.kind_of(i)
+                spec.assert_true(windows.has_window(kind) == (!devices.is_instrument(i) && kind != "device-rack"), kind)
+            }
+            spec.assert_false(windows.has_window("no-such"), "nor by what is no device")
+        }
+        spec.it("has each control that does anything, once") callback {
+            for (i = 0; i < devices.DEVICE_COUNT; i++) {
+                kind = devices.kind_of(i)
+                if !windows.has_window(kind) || kind == "shaper" { continue }
+                d = devices.new_device(1, i)
+                want = 0
+                pages = devices.pages_of(i)
+                for p in pages { ks = windows.shown_on(d, i, p, 0)  want = want + ks.len }
+                rest = windows.shown_on(d, i, "", 0)
+                want = want + rest.len
+                gs = groups(d, 0, 0)
+                spec.assert_eq(count_of(gs), want, kind)
+                seen = make([]bool, devices.param_count(i))
+                for g in gs { for c in g.cells { spec.assert_false(seen[c.at], "${kind} once")  seen[c.at] = true } }
+            }
+        }
+        spec.it("groups them as they were laid, the main ones larger") callback {
+            gs = groups(devices.new_device(1, devices.find("distortion")), 0, 0)
+            spec.assert_eq(gs.len, 4, "drive, mode, tone, levels")
+            r = devices.param_at(devices.find("distortion"), gs[0].cells[0].at)
+            spec.assert_str_eq(r.id, "drive", "first")
+            spec.assert_true(gs[0].cells[0].large && !gs[0].cells[1].large, "and larger than the bias")
+        }
+        spec.it("shows a page to a group, and one band of those that are alike") callback {
+            d = devices.new_device(1, devices.find("channeleq"))
+            one = groups(d, 0, 3)
+            three = groups(d, 0, 2)
+            spec.assert_eq(one[0].bands, 8, "of eight")
+            spec.assert_eq(one[0].cells.len, three[0].cells.len, "alike")
+            spec.assert_true(one[0].cells[0].at != three[0].cells[0].at, "but not the same")
+            s = groups(devices.new_device(1, devices.find("shaper")), 1, 0)
+            spec.assert_str_eq(s[0].name, "Time", "of the shaper's lanes only the one it is at")
+        }
+        spec.it("wraps groups into rows") callback {
+            gs = groups(devices.new_device(1, devices.find("echo")), 0, 0)
+            rows = windows.rows_of(gs, 12)
+            total = 0
+            for r in rows { n = count_of(r.groups)  spec.assert_true(n <= 12, "at most twelve")  total = total + n }
+            spec.assert_eq(total, count_of(gs), "and none lost")
+            long_ = windows.rows_of(gs, 3)
+            for r in long_ { spec.assert_true(count_of(r.groups) <= 3, "one longer than a row goes on in the next") }
+        }
+    }
+    spec.describe(fw, "its meters") {
+        spec.it("rise at once and fall slowly") callback {
+            m = meters.new_meters()
+            for (i = 0; i < 3; i++) { meters.push(m, all_of(0.5), 0.03) }
+            near(m.level[0], 0.5, 0.01, "up")
+            meters.push(m, all_of(0.0), 0.03)
+            spec.assert_true(m.level[0] > 0.3 && m.level[0] < 0.45, "on its way down")
+            for (i = 0; i < 60; i++) { meters.push(m, all_of(0.0), 0.03) }
+            spec.assert_true(m.level[3] == 0.0, "and gone")
+        }
+        spec.it("hold the loudest for a while, and say it") callback {
+            m = meters.new_meters()
+            spec.assert_str_eq(meters.reading(m, 0), "−∞ dB", "nothing yet")
+            float[] raw = [0.5, 0.25, 1.0, 2.0]
+            meters.push(m, raw, 0.03)
+            spec.assert_str_eq(meters.reading(m, 0), "−6.0 dB", "the louder side")
+            spec.assert_str_eq(meters.reading(m, 1), "+6.0 dB", "and out")
+            for (i = 0; i < 14; i++) { meters.push(m, all_of(0.0), 0.1) }
+            spec.assert_str_eq(meters.reading(m, 0), "−6.0 dB", "still")
+            for (i = 0; i < 30; i++) { meters.push(m, all_of(0.0), 0.1) }
+            spec.assert_str_eq(meters.reading(m, 0), "−∞ dB", "let go of in the end")
+        }
+        spec.it("light when either side is over") callback {
+            m = meters.new_meters()
+            spec.assert_false(meters.clipped(m, 1), "not yet")
+            float[] raw = [0.5, 0.5, 0.5, 1.2]
+            meters.push(m, raw, 0.03)
+            spec.assert_true(meters.clipped(m, 1) && !meters.clipped(m, 0), "out, not in")
+            for (i = 0; i < 4; i++) { meters.push(m, all_of(0.0), 0.1) }
+            spec.assert_false(meters.clipped(m, 1), "for a moment")
+        }
+        spec.it("are as tall as the level is loud") callback {
+            near(meters.height(1.0), 50.0 / 62.0, 0.001, "full scale")
+            spec.assert_true(meters.height(0.0) == 0.0 && meters.height(0.001) == 0.0 && meters.height(9.0) == 1.0, "the ends")
+        }
+    }
+    return spec.run_summary(fw)
+}

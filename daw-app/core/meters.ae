@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// meters.ae: how a pair of meters moves: quick up, slow down, with the loudest of late
+// held above it for a while; and what they read.
+
+exports ( Meters, new_meters, push, height, reading, clipped, QUIETEST, LOUDEST )
+
+import core.taper
+import std.math
+
+const QUIETEST: float = -50.0            // the foot, in dB, and the top
+const LOUDEST: float = 12.0
+const ATTACK: float = 0.005              // seconds, these five
+const RELEASE: float = 0.120
+const HOLD: float = 1.5
+const CLIP: float = 0.25
+const LONGEST: float = 0.1               // between two looks, however long it was
+const FALL: float = 20.0                 // dB a second, once let go of
+
+// In left and right, out left and right: the levels, those held, and for how long.
+struct Meters { level: float[]  held: float[]  since: float[]  over: float[] }
+
+new_meters() -> *Meters {
+    m = heap.new(Meters)
+    m.level = make([]float, 4)
+    m.held = make([]float, 4)
+    m.since = make([]float, 4)
+    m.over = make([]float, 2)            // seconds since either pair was over full scale
+    m.over[0] = CLIP
+    m.over[1] = CLIP
+    return m
+}
+
+// The loudest of each since the last look, `dt` seconds ago.
+push(m: *Meters, raw: float[], dt: float) {
+    t = math.max_float(0.0, math.min_float(LONGEST, dt))
+    up = 1.0 - math.exp(-t / ATTACK)
+    down = 1.0 - math.exp(-t / RELEASE)
+    for (i = 0; i < 4; i++) {
+        k = down
+        if raw[i] > m.level[i] { k = up }
+        m.level[i] = m.level[i] + (raw[i] - m.level[i]) * k
+        if m.level[i] < 0.0001 { m.level[i] = 0.0 }
+        if raw[i] >= m.held[i] { m.held[i] = raw[i]  m.since[i] = 0.0 } else {
+            m.since[i] = m.since[i] + t
+            if m.since[i] > HOLD {
+                db = taper.gain_to_db(m.held[i]) - FALL * t
+                if db <= QUIETEST { m.held[i] = 0.0 } else { m.held[i] = taper.db_to_gain(db) }
+            }
+        }
+    }
+    for (k = 0; k < 2; k++) {
+        if raw[k * 2] > 1.0 || raw[k * 2 + 1] > 1.0 { m.over[k] = 0.0 } else { m.over[k] = m.over[k] + t }
+    }
+}
+clipped(m: *Meters, pair: int) -> bool { return m.over[pair] < CLIP }
+
+// How far up the column a level is, 0 to 1.
+height(v: float) -> float {
+    if v <= 0.0 { return 0.0 }
+    return math.max_float(0.0, math.min_float(1.0, (taper.gain_to_db(v) - QUIETEST) / (LOUDEST - QUIETEST)))
+}
+// The louder of a pair's held.
+reading(m: *Meters, pair: int) -> string {
+    v = math.max_float(m.held[pair * 2], m.held[pair * 2 + 1])
+    if height(v) <= 0.0 { return "−∞ dB" }
+    db = taper.gain_to_db(v)
+    if db > 0.05 { return "+${taper.fixed(db, 1)} dB" }
+    if db > -0.05 { return "0.0 dB" }
+    return "${taper.fixed(db, 1)} dB"
+}

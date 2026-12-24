@@ -569,6 +569,26 @@ main() {
             top, _r = render.level_of(r, p.tracks[0].id)
             near(top, 0.5, 0.0001, "it was heard")
         }
+        spec.it("measures what goes into one device and what comes out") callback {
+            p, r = steady(0.5)
+            d = devices.new_device(77, devices.find("utility"))
+            for (i = 0; i < d.params.len; i++) { if d.params[i].id == "gain" { d.params[i].value = -6.0206 } }
+            p.tracks[0].devices.push(d)
+            l = make([]float, 4800)
+            b = make([]float, 4800)
+            render.render_block(r, p, 0, 512, l, b)
+            first = render.gauge(r, 77)
+            spec.assert_true(peak(first) == 0.0, "nothing, until it has been asked for")
+            render.render_block(r, p, 512, 4800, l, b)
+            v = render.gauge(r, 77)
+            near(v[0], 0.5, 0.001, "in")
+            near(v[3], 0.25, 0.01, "and out, half of it")
+            again = render.gauge(r, 77)
+            spec.assert_true(peak(again) == 0.0, "since it was last asked")
+            render.render_block(r, p, 5312, 512, l, b)
+            other = render.gauge(r, 78)
+            spec.assert_true(peak(other) == 0.0, "and another device has none of it")
+        }
         spec.it("plays keys as the song is where it stands still") callback {
             p = a_note(64)
             p.tracks[1].arm = true

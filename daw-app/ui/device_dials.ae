@@ -1,0 +1,173 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// device_dials.ae: a device's parameter as its card and its window have it: a knob or a
+// choice, what moves it, and the row its preset and sidechain are picked in.
+
+exports ( dial, preset_strip, CELL )
+
+import core.automation
+import core.devices
+import core.devices (ParamDef, Format)
+import core.links
+import core.model
+import core.model (Device)
+import core.presets
+import scenekit.menu
+import scenekit.menu (MenuItem)
+import scenekit.paint
+import scenekit.scene
+import scenekit.scene (element, arc_at, circle, text_in, text_elided, path_icon, wash, touch_area, clicked, hovering)
+import std.math
+import std.string
+import ui.device_synth (synth_reach)
+import ui.icons
+import ui.lanes (offer)
+import ui.routing
+import ui.sampling
+import ui.studio
+import ui.studio (Studio)
+import ui.tokens
+import ui.widgets (icon_button, knob, opener)
+
+const CELL: float = 64.0
+
+// The knob `size` across, or the values to choose from, with its value and its name under
+// it: CELL wide, its top at y.
+dial(_ctx: ptr, st: *Studio, track: long, x: float, y: float, d: Device, r: ParamDef, size: float, hex: int) {
+    v, owner = routing.shown_value(d, r, model.param_value(d, r.id, r.start))
+    id = d.id
+    param = r.id
+    if r.format == Format.Choice {
+        _choice(_ctx, st, track, x, y + size - 34.0, d, r, v, hex)
+    } else {
+        // A range that goes both ways is drawn from its middle.
+        origin = 0.0
+        if r.lo < 0.0 && r.hi > 0.0 { origin = devices.norm_of(r, 0.0) }
+        by, slot = _macro_on(st, track, id, param)
+        if owner != "" { by = owner  slot = 0 }
+        turned = knob(_ctx, x + (CELL - size) / 2.0, y, size, devices.norm_of(r, v), origin, hex, "${d.name} ${r.label}",
+            |norm: float, phase: int| {
+                if by != "" { studio.say(st, "${r.label} is moved by ${by}")  studio.changed(st)  return }
+                sampling.set_dial(st, d, param, devices.value_at(r, norm))
+                if phase == scene.DRAG_END { studio.end_gesture(st) }
+            },
+            || { studio.set_param(st, id, param, r.start)  studio.end_gesture(st) })
+        if devices.may_move(devices.find(d.kind), r) { offer(turned, st, track, automation.param_target(d, param)) }
+        if slot >= 0 { circle(_ctx, x + 34.0 + size / 2.0, y + 3.0, 2.6, hex) }
+        synth_reach(_ctx, st, d, r, x + CELL / 2.0, y + size / 2.0, devices.norm_of(r, v))
+        _reach(_ctx, st, track, d, param, x + CELL / 2.0, y + size / 2.0, size / 34.0, devices.norm_of(r, v))
+        element(_ctx, x - 4.0, y + size + 3.0, CELL + 8.0, 14.0) { text_in(devices.value_text(r, v), 9.6, paint.BOLD, paint.CENTER, tokens.TEXT) }
+    }
+    element(_ctx, x - 4.0, y + size + 18.0, CELL + 8.0, 14.0) { text_in(routing.label_of(d, r), 9.4, paint.REGULAR, paint.CENTER, 0xa6a8ad) }
+}
+
+// The macro that has a knob, by name and which, or -1.
+_macro_on(st: *Studio, track: long, device: long, param: string) -> (string, int) {
+    i = model.track_index(st.doc.project, track)
+    if i < 0 { return "", -1 }
+    ds = st.doc.project.tracks[i].devices
+    h, slot = links.macro_of(ds, device, param)
+    if h < 0 { return "", -1 }
+    return links.macro_name(ds[h], slot), slot
+}
+
+// About a knob, how far each LFO that turns it does, and where they have it now.
+_reach(_ctx: ptr, st: *Studio, track: long, d: Device, param: string, cx: float, cy: float, big: float, norm: float) {
+    i = model.track_index(st.doc.project, track)
+    if i < 0 { return }
+    from = links.sources_of(st.doc.project.tracks[i], d.id, param)
+    if from.len == 0 { return }
+    now = norm
+    for (k = 0; k < from.len; k++) {
+        one = from[k].links[links.linked(from[k].links, d.id, param)]
+        deep = model.param_value(from[k], "depth", 100.0) / 100.0
+        r = 18.6 * big + k * 2.2
+        arc_at(_ctx, cx, cy, r, -135.0 + 270.0 * _unit(norm + deep * one.lo), -135.0 + 270.0 * _unit(norm + deep * one.hi), 1.4, tokens.WHITE, 0.55)
+        said = studio.said_by(st, from[k])
+        if said.len > 0 && from[k].enabled { now = now + said[1] * (one.lo + (one.hi - one.lo) * said[0]) }
+    }
+    at = (-135.0 + 270.0 * _unit(now)) * 0.017453292519943295
+    circle(_ctx, cx + 15.8 * big * math.sin(at), cy - 15.8 * big * math.cos(at), 2.0, tokens.WHITE)
+}
+_unit(v: float) -> float { return math.max_float(0.0, math.min_float(1.0, v)) }
+
+// A few short values side by side, the chosen one lit; otherwise the chosen one,
+// and a menu of them all.
+_choice(_ctx: ptr, st: *Studio, track: long, x: float, y: float, d: Device, r: ParamDef, v: float, hex: int) {
+    n = (r.hi - r.lo) as int + 1
+    if n > 4 || string.length(r.names) - 3 * (n - 1) > 8 { _chooser(_ctx, st, track, x, y, d, r, n, (v + 0.5) as int)  return }
+    w = (CELL - 4.0) / n
+    id = d.id
+    param = r.id
+    wash(_ctx, x + 2.0, y + 10.0, CELL - 4.0, 17.0, 8.5, 0x17181b, 1.0)
+    for (i = 0; i < n; i++) {
+        on = (v + 0.5) as int == i
+        name = devices.choice_text(r, i)
+        element(_ctx, x + 2.0 + i * w, y + 10.0, w, 17.0) {
+            ink = 0x8d8e92
+            if on { wash(0.0, 0.0, w, 17.0, 8.5, hex, 1.0)  ink = 0x17181b }
+            text_in(name, 8.6, paint.BOLD, paint.CENTER, ink)
+            hit = touch_area("${d.name} ${r.label} ${name}") { clicked() callback { sampling.set_dial(st, d, param, i * 1.0) } }
+            if devices.may_move(devices.find(d.kind), r) { offer(hit, st, track, automation.param_target(d, param)) }
+        }
+    }
+}
+
+_chooser(_ctx: ptr, st: *Studio, track: long, x: float, y: float, d: Device, r: ParamDef, n: int, now: int) {
+    id = d.id
+    param = r.id
+    w = CELL - 4.0
+    wash(_ctx, x + 2.0, y + 10.0, w, 17.0, 4.0, 0x17181b, 1.0)
+    element(_ctx, x + 2.0, y + 10.0, w, 17.0) {
+        ink = 0xa6a8ad
+        if hovering("${d.name} ${r.label}") { ink = tokens.WHITE }
+        text_elided(6.0, 8.5, w - 21.0, devices.choice_text(r, now), 8.6, paint.BOLD, ink)
+        path_icon(icons.CHEVRON_DOWN, w - 13.0, 4.0, 9.0, 1.3, ink)
+        mx, my = menu.window_xy(0.0, 18.0)
+        hit = touch_area("${d.name} ${r.label}") {
+            clicked() callback {
+                MenuItem[] items = []
+                for (i = 0; i < n; i++) { items.push(menu.item(i, devices.choice_text(r, i), "", i == now)) }
+                studio.open_menu(st, items, mx, my) callback |i: int| { sampling.set_dial(st, d, param, i * 1.0)  studio.end_gesture(st) }
+            }
+        }
+        if devices.may_move(devices.find(d.kind), r) { offer(hit, st, track, automation.param_target(d, param)) }
+    }
+}
+
+// Under the name: the preset, with the one before and after it a click away; and for
+// a device that can, what it listens to.
+preset_strip(_ctx: ptr, st: *Studio, d: Device, def: int, w: float) {
+    id = d.id
+    wide = w - 20.0
+    if devices.has_key(def) { wide = (w - 24.0) / 2.0 }
+    name = d.preset
+    if name == "" { name = "Presets" } else if presets.is_changed(d) { name = "${name}*" }
+    icon_button(_ctx, 9.0, 33.0, 15.0, icons.CHEVRON_LEFT, 9.0, 1.3, 0x8e8f93, false, "${d.name} previous preset") callback { studio.step_preset(st, id, -1) }
+    icon_button(_ctx, 10.0 + wide - 14.0, 33.0, 15.0, icons.CHEVRON_RIGHT, 9.0, 1.3, 0x8e8f93, false, "${d.name} next preset") callback { studio.step_preset(st, id, 1) }
+    opener(_ctx, 25.0, 33.0, wide - 30.0, name, "${d.name} preset") callback |mx: float, my: float| {
+        MenuItem[] items = []
+        for (i = 0; i < presets.preset_count(def); i++) { p = presets.preset_at(def, i)  items.push(menu.item(i, p.name, "", p.name == d.preset)) }
+        studio.open_menu(st, items, mx, my) callback |i: int| { studio.load_preset(st, id, i) }
+    }
+    if !devices.has_key(def) { return }
+    heard = "No sidechain"
+    if d.key != 0 {
+        heard = "Key: a track that is gone"
+        i = model.track_index(st.doc.project, d.key)
+        if i >= 0 { heard = "Key: ${st.doc.project.tracks[i].name}" }
+    }
+    opener(_ctx, 14.0 + wide, 33.0, wide, heard, "${d.name} sidechain") callback |mx: float, my: float| {
+        MenuItem[] items = []
+        items.push(menu.item(-1, "None", "", d.key == 0))
+        items.push(menu.rule())
+        ts = st.doc.project.tracks
+        for (i = 0; i < ts.len; i++) { if ts[i].id == d.key || studio.may_listen(st, id, i) { items.push(menu.item(i, "${i + 1} ${ts[i].name}", "", ts[i].id == d.key)) } }
+        studio.open_menu(st, items, mx, my) callback |i: int| {
+            if i < 0 { studio.listen_to(st, id, 0) } else { studio.listen_to(st, id, st.doc.project.tracks[i].id) }
+        }
+    }
+}
+

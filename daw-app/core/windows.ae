@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// windows.ae: how a device's controls are laid out in its large window: which go
+// together, and in what rows.
+
+exports ( Group, Row, Cell, has_window, groups_of, rows_of, shown_on )
+
+import core.devices
+import core.devices (ParamDef)
+import core.model (Device)
+import std.string
+
+// A control, by where it is among its device's; `large` for one that is drawn larger.
+struct Cell { at: int  large: bool }
+// Controls that go together. `bands` is how many alike there are, of which one is shown.
+struct Group { name: string  cells: Cell[]  bands: int }
+struct Row { groups: Group[] }
+
+// For those with no pages: " | " between the groups, "*" after what matters the most.
+const LAID[] = [
+    "utility", "channel_mode phase_l phase_r | width mono bass_mono bass_mono_freq bass_mono_audition | gain* balance mute dc_filter",
+    "auto-filter", "mode filter_type slope | frequency* dj_position* resonance* drive | env_amount* env_attack env_release | lfo_amount* lfo_rate_free* lfo_rate_sync* lfo_sync lfo_shape lfo_stereo | mix",
+    "distortion", "drive* bias | mode | tone | output mix output_gain",
+    "compressor", "threshold* ratio* knee | attack release | input_gain mix makeup output_gain",
+    "limiter", "input_gain* ceiling* | release lookahead true_peak | mix output_gain",
+    "gate", "threshold* ratio | attack hold release lookahead | sidechain_hpf mix",
+    "transient-shaper", "attack* attack_time | sustain* sustain_time | sensitivity clip | mix output_gain",
+    "tremolo", "sync rate* rate_sync* depth* | shape | stereo_phase mix",
+    "autopanner", "sync rate* rate_sync* depth* | shape | phase mix",
+    "chorus", "sync rate* rate_sync* depth* | voices | feedback width mix output_gain",
+    "flanger", "sync rate* rate_sync* depth* | mode | feedback width mix output_gain",
+    "phaser", "sync rate* rate_sync* depth* | stages | feedback width mix output_gain",
+    "ring-mod", "modulator frequency* spread | bias rectify | mix output",
+    "bitcrusher", "bitdepth* | dither downsample jitter | mix",
+    "soft-clipper", "input* ceiling* | shape softness | gain_match mix output_gain",
+    "widener", "width2* lowcut* | midgain sidegain | mix*",
+    "dehummer", "frequency* num_harmonics* | notch_width depth | mix",
+    "deesser", "frequency* bandwidth* | threshold reduction | mix listen",
+    "reverb", "mode2 dry | decay* damping* size | lowcut2 highcut2 | predelay width | diffusion moddepth modrate | shift1 shift2 shimmer | mix*",
+    "pitch-shifter", "semitones* cents* | formant_preserve | mix*",
+    "tapesaturation", "drive* compression | mode | warmth noise | mix output_gain",
+    "denoiser", "threshold* reduction* | frequency_smoothing attack release | mix",
+    "declipper", "threshold* ceiling* | oversampling | mix",
+    "pitch-corrector", "key_follow key scale | speed* retune_speed_ms* humanize | mix*",
+    "tuner", "tuning reference | mute_output",
+    "lfo", "shape sync | rate* rateSync* phase* | depth*"
+]
+
+// Every effect has one. An instrument has all it has on its card, and so does a chain.
+has_window(kind: string) -> bool {
+    def = devices.find(kind)
+    return def >= 0 && !devices.is_instrument(def) && kind != "device-rack"
+}
+
+// The parameters on a page that do anything as the device is set: those of band
+// `band`, on one that is of several.
+shown_on(d: Device, def: int, page: string, band: int) -> int[] {
+    int[] out = []
+    for (k = 0; k < devices.param_count(def); k++) {
+        r = devices.param_at(def, k)
+        if string.starts_with(r.page, page) == 0 { continue }
+        n = devices.page_number(r)
+        if devices.page_name(r) == page && (n == 0 || n == band + 1) && r.page != devices.HIDDEN && devices.applies(d, r) { out.push(k) }
+    }
+    return out
+}
+
+_laid(kind: string) -> string {
+    for (i = 0; i < LAID.len; i = i + 2) { if LAID[i] == kind { return LAID[i + 1] } }
+    return ""
+}
+
+// What is on `d`'s window as it is set. Pages are a group each, all of them at once; but
+// of those that take each other's place, as a shaper's lanes do, only the one it is `at`.
+groups_of(d: Device, def: int, pages: string[], bands: int[], at: int, band: int) -> Group[] {
+    Group[] out = []
+    if pages.len > 0 {
+        for (i = 0; i < pages.len; i++) {
+            if d.kind == "shaper" && i != at { continue }
+            of = band
+            if bands[i] > 0 && of >= bands[i] { of = bands[i] - 1 }
+            Cell[] cs = []
+            for k in shown_on(d, def, pages[i], of) { cs.push(Cell { at: k, large: false }) }
+            if cs.len > 0 { out.push(Group { name: pages[i], cells: cs, bands: bands[i] }) }
+        }
+        plain = shown_on(d, def, "", 0)
+        if plain.len > 0 { Cell[] rest = []  for k in plain { rest.push(Cell { at: k, large: false }) }  out.push(Group { name: "", cells: rest, bands: 0 }) }
+        return out
+    }
+    shown = shown_on(d, def, "", 0)
+    left = _laid(d.kind)
+    while left != "" {
+        one = left
+        cut = string.index_of(left, " | ")
+        left = ""
+        if cut >= 0 { left = string.substring(one, cut + 3, string.length(one))  one = string.substring(one, 0, cut) }
+        Cell[] mine = []
+        while one != "" {
+            word = one
+            gap = string.index_of(one, " ")
+            one = ""
+            if gap >= 0 { one = string.substring(word, gap + 1, string.length(word))  word = string.substring(word, 0, gap) }
+            large_ = string.ends_with(word, "*") == 1
+            if large_ { word = string.substring(word, 0, string.length(word) - 1) }
+            for (i = 0; i < shown.len; i++) { if shown[i] >= 0 { r = devices.param_at(def, shown[i])  if r.id == word { mine.push(Cell { at: shown[i], large: large_ })  shown[i] = -1 } } }
+        }
+        if mine.len > 0 { out.push(Group { name: "", cells: mine, bands: 0 }) }
+    }
+    // And any that nobody has laid.
+    Cell[] over = []
+    for k in shown { if k >= 0 { over.push(Cell { at: k, large: false }) } }
+    if over.len > 0 { out.push(Group { name: "", cells: over, bands: 0 }) }
+    return out
+}
+
+// They follow each other along rows of at most `most` controls; a group longer than
+// that goes on in the next.
+rows_of(gs: Group[], most: int) -> Row[] {
+    Row[] out = []
+    Group[] row = []
+    used = 0
+    for g in gs {
+        from = 0
+        while from < g.cells.len {
+            n = g.cells.len - from
+            if used > 0 && used + n > most { out.push(Row { groups: row })  Group[] fresh = []  row = fresh  used = 0 }
+            if n > most { n = most }
+            Cell[] part = []
+            for (i = from; i < from + n; i++) { part.push(g.cells[i]) }
+            name = g.name
+            bands = g.bands
+            if from > 0 { name = ""  bands = 0 }
+            row.push(Group { name: name, cells: part, bands: bands })
+            used = used + n
+            from = from + n
+        }
+    }
+    if row.len > 0 { out.push(Row { groups: row }) }
+    return out
+}
