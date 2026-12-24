@@ -1,0 +1,40 @@
+// The light theme, by the original's own cases: its colours in, and what is asked of them.
+import scenekit.light
+import scenekit.light (inked, inked_text, turned)
+import std.spec
+
+// About how light, 0 to 255.
+_bright(hex: int) -> float { return ((hex >> 16) & 255) * 0.3 + ((hex >> 8) & 255) * 0.59 + (hex & 255) * 0.11 }
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "a dark theme, turned light") {
+        spec.it("has light grounds and dark words") callback {
+            t = turned()
+            for ground in [0x101114, 0x1a1b1e, 0x292a2f] { spec.assert_true(_bright(inked(t, ground, 1.0)) > 200.0, "a ground") }
+            for words in [0xe5e5e8, 0xffffff, 0x9d9d9f] { spec.assert_true(_bright(inked(t, words, 1.0)) < 115.0, "words") }
+        }
+        spec.it("keeps what is bright and coloured, and shadows") callback {
+            t = turned()
+            for c in [0x2752f5, 0xec5c9f, 0x4fc57b, 0xf9e8db] { spec.assert_eq(inked(t, c, 1.0), c, "as it was") }
+            spec.assert_eq(inked(t, 0x000000, 0.3), 0x000000, "a shadow")
+            spec.assert_true(_bright(inked(t, 0x18191a, 0.67)) > 200.0, "but a veil is a light one")
+            spec.assert_true(_bright(inked(t, 0xffffff, 0.08)) < 70.0, "and a white one dark")
+        }
+        spec.it("brings bright words down to be read, and lets be what is kept") callback {
+            t = turned()
+            for c in [0xf9c9a8, 0xebc542] { v = _bright(inked_text(t, c))  spec.assert_true(v > 70.0 && v < 130.0, "in the middle: ${v}") }
+            spec.assert_eq(inked_text(t, 0xe5e5e8), inked(t, 0xe5e5e8, 1.0), "grey ones as any grey")
+            spec.assert_eq(inked_text(t, 0xffffff | light.KEEP) & 0xffffff, 0xffffff, "white on a colour stays white")
+        }
+        spec.it("is the same the second time, whichever way it is asked") callback {
+            t = turned()
+            a = inked(t, 0x202124, 1.0)
+            b = inked(t, 0x202124, 0.5)
+            c = inked_text(t, 0x202124)
+            for (i = 0; i < 700; i++) { _x = inked(t, i * 977, 1.0) }
+            spec.assert_true(inked(t, 0x202124, 1.0) == a && inked(t, 0x202124, 0.5) == b && inked_text(t, 0x202124) == c, "each")
+        }
+    }
+    return spec.run_summary(fw)
+}

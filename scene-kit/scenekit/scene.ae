@@ -21,7 +21,7 @@
 
 exports (
     Surface, El, Touch,
-    surface, refresh, set_zoom, surface_widget, surface_of, headless,
+    surface, refresh, set_zoom, set_light, surface_widget, surface_of, headless,
     within, element, column, stacked, gap, used_by, rectangle, bordered, faded, clipped,
     text_at, text_in, text_elided, path_icon, path_icon_in, image_at, modifiers_of, circle, arc_at, line_at, tint, wash,
     touch_area, clicked, double_clicked, right_clicked, dragged, scrolled, moved_over,
@@ -32,6 +32,8 @@ exports (
 )
 
 import ui
+import scenekit.light
+import scenekit.light (Turned)
 import scenekit.paint
 import vg
 import std.list
@@ -72,6 +74,7 @@ struct Touch {
 // Elements are placed in units; a surface shows `z` pixels to each, so a whole
 // interface grows and shrinks by one number (set_zoom).
 struct Surface {
+    light: *Turned       // a light theme's colours, null in the dark
     canvas: int
     z: float
     w: float             // units
@@ -252,7 +255,7 @@ used_by(_ctx: ptr) -> float { e = _ctx as *El  return e.used }
 rectangle(_ctx: ptr, x: float, y: float, w: float, h: float, radius: float, hex: int) -> ptr {
     e = _in(_ctx, x, y, w, h)
     z = e.s.z
-    paint.rounded(e.s.canvas, e.x, e.y, w * z, h * z, radius * z, hex, e.alpha)
+    paint.rounded(e.s.canvas, e.x, e.y, w * z, h * z, radius * z, _ink(e.s, hex, e.alpha), e.alpha)
     return e as ptr
 }
 
@@ -260,7 +263,7 @@ rectangle(_ctx: ptr, x: float, y: float, w: float, h: float, radius: float, hex:
 bordered(_ctx: ptr, x: float, y: float, w: float, h: float, radius: float, width: float, hex: int, a: float) -> ptr {
     e = _in(_ctx, x, y, w, h)
     z = e.s.z
-    paint.rounded_line(e.s.canvas, e.x, e.y, w * z, h * z, radius * z, width * z, hex, a * e.alpha)
+    paint.rounded_line(e.s.canvas, e.x, e.y, w * z, h * z, radius * z, width * z, _ink(e.s, hex, a * e.alpha), a * e.alpha)
     return e as ptr
 }
 
@@ -292,6 +295,14 @@ _trim(t: *Touch, e: *El) {
     t.h = _max(y2 - t.y, 0.0)
 }
 
+// Everything on it in light colours, or as they were written: see light.ae.
+set_light(s: *Surface, on: bool) {
+    if on && s.light == null { s.light = light.turned() }
+    if !on && s.light != null { heap.free(s.light)  s.light = null }
+}
+_ink(s: *Surface, hex: int, a: float) -> int { if s.light == null { return hex } return light.inked(s.light, hex, a) }
+_words(s: *Surface, hex: int) -> int { if s.light == null { return hex } return light.inked_text(s.light, hex) }
+
 _min(a: float, b: float) -> float { if a < b { return a } return b }
 _max(a: float, b: float) -> float { if a > b { return a } return b }
 
@@ -309,7 +320,7 @@ text_at(_ctx: ptr, x: float, mid_y: float, s: string, size: float, weight: int, 
     z = e.s.z
     _say(e, s, e.x + x * z, e.y + mid_y * z)
     if e.s.canvas <= 0 { return }
-    paint.label(e.s.canvas, s, e.x + x * z, e.y + mid_y * z, size * z, weight, hex, e.alpha)
+    paint.label(e.s.canvas, s, e.x + x * z, e.y + mid_y * z, size * z, weight, _words(e.s, hex), e.alpha)
 }
 
 // Text across the element by `align`, centred up and down.
@@ -318,7 +329,7 @@ text_in(_ctx: ptr, s: string, size: float, weight: int, align: int, hex: int) {
     z = e.s.z
     _say(e, s, e.x, e.y + e.h * z / 2.0)
     if e.s.canvas <= 0 { return }
-    paint.label_in(e.s.canvas, s, e.x, e.w * z, e.y + e.h * z / 2.0, size * z, weight, align, hex, e.alpha)
+    paint.label_in(e.s.canvas, s, e.x, e.w * z, e.y + e.h * z / 2.0, size * z, weight, align, _words(e.s, hex), e.alpha)
 }
 
 text_elided(_ctx: ptr, x: float, mid_y: float, w: float, s: string, size: float, weight: int, hex: int) {
@@ -326,7 +337,7 @@ text_elided(_ctx: ptr, x: float, mid_y: float, w: float, s: string, size: float,
     z = e.s.z
     _say(e, s, e.x + x * z, e.y + mid_y * z)
     if e.s.canvas <= 0 { return }
-    paint.label_fit(e.s.canvas, s, e.x + x * z, w * z, e.y + mid_y * z, size * z, weight, hex, e.alpha)
+    paint.label_fit(e.s.canvas, s, e.x + x * z, w * z, e.y + mid_y * z, size * z, weight, _words(e.s, hex), e.alpha)
 }
 
 // A path drawn in a 16 x 16 box, scaled to `size`: filled when `stroke` is 0.
@@ -337,7 +348,7 @@ path_icon_in(_ctx: ptr, d: string, x: float, y: float, size: float, box: float, 
     e = _ctx as *El
     if e.s.canvas <= 0 { return }
     z = e.s.z
-    paint.svg_draw(e.s.canvas, _icon(e.s, d), e.x + x * z, e.y + y * z, size * z, box, stroke * z, hex, e.alpha)
+    paint.svg_draw(e.s.canvas, _icon(e.s, d), e.x + x * z, e.y + y * z, size * z, box, stroke * z, _ink(e.s, hex, e.alpha), e.alpha)
 }
 
 // The path `d` as the surface read it the first time.
@@ -368,7 +379,7 @@ circle(_ctx: ptr, cx: float, cy: float, r: float, hex: int) {
     e = _ctx as *El
     if e.s.canvas <= 0 { return }
     z = e.s.z
-    paint.disc(e.s.canvas, e.x + cx * z, e.y + cy * z, r * z, hex, e.alpha)
+    paint.disc(e.s.canvas, e.x + cx * z, e.y + cy * z, r * z, _ink(e.s, hex, e.alpha), e.alpha)
 }
 
 width_of(_ctx: ptr) -> float { e = _ctx as *El  return e.w }
@@ -389,13 +400,13 @@ arc_at(_ctx: ptr, cx: float, cy: float, r: float, from: float, to: float, width:
     z = e.s.z
     lo = _min(from, to)
     hi = _max(from, to)
-    paint.arc_line(e.s.canvas, e.x + cx * z, e.y + cy * z, r * z, lo - 90.0, hi - 90.0, width * z, hex, a * e.alpha)
+    paint.arc_line(e.s.canvas, e.x + cx * z, e.y + cy * z, r * z, lo - 90.0, hi - 90.0, width * z, _ink(e.s, hex, a * e.alpha), a * e.alpha)
 }
 
 line_at(_ctx: ptr, x1: float, y1: float, x2: float, y2: float, width: float, hex: int, a: float) {
     e = _ctx as *El
     z = e.s.z
-    paint.line(e.s.canvas, e.x + x1 * z, e.y + y1 * z, e.x + x2 * z, e.y + y2 * z, width * z, hex, a * e.alpha)
+    paint.line(e.s.canvas, e.x + x1 * z, e.y + y1 * z, e.x + x2 * z, e.y + y2 * z, width * z, _ink(e.s, hex, a * e.alpha), a * e.alpha)
 }
 
 // A plain box that nothing is placed in, `a` opaque: a grid line, a scrim, one
@@ -403,14 +414,14 @@ line_at(_ctx: ptr, x1: float, y1: float, x2: float, y2: float, width: float, hex
 tint(_ctx: ptr, x: float, y: float, w: float, h: float, hex: int, a: float) {
     e = _ctx as *El
     z = e.s.z
-    paint.fill_rect(e.s.canvas, e.x + x * z, e.y + y * z, w * z, h * z, hex, a * e.alpha)
+    paint.fill_rect(e.s.canvas, e.x + x * z, e.y + y * z, w * z, h * z, _ink(e.s, hex, a * e.alpha), a * e.alpha)
 }
 
 // The same with round corners.
 wash(_ctx: ptr, x: float, y: float, w: float, h: float, radius: float, hex: int, a: float) {
     e = _ctx as *El
     z = e.s.z
-    paint.rounded(e.s.canvas, e.x + x * z, e.y + y * z, w * z, h * z, radius * z, hex, a * e.alpha)
+    paint.rounded(e.s.canvas, e.x + x * z, e.y + y * z, w * z, h * z, radius * z, _ink(e.s, hex, a * e.alpha), a * e.alpha)
 }
 
 // ── Touch areas ──────────────────────────────────────────────────────────────

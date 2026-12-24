@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// light.ae: a light theme out of a dark one. Every colour is written for the dark, and
+// turned as it is drawn: greys and dark tints have their lightness turned over, in OKLCH;
+// what is bright and coloured, and a shadow, stays.
+//
+// Ported to Aether from github.com/devicedaw/device at 2988be7, crates/dstudio-app/src/theme.rs,
+// copyright 2026 Chris Laupama and the Device DAW contributors.
+
+exports ( Turned, turned, inked, inked_text, KEEP )
+
+import std.math
+
+// Added to a colour, it is that in either theme: words on something that keeps its colour.
+const KEEP: int = 0x1000000
+
+const GREY: float = 0.015                // less colourful than this is a grey
+const TINT: float = 0.4                  // and darker than this, coloured or not, a surface
+
+extern cbrt(x: float) -> float
+
+_linear(v: float) -> float { if v <= 0.04045 { return v / 12.92 } return math.pow((v + 0.055) / 1.055, 2.4) }
+_byte(v: float) -> int {
+    x = math.max_float(0.0, math.min_float(1.0, v))
+    if x <= 0.0031308 { x = x * 12.92 } else { x = 1.055 * math.pow(x, 1.0 / 2.4) - 0.055 }
+    return (x * 255.0 + 0.5) as int
+}
+
+// Its lightness and the two axes of its colour.
+_oklab(hex: int) -> (float, float, float) {
+    r = _linear(((hex >> 16) & 255) / 255.0)
+    g = _linear(((hex >> 8) & 255) / 255.0)
+    b = _linear((hex & 255) / 255.0)
+    l = cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
+    m = cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
+    s = cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
+    return 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s, 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+        0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s
+}
+_hex(light: float, a: float, b: float) -> int {
+    l = math.pow(math.max_float(0.0, light + 0.3963377774 * a + 0.2158037573 * b), 3.0)
+    m = math.pow(math.max_float(0.0, light - 0.1055613458 * a - 0.0638541728 * b), 3.0)
+    s = math.pow(math.max_float(0.0, light - 0.0894841775 * a - 1.2914855480 * b), 3.0)
+    return (_byte(4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s) << 16) | (_byte(-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s) << 8) |
+        _byte(-0.0041960863 * l - 0.5118636345 * m + 1.5130102692 * s)
+}
+
+// A window's ground of 0.17 is then 0.97, and its text's 0.92 is 0.22.
+_over(l: float) -> float { return math.max_float(0.0, math.min_float(1.0, 1.14 - l)) }
+
+_plain(hex: int, a: float) -> int {
+    l, x, y = _oklab(hex)
+    colour = math.sqrt(x * x + y * y)
+    if colour >= GREY && l >= TINT { return hex }
+    if a < 0.9 && l < 0.12 { return hex }     // a shadow
+    return _hex(_over(l), x, y)
+}
+// Bright coloured words are too pale on a light ground, and are brought down to be read.
+_words(hex: int) -> int {
+    l, x, y = _oklab(hex)
+    if math.sqrt(x * x + y * y) < GREY || l <= 0.6 { return _plain(hex, 1.0) }
+    return _hex(0.5, x, y)
+}
+
+// Those worked out already, for there are few and each is drawn many times.
+const ROOM: int = 512
+struct Turned { of: int[]  to: int[] }
+turned() -> *Turned {
+    t = heap.new(Turned)
+    t.of = make([]int, ROOM)
+    t.to = make([]int, ROOM)
+    for (i = 0; i < ROOM; i++) { t.of[i] = -1 }
+    return t
+}
+_once(t: *Turned, hex: int, how: int, a: float) -> int {
+    if (hex & KEEP) != 0 { return hex }
+    key = hex | (how << 25)
+    at = ((hex * 31 + (hex >> 9) + how * 157) & 0x7fffffff) % ROOM
+    if t.of[at] == key { return t.to[at] }
+    out = 0
+    if how == 2 { out = _words(hex) } else { out = _plain(hex, a) }
+    t.of[at] = key
+    t.to[at] = out
+    return out
+}
+// A colour drawn `a` opaque, as the light theme has it; and one of words.
+inked(t: *Turned, hex: int, a: float) -> int {
+    how = 0
+    if a < 0.9 { how = 1 }
+    return _once(t, hex, how, a)
+}
+inked_text(t: *Turned, hex: int) -> int { return _once(t, hex, 2, 1.0) }
