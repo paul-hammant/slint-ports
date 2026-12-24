@@ -5,7 +5,8 @@ And how, where it is not plain from the window. Back to [the README](README.md).
 ## Ported
 
 - Timeline: audio, instrument and return tracks; clips moved, trimmed, faded, split,
-  duplicated; markers, loop, snapping, zoom.
+  duplicated, cut, copied and pasted; markers, named, coloured, reordered and copied, which take
+  the clips and automation under them along when that is set; loop, snapping, zoom.
 - Piano roll: draw, move, resize, velocity, quantise.
 - Mixer: faders, pan, sends, mute, solo, meters.
 - Warping: a clip of sound opened in the Clip tab follows the song's tempo, from its own,
@@ -112,7 +113,7 @@ And how, where it is not plain from the window. Back to [the README](README.md).
 ## Not ported
 
 MIDI on other than Linux; AU, VST3 and CLAP plugins; Smart Fill, the assistant and MCP;
-the settings' pages for plugins, downloads and privacy, and moving clips with their section.
+the settings' pages for plugins, downloads and privacy; more than one clip selected at a time.
 
 ## Sound and time
 

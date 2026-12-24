@@ -15,6 +15,7 @@ import core.model (TrackKind)
 import engine.desk
 import std.os
 import scenekit.menu
+import ui.selection
 import ui.session
 import ui.studio
 import ui.studio (Studio)
@@ -60,7 +61,7 @@ pressed(st: *Studio, key: string, mods: int, mac: bool) -> bool {
         return true
     }
     if chord == "escape" { return _escape(st) }
-    i = keymap.action_for(st.keys, chord, st.track > 0, st.clip > 0, st.asking.typing)
+    i = keymap.action_for(st.keys, chord, st.track > 0, st.clip > 0 || selection.marked(st) > 0, st.asking.typing)
     if i < 0 { return false }
     // The song waits while the settings are over it.
     if st.panel.shown && keymap.id_of(i) != "app.settings" { return false }
@@ -96,9 +97,12 @@ act(st: *Studio, i: int) {
     if id == "edit.redo" { studio.redo(st) }
     if id == "clip.split_at_marker" { studio.split_at_playhead(st) }
     if id == "clip.reverse" { t, k = model.find_clip(st.doc.project, st.clip)  if t >= 0 { warping.toggle_reverse(st, st.doc.project.tracks[t].clips[k]) } }
-    if id == "clip.duplicate" || id == "track.duplicate" { studio.duplicate_selected(st) }
+    if id == "clip.duplicate" || id == "track.duplicate" { selection.duplicate(st) }
     if id == "clip.insert_midi" { studio.add_midi_clip(st, st.track, studio.snap_to(st, studio.playhead(st))) }
-    if id == "clip.delete" || id == "track.delete" { studio.delete_selected(st) }
+    if id == "clip.delete" || id == "track.delete" { selection.remove(st) }
+    if id == "clip.cut" { selection.cut(st) }
+    if id == "edit.copy" { selection.copy(st) }
+    if id == "edit.paste" { selection.paste(st) }
     if id == "tool.scissors" { st.tool = 1 - st.tool  studio.changed(st) }
     if id == "track.group" { studio.group_selected(st) }
     if id == "track.ungroup" { studio.ungroup_selected(st) }

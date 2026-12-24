@@ -1,0 +1,156 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// marker_band.ae: the markers under the ruler. One is chosen by a press, which also puts the
+// playhead at its start; dragged to another place among them, or longer by its end; and named
+// by two presses, which on none of them add one.
+
+exports ( marker_band )
+
+import core.command (SetSection, MoveSection)
+import core.markers
+import core.model
+import core.model (Section)
+import scenekit.menu
+import scenekit.menu (MenuItem)
+import scenekit.paint
+import scenekit.scene
+import scenekit.scene (element, rectangle, text_elided, path_icon, touch_area, clicked, double_clicked, right_clicked, dragged)
+import ui.icons
+import ui.selection
+import ui.studio
+import ui.studio (Studio)
+import ui.tokens
+
+const HIGH: float = 13.0
+const EDGE: float = 6.0
+const SLOP: float = 3.0              // a press that moves less is no drag
+
+// In the order they are in, or would be if the one that is dragged were let go of now.
+_as_dragged(st: *Studio) -> Section[] {
+    Section[] rest = []
+    held = Section { id: 0, name: "", color: 0, length: 0 }
+    for s in st.doc.project.sections {
+        if s.id == st.marks.dragged && st.marks.to >= 0 { held = s  continue }
+        one = s
+        if s.id == st.marks.dragged { one.length = st.marks.length }
+        rest.push(one)
+    }
+    if held.id == 0 { return rest }
+    Section[] out = []
+    for (i = 0; i <= rest.len; i++) {
+        if i == st.marks.to { out.push(held) }
+        if i < rest.len { out.push(rest[i]) }
+    }
+    return out
+}
+
+marker_band(_ctx: ptr, st: *Studio, y: float, w: float) {
+    element(_ctx, 0.0, y, w, HIGH) {
+        touch_area("Markers") {
+            clicked() callback { if st.marks.chosen != 0 { selection.choose_marker(st, 0) } }
+            double_clicked() callback { selection.new_marker(st, -1) }
+        }
+    }
+    long at = 0
+    for s in _as_dragged(st) {
+        x = studio.tick_to_x(st, at)
+        sw = s.length * st.px_per_tick
+        if x < w && x + sw > 0.0 { _marker(_ctx, st, s, at, x, y, sw) }
+        at = at + s.length
+    }
+    element(_ctx, studio.tick_to_x(st, at) + 2.0, y, HIGH, HIGH) {
+        path_icon(icons.PLUS, 1.0, 1.0, 11.0, 1.3, tokens.TERTIARY)
+        touch_area("Add marker") { clicked() callback { selection.new_marker(st, -1) } }
+    }
+}
+
+_marker(_ctx: ptr, st: *Studio, s: Section, at: long, x: float, y: float, w: float) {
+    hex = markers.shown(s.color)
+    ink = paint.darker(hex, 4.5) | tokens.KEEP
+    if s.id == st.marks.dragged { hex = paint.mix(0xffffff, hex, 0.14) } else if s.id == selection.marked(st) { hex = paint.mix(0xffffff, hex, 0.08) }
+    rectangle(_ctx, x, y, w - 0.5, HIGH, 1.7, hex) {
+        text_elided(5.0, 6.5, w - 10.0, s.name, 8.5, paint.BOLD, ink)
+        mx, my = menu.window_xy(0.0, 0.0)
+        touch_area("Marker ${s.name} ${s.id}") {
+            dragged() callback |phase: int, px: float, _y: float| { _carry(st, s, at, phase, px) }
+            double_clicked() callback { studio.ask(st, "Rename marker", s.name) callback |name: string| { selection.name_marker(st, s, name) } }
+            right_clicked() callback |px: float, py: float| { _menu(st, s, px + mx, py + my) }
+        }
+        element(w - EDGE, 0.0, EDGE, HIGH) {
+            touch_area("End of marker ${s.name} ${s.id}") {
+                dragged() callback |phase: int, px: float, _y: float| { _pull(st, s, at, phase, px - EDGE / 2.0) }
+            }
+        }
+    }
+}
+
+// `at` is where it started when it was taken hold of.
+_carry(st: *Studio, s: Section, at: long, phase: int, px: float) {
+    if phase == scene.DRAG_START {
+        st.grab_x = px
+        selection.choose_marker(st, s.id)
+        studio.seek(st, at)
+        return
+    }
+    p = st.doc.project
+    from = model.find_section(p, s.id)
+    if from < 0 { st.marks.dragged = 0  return }
+    if st.marks.dragged != s.id && px - st.grab_x < SLOP && st.grab_x - px < SLOP { return }
+    st.marks.dragged = s.id
+    long there = at + (px / st.px_per_tick) as long
+    if there < 0 { there = 0 }
+    st.marks.to = markers.place_at(p, from, there)
+    if phase == scene.DRAG_END {
+        st.marks.dragged = 0
+        if st.marks.to != from { selection.edit_marker(st, MoveSection { section: s.id, index: st.marks.to }) }
+    }
+    studio.changed(st)
+}
+
+_pull(st: *Studio, s: Section, at: long, phase: int, dx: float) {
+    if phase == scene.DRAG_START { selection.choose_marker(st, s.id)  return }
+    st.marks.dragged = s.id
+    st.marks.to = -1
+    st.marks.length = markers.pull_to(st.doc.project, at, at + s.length + (dx / st.px_per_tick) as long)
+    if phase == scene.DRAG_END {
+        st.marks.dragged = 0
+        if st.marks.length != s.length { selection.edit_marker(st, SetSection { section: s.id, name: s.name, color: s.color, length: st.marks.length }) }
+    }
+    studio.changed(st)
+}
+
+_menu(st: *Studio, s: Section, x: float, y: float) {
+    selection.choose_marker(st, s.id)
+    MenuItem[] items = []
+    items.push(menu.item(0, "Cut", "Ctrl+X", false))
+    items.push(menu.item(1, "Copy", "Ctrl+C", false))
+    if st.marks.content != null { items.push(menu.item(2, "Paste after it", "Ctrl+V", false)) }
+    items.push(menu.item(3, "Duplicate", "Ctrl+D", false))
+    items.push(menu.rule())
+    items.push(menu.item(4, "Rename…", "", false))
+    items.push(menu.item(5, "Colour…", "", false))
+    items.push(menu.item(6, "Insert marker before", "", false))
+    items.push(menu.item(7, "Insert marker after", "", false))
+    items.push(menu.rule())
+    items.push(menu.item(8, "Delete marker", "Del", false))
+    items.push(menu.item(9, "Clear all markers", "", false))
+    studio.open_menu(st, items, x, y) callback |i: int| {
+        if i == 0 { selection.cut_marker(st, s.id) }
+        if i == 1 { selection.copy_marker(st, s.id) }
+        if i == 2 { selection.paste_marker(st, s.id) }
+        if i == 3 { selection.duplicate_marker(st, s.id) }
+        if i == 4 { studio.ask(st, "Rename marker", s.name) callback |name: string| { selection.name_marker(st, s, name) } }
+        if i == 5 { _colors(st, s, x, y) }
+        if i == 6 { selection.new_marker(st, model.find_section(st.doc.project, s.id)) }
+        if i == 7 { selection.new_marker(st, model.find_section(st.doc.project, s.id) + 1) }
+        if i == 8 { selection.remove_marker(st, s.id) }
+        if i == 9 { selection.clear_markers(st) }
+    }
+}
+_colors(st: *Studio, s: Section, x: float, y: float) {
+    MenuItem[] items = []
+    for (i = 0; i < markers.NAMES.len; i++) { items.push(menu.item(i, markers.NAMES[i], "", markers.PALETTE[i] == s.color)) }
+    studio.open_menu(st, items, x, y) callback |i: int| { selection.color_marker(st, s, markers.PALETTE[i]) }
+}

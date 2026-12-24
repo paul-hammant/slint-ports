@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// selection.ae: what is done to whatever is selected, a marker or a clip or a track: cut,
+// copied, pasted, copied beside itself, deleted. And each edit of a marker, which takes the
+// clips under it along when the settings say that it does.
+
+exports ( cut, copy, paste, paste_at, duplicate, remove, marked, choose_marker, edit_marker, new_marker, copy_marker, cut_marker, paste_marker, duplicate_marker, remove_marker, clear_markers, name_marker, color_marker )
+
+import core.command
+import core.command (Command, AddClip, AddMidiClip, AddSection, RemoveSection, SetSection, Batch)
+import core.markers
+import core.markers (Content)
+import core.model
+import core.model (Track, TrackKind, Section)
+import std.string
+import ui.studio
+import ui.studio (Studio, Clipboard)
+
+// ── Whichever it is ────────────────────────────────────────────────────────
+
+// The marker that is chosen, 0 for none; a clip that is comes before it.
+marked(st: *Studio) -> long {
+    if st.clip > 0 || model.find_section(st.doc.project, st.marks.chosen) < 0 { return 0 }
+    return st.marks.chosen
+}
+
+copy(st: *Studio) { id = marked(st)  if id > 0 { copy_marker(st, id) } else { _copy_clip(st) } }
+cut(st: *Studio) {
+    id = marked(st)
+    if id > 0 { cut_marker(st, id) } else if _copy_clip(st) { studio.delete_selected(st) }
+}
+// A marker after the one that is chosen; or a clip.
+paste(st: *Studio) {
+    id = marked(st)
+    if id > 0 && st.marks.content != null { paste_marker(st, id) } else {
+        long beat = (studio.playhead(st) + model.PPQ / 2) / model.PPQ * model.PPQ
+        paste_at(st, st.track, beat)
+    }
+}
+duplicate(st: *Studio) { id = marked(st)  if id > 0 { duplicate_marker(st, id) } else { studio.duplicate_selected(st) } }
+remove(st: *Studio) { id = marked(st)  if id > 0 { remove_marker(st, id) } else { studio.delete_selected(st) } }
+
+// ── A clip ─────────────────────────────────────────────────────────────────
+
+_copy_clip(st: *Studio) -> bool {
+    p = st.doc.project
+    i, j = model.find_clip(p, st.clip)
+    if i >= 0 { st.sound_held = p.tracks[i].clips[j]  st.clipboard = Clipboard.Sound } else {
+        i, j = model.find_midi(p, st.clip)
+        if i < 0 { return false }
+        st.notes_held = model.copy_midi(p.tracks[i].midi[j])
+        st.clipboard = Clipboard.Notes
+    }
+    st.held_from = p.tracks[i].id
+    return true
+}
+
+// On that track if it takes such a clip, or else on the one that it came from.
+paste_at(st: *Studio, on: long, at: long) {
+    if st.clipboard == Clipboard.Nothing { return }
+    p = st.doc.project
+    kind = TrackKind.Instrument
+    if st.clipboard == Clipboard.Sound { kind = TrackKind.Audio }
+    to = model.track_index(p, on)
+    if to >= 0 { if p.tracks[to].kind != kind { to = -1 } }
+    if to < 0 { to = model.track_index(p, st.held_from) }
+    if to < 0 { studio.say(st, "There is no track to paste that on")  studio.changed(st)  return }
+    id = p.next_id
+    track = p.tracks[to].id
+    done = false
+    if kind == TrackKind.Audio {
+        c = st.sound_held
+        c.id = id
+        c.start = at
+        done = studio.run(st, AddClip { track: track, clip: c })
+    } else {
+        m = model.copy_midi(st.notes_held)
+        m.id = id
+        m.start = at
+        done = studio.run(st, AddMidiClip { track: track, clip: m })
+    }
+    if done { studio.select_clip(st, id) }
+}
+
+// ── A marker ───────────────────────────────────────────────────────────────
+
+choose_marker(st: *Studio, id: long) { st.clip = 0  st.marks.chosen = id  studio.changed(st) }
+
+edit_marker(st: *Studio, c: Command) -> bool { return _filled(st, c, 0, heap.new(Content)) }
+
+// With what is to be put in the marker `id`, if it is a new one.
+_filled(st: *Studio, c: Command, id: long, with: *Content) -> bool {
+    studio.end_gesture(st)
+    if st.prefs.follow { return studio.run(st, markers.edit(st.doc.project, c, id, with)) }
+    return studio.run(st, c)
+}
+
+_put(st: *Studio, at: int, like: Section, with: *Content) {
+    id = st.doc.project.next_id
+    if _filled(st, AddSection { index: at, section: Section { id: id, name: like.name, color: like.color, length: like.length } }, id, with) { choose_marker(st, id) }
+}
+
+// Eight bars, at a place among the others, -1 for the end.
+new_marker(st: *Studio, at: int) {
+    p = st.doc.project
+    _put(st, at, Section { id: 0, name: "Marker ${p.sections.len + 1}", color: markers.next_color(p), length: model.ticks_per_bar(p) * markers.BARS }, heap.new(Content))
+}
+duplicate_marker(st: *Studio, id: long) {
+    p = st.doc.project
+    i = model.find_section(p, id)
+    if i >= 0 { _put(st, i + 1, p.sections[i], markers.capture(p, id)) }
+}
+copy_marker(st: *Studio, id: long) {
+    p = st.doc.project
+    i = model.find_section(p, id)
+    if i < 0 { return }
+    st.marks.copied = p.sections[i]
+    st.marks.content = markers.capture(p, id)
+}
+cut_marker(st: *Studio, id: long) { copy_marker(st, id)  remove_marker(st, id) }
+paste_marker(st: *Studio, after: long) {
+    if st.marks.content == null { return }
+    _put(st, model.find_section(st.doc.project, after) + 1, st.marks.copied, st.marks.content)
+}
+remove_marker(st: *Studio, id: long) {
+    if st.marks.chosen == id { st.marks.chosen = 0 }
+    edit_marker(st, RemoveSection { section: id })
+}
+// The names over the song alone: nothing goes along with these.
+clear_markers(st: *Studio) {
+    Command[] all = []
+    for s in st.doc.project.sections { all.push(RemoveSection { section: s.id }) }
+    st.marks.chosen = 0
+    if all.len > 0 { studio.run(st, Batch { label: "Clear All Markers", commands: all }) }
+}
+name_marker(st: *Studio, s: Section, name: string) {
+    n = string.trim(name)
+    if n != "" && n != s.name { edit_marker(st, SetSection { section: s.id, name: n, color: s.color, length: s.length }) }
+}
+color_marker(st: *Studio, s: Section, c: int) {
+    if c != s.color { edit_marker(st, SetSection { section: s.id, name: s.name, color: c, length: s.length }) }
+}

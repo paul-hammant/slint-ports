@@ -15,11 +15,11 @@ import scenekit.scene (within, element, rectangle, bordered, clipped, faded, tex
     tint, wash, line_at, touch_area, clicked, double_clicked, right_clicked, dragged, scrolled, width_of, height_of, hovering)
 import core.automation
 import core.command
-import core.command (SetTrackGain, SetTrackPan, SetTrackColor, SetSection, AddSection, RemoveSection, TrimClip, ResizeMidiClip,
+import core.command (SetTrackGain, SetTrackPan, SetTrackColor, TrimClip, ResizeMidiClip,
     SetClipEnabled, SetClipFades, SetLoop, Flag)
 import core.groups
 import core.model
-import core.model (Project, Track, TrackKind, Clip, MidiClip, Section, What)
+import core.model (Project, Track, TrackKind, Clip, MidiClip, What)
 import core.taper
 import engine.desk
 import core.tempo
@@ -31,11 +31,13 @@ import std.math
 import ui.auto
 import ui.icons
 import ui.lanes
+import ui.marker_band (marker_band)
 import ui.lanes (offer, lane_pill)
+import ui.selection
 import ui.session
 import ui.sampling
 import ui.studio
-import ui.studio (Studio)
+import ui.studio (Studio, Clipboard)
 import ui.tokens
 import ui.wave_view
 import ui.widgets
@@ -48,8 +50,6 @@ const CLIP_HEAD: float = 13.6
 const EDGE: float = 5.0           // how near a clip's end takes hold of it
 
 const TEMPO_INK: int = 0x8f9cc4
-
-const SECTION_COLORS[] = [0x72b5d7, 0x5ee68f, 0xec5c9f, 0xe3aa4b, 0x9b88f6]
 
 timeline(_ctx: ptr, st: *Studio) {
     w = width_of(_ctx)
@@ -279,12 +279,14 @@ _lane_menu(st: *Studio, track: long, kind: TrackKind, x: float, y: float) {
     MenuItem[] items = []
     if kind == TrackKind.Instrument { items.push(menu.item(0, "Insert empty MIDI clip", "", false)) }
     if kind == TrackKind.Audio { items.push(menu.item(1, "Import audio…", "Ctrl+I", false)) }
-    items.push(menu.item(2, "Add marker here", "", false))
+    if st.clipboard != Clipboard.Nothing { items.push(menu.item(4, "Paste here", "", false)) }
+    items.push(menu.item(2, "Add marker at the end", "", false))
     items.push(menu.item(3, "Move the playhead here", "", false))
     studio.open_menu(st, items, x, y) callback |i: int| {
         if i == 0 { studio.add_midi_clip(st, track, at) }
         if i == 1 { studio.select_track(st, track)  studio.import_audio(st) }
-        if i == 2 { _add_section(st) }
+        if i == 2 { selection.new_marker(st, -1) }
+        if i == 4 { selection.paste_at(st, track, at) }
         if i == 3 { studio.seek(st, at) }
     }
 }
@@ -333,7 +335,7 @@ _ruler(_ctx: ptr, st: *Studio, w: float) {
     _tempo_marks(_ctx, st, w, step)
     _loop_bar(_ctx, st, w)
     tint(_ctx, 0.0, LANES - TOP - 0.5, w, 0.5, tokens.SEPARATOR, 1.0)
-    _markers(_ctx, st, w)
+    marker_band(_ctx, st, MARKERS, w)
 }
 
 // Each tempo change by the bar numbers, clear of the one before it (`step` ticks
@@ -379,71 +381,6 @@ _loop_bar(_ctx: ptr, st: *Studio, w: float) {
                 if phase == scene.DRAG_END { studio.end_gesture(st) }
             }
         }
-    }
-}
-
-_markers(_ctx: ptr, st: *Studio, w: float) {
-    p = st.doc.project
-    long at = 0
-    for s in p.sections {
-        x = studio.tick_to_x(st, at)
-        sw = s.length * st.px_per_tick
-        if x < w && x + sw > 0.0 {
-            rectangle(_ctx, x, MARKERS, sw - 0.5, 13.0, 1.0, s.color) {
-                text_elided(5.0, 6.5, sw - 10.0, s.name, 8.5, paint.BOLD, paint.darker(s.color, 4.5) | tokens.KEEP)
-                mx, my = menu.window_xy(0.0, 0.0)
-                touch_area("Marker ${s.name}") {
-                    clicked() callback { return }
-                    double_clicked() callback { _rename_section(st, s) }
-                    right_clicked() callback |px: float, py: float| { _section_menu(st, s, px + mx, py + my) }
-                }
-                element(sw - 6.0, 0.0, 6.0, 13.0) {
-                    touch_area("End of marker ${s.name}") {
-                        dragged() callback |phase: int, px: float, _y: float| {
-                            long to = studio.snap_to(st, s.length + ((px - 3.0) / st.px_per_tick) as long)
-                            if to >= model.PPQ { studio.run(st, SetSection { section: s.id, name: s.name, color: s.color, length: to }) }
-                            if phase == scene.DRAG_END { studio.end_gesture(st) }
-                        }
-                    }
-                }
-            }
-        }
-        at = at + s.length
-    }
-    x = studio.tick_to_x(st, at)
-    element(_ctx, x + 2.0, MARKERS, 13.0, 13.0) {
-        path_icon(icons.PLUS, 1.0, 1.0, 11.0, 1.3, tokens.TERTIARY)
-        touch_area("Add marker") { clicked() callback { _add_section(st) } }
-    }
-}
-
-_add_section(st: *Studio) {
-    p = st.doc.project
-    n = p.sections.len
-    s = Section { id: p.next_id, name: "Marker ${n + 1}", color: SECTION_COLORS[n % 5], length: model.ticks_per_bar(p) * 4 }
-    studio.run(st, AddSection { index: -1, section: s })
-}
-
-_rename_section(st: *Studio, s: Section) {
-    studio.ask(st, "Rename marker", s.name) callback |name: string| {
-        studio.run(st, SetSection { section: s.id, name: name, color: s.color, length: s.length })
-    }
-}
-
-_section_menu(st: *Studio, s: Section, x: float, y: float) {
-    MenuItem[] items = []
-    items.push(menu.item(0, "Rename…", "", false))
-    items.push(menu.item(1, "Next colour", "", false))
-    items.push(menu.rule())
-    items.push(menu.item(2, "Delete marker", "", false))
-    studio.open_menu(st, items, x, y) callback |i: int| {
-        if i == 0 { _rename_section(st, s) }
-        if i == 1 {
-            k = 0
-            for (c = 0; c < 5; c++) { if SECTION_COLORS[c] == s.color { k = c + 1 } }
-            studio.run(st, SetSection { section: s.id, name: s.name, color: SECTION_COLORS[k % 5], length: s.length })
-        }
-        if i == 2 { studio.run(st, RemoveSection { section: s.id }) }
     }
 }
 
@@ -726,7 +663,11 @@ _clip_menu(st: *Studio, id: long, disabled: bool, x: float, y: float) {
     MenuItem[] items = []
     ci, cj = model.find_clip(st.doc.project, id)
     if ci >= 0 { items = session.take_menu_items(st.doc.project.tracks[ci].clips[cj]) }
-    items.push(menu.item(0, "Split at the playhead", "S", false))
+    items.push(menu.item(6, "Cut", "Ctrl+X", false))
+    items.push(menu.item(7, "Copy", "Ctrl+C", false))
+    if st.clipboard != Clipboard.Nothing { items.push(menu.item(8, "Paste at the playhead", "Ctrl+V", false)) }
+    items.push(menu.rule())
+    items.push(menu.item(0, "Split at the playhead", "Ctrl+E", false))
     items.push(menu.item(1, "Duplicate", "Ctrl+D", false))
     if disabled { items.push(menu.item(2, "Enable", "0", false)) } else { items.push(menu.item(2, "Disable", "0", false)) }
     if ci >= 0 { items.push(menu.item(4, "Send to Sampler", "", false)) } else { items.push(menu.item(5, "Export MIDI…", "", false)) }
@@ -735,6 +676,9 @@ _clip_menu(st: *Studio, id: long, disabled: bool, x: float, y: float) {
     studio.open_menu(st, items, x, y) callback |i: int| {
         if i == 4 { sampling.send_to_sampler(st, id) }
         if i == 5 { studio.export_midi(st, id) }
+        if i == 6 { selection.cut(st) }
+        if i == 7 { selection.copy(st) }
+        if i == 8 { selection.paste(st) }
         if i == 0 { studio.split_at_playhead(st) }
         if i == 1 { studio.duplicate_selected(st) }
         if i == 2 { studio.run(st, SetClipEnabled { clip: id, enabled: disabled }) }

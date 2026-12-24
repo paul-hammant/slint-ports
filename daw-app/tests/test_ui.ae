@@ -48,6 +48,7 @@ import ui.routing
 import ui.sampling
 import ui.keys (load_keys, pressed, act, record_key, clear_key, reset_keys, pick_preset)
 import ui.panel (settings_panel)
+import ui.selection
 import ui.studio
 import ui.studio (Studio, Host, Heard, Reeled)
 import ui.timeline (timeline)
@@ -513,11 +514,89 @@ main() {
             m = show_menu(st)
             press(t, "Add marker")
             spec.assert_true(shows(t, "Marker 1"), "there")
-            drag_to(t, "End of marker Marker 1", 3840 * st.px_per_tick, 0.0)
-            spec.assert_eq_long(st.doc.project.sections[0].length, 3840 * 5, "a bar longer")
-            press_right(t, "Marker Marker 1")
+            id = st.doc.project.sections[0].id
+            drag_to(t, "End of marker Marker 1 ${id}", 3840 * st.px_per_tick, 0.0)
+            spec.assert_eq_long(st.doc.project.sections[0].length, 3840 * 9, "a bar longer")
+            press_right(t, "Marker Marker 1 ${id}")
             press(m, "Menu Delete marker")
             spec.assert_eq(st.doc.project.sections.len, 0, "gone")
+        }
+        spec.it("reorders, names and colours markers, and clears them") callback {
+            st = studio_with(demo.demo_song(), world())
+            st.scroll_x = 0.0
+            t = show_timeline(st)
+            m = show_menu(st)
+            p = st.doc.project
+            intro = p.sections[0].id
+            drag_to(t, "Marker Intro ${intro}", 3840 * 6 * st.px_per_tick, 0.0)
+            spec.assert_true(p.sections[0].name == "Verse" && p.sections[1].id == intro, "after the verse")
+            spec.assert_true(selection.marked(st) == intro, "and chosen")
+            press_right(t, "Marker Intro ${intro}")
+            press(m, "Menu Colour…")
+            press(m, "Menu Olive")
+            spec.assert_eq(p.sections[1].color, 0xb8c040, "olive")
+            press_right(t, "Marker Intro ${intro}")
+            press(m, "Menu Rename…")
+            studio.answer(st, "  Opening ")
+            spec.assert_str_eq(p.sections[1].name, "Opening", "named")
+            press_right(t, "Marker Opening ${intro}")
+            press(m, "Menu Insert marker before")
+            spec.assert_eq(model.find_section(p, intro), 2, "one before it")
+            press_right(t, "Marker Opening ${intro}")
+            press(m, "Menu Clear all markers")
+            spec.assert_eq(p.sections.len, 0, "none")
+            studio.undo(st)
+            spec.assert_eq(p.sections.len, 6, "all back at once")
+        }
+        spec.it("takes the clips along with a marker when that is set, and not otherwise") callback {
+            w = world()
+            st = studio_with(model.default_project(), w)
+            t = show_timeline(st)
+            m = show_menu(st)
+            g = show_settings(st, settings.GENERAL)
+            p = st.doc.project
+            press(t, "Add marker")
+            press(t, "Add marker")
+            studio.add_midi_clip(st, 2, 3840 * 9)
+            second = p.sections[1].id
+            selection.choose_marker(st, second)
+            selection.duplicate(st)
+            spec.assert_true(p.sections.len == 3 && p.tracks[1].midi.len == 1, "a marker alone")
+            studio.undo(st)
+            press(g, "Sections move clips")
+            studio.open_settings(st, -1)
+            spec.assert_contains(w.kept, "markers=move-clips", "kept")
+            drag_to(t, "Marker Marker 2 ${second}", 0.0 - 3840 * 12 * st.px_per_tick, 0.0)
+            spec.assert_true(p.sections[0].id == second && p.tracks[1].midi[0].start == 3840, "to the front, with its clip")
+            pressed(st, "c", 2, false)
+            pressed(st, "v", 2, false)
+            spec.assert_true(p.sections.len == 3 && p.tracks[1].midi.len == 2 && p.tracks[1].midi[1].start == 3840 * 9, "copied with it")
+            pressed(st, "Delete", 0, false)
+            spec.assert_true(p.sections.len == 2 && p.tracks[1].midi.len == 1, "and deleted with it")
+        }
+        spec.it("cuts, copies and pastes a clip, on a track that takes it") callback {
+            st = fresh()
+            p = st.doc.project
+            m = show_menu(st)
+            studio.add_midi_clip(st, 2, 0)
+            first = st.clip
+            selection.copy(st)
+            studio.select_track(st, 1)
+            studio.seek(st, 3840 * 2 + 100)
+            selection.paste(st)
+            ms = p.tracks[1].midi
+            spec.assert_true(ms.len == 2 && ms[1].start == 3840 * 2 && st.clip == ms[1].id && st.clip != first, "at the beat, where it came from")
+            selection.cut(st)
+            spec.assert_eq(p.tracks[1].midi.len, 1, "cut")
+            t = show_timeline(st)
+            x, y, _w, _h = touch_box(t, "Lane 2")
+            scene.pointer_move(t, x + 3840 * 5 * st.px_per_tick + 1.0, y + 10.0)
+            press_right_at(t, "Lane 2", 3840 * 5 * st.px_per_tick + 1.0, 10.0)
+            press(m, "Menu Paste here")
+            spec.assert_true(p.tracks[1].midi.len == 2 && p.tracks[1].midi[1].start == 3840 * 5, "and put where it was asked for")
+            studio.adopt(st, model.default_project(), "")
+            selection.paste(st)
+            spec.assert_eq(st.doc.project.tracks[1].midi.len, 0, "not into another song")
         }
         spec.it("hides the returns, and zooms the song to fit") callback {
             st = studio_with(demo.demo_song(), world())

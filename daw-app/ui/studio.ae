@@ -9,7 +9,7 @@
 // Everything outside the window (files, dialogs, the clock) is behind Host.
 
 exports (
-    Kept, Studio, Host, Heard, Reeled, new_studio, watch, changed, moved,
+    Kept, Studio, Clipboard, Host, Heard, Reeled, new_studio, watch, changed, moved,
     run, undo, redo, end_gesture, say,
     select_track, select_clip, selected_track, set_gain, set_flag, toggle_flag, add_track, add_instrument_track, delete_selected,
     place_clip, split_at, split_at_playhead, duplicate_selected, add_midi_clip, set_send_level, add_return, group_selected, ungroup_selected, set_output, move_track, row_shown, is_folded, toggle_fold, add_device,
@@ -45,7 +45,9 @@ import core.meters
 import core.meters (Meters)
 import core.model
 import core.node
-import core.model (Project, TrackKind, Clip, MidiClip, Note, Asset, Device, Link, Param, Lane, Target, Point, What)
+import core.model (Project, TrackKind, Clip, MidiClip, Note, Asset, Device, Link, Param, Lane, Target, Point, What, Section)
+import core.markers
+import core.markers (Content)
 import core.notes
 import core.persist
 import core.taper
@@ -145,6 +147,18 @@ struct Pull {
 // A kind of device's pages, and how many bands each is of.
 struct Laid { def: int  pages: string[]  bands: int[] }
 struct Page { device: long  at: int  band: int  layer: int }
+// The marker that is chosen, 0 for none, and one that is being dragged: to where among the
+// others, or with its end pulled to how long. And what was last cut or copied, a marker with
+// what was in it or a clip: see selection.ae.
+struct Marks {
+    chosen: long
+    dragged: long
+    to: int              // -1 while it is its end that is
+    length: long
+    content: *Content    // null until one was copied
+    copied: Section
+}
+enum Clipboard { Nothing, Sound, Notes }
 struct Studio {
     doc: *Document
     desk: *Desk          // the engine, on its own thread: it has a copy of the song
@@ -221,6 +235,11 @@ struct Studio {
     tempo_at: long       // and where the playhead was: the change in effect there
     auto: *Auto          // see auto.ae and lanes.ae
     // Recording: see session.ae
+    marks: *Marks
+    clipboard: Clipboard // and what is on it, with the track it was on
+    sound_held: Clip
+    notes_held: MidiClip
+    held_from: long
     panel: *Panel
     keys: *Keymap        // see keys.ae
     prefs: *Prefs
@@ -272,6 +291,7 @@ new_studio(p: @keep *Project, d: @keep *Desk, host: @keep Host) -> *Studio {
     st.menu = menu.new_menu()
     st.asking = question.new_question()
     st.prefs = prefs.new_prefs()
+    st.marks = heap.new(Marks)
     st.panel = heap.new(Panel)
     st.panel.typed = ""
     st.panel.sought = ""
@@ -523,7 +543,7 @@ _forget_gone(st: *Studio) {
 
 // ── Selection ──────────────────────────────────────────────────────────────
 
-select_track(st: *Studio, id: long) { st.track = id  st.clip = 0  changed(st) }
+select_track(st: *Studio, id: long) { st.marks.chosen = 0  st.track = id  st.clip = 0  changed(st) }
 
 select_clip(st: *Studio, id: long) {
     p = st.doc.project
@@ -533,6 +553,7 @@ select_clip(st: *Studio, id: long) {
     if st.clip != id { st.note = 0 }
     if st.clip != id { _show_notes(st, id) }
     st.clip = id
+    st.marks.chosen = 0
     st.mixer = false
     changed(st)
 }
@@ -1133,6 +1154,8 @@ adopt(st: *Studio, p: @keep *Project, folder: string) {
     desk.forget_sounds(st.desk)
     st.doc = document.new_document(p)
     st.folder = folder
+    st.marks = heap.new(Marks)
+    st.clipboard = Clipboard.Nothing
     st.clip = 0
     st.track = 0
     st.paused = false
