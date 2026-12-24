@@ -1,0 +1,142 @@
+// Markers: their colours, where a drag puts them, and the song going along with them.
+import core.command (Command, AddSection, RemoveSection, SetSection, MoveSection)
+import core.document
+import core.document (Document)
+import core.automation
+import core.markers
+import core.markers (Content)
+import core.model
+import core.model (Project, TrackKind, Clip, MidiClip, Note, Lane, Point, Section, What, Asset)
+import core.persist
+import std.spec
+
+const BAR: long = 3840
+
+mark(id: long, bars: long) -> Section { return Section { id: id, name: "M${id}", color: 0x50b8b0, length: bars * BAR } }
+part(id: long, bar: long) -> MidiClip {
+    Note[] ns = []
+    ns.push(Note { id: 1, pitch: 60, start: 0, length: 240, velocity: 100 })
+    return MidiClip { id: id, name: "P${id}", start: bar * BAR, length: BAR, notes: ns }
+}
+// Two markers of eight bars (1, 2); on the instrument track (12) a clip in each (20, 21) and
+// one after them (22), with a point of its volume in each.
+song() -> *Project {
+    p = model.new_project()
+    p.tracks.push(model.new_track(11, TrackKind.Audio, "Audio", 0))
+    p.tracks.push(model.new_track(12, TrackKind.Instrument, "Keys", 1))
+    p.sections.push(mark(1, 8))
+    p.sections.push(mark(2, 8))
+    p.tracks[1].midi.push(part(20, 2))
+    p.tracks[1].midi.push(part(21, 9))
+    p.tracks[1].midi.push(part(22, 20))
+    Point[] ps = []
+    ps.push(Point { at: BAR, value: -6.0, curve: 0.0 })
+    ps.push(Point { at: BAR * 10, value: 0.0, curve: 0.0 })
+    p.tracks[1].lanes.push(Lane { target: automation.target(What.Volume), on: true, points: ps })
+    p.next_id = 100
+    return p
+}
+none_() -> *Content { return heap.new(Content) }
+does(d: *Document, c: Command, filled: long, with: *Content) {
+    spec.assert_str_eq(document.execute(d, markers.edit(d.project, c, filled, with), 0), "", "done")
+}
+// The bar each clip is at, by its id; and each point.
+parts(p: *Project) -> string { out = ""  for m in p.tracks[1].midi { long b = m.start / BAR  out = "${out}${m.id}@${b} " } return out }
+points(p: *Project) -> string { out = ""  for q in p.tracks[1].lanes[0].points { long b = q.at / BAR  out = "${out}${b} " } return out }
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "a marker that takes what is under it along") {
+        spec.it("moves it, its clips and its automation, and is undone in one step") callback {
+            d = document.new_document(song())
+            was = persist.to_json(d.project)
+            does(d, MoveSection { section: 2, index: 0 }, 0, none_())
+            spec.assert_str_eq(parts(d.project), "20@10 21@1 22@20 ", "each with its own")
+            spec.assert_str_eq(points(d.project), "2 9 ", "in order")
+            spec.assert_str_eq(document.undo_label(d), "Move Marker", "by the edit's name")
+            document.undo(d)
+            spec.assert_str_eq(persist.to_json(d.project), was, "all back")
+        }
+        spec.it("pushes and pulls what is after it") callback {
+            d = document.new_document(song())
+            does(d, SetSection { section: 1, name: "M1", color: 1, length: BAR * 4 }, 0, none_())
+            spec.assert_str_eq(parts(d.project), "20@2 21@5 22@16 ", "shorter")
+            does(d, RemoveSection { section: 1 }, 0, none_())
+            spec.assert_str_eq(parts(d.project), "21@1 22@12 ", "gone, with what was in it")
+            spec.assert_str_eq(points(d.project), "2 ", "and its points")
+        }
+        spec.it("pushes nothing when it is put at the end, and all when it is put before") callback {
+            d = document.new_document(song())
+            does(d, AddSection { index: -1, section: mark(3, 8) }, 0, none_())
+            spec.assert_str_eq(parts(d.project), "20@2 21@9 22@20 ", "it is for what is there")
+            does(d, AddSection { index: 0, section: mark(4, 2) }, 0, none_())
+            spec.assert_str_eq(parts(d.project), "20@4 21@11 22@22 ", "two bars on")
+        }
+        spec.it("is copied with what is in it") callback {
+            d = document.new_document(song())
+            held = markers.capture(d.project, 1)
+            does(d, AddSection { index: 1, section: mark(5, 8) }, 5, held)
+            spec.assert_str_eq(parts(d.project), "20@2 21@17 22@28 100@10 ", "a clip of its own")
+            spec.assert_str_eq(points(d.project), "1 9 18 ", "and the points")
+        }
+        spec.it("takes the sound that is in it as well") callback {
+            p = song()
+            p.assets.push(Asset { id: 9, path: "/a.wav", relative: "", rate: 48000.0, channels: 1, frames: 48000 })
+            long[] once = []
+            p.tracks[0].clips.push(Clip { id: 30, asset: 9, name: "A", start: BAR * 8, source_offset: 0, source_length: 48000, gain: 1.0, takes: once })
+            d = document.new_document(p)
+            held = markers.capture(p, 2)
+            does(d, AddSection { index: 0, section: mark(5, 8) }, 5, held)
+            cs = p.tracks[0].clips
+            spec.assert_true(cs.len == 2 && cs[0].start == BAR * 16 && cs[1].start == 0 && cs[1].asset == 9, "moved, and copied")
+        }
+        spec.it("leaves out of a copy what has nowhere to go any more") callback {
+            p = song()
+            held = markers.capture(p, 1)
+            q = model.new_project()
+            q.sections.push(mark(1, 8))
+            q.next_id = 40
+            d = document.new_document(q)
+            does(d, AddSection { index: 1, section: mark(5, 8) }, 5, held)
+            spec.assert_eq(q.sections.len, 2, "the marker alone")
+        }
+        spec.it("is the edit alone when nothing goes along, or it is refused") callback {
+            p = song()
+            match markers.edit(p, SetSection { section: 2, name: "New", color: 3, length: BAR * 8 }, 0, none_()) {
+                SetSection -> { spec.assert_true(true, "alone") }
+                _ -> { spec.assert_true(false, "a rename moves nothing") }
+            }
+            d = document.new_document(p)
+            spec.assert_contains(document.execute(d, markers.edit(p, MoveSection { section: 77, index: 0 }, 0, none_()), 0), "no marker", "said why")
+        }
+    }
+    spec.describe(fw, "a drag of a marker") {
+        spec.it("puts it before the one that starts at the bar there") callback {
+            p = song()
+            p.sections.push(mark(3, 4))
+            spec.assert_eq(markers.place_at(p, 2, 100), 0, "to the front")
+            spec.assert_eq(markers.place_at(p, 0, BAR * 8 + 100), 0, "just past its own end, it stays")
+            spec.assert_eq(markers.place_at(p, 0, BAR * 9), 1, "over the next, after it")
+            spec.assert_eq(markers.place_at(p, 0, BAR * 40), 2, "last")
+        }
+        spec.it("pulls its end by whole bars") callback {
+            p = song()
+            spec.assert_eq_long(markers.pull_to(p, BAR * 8, BAR * 10 + 100), BAR * 2, "to the nearest")
+            spec.assert_eq_long(markers.pull_to(p, BAR * 8, 0), BAR, "and one is left")
+        }
+    }
+    spec.describe(fw, "its colour") {
+        spec.it("is one that no other has, while there is one") callback {
+            p = model.new_project()
+            spec.assert_eq(markers.next_color(p), 0x68a8c0, "from the middle")
+            for (i = 0; i < markers.PALETTE.len; i++) {
+                c = markers.next_color(p)
+                for s in p.sections { spec.assert_true(s.color != c, "new") }
+                p.sections.push(Section { id: i + 1, name: "", color: c, length: BAR })
+            }
+            spec.assert_eq(markers.next_color(p), markers.PALETTE[0], "then one of those had least")
+            spec.assert_eq(markers.NAMES.len, markers.PALETTE.len, "each has a name")
+        }
+    }
+    return spec.run_summary(fw)
+}

@@ -9,7 +9,7 @@
 exports (
     Command, AddTrack, RemoveTrack, RenameTrack, MoveTrack, SetTrackColor,
     SetTrackGain, SetTrackPan, SetTrackTrim, SetTrackWidth, SetTrackMono, SetTrackFlag, SetTrackInput, SetTrackOutput,
-    SetMasterGain, SetMasterMute, AddSection, RemoveSection, SetSection, AddAsset, RemoveAsset,
+    SetMasterGain, SetMasterMute, AddSection, RemoveSection, SetSection, MoveSection, AddAsset, RemoveAsset,
     AddClip, RemoveClip, MoveClip, TrimClip, SetClipEnabled, SetClipGain, SetClipTake, SetClipFades, SetClipWarp,
     AddMidiClip, RemoveMidiClip, MoveMidiClip, ResizeMidiClip, SetMidiNotes,
     SetTempo, SetTempoMap, SetTimeSignature, SetLoop, SetProjectKey, SetSynth,
@@ -53,6 +53,7 @@ struct SetMasterMute { mute: bool }
 struct AddSection { index: int  section: Section }
 struct RemoveSection { section: long }
 struct SetSection { section: long  name: string  color: int  length: long }
+struct MoveSection { section: long  index: int }          // its place among the others
 struct AddAsset { asset: Asset }
 struct RemoveAsset { asset: long }
 struct AddClip { track: long  clip: Clip }
@@ -102,7 +103,7 @@ struct Batch { label: string  commands: Command[] }
 
 type Command = AddTrack | RemoveTrack | RenameTrack | MoveTrack | SetTrackColor
     | SetTrackGain | SetTrackPan | SetTrackTrim | SetTrackWidth | SetTrackMono | SetTrackFlag | SetTrackInput | SetTrackOutput | SetMasterGain | SetMasterMute
-    | AddSection | RemoveSection | SetSection | AddAsset | RemoveAsset
+    | AddSection | RemoveSection | SetSection | MoveSection | AddAsset | RemoveAsset
     | AddClip | RemoveClip | MoveClip | TrimClip | SetClipEnabled | SetClipGain | SetClipTake | SetClipFades | SetClipWarp
     | AddMidiClip | RemoveMidiClip | MoveMidiClip | ResizeMidiClip | SetMidiNotes
     | SetTempo | SetTempoMap | SetTimeSignature | SetLoop | SetProjectKey | SetSynth
@@ -130,6 +131,7 @@ label(c: Command) -> string {
         AddSection -> "Add Marker"
         RemoveSection -> "Delete Marker"
         SetSection -> "Edit Marker"
+        MoveSection -> "Move Marker"
         AddAsset -> "Import Audio"
         RemoveAsset -> "Remove Audio"
         AddClip -> "Insert Clip"
@@ -256,6 +258,7 @@ apply(p: *Project, c: Command) -> Command! {
         AddSection -> { return _add_section(p, c) }
         RemoveSection -> { return _remove_section(p, c) }
         SetSection -> { return _set_section(p, c) }
+        MoveSection -> { return _move_section(p, c) }
         AddAsset -> { return _add_asset(p, c) }
         RemoveAsset -> { return _remove_asset(p, c) }
         AddClip -> { return _add_clip(p, c) }
@@ -492,6 +495,22 @@ _set_section(p: *Project, c: SetSection) -> Command! {
     s = p.sections[i]
     p.sections[i] = Section { id: s.id, name: c.name, color: c.color, length: c.length }
     return _done(SetSection { section: s.id, name: s.name, color: s.color, length: s.length })
+}
+
+_move_section(p: *Project, c: MoveSection) -> Command! {
+    i = model.find_section(p, c.section)
+    if i < 0 { return _refused("no marker ${c.section}") }
+    if c.index < 0 || c.index >= p.sections.len { return _refused("no such place among the markers") }
+    s = p.sections[i]
+    Section[] rest = []
+    for (k = 0; k < p.sections.len; k++) { if k != i { rest.push(p.sections[k]) } }
+    Section[] out = []
+    for (k = 0; k <= rest.len; k++) {
+        if k == c.index { out.push(s) }
+        if k < rest.len { out.push(rest[k]) }
+    }
+    p.sections = out
+    return _done(MoveSection { section: s.id, index: i })
 }
 
 _add_asset(p: *Project, c: AddAsset) -> Command! {
