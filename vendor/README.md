@@ -16,31 +16,18 @@ back to the last "unchanged" shows what differs from upstream and can be sent ba
 
 ## Changed here
 
-- **aether, `compiler/codegen/codegen_stmt.c`**: `return v` from a `-> T!` function
-  takes a reference and wraps a variant, as `return v, ""` did. Before, a struct or
-  sum holding a slice was freed twice. `tests/syntax/test_result_value_slot_owned.ae`.
 - **aether, `compiler/codegen/codegen_stmt.c`**: a struct a call returns, passed where a
   sum, an optional or a tuple holds it, is released once and not twice
   (`test_variant_argument_owned_once.ae`).
-- **aether, `compiler/codegen/codegen_expr.c`**: `f([1, 2][..])` compiles
-  (`test_array_literal_viewed.ae`).
+- **aether, `compiler/analysis/typechecker.c`**: W1009, for a push into a struct
+  parameter's slice that nothing sees (`test_lost_push_warns.sh`).
 - **aether, `compiler/codegen/codegen_expr.c`**: a variable that a closure writes is the
   same one in the closures within a sibling, where it did not compile; and `Out { v: k.a }`
   is no write of `k` (`test_shared_capture_nested.ae`).
-- **aether, `compiler/parser/parser.c`**: `for (long i = …)` (`test_for_long.ae`).
-- **aether, `compiler/analysis/typechecker.c`**: W1009, for a push into a struct
-  parameter's slice that nothing sees (`test_lost_push_warns.sh`).
-- **aether, `contrib/avcodec`**: `seek` to the keyframe before a time and `duration_ms`;
-  it only decoded forward from the start. `pts_ms` is set for the frames a decoder
-  held back to the end of the file, counts from the stream's start and is rounded.
-- **aether, `std/audio`**: capture (`capture_devices`, `capture_open`, `capture_read`), and
-  `stream_heard_at` and `capture_taken_at`, which say what was being played as each
-  captured frame was heard. `test_audio_capture.ae` plays clicks and finds them where
-  there is a loopback.
-  `set_period` chooses how much the device asks for at a time, so how soon it is heard.
-- **aether, `std/sync`**: `mutex_new`, `mutex_lock`, `mutex_unlock`, `mutex_free`.
-- **aether, `contrib/midi`** (new): MIDI inputs by the ALSA sequencer, each message
-  with the time it came. `fake_seq.c` is a keyboard for tests.
+
+What else was changed here before, Aether has taken in: capture and `set_period` in `std.audio`,
+the mutex of `std.sync`, `contrib.midi`, `seek` in `contrib.avcodec`, and three fixes to the
+compiler.
 
 Nothing of aether-ui is changed: it has taken in what was changed here before.
 
