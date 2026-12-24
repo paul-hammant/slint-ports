@@ -19,7 +19,7 @@ ported and what is not.
 Linux with GTK 4. On Debian or Ubuntu:
 
     apt install build-essential pkg-config libgtk-4-dev libavformat-dev libavcodec-dev \
-        libavutil-dev libswscale-dev libswresample-dev libpcre2-dev ffmpeg xvfb
+        libavutil-dev libswscale-dev libswresample-dev libpcre2-dev ffmpeg xvfb pulseaudio
 
     ./build.sh              # the first time builds the vendored Aether too
     build/daw-app.sh
@@ -48,9 +48,9 @@ window is handed to them as a `Host`, a struct of functions.
 
 | | Checks | Needs |
 |---|---|---|
-| `test_core`, `test_engine`, `test_notes`, `test_picture`, `test_animate`, `test_media` | documents, commands, files, sound, pictures, keyframes, masks | nothing; `test_media` the `ffmpeg` program |
+| `test_core`, `test_engine`, `test_notes`, `test_takes`, `test_recorder`, `test_picture`, `test_animate`, `test_media` | documents, commands, files, sound, pictures, keyframes, masks | nothing; `test_media` the `ffmpeg` program |
 | `test_ui` | every pane pressed, dragged and typed into, against a mock `Host` | no display |
-| `spec_app` | a few journeys in the real window | Xvfb |
+| `spec_app` | a few journeys in the real window | Xvfb; with PulseAudio, recording too |
 
 ## Licence
 

@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// takes.ae: what a recording comes to. The notes that were played, paired and
+// made a clip of; and where a stretch of sound recorded round a loop is cut.
+// Places are frames of the timeline at the engine's rate.
+
+exports ( Played, Pass, FrameNote, Cut, pair_notes, midi_clip, record_midi, armed_instruments, armed_audio, first_kept, drop_early, loop_cut, bars_before )
+
+import core.command
+import core.command (Command, AddMidiClip)
+import core.model
+import core.model (Project, TrackKind, MidiClip, Note)
+
+// A key going down (`velocity` over 0) or up.
+struct Played { frame: long  pitch: int  velocity: int }
+
+// From where to where was recorded; `looped` once playing went round [a, b).
+struct Pass { start: long  stop: long  looped: bool  a: long  b: long }
+
+struct FrameNote { start: long  end: long  pitch: int  velocity: int }
+
+_closed(h: FrameNote, at: long, pass: Pass) -> FrameNote {
+    k = h
+    k.end = at
+    if pass.looped && at < h.start { k.end = pass.b }       // held as it went round
+    if at == h.start { k.end = at + 1 }
+    return k
+}
+
+// Each key going down with its going up. A key that goes down again ends the
+// note before; one still down ends where the recording does.
+pair_notes(events: Played[], pass: Pass) -> FrameNote[] {
+    FrameNote[] down = []
+    FrameNote[] out = []
+    for e in events {
+        FrameNote[] still = []
+        for h in down {
+            if h.pitch == e.pitch { n = _closed(h, e.frame, pass)  if n.end > n.start { out.push(n) } } else { still.push(h) }
+        }
+        if e.velocity > 0 { still.push(FrameNote { start: e.frame, end: 0, pitch: e.pitch, velocity: e.velocity }) }
+        down = still
+    }
+    for h in down { n = _closed(h, pass.stop, pass)  if n.end > n.start { out.push(n) } }
+    for (i = 1; i < out.len; i++) {
+        for (j = i; j > 0; j--) {
+            if out[j - 1].start > out[j].start || (out[j - 1].start == out[j].start && out[j - 1].pitch > out[j].pitch) { t = out[j]  out[j] = out[j - 1]  out[j - 1] = t }
+        }
+    }
+    return out
+}
+
+_ticks(p: *Project, f: long, rate: int) -> long {
+    if f <= 0 { return 0 }
+    return model.seconds_to_ticks(p, f / (rate * 1.0))
+}
+
+// The clip of them: from the bar the recording began in to the bar after the
+// last note or the stop, and over the whole loop when it went round.
+midi_clip(p: *Project, rate: int, id: long, name: string, notes: FrameNote[], pass: Pass) -> MidiClip {
+    long bar = model.ticks_per_bar(p)
+    long from = _ticks(p, pass.start, rate)
+    long to = _ticks(p, pass.stop, rate)
+    if pass.looped {
+        if _ticks(p, pass.a, rate) < from { from = _ticks(p, pass.a, rate) }
+        if _ticks(p, pass.b, rate) > to { to = _ticks(p, pass.b, rate) }
+    }
+    for n in notes {
+        if _ticks(p, n.start, rate) < from { from = _ticks(p, n.start, rate) }
+        if _ticks(p, n.end, rate) > to { to = _ticks(p, n.end, rate) }
+    }
+    long start = from / bar * bar
+    long end = (to / bar + 1) * bar
+    if to % bar == 0 && to > start { end = to }
+    if end - start < bar { end = start + bar }
+    Note[] ns = []
+    for n in notes {
+        long s = _ticks(p, n.start, rate)
+        long len = _ticks(p, n.end, rate) - s
+        if len < 1 { len = 1 }
+        ns.push(Note { id: ns.len + 1, pitch: n.pitch, start: s - start, length: len, velocity: n.velocity })
+    }
+    return MidiClip { id: id, name: name, start: start, length: end - start, disabled: false, notes: ns }
+}
+
+armed_instruments(p: *Project) -> long[] {
+    long[] out = []
+    for t in p.tracks { if t.kind == TrackKind.Instrument && t.arm { out.push(t.id) } }
+    return out
+}
+armed_audio(p: *Project) -> long[] {
+    long[] out = []
+    for t in p.tracks { if t.kind == TrackKind.Audio && t.arm && t.input >= 0 { out.push(t.id) } }
+    return out
+}
+
+// A clip on each of `tracks` that still is an instrument track, ids from `id`.
+// None when nothing was played.
+record_midi(p: *Project, rate: int, tracks: long[], events: Played[], pass: Pass, id: long) -> Command[] {
+    Command[] out = []
+    notes = pair_notes(events, pass)
+    if notes.len == 0 { return out }
+    long next = id
+    for want in tracks {
+        i = model.track_index(p, want)
+        if i >= 0 {
+            if p.tracks[i].kind == TrackKind.Instrument {
+                out.push(AddMidiClip { track: want, clip: midi_clip(p, rate, next, p.tracks[i].name, notes, pass) })
+                next = next + 1
+            }
+        }
+    }
+    return out
+}
+
+// The first frame that is kept of a take that begins at `start`: none before the
+// song does, nor before the place it was asked to begin after a count-in.
+first_kept(start: long, punch: long) -> long {
+    long out = start
+    if out < 0 { out = 0 }
+    if out < punch { out = punch }
+    return out
+}
+
+// Without the notes begun while counting in. Those ending are kept: one whose
+// beginning is not there is nothing.
+drop_early(events: Played[], punch: long) -> Played[] {
+    Played[] out = []
+    for e in events { if e.velocity == 0 || e.frame >= punch { out.push(e) } }
+    return out
+}
+
+bars_before(p: *Project, tick: long, bars: int) -> long { return tick - bars * model.ticks_per_bar(p) }
+
+// What of a recording was before the loop, where the looped clip is, and where
+// each whole time round begins, counted from the recording's first kept frame.
+struct Cut { lead: long  start: long  len: long  passes: long[] }
+
+// `frames` kept from `first`, round [a, b) throughout. No passes when it never
+// got round: it stays one clip. One it stopped in the middle of is left out.
+loop_cut(first: long, frames: long, a: long, b: long) -> Cut {
+    long[] none_ = []
+    if b <= a || first >= b || first + frames <= b { return Cut { lead: 0, start: first, len: frames, passes: none_ } }
+    long start = first
+    if a > start { start = a }
+    long len = b - start
+    long at = start - first
+    long[] passes = []
+    while at + len <= frames { passes.push(at)  at = at + b - a }
+    return Cut { lead: start - first, start: start, len: len, passes: passes }
+}

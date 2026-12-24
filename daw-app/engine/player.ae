@@ -3,26 +3,57 @@
 // Ported to Aether from github.com/devicedaw/device at 2988be7.
 //
 // player.ae: the song on the transport. It knows ticks and the project's loop;
-// the transport under it knows frames and the sound card.
+// the transport under it knows frames and the sound card. What is played live, on
+// keyboards and into the microphone, comes in here: to be heard, whether or not
+// the song is playing, and to be recorded when it is.
 
-exports ( Player, new_player, play, stop, toggle, locate, pump, position_ticks, is_playing )
+exports ( Player, new_player, play, stop, toggle, locate, pump, position_ticks, is_playing,
+    listening, set_microphone, has_microphone, record, stop_recording, count_from, frames_of, ticks_of )
 
 import core.model
-import core.model (Project)
+import core.model (Project, TrackKind)
+import engine.recorder
+import engine.recorder (Recorder, Reel, Take)
 import engine.render
 import engine.render (Renderer)
+import soundkit.keyboard (Keyboards, Press)
+import soundkit.microphone (Input)
 import soundkit.speaker (Output)
 import soundkit.transport
 import soundkit.transport (Transport)
 
-struct Player { at: *Transport  r: *Renderer  song: *Project }
+struct Player {
+    at: *Transport
+    r: *Renderer
+    song: *Project
+    rec: *Recorder
+    keys: Keyboards
+    mic: Input
+    open: bool           // there is a microphone
+    read: long           // frames taken off it
+    live_ms: int
+    fed: bool            // the card was being kept filled at the last look
+    ear: float[]         // those not yet heard back, interleaved
+}
 
-new_player(r: @keep *Renderer, out: @keep Output) -> *Player {
+// How far ahead the card is kept while something is played live: what is heard
+// of it is at least so late. It begins short, and is lengthened each time the
+// card is found to have run dry: some windows take longer to draw than others.
+const LIVE_MS: int = 35
+const LIVE_STEP: int = 15
+const LIVE_MOST: int = 95
+const GULP: int = 4096
+
+new_player(r: @keep *Renderer, out: @keep Output, keys: @keep Keyboards, rec: @keep *Recorder) -> *Player {
     pl = heap.new(Player)
     pl.r = r
     pl.at = transport.new_transport(r.rate, out) callback |from: long, n: int, l: float[], b: float[]| {
-        render.render_block(r, pl.song, from, n, l, b)
+        r.still = false
+        _render(pl, from, n, l, b)
     }
+    pl.keys = keys
+    pl.rec = rec
+    pl.live_ms = LIVE_MS
     return pl
 }
 
@@ -46,17 +77,147 @@ locate(pl: *Player, p: *Project, tick: long) {
     transport.locate(pl.at, _frames(pl, p, tick))
 }
 
+// A block, with as much of the microphone as goes with it.
+_render(pl: *Player, from: long, n: int, l: float[], b: float[]) {
+    ch = pl.mic.channels
+    pl.r.ear_channels = 0
+    if pl.open && ch > 0 {
+        want = n * ch
+        block = make([]float, want)
+        have = pl.ear.len
+        if have > want { have = want }
+        for (i = 0; i < have; i++) { block[i] = pl.ear[i] }
+        float[] rest = []
+        for (i = have; i < pl.ear.len; i++) { rest.push(pl.ear[i]) }
+        pl.ear = rest
+        pl.r.ear = block
+        pl.r.ear_channels = ch
+    }
+    render.render_block(pl.r, pl.song, from, n, l, b)
+}
+
+// Whether anything live is to be heard or watched: a track that hears the
+// keyboards, or one that hears the microphone.
+listening(pl: *Player, p: *Project) -> bool {
+    for t in p.tracks {
+        if render.listens(t) { return true }
+        if pl.open && t.kind == TrackKind.Audio && t.input >= 0 && (t.arm || t.monitor) { return true }
+    }
+    return false
+}
+
+// Whether any of that is to be heard back at once.
+_heard_live(pl: *Player, p: *Project) -> bool {
+    for t in p.tracks {
+        if render.listens(t) { return true }
+        if pl.open && t.kind == TrackKind.Audio && t.input >= 0 && t.monitor { return true }
+    }
+    return false
+}
+
+_queued(pl: *Player) -> int { q = pl.at.out.queued  int n = call(q)  return n }
+
+// The microphone to hear, instead of any there was.
+set_microphone(pl: *Player, mic: @keep Input, on: bool) {
+    if pl.open { f = pl.mic.close  call(f) }
+    pl.mic = mic
+    pl.open = on
+    pl.read = 0
+    float[] none_ = []
+    pl.ear = none_
+}
+has_microphone(pl: *Player) -> bool { return pl.open }
+
+// What has come in since the last time: keys to the synths and the recorder, the
+// microphone to the tapes and to be heard back.
+_listen(pl: *Player, p: *Project, ns: long) {
+    take = pl.keys.take
+    Press k = call(take)
+    while k.any {
+        kind = k.msg & 0xf0
+        if kind == 0x90 || kind == 0x80 {
+            pitch = (k.msg >> 8) & 127
+            velocity = (k.msg >> 16) & 127
+            if kind == 0x80 { velocity = 0 }
+            render.key(pl.r, p, pitch, velocity)
+            recorder.note(pl.rec, pl.at, pitch, velocity, k.ns)
+        }
+        Press more = call(take)
+        k = more
+    }
+    if !pl.open { return }
+    ch = pl.mic.channels
+    read = pl.mic.read
+    while true {
+        xs = make([]float, GULP * ch)
+        int n = call(read, xs, GULP)
+        if n <= 0 { break }
+        pl.read = pl.read + n
+        recorder.hear(pl.rec, xs, n, ch)
+        for (i = 0; i < n * ch; i++) { pl.ear.push(xs[i]) }
+        if n < GULP { break }
+    }
+    // Only so much is kept to be heard: what is late is dropped and not queued.
+    most = pl.r.rate * pl.live_ms / 1000 * ch
+    if pl.ear.len > most {
+        float[] late = []
+        for (i = pl.ear.len - most; i < pl.ear.len; i++) { late.push(pl.ear[i]) }
+        pl.ear = late
+    }
+    if recorder.is_on(pl.rec) { recorder.measure(pl.rec, pl.at, pl.mic, ns) }
+}
+
 // The loop and the tempo are the project's as it is now: both can change while
-// it plays.
-pump(pl: *Player, p: @keep *Project) {
+// it plays. `ns` is the clock.
+pump(pl: *Player, p: @keep *Project, ns: long) {
     pl.song = p
     _loop(pl, p)
-    transport.pump(pl.at)
+    live = listening(pl, p)
+    pl.at.ahead_ms = transport.AHEAD_MS
+    if _heard_live(pl, p) {
+        if pl.fed && pl.live_ms < LIVE_MOST && _queued(pl) == 0 { pl.live_ms = pl.live_ms + LIVE_STEP }
+        pl.at.ahead_ms = pl.live_ms
+    }
+    _listen(pl, p, ns)
+    pl.fed = pl.at.playing || live
+    if pl.at.playing { transport.pump(pl.at)  return }
+    if live || pl.r.voices.len > 0 {
+        transport.idle(pl.at) callback |n: int, l: float[], b: float[]| { pl.r.still = true  _render(pl, 0, n, l, b) }
+    }
+}
+
+// ── Recording ──────────────────────────────────────────────────────────────
+
+frames_of(pl: *Player, p: *Project, tick: long) -> long {
+    if tick < 0 { return -_frames(pl, p, -tick) }
+    return _frames(pl, p, tick)
+}
+ticks_of(pl: *Player, p: *Project, frame: long) -> long {
+    if frame < 0 { return -model.seconds_to_ticks(p, -frame / (pl.r.rate * 1.0)) }
+    return model.seconds_to_ticks(p, frame / (pl.r.rate * 1.0))
+}
+
+// To begin at a tick that may be before the song's first.
+count_from(pl: *Player, p: *Project, tick: long) { transport.locate(pl.at, frames_of(pl, p, tick)) }
+
+// Play, and record it: to `reels`, and the notes for `tracks`. What came in
+// before is not of it.
+record(pl: *Player, p: @keep *Project, reels: @keep Reel[], tracks: @keep long[], ns: long) {
+    pl.song = p
+    _listen(pl, p, ns)
+    play(pl)
+    recorder.begin(pl.rec, reels, tracks, pl.at, pl.read)
+}
+
+// The takes; the song plays on until it is stopped.
+stop_recording(pl: *Player, p: *Project, late: long, ns: long) -> Take[] {
+    _listen(pl, p, ns)
+    return recorder.finish(pl.rec, pl.at, late)
 }
 
 _loop(pl: *Player, p: *Project) { transport.set_loop(pl.at, p.loop_on, _frames(pl, p, p.loop_start), _frames(pl, p, p.loop_end)) }
 
 position_ticks(pl: *Player, p: *Project) -> long {
     _loop(pl, p)
-    return model.seconds_to_ticks(p, transport.position(pl.at) / (pl.r.rate * 1.0))
+    return ticks_of(pl, p, transport.position(pl.at))
 }

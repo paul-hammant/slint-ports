@@ -5,7 +5,13 @@ import core.document
 import core.model
 import core.model (Project, TrackKind)
 import core.persist
+import core.takes
 import engine.player
+import engine.player (Player)
+import engine.recorder
+import soundkit.keyboard
+import soundkit.keyboard (Keyboards, Port, Press)
+import soundkit.microphone (Input, Device)
 import soundkit.speaker (Output)
 import engine.render
 import soundkit.wav (Sound)
@@ -18,18 +24,68 @@ import std.string
 import ui.bottom (bottom_panel)
 import ui.browser (browser, FileRow)
 import ui.header (header)
+import ui.session
 import ui.studio
-import ui.studio (Studio, Host)
+import ui.studio (Studio, Host, Heard, Reeled)
 import ui.timeline (timeline)
 
 // What the mock was asked for, a word each; and what it is to answer.
-struct World { asked: string  folder: string  file: string  save_to: string  text: string  frames: int  clock: long  refuse: string }
+struct World { asked: string  folder: string  file: string  save_to: string  text: string  frames: int  clock: long  refuse: string
+    // For recording: the time, what the card was pushed and since when, what is
+    // played, what is plugged in, and what went on tape.
+    ns: long  pushed: long  began: long  presses: Press[]  given: int  ports: Port[]  heard: string  deaf: bool  read: long
+    tapes: int  no_tape: string  kept: string }
 
 world() -> *World {
     w = heap.new(World)
     w.asked = ""
     w.frames = 48000
+    w.heard = ""
+    w.no_tape = ""
+    w.kept = ""
+    w.refuse = ""
+    w.ns = 1000 * MS
     return w
+}
+
+const MS: long = 1000000
+
+heard_by(w: *World, ns: long) -> long {
+    if w.pushed == 0 { return 0 }
+    long n = (ns - w.began) * 48 / MS
+    if n > w.pushed { n = w.pushed }
+    return n
+}
+// The card and the keyboards; a tape is only counted.
+player_with(w: *World, mix: *Renderer) -> *Player {
+    out = Output {
+        push: |_l: float[], _r: float[], n: int| { if w.pushed == 0 { w.began = w.ns }  w.pushed = w.pushed + n  return n },
+        queued: || { return (w.pushed - heard_by(w, w.ns)) as int },
+        flush: || { return },
+        heard_at: |ns: long| { return heard_by(w, ns) }
+    }
+    keys = Keyboards {
+        scan: || { return w.ports },
+        listen: |i: int, on: bool| { word = "off"  if on { word = "on" }  w.heard = "${w.heard}${w.ports[i].id}:${word} "  return "" },
+        take: || { if w.given >= w.presses.len { return keyboard.no_press() }  w.given = w.given + 1  return w.presses[w.given - 1] }
+    }
+    return player.new_player(mix, out, keys, recorder.new_recorder(|_t: ptr, _xs: float[], _n: int| { return }, |_t: ptr| { w.tapes = w.tapes + 1  return "" }))
+}
+// A steady half on the first of two channels.
+mic_of(w: *World) -> Input {
+    w.read = w.ns * 48 / MS
+    long opened = w.ns
+    return Input {
+        channels: 2,
+        read: |into: float[], n: int| {
+            k = 0
+            while k < n && w.read < w.ns * 48 / MS { into[k * 2] = 0.5  w.read = w.read + 1  k = k + 1 }
+            return k
+        },
+        taken_at: |ns: long| { return (ns - opened) * 48 / MS },
+        lost: || { long z = 0  return z },
+        close: || { w.asked = "${w.asked}mic-off " }
+    }
 }
 
 mock(w: @keep *World) -> Host {
@@ -47,17 +103,35 @@ mock(w: @keep *World) -> Host {
             return w.refuse
         },
         load: |dir: string| { w.asked = "${w.asked}load:${dir} "  return w.text },
-        save: |_p: ptr, dir: string| { w.asked = "${w.asked}save:${dir} "  return w.refuse }
+        save: |_p: ptr, dir: string| { w.asked = "${w.asked}save:${dir} "  return w.refuse },
+        clock: || { return w.ns },
+        inputs: || { Device[] out = []  if !w.deaf { out.push(Device { id: "usb", name: "USB Mic" }) }  return out },
+        microphone: |id: string| {
+            w.asked = "${w.asked}mic:${id} "
+            why = ""
+            if w.deaf { why = "that input is not there" }
+            return Heard { input: mic_of(w), error: why }
+        },
+        tape: |folder: string, name: string, channels: int| { w.asked = "${w.asked}tape:${folder}:${name}:${channels} "  return Reeled { tape: null, path: "${name}.wav", error: w.no_tape } },
+        prefs: || { return w.kept },
+        keep_prefs: |text: string| { w.kept = text }
     }
 }
 
 studio_with(p: @keep *Project, w: @keep *World) -> *Studio {
     mix = render.new_renderer(48000)
-    held = 0
-    out = Output { push: |_l: float[], _r: float[], n: int| { held = held + n  return n }, queued: || { return held }, flush: || { held = 0 } }
-    return studio.new_studio(p, player.new_player(mix, out), mix, mock(w))
+    st = studio.new_studio(p, player_with(w, mix), mix, mock(w))
+    session.begin(st)
+    return st
 }
 
+// `ms` go by, looked at every ten.
+pass_(st: *Studio, w: *World, ms: int) { for (i = 0; i < ms / 10; i++) { session.pump(st)  w.ns = w.ns + 10 * MS } }
+press_key(w: *World, pitch: int, velocity: int) { w.presses.push(Press { any: true, msg: 0x90 | (pitch << 8) | (velocity << 16), ns: w.ns }) }
+sound_track(st: *Studio) -> long { return st.doc.project.tracks[0].id }
+key_track(st: *Studio) -> long { return st.doc.project.tracks[1].id }
+notes_in(st: *Studio) -> int { k = st.doc.project.tracks[1].midi  return k.len }
+takes_in(st: *Studio) -> int { k = st.doc.project.tracks[0].clips  return k.len }
 fresh() -> *Studio { return studio_with(model.default_project(), world()) }
 
 show_timeline(st: @keep *Studio) -> *Surface {
@@ -489,6 +563,245 @@ main() {
             studio.add_midi_clip(st, 2, 0)
             studio.export_mix(st, 24, false)
             spec.assert_str_eq(w.asked, "save-as:Untitled.wav write:/out/mix.wav:96000:48000:24 ", "a bar is two seconds")
+        }
+    }
+    spec.describe(fw, "recording") {
+        spec.it("says what is wanting when nothing is armed, then when an input is") callback {
+            w = world()
+            st = studio_with(model.default_project(), w)
+            h = show_header(st)
+            press(h, "Record")
+            spec.assert_true(string.starts_with(st.status, "Nothing to record: click R") == 1, st.status)
+            session.arm(st, sound_track(st))
+            press(h, "Record")
+            spec.assert_true(string.starts_with(st.status, "Nothing to record: choose an input") == 1, st.status)
+            spec.assert_false(session.is_recording(st), "nor does it begin")
+        }
+        spec.it("makes a clip of the notes played, in one step") callback {
+            w = world()
+            st = studio_with(model.default_project(), w)
+            session.arm(st, key_track(st))
+            pass_(st, w, 50)
+            h = show_header(st)
+            t = show_timeline(st)
+            press(h, "Record")
+            spec.assert_true(session.is_recording(st) && player.is_playing(st.player), "going")
+            pass_(st, w, 500)
+            press_key(w, 64, 90)
+            pass_(st, w, 200)
+            studio.changed(st)
+            spec.assert_true(shows(t, "Recording"), "red on the timeline")
+            press_key(w, 64, 0)
+            pass_(st, w, 200)
+            steps = st.doc.done.len
+            press(h, "Stop recording")
+            spec.assert_str_eq(st.status, "Recorded 1 MIDI clip", "said")
+            m = st.doc.project.tracks[1].midi[0]
+            spec.assert_true(m.notes.len == 1 && m.notes[0].pitch == 64 && m.notes[0].velocity == 90, "the note")
+            spec.assert_true(m.notes[0].length > 380 && m.notes[0].length < 390, "200 ms long: ${m.notes[0].length}")
+            spec.assert_eq(st.doc.done.len, steps + 1, "one step")
+            spec.assert_false(player.is_playing(st.player), "and the song has stopped")
+            studio.undo(st)
+            spec.assert_eq(notes_in(st), 0, "undone")
+        }
+        spec.it("makes a clip of the microphone, from where it was heard") callback {
+            w = world()
+            st = studio_with(model.default_project(), w)
+            session.pick_microphone(st, "usb")
+            session.pick_input(st, sound_track(st), 0, false)
+            pass_(st, w, 50)
+            spec.assert_false(player.has_microphone(st.player), "not opened before a track is armed")
+            session.arm(st, sound_track(st))
+            pass_(st, w, 50)
+            spec.assert_true(player.has_microphone(st.player), "opened")
+            studio.seek(st, 960)
+            session.start(st)
+            pass_(st, w, 600)
+            session.stop(st)
+            spec.assert_contains(w.asked, "tape::Audio:1 read:Audio.wav", "put on tape and read back")
+            spec.assert_true(takes_in(st) == 1 && w.tapes == 1, "a clip: ${st.status}")
+            c = st.doc.project.tracks[0].clips[0]
+            spec.assert_eq_long(c.start, 960, "from where the playhead was")
+            spec.assert_true(c.source_offset > 0 && c.source_offset < 4800, "without what was before it: ${c.source_offset}")
+        }
+        spec.it("puts takes earlier by the offset kept for this computer") callback {
+            w = world()
+            w.kept = "microphone=usb\noffset=20.0\ncount-in=0\n"
+            st = studio_with(model.default_project(), w)
+            session.pick_input(st, sound_track(st), 0, false)
+            session.arm(st, sound_track(st))
+            studio.seek(st, 960)
+            pass_(st, w, 50)
+            session.start(st)
+            pass_(st, w, 600)
+            session.stop(st)
+            early = st.doc.project.tracks[0].clips[0].source_offset
+            w.kept = ""
+            v = world()
+            v.kept = "microphone=usb\n"
+            su = studio_with(model.default_project(), v)
+            session.pick_input(su, sound_track(su), 0, false)
+            session.arm(su, sound_track(su))
+            studio.seek(su, 960)
+            pass_(su, v, 50)
+            session.start(su)
+            pass_(su, v, 600)
+            session.stop(su)
+            spec.assert_eq_long(early - su.doc.project.tracks[0].clips[0].source_offset, 960, "20 ms more of it is before the place")
+        }
+        spec.it("counts in with the click, and keeps none of it") callback {
+            w = world()
+            st = studio_with(model.default_project(), w)
+            session.arm(st, key_track(st))
+            h = show_header(st)
+            press_right(h, "Record")
+            press(show_menu(st), "Menu Count in 1 bar")
+            spec.assert_contains(w.kept, "count-in=1", "kept for the next time")
+            press(h, "Record")
+            spec.assert_true(st.mix.click && st.counting, "clicking")
+            spec.assert_eq_long(studio.playhead(st), -3840, "from a bar before the song")
+            pass_(st, w, 1000)
+            press_key(w, 60, 100)
+            pass_(st, w, 100)
+            press_key(w, 60, 0)
+            pass_(st, w, 1400)
+            spec.assert_false(st.mix.click || st.counting, "the click is off again")
+            press_key(w, 62, 100)
+            pass_(st, w, 100)
+            press_key(w, 62, 0)
+            pass_(st, w, 100)
+            press(h, "Stop recording")
+            m = st.doc.project.tracks[1].midi[0]
+            spec.assert_true(m.notes.len == 1 && m.notes[0].pitch == 62 && m.start == 0, "only what came after")
+        }
+        spec.it("makes a take of each time round the loop, to choose from") callback {
+            w = world()
+            w.kept = "microphone=usb\n"
+            w.frames = 168000
+            p = model.default_project()
+            p.loop_on = true
+            p.loop_end = 1920                       // a second
+            st = studio_with(p, w)
+            session.pick_input(st, sound_track(st), 0, false)
+            session.arm(st, sound_track(st))
+            pass_(st, w, 50)
+            session.start(st)
+            pass_(st, w, 3500)
+            session.stop(st)
+            spec.assert_str_eq(st.status, "Recorded 1 take, 3 loop takes (in the clip's menu)", "said")
+            c = st.doc.project.tracks[0].clips[0]
+            spec.assert_true(c.start == 0 && c.source_length == 48000 && c.takes.len == 3 && c.takes[2] == 0, "the last whole one plays")
+            t = show_timeline(st)
+            m = show_menu(st)
+            press_right(t, "Clip Audio ${c.id}")
+            press(m, "Menu Take 1")
+            d = st.doc.project.tracks[0].clips[0]
+            spec.assert_eq_long(c.source_offset - d.source_offset, 96000, "two seconds back in the file")
+        }
+        spec.it("records the notes alone when there is no microphone, and says why") callback {
+            w = world()
+            w.kept = "microphone=usb\n"
+            w.deaf = true
+            st = studio_with(model.default_project(), w)
+            session.pick_input(st, sound_track(st), 0, false)
+            session.arm(st, sound_track(st))
+            session.start(st)
+            spec.assert_str_eq(st.status, "Can't record: that input is not there", "with no notes either, not at all")
+            session.arm(st, key_track(st))
+            session.start(st)
+            spec.assert_str_eq(st.status, "Recording MIDI only: that input is not there", "with them, those")
+            spec.assert_true(session.is_recording(st), "going")
+        }
+        spec.it("does not begin when a take has nowhere to go") callback {
+            w = world()
+            w.kept = "microphone=usb\n"
+            w.no_tape = "the disk is full"
+            st = studio_with(model.default_project(), w)
+            session.pick_input(st, sound_track(st), 0, false)
+            session.arm(st, sound_track(st))
+            session.start(st)
+            spec.assert_str_eq(st.status, "Can't record: the disk is full", "why")
+            spec.assert_false(session.is_recording(st) || player.is_playing(st.player), "nothing plays")
+        }
+        spec.it("keeps the tracks it began with") callback {
+            w = world()
+            st = studio_with(model.default_project(), w)
+            session.arm(st, key_track(st))
+            session.start(st)
+            session.arm(st, key_track(st))
+            spec.assert_true(st.doc.project.tracks[1].arm, "still armed")
+            spec.assert_str_eq(st.status, "Stop recording to arm or disarm instrument tracks", "and why")
+        }
+        spec.it("says so when nothing was played") callback {
+            w = world()
+            st = studio_with(model.default_project(), w)
+            session.arm(st, key_track(st))
+            session.start(st)
+            pass_(st, w, 300)
+            session.stop(st)
+            spec.assert_str_eq(st.status, "Recording stopped: nothing was played", "said")
+            spec.assert_eq(notes_in(st), 0, "no empty clip")
+        }
+    }
+    spec.describe(fw, "inputs") {
+        spec.it("are chosen for a track from its channels, or none") callback {
+            w = world()
+            st = studio_with(model.default_project(), w)
+            studio.select_track(st, sound_track(st))
+            b = show_bottom(st)
+            m = show_menu(st)
+            press(b, "Audio input")
+            spec.assert_false(has_touch(m, "Menu Input 1 (Mono)"), "no channels before a microphone is chosen")
+            press(m, "Menu From USB Mic")
+            spec.assert_true(st.doc.project.tracks[0].input == 0 && shows(b, "Input 1 (Mono)"), "its first")
+            press(b, "Audio input")
+            press(m, "Menu Input 1/2 (Stereo)")
+            spec.assert_true(st.doc.project.tracks[0].input_stereo, "a pair")
+            press(b, "Audio input")
+            press(m, "Menu None")
+            spec.assert_eq(st.doc.project.tracks[0].input, -1, "none")
+            spec.assert_false(player.has_microphone(st.player), "and it is not left open")
+        }
+        spec.it("are keyboards, heard as they are plugged in unless switched off") callback {
+            w = world()
+            st = studio_with(model.default_project(), w)
+            pass_(st, w, 10)
+            w.ports.push(Port { id: "keys", name: "Big Keys" })
+            w.clock = 5000
+            pass_(st, w, 10)
+            spec.assert_contains(w.heard, "keys:on", "found by itself")
+            press(show_header(st), "Inputs")
+            w.heard = ""
+            press(show_menu(st), "Menu Big Keys")
+            spec.assert_contains(w.heard, "keys:off", "off")
+            spec.assert_contains(w.kept, "keyboard-off=keys", "and kept so")
+        }
+        spec.it("leave no note hanging when unplugged") callback {
+            w = world()
+            w.ports.push(Port { id: "keys", name: "Big Keys" })
+            st = studio_with(model.default_project(), w)
+            session.arm(st, key_track(st))
+            press_key(w, 60, 100)
+            pass_(st, w, 50)
+            spec.assert_true(st.mix.voices.len == 1 && st.mix.voices[0].up < 0, "held")
+            Port[] none_ = []
+            w.ports = none_
+            session.scan(st)
+            spec.assert_true(st.mix.voices[0].up >= 0, "let go")
+        }
+        spec.it("have an offset typed in milliseconds") callback {
+            w = world()
+            st = studio_with(model.default_project(), w)
+            h = show_header(st)
+            m = show_menu(st)
+            press(h, "Inputs")
+            press(m, "Menu Recording offset…")
+            studio.answer(st, "12.5")
+            spec.assert_contains(w.kept, "offset=12.5", "kept")
+            press(h, "Inputs")
+            press(m, "Menu Recording offset…")
+            studio.answer(st, "900")
+            spec.assert_true(st.prefs.offset == 12.5, "and not by that much: ${st.status}")
         }
     }
     return spec.run_summary(fw)

@@ -12,13 +12,14 @@ import scenekit.menu (MenuItem)
 import scenekit.paint
 import scenekit.scene
 import scenekit.scene (within, element, text_at, text_in, path_icon, tint, wash, bordered, touch_area, clicked, dragged,
-    double_clicked, right_clicked, width_of, hovering)
+    double_clicked, right_clicked, width_of, hovering, circle)
 import core.command (SetTimeSignature, SetProjectKey)
 import core.model
 import core.taper
 import engine.player
 import engine.render
 import ui.icons
+import ui.session
 import ui.studio
 import ui.studio (Studio)
 import ui.tokens
@@ -49,6 +50,10 @@ header(_ctx: ptr, st: *Studio) {
             touch_area("Browser") { clicked() callback { st.browser = !st.browser  studio.changed(st) } }
         }
         element(w / 2.0 - 352.0, 0.0, 756.0, 68.0) { _transport(st, at) }
+        element(w - 146.0, 33.0, 25.0, 25.0) {
+            gx, gy = menu.window_xy(-150.0, 27.0)
+            icon_button(0.0, 0.0, 25.0, icons.GEAR, 16.0, 1.2, tokens.ICON, false, "Inputs") callback { session.settings_menu(st, gx, gy) }
+        }
         icon_button(w - 118.0, 33.0, 25.0, icons.MIXER, 16.0, 1.3, tokens.ICON, st.mixer, "Mixer") callback {
             st.mixer = !st.mixer
             studio.changed(st)
@@ -74,13 +79,16 @@ _transport(_ctx: ptr, st: *Studio, at: long) {
     name = "Play"
     if player.is_playing(st.player) { face = icons.PAUSE  name = "Stop" }
     icon_button(_ctx, 0.0, 32.0, 28.0, icons.REWIND, 21.0, 0.0, tokens.DIM, false, "Rewind to the start") callback { studio.rewind(st) }
-    icon_button(_ctx, 28.0, 32.0, 28.0, face, 21.0, 0.0, 0xb4b5b8, false, name) callback { studio.toggle_play(st) }
+    icon_button(_ctx, 28.0, 32.0, 28.0, face, 21.0, 0.0, 0xb4b5b8, false, name) callback { session.stop_play(st) }
+    _record(_ctx, st)
 
     wash(_ctx, 96.0, 30.0, 544.0, 34.0, 17.0, 0x151619, 1.0)
     bordered(_ctx, 96.0, 30.0, 544.0, 34.0, 17.0, 0.6, tokens.INSET_BOTTOM, 0.35)
     icon_button(_ctx, 102.0, 36.0, 22.0, icons.LOOP, 15.0, 1.3, tokens.DIM, p.loop_on, "Loop") callback { studio.toggle_loop(st) }
 
-    _field(_ctx, 160.0, "Bar", taper.bar_text(at, model.ticks_per_beat(p), p.sig_num), 182.0)
+    bar = taper.bar_text(at, model.ticks_per_beat(p), p.sig_num)
+    if st.counting { bar = "—" }
+    _field(_ctx, 160.0, "Bar", bar, 182.0)
     _rule(_ctx, 216.0)
     _field(_ctx, 228.0, "Time", taper.clock_text(model.ticks_to_seconds(p, at)), 258.0)
     _rule(_ctx, 322.0)
@@ -115,6 +123,25 @@ _transport(_ctx: ptr, st: *Studio, at: long) {
             if phase == scene.DRAG_END { studio.end_gesture(st) }
         },
         || { studio.set_gain(st, 0, 1.0)  studio.end_gesture(st) })
+}
+
+// A red spot, ringed while it records; its other button chooses the count-in.
+_record(_ctx: ptr, st: *Studio) {
+    on = session.is_recording(st)
+    name = "Record"
+    if on { name = "Stop recording" }
+    element(_ctx, 60.0, 32.0, 28.0, 28.0) {
+        mx, my = menu.window_xy(0.0, 30.0)
+        if on { circle(14.0, 14.0, 10.5, tokens.RECORD_RED)  circle(14.0, 14.0, 8.8, tokens.PANEL) }
+        ink = paint.mix(tokens.RECORD_RED, tokens.PANEL, 0.25)
+        if on || hovering(name) { ink = tokens.RECORD_RED }
+        circle(14.0, 14.0, 6.4, ink)
+        if st.prefs.bars > 0 { text_at(24.0, 7.0, "${st.prefs.bars}", 7.75, paint.BOLD, tokens.DIM) }
+        touch_area(name) {
+            clicked() callback { session.toggle_record(st) }
+            right_clicked() callback |_x: float, _y: float| { session.count_menu(st, mx, my) }
+        }
+    }
 }
 
 _field(_ctx: ptr, x: float, name: string, value: string, value_x: float) {

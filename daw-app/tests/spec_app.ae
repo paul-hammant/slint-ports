@@ -1,13 +1,26 @@
 // The running app, driven as a person would and read back off the screen. The
 // components are tested by themselves in test_ui.ae; this is the few journeys
 // that need the window, the timer, the sound card's clock and real files.
+import soundkit.wav
+import std.bytes
 import std.fs
+import std.io
 import std.os
 import std.spec
 import std.string
 import testing.surfaces
-import testing.surfaces (press, press_double, press_right, drag, has, shows, wait_shows, count_like, text_right_of)
+import testing.surfaces (press, press_double, press_right, drag, has, shows, wait_shows, count_like, area_like, text_right_of)
 import uidriver
+
+_key(fd: int, status: int, pitch: int) {
+    m = bytes.new(4)
+    bytes.set(m, 0, 0)
+    bytes.set(m, 1, status)
+    bytes.set(m, 2, pitch)
+    bytes.set(m, 3, 100)
+    io.fd_write(fd, bytes.view(m))
+    bytes.free(m)
+}
 
 main() {
     fw = spec.init()
@@ -60,6 +73,51 @@ main() {
             press("Mixer")
             spec.assert_false(has("Master fader"), "and not")
         }
+        spec.it("hears a keyboard, and records what is played on it") callback {
+            fifo = os.getenv("FAKE_MIDI")
+            fd, _e = io.fd_open_write(fifo)
+            press("Track 4")
+            press("Arm selected track")
+            before = count_like("Clip Lead")
+            press("Record")
+            spec.assert_true(wait_shows("Recording", 30), "a red clip")
+            sleep(400)
+            _key(fd, 0x90, 67)
+            sleep(300)
+            _key(fd, 0x80, 67)
+            sleep(300)
+            press("Stop recording")
+            sleep(200)
+            spec.assert_eq(count_like("Clip Lead"), before + 1, "a clip of it")
+            press("Arm selected track")
+            io.fd_close(fd)
+        }
+        spec.it("records its microphone, in time") callback {
+            // Only where run-tests.sh gave it one that hears what it plays.
+            if os.getenv("PULSE_SERVER") == null { print("      (no PulseAudio: skipped)\n")  return }
+            press("Add track")
+            press("Menu Audio track")
+            sleep(300)
+            press("Audio input")
+            sleep(500)
+            spec.assert_true(press(area_like("Menu From ")), "one to choose")
+            press("Arm selected track")
+            press("Metronome")
+            press("Rewind to the start")
+            sleep(300)
+            press("Record")
+            sleep(3000)
+            press("Stop recording")
+            press("Metronome")
+            sleep(500)
+            dir = "${os.getenv("XDG_DATA_HOME")}/device-aether/Unsaved recordings"
+            s, err = wav.read("${dir}/Audio 1.wav")
+            spec.assert_ok(err, "on the disk")
+            spec.assert_true(s.frames > 120000 && s.channels == 1, "all of it: ${s.frames}")
+            top = 0.0
+            for v in s.samples { if v > top { top = v } }
+            spec.assert_true(top > 0.1, "and not silent: ${top}")
+        }
         spec.it("exports the song and saves the project where the dialogs say") callback {
             uidriver.answer_prompt("save", "${out}/mix.wav")
             uidriver.window_key("Primary+E")
@@ -73,6 +131,7 @@ main() {
             spec.assert_ok(err, "the file is there")
             spec.assert_contains(text, "device-studio-project", "in the original's format")
             spec.assert_contains(text, "Thump", "with what was done")
+            if os.getenv("PULSE_SERVER") != null { spec.assert_contains(text, "Unsaved recordings/Audio 1.wav", "and the take that was recorded") }
         }
     }
     return spec.run_summary(fw)

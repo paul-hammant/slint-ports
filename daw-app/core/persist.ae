@@ -97,6 +97,11 @@ _clip(c: Clip) -> ptr {
     json.set(o, "source_length", json.from_int(c.source_length))
     json.set(o, "gain", json.num(c.gain))
     if c.disabled { json.set(o, "disabled", _b(true)) }
+    if c.takes.len > 0 {
+        ts = json.arr()
+        for v in c.takes { json.push(ts, json.from_int(v)) }
+        json.set(o, "takes", ts)
+    }
     return o
 }
 
@@ -156,6 +161,12 @@ _track(t: Track) -> ptr {
     json.set(o, "solo", _b(t.solo))
     json.set(o, "arm", _b(t.arm))
     json.set(o, "monitor", _b(t.monitor))
+    if t.input >= 0 {
+        k = json.obj()
+        json.set(k, "channel", json.from_int(t.input))
+        json.set(k, "stereo", _b(t.input_stereo))
+        json.set(o, "input", k)
+    }
     clips = json.arr()
     for c in t.clips { json.push(clips, _clip(c)) }
     json.set(o, "clips", clips)
@@ -283,14 +294,19 @@ _read_track(o: ptr) -> Track {
     t.solo = _bool(o, "solo")
     t.arm = _bool(o, "arm")
     t.monitor = _bool(o, "monitor")
+    in_ = _get(o, "input")
+    if in_ != null { if json.type(in_) == json.JSON_OBJECT { t.input = _int(in_, "channel", 0)  t.input_stereo = _bool(in_, "stereo") } }
     t.synth = _read_synth(_get(o, "synth"))
     cs = _get(o, "clips")
     for (i = 0; i < _len(cs); i++) {
         c = _at(cs, i)
+        long[] takes = []
+        ts = _get(c, "takes")
+        for (j = 0; j < _len(ts); j++) { takes.push(json.get_long(_at(ts, j))) }
         t.clips.push(Clip {
             id: _long(c, "id", 0), asset: _long(c, "asset", 0), name: _str(c, "name"), start: _long(c, "start", 0),
             source_offset: _long(c, "source_offset", 0), source_length: _long(c, "source_length", 0),
-            gain: _num(c, "gain", 1.0), disabled: _bool(c, "disabled")
+            gain: _num(c, "gain", 1.0), disabled: _bool(c, "disabled"), takes: takes
         })
     }
     ms = _get(o, "midi_clips")
@@ -387,7 +403,7 @@ _past_every_id(p: *Project) {
 
 // ── What is not kept ───────────────────────────────────────────────────────
 
-const KNOWN: string = " id kind name color gain pan trim width mono mute solo arm monitor clips midi_clips synth devices sends automation asset start source_offset source_length disabled length notes plugin enabled params transport master_gain master_mute tracks assets next_id sections input output state instrument_plugin master_automation "
+const KNOWN: string = " id kind name color gain pan trim width mono mute solo arm monitor clips midi_clips synth devices sends automation asset start source_offset source_length takes disabled length notes plugin enabled params transport master_gain master_mute tracks assets next_id sections input output state instrument_plugin master_automation "
 
 _note(out: string, what: string) -> string {
     if string.contains(out, what) == 1 { return out }
@@ -412,7 +428,7 @@ _unknown(o: ptr, out: string) -> string {
         k, v, _e = json.object_entry(o, i)
         lost = string.contains(KNOWN, " ${k} ") == 0
         // Known to be there, and still not kept.
-        if k == "automation" || k == "instrument_plugin" || k == "master_automation" || k == "input" || k == "output" { lost = true }
+        if k == "automation" || k == "instrument_plugin" || k == "master_automation" || k == "output" { lost = true }
         if k == "output" && json.type(v) == json.JSON_NUMBER { lost = true }
         if lost && _says(v) { found = _note(found, string.replace_all(k, "_", " ")) }
     }

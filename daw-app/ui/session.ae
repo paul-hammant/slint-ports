@@ -1,0 +1,450 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// session.ae: recording, from the button to the clip, and what is recorded from:
+// the microphone and the keyboards. The rest of the window asks these things of
+// the Studio here.
+
+exports (
+    begin, pump, scan, toggle_record, start, stop, is_recording, arm, stop_play, Growing, growing,
+    input_label, input_menu, pick_input, pick_microphone, settings_menu, count_menu, take_menu_items, pick_take, TAKES_FROM
+)
+
+import core.command
+import core.command (Command, AddAsset, AddClip, SetTrackInput, SetTrackFlag, SetClipTake, Batch, Flag)
+import core.model
+import core.model (Project, Track, TrackKind, Asset, Clip, Note)
+import core.prefs
+import core.prefs (Prefs)
+import core.takes
+import core.takes (Played, Pass)
+import core.taper
+import engine.player
+import engine.recorder
+import engine.recorder (Reel, Take)
+import engine.render
+import scenekit.menu
+import scenekit.menu (MenuItem)
+import soundkit.keyboard (Port)
+import soundkit.microphone (Input, Device)
+import soundkit.transport
+import soundkit.wav (Sound)
+import std.path
+import std.string
+import ui.studio
+import ui.studio (Studio, Heard, Reeled)
+
+const NOWHERE: long = -4611686018427387904      // no place in particular: before anything
+const SCAN_MS: long = 2000
+
+begin(st: *Studio) {
+    f = st.host.prefs
+    string s = call(f)
+    st.prefs = prefs.read(s)
+    st.punch = NOWHERE
+}
+
+_keep(st: *Studio) { f = st.host.keep_prefs  call(f, prefs.text(st.prefs)) }
+_ns(st: *Studio) -> long { f = st.host.clock  long t = call(f)  return t }
+is_recording(st: *Studio) -> bool { return recorder.is_on(st.player.rec) }
+_project(st: *Studio) -> *Project { return st.doc.project }
+
+// Often, whatever is going on: what comes in is taken and what goes out topped
+// up. True while there is something to watch.
+pump(st: *Studio) -> bool {
+    long now = studio.now(st)
+    if now - st.scanned >= SCAN_MS || st.scanned == 0 { scan(st) }
+    _open_if_wanted(st)
+    player.pump(st.player, _project(st), _ns(st))
+    if st.counting { _count_over(st) }
+    if is_recording(st) && st.round_on && !_same_loop(st) { st.round_on = false }     // no longer a loop's length apart
+    return player.is_playing(st.player) || player.listening(st.player, _project(st))
+}
+
+// ── Keyboards ──────────────────────────────────────────────────────────────
+
+_deaf(st: *Studio, id: string) -> bool { for d in st.prefs.deaf { if d == id { return true } } return false }
+
+// Look for keyboards, and listen to each that is not switched off. One that has
+// gone leaves no note hanging.
+scan(st: *Studio) {
+    st.scanned = studio.now(st)
+    f = st.player.keys.scan
+    Port[] found = call(f)
+    for was in st.ports {
+        there = false
+        for p in found { if p.id == was.id { there = true } }
+        if !there { render.let_go(st.mix) }
+    }
+    listen = st.player.keys.listen
+    for (i = 0; i < found.len; i++) {
+        string why = call(listen, i, !_deaf(st, found[i].id))
+        if why != "" && why != st.key_trouble { studio.say(st, why)  st.key_trouble = why  studio.changed(st) }
+    }
+    st.ports = found
+}
+
+_switch_keyboard(st: *Studio, id: string) {
+    string[] left = []
+    was = false
+    for d in st.prefs.deaf { if d == id { was = true } else { left.push(d) } }
+    if !was { left.push(id) }
+    st.prefs.deaf = left
+    render.let_go(st.mix)
+    _keep(st)
+    scan(st)
+    studio.changed(st)
+}
+
+// ── The microphone ─────────────────────────────────────────────────────────
+
+_open(st: *Studio) -> string {
+    if player.has_microphone(st.player) { return "" }
+    if st.prefs.microphone == "" { return "choose an input under In" }
+    f = st.host.microphone
+    Heard h = call(f, st.prefs.microphone)
+    if h.error != "" { return h.error }
+    player.set_microphone(st.player, h.input, true)
+    return ""
+}
+
+_wants_microphone(p: *Project) -> bool {
+    for t in p.tracks { if t.kind == TrackKind.Audio && t.input >= 0 && (t.arm || t.monitor) { return true } }
+    return false
+}
+
+// Open only while a track that is armed or monitored hears it. One that will not
+// open is said once, and asked again only when something changes.
+_open_if_wanted(st: *Studio) {
+    wanted = _wants_microphone(_project(st))
+    if !wanted {
+        if player.has_microphone(st.player) { player.set_microphone(st.player, st.player.mic, false) }
+        st.mic_trouble = ""
+        return
+    }
+    if player.has_microphone(st.player) || st.mic_trouble != "" || st.prefs.microphone == "" { return }
+    why = _open(st)
+    if why != "" { st.mic_trouble = why  studio.say(st, "Input: ${why}")  studio.changed(st) }
+}
+
+pick_microphone(st: *Studio, id: string) {
+    if is_recording(st) { studio.say(st, "Stop recording to change the input")  studio.changed(st)  return }
+    st.prefs.microphone = id
+    if player.has_microphone(st.player) { player.set_microphone(st.player, st.player.mic, false) }
+    st.mic_trouble = ""
+    _keep(st)
+    studio.changed(st)
+}
+
+input_label(t: Track) -> string {
+    if t.input < 0 { return "Select audio input" }
+    if t.input_stereo { return "Input ${t.input + 1}/${t.input + 2} (Stereo)" }
+    return "Input ${t.input + 1} (Mono)"
+}
+
+pick_input(st: *Studio, track: long, input: int, stereo: bool) { studio.run(st, SetTrackInput { track: track, input: input, stereo: stereo }) }
+
+const MICS_FROM: int = 1000
+const PAIRS_FROM: int = 500
+
+// None; each channel of the microphone and each pair; and under them which
+// microphone that is.
+input_menu(st: *Studio, track: long, x: float, y: float) {
+    i = model.track_index(_project(st), track)
+    if i < 0 { return }
+    t = _project(st).tracks[i]
+    f = st.host.inputs
+    Device[] mics = call(f)
+    // To know how many channels it has it must be opened, for as long as this.
+    held = player.has_microphone(st.player)
+    why = _open(st)
+    ch = 0
+    if why == "" { ch = st.player.mic.channels }
+    if !held && !_wants_microphone(_project(st)) && player.has_microphone(st.player) { player.set_microphone(st.player, st.player.mic, false) }
+    MenuItem[] m = []
+    m.push(menu.item(0, "None", "", t.input < 0))
+    for (c = 0; c < ch && c < 64; c++) { m.push(menu.item(1 + c, "Input ${c + 1} (Mono)", "", t.input == c && !t.input_stereo)) }
+    for (c = 0; c + 1 < ch && c < 64; c = c + 2) { m.push(menu.item(PAIRS_FROM + c, "Input ${c + 1}/${c + 2} (Stereo)", "", t.input == c && t.input_stereo)) }
+    m.push(menu.rule())
+    for (k = 0; k < mics.len; k++) { m.push(menu.item(MICS_FROM + k, "From ${mics[k].name}", "", mics[k].id == st.prefs.microphone)) }
+    if mics.len == 0 { m.push(menu.item(-2, "This computer has no input", "", false)) }
+    studio.open_menu(st, m, x, y) callback |id: int| {
+        if id == 0 { pick_input(st, track, -1, false) }
+        if id > 0 && id < PAIRS_FROM { pick_input(st, track, id - 1, false) }
+        if id >= PAIRS_FROM && id < MICS_FROM { pick_input(st, track, id - PAIRS_FROM, true) }
+        if id >= MICS_FROM {
+            pick_microphone(st, mics[id - MICS_FROM].id)
+            // A track with no input yet hears the first of it.
+            if t.input < 0 { pick_input(st, track, 0, false) }
+        }
+    }
+}
+
+// ── Menus ──────────────────────────────────────────────────────────────────
+
+settings_menu(st: *Studio, x: float, y: float) {
+    scan(st)
+    f = st.host.inputs
+    Device[] mics = call(f)
+    MenuItem[] m = []
+    for (i = 0; i < st.ports.len; i++) { m.push(menu.item(i, st.ports[i].name, "MIDI", !_deaf(st, st.ports[i].id))) }
+    if st.ports.len == 0 { m.push(menu.item(-2, "No MIDI keyboard is plugged in", "", false)) }
+    m.push(menu.rule())
+    for (k = 0; k < mics.len; k++) { m.push(menu.item(MICS_FROM + k, mics[k].name, "Audio in", mics[k].id == st.prefs.microphone)) }
+    if mics.len == 0 { m.push(menu.item(-2, "This computer has no audio input", "", false)) }
+    m.push(menu.rule())
+    m.push(menu.item(PAIRS_FROM, "Recording offset…", "${taper.fixed(st.prefs.offset, 1)} ms", false))
+    ports = st.ports
+    studio.open_menu(st, m, x, y) callback |id: int| {
+        if id >= 0 && id < PAIRS_FROM { _switch_keyboard(st, ports[id].id) }
+        if id == PAIRS_FROM { _ask_offset(st) }
+        if id >= MICS_FROM { pick_microphone(st, mics[id - MICS_FROM].id) }
+    }
+}
+
+_ask_offset(st: *Studio) {
+    studio.ask(st, "Put takes earlier by (ms, −100 to 100)", taper.fixed(st.prefs.offset, 1)) callback |s: string| {
+        v, bad = string.to_float(string.trim(s))
+        if bad != "" || v < -prefs.MOST_OFFSET || v > prefs.MOST_OFFSET { studio.say(st, "“${s}” is not −100 to 100")  studio.changed(st)  return }
+        st.prefs.offset = v
+        _keep(st)
+        studio.changed(st)
+    }
+}
+
+const BARS[] = ["No count-in", "Count in 1 bar", "Count in 2 bars"]
+
+count_menu(st: *Studio, x: float, y: float) {
+    MenuItem[] m = []
+    for (i = 0; i < 3; i++) { m.push(menu.item(i, BARS[i], "", st.prefs.bars == i)) }
+    studio.open_menu(st, m, x, y) callback |i: int| { st.prefs.bars = i  _keep(st)  studio.changed(st) }
+}
+
+// What the clip menu offers of a clip that was recorded round a loop.
+const TAKES_FROM: int = 100
+take_menu_items(c: Clip) -> MenuItem[] {
+    MenuItem[] out = []
+    if c.takes.len < 2 { return out }
+    for (i = 0; i < c.takes.len; i++) { out.push(menu.item(TAKES_FROM + i, "Take ${i + 1}", "", c.takes[i] == 0)) }
+    out.push(menu.rule())
+    return out
+}
+pick_take(st: *Studio, clip: long, take: int) { studio.run(st, SetClipTake { clip: clip, take: take }) }
+
+// ── Recording ──────────────────────────────────────────────────────────────
+
+// An instrument track is recorded as it was armed when the pass began.
+arm(st: *Studio, track: long) {
+    i = model.track_index(_project(st), track)
+    if i < 0 { return }
+    if is_recording(st) && _project(st).tracks[i].kind == TrackKind.Instrument && st.player.rec.tracks.len > 0 {
+        studio.say(st, "Stop recording to arm or disarm instrument tracks")
+        studio.changed(st)
+        return
+    }
+    studio.toggle_flag(st, track, Flag.Arm)
+}
+
+toggle_record(st: *Studio) { if is_recording(st) { stop(st) } else { start(st) } }
+
+// Play, or stop; and with it a recording.
+stop_play(st: *Studio) { if is_recording(st) { stop(st) } else { studio.toggle_play(st) } }
+
+_nothing_to_record(st: *Studio) {
+    said = "Nothing to record: click R on a track to arm it; audio tracks also need an input (In)"
+    for t in _project(st).tracks { if t.kind == TrackKind.Audio && t.arm { said = "Nothing to record: choose an input under In for the armed audio track"  st.track = t.id  st.mixer = false } }
+    studio.say(st, said)
+    studio.changed(st)
+}
+
+// A tape to each armed track that hears the microphone; the first that will not
+// start is why there are none.
+_reels(st: *Studio, tracks: long[]) -> (Reel[], string) {
+    Reel[] out = []
+    p = _project(st)
+    f = st.host.tape
+    for id in tracks {
+        t = p.tracks[model.track_index(p, id)]
+        wide = 1
+        if t.input_stereo && t.input + 1 < st.player.mic.channels { wide = 2 }
+        Reeled got = call(f, st.folder, t.name, wide)
+        if got.error != "" { return out, got.error }
+        float[] none_ = []
+        out.push(Reel { track: id, input: t.input, stereo: wide == 2, path: got.path, tape: got.tape, peaks: none_, top: 0.0 })
+    }
+    return out, ""
+}
+
+start(st: *Studio) {
+    p = _project(st)
+    sound = takes.armed_audio(p)
+    keys = takes.armed_instruments(p)
+    if sound.len == 0 && keys.len == 0 { _nothing_to_record(st)  return }
+    why = ""
+    Reel[] reels = []
+    if sound.len > 0 {
+        why = _open(st)
+        if why == "" { got, bad = _reels(st, sound)  why = bad  if bad == "" { reels = got } }
+        if why != "" && keys.len == 0 { studio.say(st, "Can't record: ${why}")  studio.changed(st)  return }
+    }
+    // From where the playhead stands; from here on when the song is going already.
+    long at = studio.playhead(st)
+    st.punch = NOWHERE
+    if !player.is_playing(st.player) { st.punch = player.frames_of(st.player, p, at) }
+    if st.prefs.bars > 0 && !player.is_playing(st.player) {
+        player.count_from(st.player, p, takes.bars_before(p, at, st.prefs.bars))
+        st.counting = true
+        st.clicked = st.mix.click
+        st.mix.click = true
+    }
+    st.round_on = p.loop_on
+    st.round_a = p.loop_start
+    st.round_b = p.loop_end
+    player.record(st.player, p, reels, keys, _ns(st))
+    said = "Recording…"
+    if st.counting { said = "Counting in…" }
+    if why != "" { said = "Recording MIDI only: ${why}" }
+    studio.say(st, said)
+    studio.changed(st)
+}
+
+_same_loop(st: *Studio) -> bool { p = _project(st)  return p.loop_on && p.loop_start == st.round_a && p.loop_end == st.round_b }
+
+// Once the place it counts to is heard, the click is the metronome's again.
+_count_over(st: *Studio) {
+    at, any = transport.heard(st.player.at, _ns(st))
+    if player.is_playing(st.player) && (!any || at < st.punch) { return }
+    _click_back(st)
+    if is_recording(st) { studio.say(st, "Recording…") }
+    studio.changed(st)
+}
+_click_back(st: *Studio) { if st.counting { st.counting = false  st.mix.click = st.clicked } }
+
+stop(st: *Studio) {
+    if !is_recording(st) { return }
+    p = _project(st)
+    long ns = _ns(st)
+    long rate = st.mix.rate
+    got = player.stop_recording(st.player, p, (st.prefs.offset * rate / 1000.0) as long, ns)
+    events, pass = recorder.played(st.player.rec, st.player.at, ns, st.punch)
+    _click_back(st)
+    player.stop(st.player)
+    if studio.playhead(st) < 0 { player.locate(st.player, p, 0) }
+
+    Command[] parts = []
+    long id = p.next_id
+    count = 0
+    rounds = 0
+    trouble = ""
+    for t in got {
+        if t.error != "" { trouble = "; the disk: ${t.error}" }
+        made, of_it, after_ = _lay(st, t, id)
+        if made.len > 0 {
+            for c in made { parts.push(c) }
+            count = count + 1
+            if of_it > rounds { rounds = of_it }
+            id = after_
+        }
+    }
+    notes = takes.record_midi(p, st.mix.rate, st.player.rec.tracks, events, pass, id)
+    for c in notes { parts.push(c) }
+    long slip = recorder.slipped(st.player.rec) * 1000 / rate
+    if count > 0 && slip > 10 { trouble = "${trouble}; the computer fell behind, and it may be ${slip} ms out" }
+    said = "Recording stopped: nothing was played"
+    if parts.len > 0 {
+        if studio.run(st, Batch { label: "Record", commands: parts }) { said = _told(count, notes.len, rounds) } else { said = "The recording was refused: ${st.status}" }
+    } else if got.len > 0 { said = "Recording stopped: no takes" }
+    studio.say(st, "${said}${trouble}")
+    studio.changed(st)
+}
+
+_s(n: int, what: string) -> string { if n == 1 { return "1 ${what}" } return "${n} ${what}s" }
+
+_told(sounds: int, notes: int, rounds: int) -> string {
+    out = "Recorded "
+    if sounds > 0 { out = "${out}${_s(sounds, "take")}" }
+    if sounds > 0 && notes > 0 { out = "${out} and " }
+    if notes > 0 { out = "${out}${_s(notes, "MIDI clip")}" }
+    if rounds > 1 { out = "${out}, ${rounds} loop takes (in the clip's menu)" }
+    return out
+}
+
+// A take as an asset and the clips of it, ids from `id`; how many times round the
+// loop it went, and the next id. No clips when nothing of it is kept.
+_lay(st: *Studio, t: Take, id: long) -> (Command[], int, long) {
+    Command[] out = []
+    p = _project(st)
+    i = model.track_index(p, t.track)
+    long first = takes.first_kept(t.start, st.punch)
+    long skip = first - t.start
+    if i < 0 || skip >= t.frames { return out, 0, id }
+    f = st.host.read_sound
+    Sound s = call(f, t.path)
+    if s.frames == 0 { return out, 0, id }
+    long frames = s.frames
+    name = p.tracks[i].name
+    rate = st.mix.rate
+    render.load_sound(st.mix, id, s)
+    out.push(AddAsset { asset: Asset { id: id, path: t.path, relative: "", rate: rate * 1.0, channels: s.channels, frames: frames } })
+    long next = id + 1
+    if st.round_on {
+        cut = takes.loop_cut(first, frames - skip, player.frames_of(st.player, p, st.round_a), player.frames_of(st.player, p, st.round_b))
+        if cut.passes.len > 0 {
+            if cut.lead > 0 { out.push(_clip(st, t.track, next, id, name, first, skip, cut.lead))  next = next + 1 }
+            long last = cut.passes[cut.passes.len - 1]
+            k = Clip { id: next, asset: id, name: name, start: player.ticks_of(st.player, p, cut.start), source_offset: skip + last, source_length: cut.len, gain: 1.0, disabled: false }
+            if cut.passes.len > 1 { for at in cut.passes { k.takes.push(at - last) } }
+            out.push(AddClip { track: t.track, clip: k })
+            return out, cut.passes.len, next + 1
+        }
+    }
+    out.push(_clip(st, t.track, next, id, name, first, skip, frames - skip))
+    return out, 1, next + 1
+}
+
+_clip(st: *Studio, track: long, id: long, asset: long, name: string, at: long, skip: long, len: long) -> Command {
+    return AddClip { track: track, clip: Clip { id: id, asset: asset, name: name, start: player.ticks_of(st.player, _project(st), at), source_offset: skip, source_length: len, gain: 1.0, disabled: false } }
+}
+
+// ── What is growing on the timeline ────────────────────────────────────────
+
+// On a track that is recording: from where to where so far; its notes, their
+// places from `start`; or its loudness, `step` ticks to each, the last at `end`.
+struct Growing { on: bool  start: long  end: long  peaks: float[]  step: float  notes: Note[] }
+
+growing(st: *Studio, t: Track) -> Growing {
+    float[] none_ = []
+    Note[] no_notes = []
+    out = Growing { on: false, start: 0, end: 0, peaks: none_, step: 0.0, notes: no_notes }
+    if !is_recording(st) || st.counting { return out }
+    p = _project(st)
+    rec = st.player.rec
+    long head = studio.playhead(st)
+    for q in rec.reels {
+        if q.track == t.id {
+            out.on = true
+            out.start = player.ticks_of(st.player, p, takes.first_kept(rec.begun, st.punch))
+            _events, pass = recorder.played(rec, st.player.at, _ns(st), st.punch)
+            if pass.looped { out.start = player.ticks_of(st.player, p, pass.a) }
+            out.end = head
+            out.peaks = q.peaks
+            out.step = player.ticks_of(st.player, p, recorder.PEAK * 1000) / 1000.0
+            return out
+        }
+    }
+    for id in rec.tracks {
+        if id == t.id {
+            events, pass = recorder.played(rec, st.player.at, _ns(st), st.punch)
+            long stop = head
+            if pass.looped { stop = player.ticks_of(st.player, p, pass.b) }
+            whole = takes.midi_clip(p, st.mix.rate, 0, "", takes.pair_notes(events, pass), pass)
+            out.on = true
+            out.start = whole.start
+            out.end = stop
+            out.notes = whole.notes
+            return out
+        }
+    }
+    return out
+}

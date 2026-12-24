@@ -8,9 +8,9 @@
 
 exports (
     Command, AddTrack, RemoveTrack, RenameTrack, MoveTrack, SetTrackColor,
-    SetTrackGain, SetTrackPan, SetTrackTrim, SetTrackWidth, SetTrackMono, SetTrackFlag,
+    SetTrackGain, SetTrackPan, SetTrackTrim, SetTrackWidth, SetTrackMono, SetTrackFlag, SetTrackInput,
     SetMasterGain, SetMasterMute, AddSection, RemoveSection, SetSection, AddAsset, RemoveAsset,
-    AddClip, RemoveClip, MoveClip, TrimClip, SetClipEnabled, SetClipGain,
+    AddClip, RemoveClip, MoveClip, TrimClip, SetClipEnabled, SetClipGain, SetClipTake,
     AddMidiClip, RemoveMidiClip, MoveMidiClip, ResizeMidiClip, SetMidiNotes,
     SetTempo, SetTimeSignature, SetLoop, SetProjectKey, SetSynth,
     AddDevice, RemoveDevice, MoveDevice, SetDeviceEnabled, SetDeviceParam, SetSend, ClearSend, Batch,
@@ -37,6 +37,7 @@ struct SetTrackTrim { track: long  trim: float }
 struct SetTrackWidth { track: long  width: float }
 struct SetTrackMono { track: long  mono: bool }
 struct SetTrackFlag { track: long  flag: Flag  on: bool }
+struct SetTrackInput { track: long  input: int  stereo: bool }    // input -1: none
 struct SetMasterGain { gain: float }
 struct SetMasterMute { mute: bool }
 struct AddSection { index: int  section: Section }
@@ -50,6 +51,7 @@ struct MoveClip { clip: long  track: long  start: long }
 struct TrimClip { clip: long  start: long  source_offset: long  source_length: long }
 struct SetClipEnabled { clip: long  enabled: bool }
 struct SetClipGain { clip: long  gain: float }
+struct SetClipTake { clip: long  take: int }           // which of its takes plays
 struct AddMidiClip { track: long  clip: MidiClip }
 struct RemoveMidiClip { clip: long }
 struct MoveMidiClip { clip: long  track: long  start: long }
@@ -70,9 +72,9 @@ struct ClearSend { track: long  target: long }
 struct Batch { label: string  commands: Command[] }
 
 type Command = AddTrack | RemoveTrack | RenameTrack | MoveTrack | SetTrackColor
-    | SetTrackGain | SetTrackPan | SetTrackTrim | SetTrackWidth | SetTrackMono | SetTrackFlag | SetMasterGain | SetMasterMute
+    | SetTrackGain | SetTrackPan | SetTrackTrim | SetTrackWidth | SetTrackMono | SetTrackFlag | SetTrackInput | SetMasterGain | SetMasterMute
     | AddSection | RemoveSection | SetSection | AddAsset | RemoveAsset
-    | AddClip | RemoveClip | MoveClip | TrimClip | SetClipEnabled | SetClipGain
+    | AddClip | RemoveClip | MoveClip | TrimClip | SetClipEnabled | SetClipGain | SetClipTake
     | AddMidiClip | RemoveMidiClip | MoveMidiClip | ResizeMidiClip | SetMidiNotes
     | SetTempo | SetTimeSignature | SetLoop | SetProjectKey | SetSynth
     | AddDevice | RemoveDevice | MoveDevice | SetDeviceEnabled | SetDeviceParam
@@ -92,6 +94,7 @@ label(c: Command) -> string {
         SetTrackWidth -> "Width Change"
         SetTrackMono -> "Mono Change"
         SetTrackFlag -> _flag_label(c.flag, c.on)
+        SetTrackInput -> "Input Change"
         SetMasterGain -> "Master Volume Change"
         SetMasterMute -> "Mute Master"
         AddSection -> "Add Marker"
@@ -105,6 +108,7 @@ label(c: Command) -> string {
         TrimClip -> "Trim Clip"
         SetClipEnabled -> _enable_label(c.enabled, "Clip")
         SetClipGain -> "Clip Gain Change"
+        SetClipTake -> "Choose Take"
         AddMidiClip -> "Insert MIDI Clip"
         RemoveMidiClip -> "Delete Clip"
         MoveMidiClip -> "Move Clip"
@@ -177,6 +181,7 @@ apply(p: *Project, c: Command) -> Command! {
         SetTrackTrim -> { return _set_track_trim(p, c) }
         SetTrackWidth -> { return _set_track_width(p, c) }
         SetTrackMono -> { return _set_track_mono(p, c) }
+        SetTrackInput -> { return _set_track_input(p, c) }
         SetTrackFlag -> { return _set_track_flag(p, c) }
         SetMasterGain -> { return _set_master_gain(p, c) }
         SetMasterMute -> { return _set_master_mute(p, c) }
@@ -191,6 +196,7 @@ apply(p: *Project, c: Command) -> Command! {
         TrimClip -> { return _trim_clip(p, c) }
         SetClipEnabled -> { return _set_clip_enabled(p, c) }
         SetClipGain -> { return _set_clip_gain(p, c) }
+        SetClipTake -> { return _set_clip_take(p, c) }
         AddMidiClip -> { return _add_midi_clip(p, c) }
         RemoveMidiClip -> { return _remove_midi_clip(p, c) }
         MoveMidiClip -> { return _move_midi_clip(p, c) }
@@ -315,6 +321,17 @@ _set_track_mono(p: *Project, c: SetTrackMono) -> Command! {
     was = p.tracks[i].mono
     p.tracks[i].mono = c.mono
     return _done(SetTrackMono { track: c.track, mono: was })
+}
+
+_set_track_input(p: *Project, c: SetTrackInput) -> Command! {
+    i = model.track_index(p, c.track)
+    if i < 0 { return _refused("no track ${c.track}") }
+    if p.tracks[i].kind != TrackKind.Audio { return _refused("only an audio track has an input") }
+    if c.input < -1 || c.input > 255 { return _refused("no input ${c.input + 1}") }
+    back = SetTrackInput { track: c.track, input: p.tracks[i].input, stereo: p.tracks[i].input_stereo }
+    p.tracks[i].input = c.input
+    p.tracks[i].input_stereo = c.stereo && c.input >= 0
+    return _done(back)
 }
 
 _set_track_flag(p: *Project, c: SetTrackFlag) -> Command! {
@@ -462,6 +479,26 @@ _set_clip_enabled(p: *Project, c: SetClipEnabled) -> Command! {
     on = !p.tracks[i].midi[j].disabled
     p.tracks[i].midi[j].disabled = !c.enabled
     return _done(SetClipEnabled { clip: c.clip, enabled: on })
+}
+
+// The take that plays is the one at source_offset, so choosing another moves
+// that, and every take's place is told from the new one.
+_set_clip_take(p: *Project, c: SetClipTake) -> Command! {
+    i, j = model.find_clip(p, c.clip)
+    if i < 0 { return _refused("no clip ${c.clip}") }
+    k = p.tracks[i].clips[j]
+    if c.take < 0 || c.take >= k.takes.len { return _refused("the clip has no take ${c.take + 1}") }
+    long by = k.takes[c.take]
+    long off = k.source_offset + by
+    a = model.asset_of(p, k.asset)
+    if off < 0 || a < 0 { return _refused("that take is not in the file") }
+    if off + k.source_length > p.assets[a].frames { return _refused("that take is not in the file") }
+    was = 0
+    long[] takes = []
+    for (n = 0; n < k.takes.len; n++) { if k.takes[n] == 0 { was = n }  takes.push(k.takes[n] - by) }
+    p.tracks[i].clips[j].source_offset = off
+    p.tracks[i].clips[j].takes = takes
+    return _done(SetClipTake { clip: c.clip, take: was })
 }
 
 _set_clip_gain(p: *Project, c: SetClipGain) -> Command! {
@@ -797,7 +834,7 @@ split_clip(p: *Project, clip: long, at: long) -> Command! {
         right = Clip {
             id: p.next_id, asset: k.asset, name: k.name, start: at,
             source_offset: k.source_offset + frames, source_length: k.source_length - frames,
-            gain: k.gain, disabled: k.disabled
+            gain: k.gain, disabled: k.disabled, takes: k.takes      // so each part can choose its own
         }
         parts.push(AddClip { track: p.tracks[i].id, clip: right })
         return _done(Batch { label: "Split Clip", commands: parts })

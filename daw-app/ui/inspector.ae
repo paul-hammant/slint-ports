@@ -7,15 +7,17 @@
 
 exports ( inspector, INSPECTOR_W, fader_of, level_at )
 
+import scenekit.menu
 import scenekit.paint
 import scenekit.scene
-import scenekit.scene (element, text_at, text_in, text_elided, path_icon, tint, wash, touch_area, clicked, double_clicked, height_of)
+import scenekit.scene (element, text_at, text_in, text_elided, path_icon, tint, wash, touch_area, clicked, double_clicked, height_of, hovering)
 import core.command (SetTrackPan, SetTrackTrim, SetTrackWidth, SetTrackMono, Flag)
 import core.model
 import core.model (Track, TrackKind)
 import core.taper
 import engine.render
 import ui.icons
+import ui.session
 import ui.studio
 import ui.studio (Studio)
 import ui.tokens
@@ -55,11 +57,26 @@ inspector(_ctx: ptr, st: *Studio) {
     tint(_ctx, 10.0, 68.0, 150.0, 0.5, tokens.WHITE, 0.08)
     if st.inspector_tab == 0 { _strip(_ctx, st, t, ink) } else { _sends(_ctx, st, t) }
 
+    if t.kind == TrackKind.Audio && st.inspector_tab == 0 {
+        text_at(_ctx, 12.0, 255.0, "In", 9.5, paint.BOLD, tokens.TEXT)
+        element(_ctx, 28.0, 246.0, 130.0, 18.0) {
+            fill = tokens.CONTROL
+            if hovering("Audio input") { fill = 0x313238 }
+            wash(0.0, 0.0, 130.0, 18.0, 3.0, fill, 1.0)
+            quiet = tokens.TEXT
+            if t.input < 0 { quiet = tokens.DIM }
+            text_elided(7.0, 9.0, 106.0, session.input_label(t), 8.5, paint.BOLD, quiet)
+            path_icon(icons.CHEVRON_DOWN, 114.0, 4.0, 10.0, 1.3, tokens.ICON)
+            mx, my = menu.window_xy(0.0, -150.0)
+            touch_area("Audio input") { clicked() callback { session.input_menu(st, id, mx, my) } }
+        }
+    }
+
     foot = 275.0
     strip_button(_ctx, 42.5, foot, true, "M", t.mute, 0x1253ff, "Mute selected track") callback { studio.toggle_flag(st, id, Flag.Mute) }
     strip_button(_ctx, 64.6, foot, true, "S", t.solo, tokens.SOLO_ON, "Solo selected track") callback { studio.toggle_flag(st, id, Flag.Solo) }
     if t.kind != TrackKind.Return {
-        strip_button(_ctx, 86.7, foot, true, "R", t.arm, tokens.ARM_ON, "Arm selected track") callback { studio.toggle_flag(st, id, Flag.Arm) }
+        strip_button(_ctx, 86.7, foot, true, "R", t.arm, tokens.ARM_ON, "Arm selected track") callback { session.arm(st, id) }
         strip_button(_ctx, 108.8, foot, true, "I", t.monitor, tokens.MONITOR_ON, "Monitor selected track") callback { studio.toggle_flag(st, id, Flag.Monitor) }
     }
     l, r = render.level_of(st.mix, id)

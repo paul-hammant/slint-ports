@@ -9,7 +9,7 @@
 // Everything outside the window (files, dialogs, the clock) is behind Host.
 
 exports (
-    Studio, Host, new_studio, watch, changed, moved,
+    Studio, Host, Heard, Reeled, new_studio, watch, changed, moved,
     run, undo, redo, end_gesture, say,
     select_track, select_clip, selected_track, set_gain, set_flag, toggle_flag, add_track, delete_selected,
     place_clip, split_at, split_at_playhead, duplicate_selected, add_midi_clip, set_send_level, add_return, add_device,
@@ -17,7 +17,7 @@ exports (
     open_menu, close_menu, ask, answer, cancel_ask, rename_track, edit_tempo,
     new_song, open_song, save_song, save_as, import_audio, import_at, export_mix, adopt, title,
     snap_ticks, snap_text, snap_to, SNAP_COUNT, tick_to_x, x_to_tick, zoom_by, set_hzoom, set_vzoom, fit_song,
-    row_height, row_top, tracks_height, row_at, scroll_rows, asset_sound, note_tool, set_notes, song_folder, now
+    row_height, row_top, tracks_height, row_at, scroll_rows, asset_sound, note_tool, set_notes, song_folder, now, follow
 )
 
 import core.command
@@ -33,8 +33,12 @@ import core.persist
 import core.taper
 import engine.player
 import engine.player (Player)
+import core.prefs
+import core.prefs (Prefs)
 import engine.render
 import engine.render (Renderer)
+import soundkit.keyboard (Port)
+import soundkit.microphone (Input)
 import soundkit.wav
 import soundkit.wav (Sound)
 import std.path
@@ -56,7 +60,17 @@ struct Host {
     write_sound: fn      // |path, left, right, frames, rate, bits| -> string, "" or why not
     load: fn             // |dir| -> string, the project file's text, "" when there is none
     save: fn             // |project: ptr, dir| -> string, "" or why not
+    // For recording
+    clock: fn            // || -> long, nanoseconds, by the clock the sound goes by
+    inputs: fn           // || -> Device[], the microphones there are
+    microphone: fn       // |id| -> Heard
+    tape: fn             // |song folder, name, channels| -> Reeled: a file begun, for a take
+    prefs: fn            // || -> string, what keep_prefs was last given
+    keep_prefs: fn       // |text| { }
 }
+
+struct Heard { input: Input  error: string }
+struct Reeled { tape: ptr  path: string  error: string }
 
 struct Studio {
     doc: *Document
@@ -112,6 +126,18 @@ struct Studio {
     lanes_surface: *Surface
     taps: long[]
     tempo_from: float
+    // Recording: see session.ae
+    prefs: *Prefs
+    ports: Port[]        // the keyboards of the last look
+    scanned: long        // and when that was
+    key_trouble: string
+    mic_trouble: string  // why it would not open, "" when it has not been refused
+    punch: long          // the frame to keep what is recorded from
+    counting: bool
+    clicked: bool        // whether the metronome was on before it
+    round_on: bool       // the loop has been as it was since the recording began
+    round_a: long
+    round_b: long
 }
 
 // The original opens at its tallest, 74.8; this shows the demo's five tracks.
@@ -138,6 +164,9 @@ new_studio(p: @keep *Project, pl: @keep *Player, mix: @keep *Renderer, host: @ke
     st.roll_scroll = 48.0
     st.menu = menu.new_menu()
     st.asking = question.new_question()
+    st.prefs = prefs.new_prefs()
+    st.key_trouble = ""
+    st.mic_trouble = ""
     st.watchers = watchers.new_watchers()
     if p.tracks.len > 0 { st.track = p.tracks[0].id }
     return st
@@ -554,6 +583,15 @@ adopt(st: *Studio, p: @keep *Project, folder: string) {
     if p.tracks.len > 0 { st.track = p.tracks[0].id }
     player.locate(st.player, p, 0)
     changed(st)
+}
+
+// Follow the playhead across the lanes, a page at a time.
+follow(st: *Studio) {
+    x = tick_to_x(st, playhead(st))
+    if x > st.lanes_w * 0.92 || x < 0.0 {
+        st.scroll_x = playhead(st) * st.px_per_tick - st.lanes_w * 0.1
+        if st.scroll_x < 0.0 { st.scroll_x = 0.0 }
+    }
 }
 
 new_song(st: *Studio) { adopt(st, model.default_project(), "")  say(st, "")  changed(st) }

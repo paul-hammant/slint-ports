@@ -5,21 +5,56 @@
 // host.ae: the world outside the window: the file system, the platform's
 // dialogs and its clock. The only place this app touches any of them.
 
-exports ( desktop, sound_files )
+exports ( desktop, tape_recorder, sound_files )
 
 import core.model (Project)
 import core.persist
+import engine.recorder
+import engine.recorder (Recorder)
+import soundkit.microphone
+import soundkit.tape
+import soundkit.tape (Tape)
 import soundkit.wav
 import soundkit.wav (Sound)
 import std.fs
 import std.os
+import std.os (os_getenv)
 import std.path
 import std.string
 import ui
 import ui.browser (FileRow)
-import ui.studio (Host)
+import ui.studio (Host, Heard, Reeled)
 
-desktop() -> Host {
+// Takes go straight to their files.
+tape_recorder(rate: int) -> *Recorder {
+    return recorder.new_recorder(|t: ptr, xs: float[], n: int| { tape.write(t as *Tape, xs, n) }, |t: ptr| { return tape.end(t as *Tape, rate) })
+}
+
+// $XDG_CONFIG_HOME, or $HOME/.config; and the same for data.
+_place(name: string, under: string) -> string {
+    dir = os_getenv(name)
+    if dir != null { return "${dir}/device-aether" }
+    home = os_getenv("HOME")
+    if home == null { return "/tmp/device-aether" }
+    return "${home}/${under}/device-aether"
+}
+
+// A file for a take: in "media" by the song, or while that has no folder with
+// this program's own things, where no restart empties it.
+_tape(folder: string, name: string, channels: int, rate: int) -> Reeled {
+    dir = "${folder}/media"
+    if folder == "" { dir = "${_place("XDG_DATA_HOME", ".local/share")}/Unsaved recordings" }
+    err = fs.mkdir_p(dir)
+    if err != "" { return Reeled { tape: null, path: "", error: "${dir}: ${err}" } }
+    base = string.replace_all(name, "/", "-")
+    n = 1
+    while fs.file_exists("${dir}/${base} ${n}.wav") == 1 { n = n + 1 }
+    file = "${dir}/${base} ${n}.wav"
+    t, bad = tape.start(file, channels, rate)
+    return Reeled { tape: t as ptr, path: file, error: bad }
+}
+
+desktop(rate: int) -> Host {
     return Host {
         now: || { return os.now_monotonic_ms() },
         choose_folder: |title: string| { return ui.pick_folder(title, "") },
@@ -28,7 +63,17 @@ desktop() -> Host {
         read_sound: |from: string| { s, _e = wav.read(from)  return s },
         write_sound: |to: string, l: float[], r: float[], n: int, rate: int, bits: int| { return wav.write(to, l, r, n, rate, bits) },
         load: |dir: string| { t, _e = fs.read("${dir}/${persist.PROJECT_FILE}")  return t },
-        save: |p: ptr, dir: string| { return persist.save(p as *Project, dir) }
+        save: |p: ptr, dir: string| { return persist.save(p as *Project, dir) },
+        clock: || { return os.now_monotonic_ns() },
+        inputs: || { return microphone.inputs() },
+        microphone: |id: string| { mic, err = microphone.microphone(id, rate)  return Heard { input: mic, error: err } },
+        tape: |folder: string, name: string, channels: int| { return _tape(folder, name, channels, rate) },
+        prefs: || { t, _e = fs.read("${_place("XDG_CONFIG_HOME", ".config")}/preferences")  return t },
+        keep_prefs: |text: string| {
+            dir = _place("XDG_CONFIG_HOME", ".config")
+            fs.mkdir_p(dir)
+            fs.write_atomic("${dir}/preferences", string.bytes(text))
+        }
     }
 }
 

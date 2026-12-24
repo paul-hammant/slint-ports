@@ -9,7 +9,7 @@
 // anywhere and a loop needs nothing put back. Only what truly remembers (a
 // filter, a delay line, a compressor) has state, kept by device id.
 
-exports ( Renderer, new_renderer, load_sound, render_block, render_song, reset, level_of, BLOCK, note_hz, waveform )
+exports ( Renderer, new_renderer, load_sound, render_block, render_song, reset, level_of, BLOCK, note_hz, waveform, key, let_go, listens )
 
 import core.model
 import core.model (Project, Track, TrackKind, Clip, MidiClip, Device, Synth)
@@ -30,6 +30,10 @@ struct Memory {
 }
 
 struct Loaded { asset: long  sound: Sound }
+// A key held down on a keyboard, or ringing on: when it went down and up by the
+// renderer's own count of frames, up -1 while it is held.
+struct Voice { track: long  pitch: int  velocity: int  down: long  up: long }
+
 struct Level { id: long  l: float  r: float }
 
 struct Renderer {
@@ -38,6 +42,13 @@ struct Renderer {
     loaded: Loaded[]
     levels: Level[]      // each track's loudest sample in the last block; id 0 is the master
     click: bool          // the metronome
+    // What comes in, for the next block
+    voices: Voice[]
+    count: long          // frames made since the beginning of things
+    ear: float[]         // the microphone, interleaved, `ear_channels` wide; 0 for none
+    ear_channels: int
+    still: bool          // the song stands still: only what is live is heard
+    recorded: bool       // a file is being made: nothing live is in it
 }
 
 new_renderer(rate: int) -> *Renderer {
@@ -107,6 +118,37 @@ _blep(t: float, dt: float) -> float {
     return 0.0
 }
 
+// ── What is played live ────────────────────────────────────────────────────
+
+// Whether a track hears the keyboards.
+listens(t: Track) -> bool { return t.kind == TrackKind.Instrument && (t.arm || t.monitor) }
+
+// A key down, on every track that listens, from the next block; or up.
+key(r: *Renderer, p: *Project, pitch: int, velocity: int) {
+    for (i = 0; i < r.voices.len; i++) { if r.voices[i].pitch == pitch && r.voices[i].up < 0 { r.voices[i].up = r.count } }
+    if velocity <= 0 { return }
+    for t in p.tracks { if listens(t) { r.voices.push(Voice { track: t.id, pitch: pitch, velocity: velocity, down: r.count, up: -1 }) } }
+}
+
+// Every key let go: the keyboard is gone.
+let_go(r: *Renderer) { for (i = 0; i < r.voices.len; i++) { if r.voices[i].up < 0 { r.voices[i].up = r.count } } }
+
+// A block on: those on tracks that no longer listen are let go, and those that
+// have rung out are forgotten.
+_tend(r: *Renderer, p: *Project) {
+    if r.voices.len == 0 { return }
+    Voice[] left = []
+    for v in r.voices {
+        k = v
+        i = model.track_index(p, v.track)
+        if i >= 0 {
+            if k.up < 0 && !listens(p.tracks[i]) { k.up = r.count }
+            if k.up < 0 || (r.count - k.up) / (r.rate * 1.0) < p.tracks[i].synth.release { left.push(k) }
+        }
+    }
+    r.voices = left
+}
+
 // Loudness `t` seconds into a note held for `held`.
 _envelope(s: Synth, t: float, held: float) -> float {
     at = t
@@ -119,6 +161,24 @@ _envelope(s: Synth, t: float, held: float) -> float {
     return level * (1.0 - (t - held) / s.release)
 }
 
+// One note into `l`: its first frame `t` seconds after it began, and it held for
+// `held` of them.
+_note(s: Synth, pitch: int, velocity: int, t: float, held: float, rate: float, l: float[], n: int) {
+    hz = note_hz(pitch)
+    dt = hz / rate
+    amp = 0.22 * s.output * velocity / 127.0
+    for (i = 0; i < n; i++) {
+        at = t + i / rate
+        if at >= 0.0 {
+            ph = at * hz
+            ph = ph - math.floor(ph)
+            l[i] = l[i] + amp * _envelope(s, at, held) * waveform(s.wave, ph, dt)
+        }
+    }
+}
+
+const FOREVER: float = 1000000.0
+
 _play_midi(p: *Project, r: *Renderer, ti: int, from: long, l: float[], b: float[], n: int) {
     s = p.tracks[ti].synth
     rate = r.rate * 1.0
@@ -128,7 +188,7 @@ _play_midi(p: *Project, r: *Renderer, ti: int, from: long, l: float[], b: float[
     clips = p.tracks[ti].midi
     for (c = 0; c < clips.len; c++) {
         m = clips[c]
-        if !m.disabled {
+        if !m.disabled && !r.still {
             notes = m.notes
             for (k = 0; k < notes.len; k++) {
                 o = notes[k]
@@ -138,20 +198,20 @@ _play_midi(p: *Project, r: *Renderer, ti: int, from: long, l: float[], b: float[
                     on = model.ticks_to_seconds(p, m.start + o.start)
                     held = model.ticks_to_seconds(p, end - o.start)
                     if on < t1 && on + held + s.release > t0 {
-                        hz = note_hz(o.pitch)
-                        dt = hz / rate
-                        amp = 0.22 * s.output * o.velocity / 127.0
                         sounded = true
-                        for (i = 0; i < n; i++) {
-                            t = (from + i) / rate - on
-                            if t >= 0.0 {
-                                ph = t * hz
-                                ph = ph - math.floor(ph)
-                                l[i] = l[i] + amp * _envelope(s, t, held) * waveform(s.wave, ph, dt)
-                            }
-                        }
+                        _note(s, o.pitch, o.velocity, t0 - on, held, rate, l, n)
                     }
                 }
+            }
+        }
+    }
+    if !r.recorded {
+        for v in r.voices {
+            if v.track == p.tracks[ti].id {
+                held = FOREVER
+                if v.up >= 0 { held = (v.up - v.down) / rate }
+                sounded = true
+                _note(s, v.pitch, v.velocity, (r.count - v.down) / rate, held, rate, l, n)
             }
         }
     }
@@ -218,6 +278,16 @@ _play_clips(p: *Project, r: *Renderer, ti: int, from: long, l: float[], b: float
             }
         }
     }
+}
+
+// What the track's input hears, when it is monitored.
+_play_input(r: *Renderer, t: Track, l: float[], b: float[], n: int) {
+    ch = r.ear_channels
+    if t.input < 0 || t.input >= ch || r.ear.len < n * ch { return }
+    other = t.input
+    if t.input_stereo && t.input + 1 < ch { other = t.input + 1 }
+    xs = r.ear
+    for (i = 0; i < n; i++) { l[i] = l[i] + xs[i * ch + t.input]  b[i] = b[i] + xs[i * ch + other] }
 }
 
 // ── Devices ────────────────────────────────────────────────────────────────
@@ -379,7 +449,8 @@ render_block(r: *Renderer, p: *Project, from: long, n: int, out_l: float[], out_
         l = ls[ti]
         b = rs[ti]
         kind = p.tracks[ti].kind
-        if kind == TrackKind.Audio { _play_clips(p, r, ti, from, l, b, n) }
+        if kind == TrackKind.Audio && !r.still { _play_clips(p, r, ti, from, l, b, n) }
+        if kind == TrackKind.Audio && p.tracks[ti].monitor && !r.recorded { _play_input(r, p.tracks[ti], l, b, n) }
         if kind == TrackKind.Instrument { _play_midi(p, r, ti, from, l, b, n) }
         ds = p.tracks[ti].devices
         for (k = 0; k < ds.len; k++) { _run_device(r, ds[k], l, b, n) }
@@ -395,9 +466,15 @@ render_block(r: *Renderer, p: *Project, from: long, n: int, out_l: float[], out_
         for (i = 0; i < n; i++) { l[i] = l[i] * gl  b[i] = b[i] * gr }
         if heard { _send(p, ti, false, l, b, ls, rs, n) }
         for (i = 0; i < n; i++) { out_l[i] = out_l[i] + l[i]  out_r[i] = out_r[i] + b[i] }
+        // One armed and not monitored shows what it is about to record.
+        if kind == TrackKind.Audio && p.tracks[ti].arm && !p.tracks[ti].monitor && !r.recorded {
+            for (i = 0; i < n; i++) { l[i] = 0.0  b[i] = 0.0 }
+            _play_input(r, p.tracks[ti], l, b, n)
+        }
         _note_level(r, p.tracks[ti].id, l, b, n)
     }
-    if r.click { _metronome(r, p, from, out_l, out_r, n) }
+    if !r.recorded { r.count = r.count + n  _tend(r, p) }
+    if r.click && !r.still { _metronome(r, p, from, out_l, out_r, n) }
     g = p.master_gain
     if p.master_mute { g = 0.0 }
     for (i = 0; i < n; i++) { out_l[i] = out_l[i] * g  out_r[i] = out_r[i] * g }
@@ -440,7 +517,10 @@ _metronome(r: *Renderer, p: *Project, from: long, l: float[], b: float[], n: int
 render_song(r: *Renderer, p: *Project, from: long, to: long) -> (float[], float[]) {
     reset(r)
     was = r.click
+    stood = r.still
     r.click = false
+    r.still = false
+    r.recorded = true
     long start = (model.ticks_to_seconds(p, from) * r.rate + 0.5) as long
     total = ((model.ticks_to_seconds(p, to) * r.rate + 0.5) as long - start) as int
     l = make([]float, total)
@@ -453,5 +533,7 @@ render_song(r: *Renderer, p: *Project, from: long, to: long) -> (float[], float[
         done = done + n
     }
     r.click = was
+    r.still = stood
+    r.recorded = false
     return l, b
 }

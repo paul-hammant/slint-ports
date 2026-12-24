@@ -21,6 +21,7 @@ import scenekit.question
 import scenekit.scene
 import scenekit.scene (Surface, surface, surface_widget)
 import scenekit.watchers
+import soundkit.keyboard
 import soundkit.speaker
 import std.os
 import std.os (os_getenv)
@@ -31,18 +32,21 @@ import ui.bottom (bottom_panel)
 import ui.browser (browser)
 import ui.header (header)
 import ui.host
+import ui.session
 import ui.studio
 import ui.studio (Studio)
 import ui.timeline (timeline)
 import ui.tokens
 
 const RATE: int = 48000
-const TICK_MS: int = 25
+const PUMP_MS: int = 8
+const REDRAW: int = 4
 
 main() {
     mix = render.new_renderer(RATE)
     out, no_sound = speaker.sound_card(RATE)
-    st = studio.new_studio(demo.demo_song(), player.new_player(mix, out), mix, host.desktop())
+    st = studio.new_studio(demo.demo_song(), player.new_player(mix, out, keyboard.midi_keyboards("Device DAW port"), host.tape_recorder(RATE)), mix, host.desktop(RATE))
+    session.begin(st)
     home = os_getenv("HOME")
     st.files_dir = "/"
     if home != null { st.files_dir = home }
@@ -89,11 +93,19 @@ main() {
 
         _menus(st)
         _keys(st)
-        ui.timer(TICK_MS) callback {
-            if player.is_playing(st.player) {
-                player.pump(st.player, st.doc.project)
+        // The sound is seen to more often than the picture: a key is heard no
+        // sooner than it is looked for.
+        beat = 0
+        ui.timer(PUMP_MS) callback {
+            session.pump(st)
+            beat = beat + 1
+            going = player.is_playing(st.player)
+            if going && beat % REDRAW == 0 {
+                if session.is_recording(st) { studio.follow(st) }
                 studio.moved(st)
             }
+            // Meters alone need no more than this.
+            if !going && beat % (REDRAW * 5) == 0 && player.listening(st.player, st.doc.project) { studio.moved(st) }
         }
         if os_getenv("AETHER_UI_TEST_PORT") != null { enable_test_server(9222)  studio.changed(st) }
     }
@@ -176,7 +188,9 @@ _keys(st: *Studio) {
     ui.shortcut("Primary+Alt+M", || { st.mixer = !st.mixer  studio.changed(st) })
     // Plain keys are the song's, unless something is being typed.
     free = || { return _is(!st.asking.typing) }
-    ui.shortcut_when("Space", free, || { studio.toggle_play(st) })
+    ui.shortcut_when("Space", free, || { session.stop_play(st) })
+    ui.shortcut_when("R", free, || { session.toggle_record(st) })
+    ui.shortcut_when("Shift+R", free, || { if st.track > 0 { session.arm(st, st.track) } })
     ui.shortcut_when("Home", free, || { studio.rewind(st) })
     ui.shortcut_when("Delete", free, || { studio.delete_selected(st) })
     ui.shortcut_when("BackSpace", free, || { studio.delete_selected(st) })

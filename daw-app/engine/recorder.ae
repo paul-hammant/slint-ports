@@ -1,0 +1,175 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// recorder.ae: what comes in while the song plays, kept with where in the song
+// it was heard. Sound goes to a tape for each armed track as it arrives; notes
+// are kept with the frame of the song that was sounding as each key moved.
+//
+// The microphone and the speakers run by clocks of their own. While both run
+// the gap between them is measured again and again and its mean taken, so that a
+// take is placed by the clocks and not by how promptly this looked.
+
+exports ( Recorder, Reel, Take, new_recorder, begin, hear, measure, note, played, finish, slipped, is_on, reel_peaks, PEAK )
+
+import core.model
+import core.model (Project, Track)
+import core.takes
+import core.takes (Played, Pass)
+import soundkit.microphone (Input)
+import soundkit.speaker (Output)
+import soundkit.transport
+import soundkit.transport (Transport)
+
+const STRETCH: int = 64
+const PEAK: int = 512                // frames to one bar of the wave drawn meanwhile
+
+// What one track is recording: the tape it goes to, and its loudness so far.
+struct Reel { track: long  input: int  stereo: bool  path: string  tape: ptr  peaks: float[]  top: float }
+
+// What it came to: `start` is the frame of the song its first frame was heard
+// at, had the song run on without going round its loop.
+struct Take { track: long  path: string  start: long  frames: long  error: string }
+
+struct Recorder {
+    on: bool
+    sound: bool          // a microphone is being recorded
+    reels: Reel[]
+    write: fn            // |tape: ptr, xs: float[], n: int| { }
+    end: fn              // |tape: ptr| -> string
+    first: long          // the microphone's frame the tapes begin with
+    frames: long         // on them
+    begun: long          // the next frame of the song to be made as it began,
+    pushed: long         // and how many the card had been pushed by then
+    gap: float           // the card's frames ahead of the microphone's, added up
+    looks: int
+    // One look is out by as much as the card asks for at a time, so its mean over
+    // a stretch of them is what is watched: the first stretch and the last whole one.
+    stretch: float
+    first_gap: float
+    last_gap: float
+    tracks: long[]       // the instrument tracks that were armed
+    events: Played[]
+}
+
+new_recorder(write: @keep fn, end: @keep fn) -> *Recorder {
+    r = heap.new(Recorder)
+    r.write = write
+    r.end = end
+    return r
+}
+
+is_on(r: *Recorder) -> bool { return r.on }
+
+// From now, the song just begun or already playing. `first` is the number of the
+// next frame read off the microphone; no reels, no sound.
+begin(r: *Recorder, reels: @keep Reel[], tracks: @keep long[], t: *Transport, first: long) {
+    r.sound = reels.len > 0
+    r.reels = reels
+    r.tracks = tracks
+    r.begun = t.next
+    r.pushed = t.pushed
+    r.first = first
+    r.frames = 0
+    r.gap = 0.0
+    r.looks = 0
+    r.stretch = 0.0
+    r.first_gap = 0.0
+    r.last_gap = 0.0
+    Played[] none_ = []
+    r.events = none_
+    r.on = true
+}
+
+// `n` frames off the microphone, `ch` wide.
+hear(r: *Recorder, xs: float[], n: int, ch: int) {
+    if !r.on || !r.sound || n == 0 { return }
+    w = r.write
+    for (k = 0; k < r.reels.len; k++) {
+        q = r.reels[k]
+        wide = 1
+        if q.stereo && q.input + 1 < ch { wide = 2 }
+        own = make([]float, n * wide)
+        for (i = 0; i < n; i++) {
+            v = 0.0
+            if q.input < ch { v = xs[i * ch + q.input] }
+            own[i * wide] = v
+            if wide == 2 { own[i * 2 + 1] = xs[i * ch + q.input + 1] }
+            if v < 0.0 { v = -v }
+            if v > r.reels[k].top { r.reels[k].top = v }
+            if (r.frames + i + 1) % PEAK == 0 { r.reels[k].peaks.push(r.reels[k].top)  r.reels[k].top = 0.0 }
+        }
+        call(w, q.tape, own, n)
+    }
+    r.frames = r.frames + n
+}
+
+// Look at both clocks at once. Neither says anything until it has started.
+measure(r: *Recorder, t: *Transport, mic: Input, ns: long) {
+    f = t.out.heard_at
+    g = mic.taken_at
+    long a = call(f, ns)
+    long b = call(g, ns)
+    if a <= t.began || b <= 0 { return }
+    long d = a - b
+    r.gap = r.gap + d
+    r.stretch = r.stretch + d
+    r.looks = r.looks + 1
+    if r.looks % STRETCH == 0 {
+        r.last_gap = r.stretch / STRETCH
+        if r.looks == STRETCH { r.first_gap = r.last_gap }
+        r.stretch = 0.0
+    }
+}
+
+// A key moved at `ns`. Before any of the song was heard it was at its start.
+note(r: *Recorder, t: *Transport, pitch: int, velocity: int, ns: long) {
+    if !r.on || r.tracks.len == 0 { return }
+    at, _any = transport.heard(t, ns)
+    r.events.push(Played { frame: at, pitch: pitch, velocity: velocity })
+}
+
+// The notes so far, and the pass they are of, as it stands at `ns`.
+played(r: *Recorder, t: *Transport, ns: long, punch: long) -> (Played[], Pass) {
+    stop, _any = transport.heard(t, ns)
+    round = transport.went_round(t, r.pushed, ns)
+    long start = r.begun
+    if punch > start { start = punch }
+    pass = Pass { start: start, stop: stop, looped: round, a: t.a, b: t.b }
+    if round { return r.events, pass }           // before the punch is the loop's again
+    return takes.drop_early(r.events, punch), pass
+}
+
+// Stop: end the tapes and say what they came to. `late` is how many frames
+// earlier than the clocks say the person wants takes put.
+finish(r: *Recorder, t: *Transport, late: long) -> Take[] {
+    Take[] out = []
+    r.on = false
+    e = r.end
+    gap = 0.0
+    if r.looks > 0 { gap = r.gap / r.looks }
+    long start = r.begun + r.first + (gap + 0.5) as long - r.pushed - late
+    if gap < 0.0 { start = r.begun + r.first - (0.5 - gap) as long - r.pushed - late }
+    for q in r.reels {
+        string why = call(e, q.tape)
+        out.push(Take { track: q.track, path: q.path, start: start, frames: r.frames, error: why })
+    }
+    Reel[] none_ = []
+    r.reels = none_
+    return out
+}
+
+// How far, in frames, the card and the microphone slipped against each other from
+// the beginning to the end: either ran dry, and the take is not all in its place.
+slipped(r: *Recorder) -> long {
+    d = r.last_gap - r.first_gap
+    if d < 0.0 { d = -d }
+    return d as long
+}
+
+// How loud a track's reel has been, a number to each PEAK frames.
+reel_peaks(r: *Recorder, track: long) -> float[] {
+    for q in r.reels { if q.track == track { return q.peaks } }
+    float[] none_ = []
+    return none_
+}

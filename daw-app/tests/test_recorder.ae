@@ -1,0 +1,331 @@
+// Playing live and recording, against a room that is only arithmetic: a card and
+// a microphone by one clock, the microphone hearing the card.
+import core.model
+import core.model (Project, TrackKind, Asset, Clip)
+import core.takes
+import engine.player
+import engine.player (Player)
+import engine.recorder
+import engine.recorder (Reel, Take)
+import engine.render
+import engine.render (Renderer)
+import soundkit.keyboard
+import soundkit.keyboard (Keyboards, Port, Press)
+import soundkit.microphone (Input)
+import soundkit.speaker (Output)
+import soundkit.transport
+import soundkit.wav (Sound)
+import std.math
+import std.spec
+
+const RATE: int = 48000
+const MS: long = 1000000
+
+near(a: float, b: float, by: float, what: string) { spec.assert_true(math.abs_float(a - b) <= by, "${what}: ${a} is about ${b}") }
+
+// `out` is every frame the card was pushed; it plays them evenly from when the
+// first came. The microphone had been open `lead` frames by then, and is read in
+// lumps of 480.
+struct Room { ns: long  out: float[]  began: long  lead: long  read: long  presses: Press[]  given: int  tape: float[]  ended: int }
+
+heard_by(r: *Room, ns: long) -> long {
+    if r.began < 0 || ns < r.began { return 0 }
+    long n = (ns - r.began) * 48 / MS
+    if n > r.out.len { n = r.out.len }
+    return n
+}
+taken_by(r: *Room, ns: long) -> long { return r.lead + ns * 48 / MS }
+
+room() -> *Room { r = heap.new(Room)  r.began = -1  r.lead = 1000  return r }
+
+card(r: *Room) -> Output {
+    return Output {
+        push: |l: float[], _r: float[], n: int| { if r.began < 0 { r.began = r.ns }  for (i = 0; i < n; i++) { r.out.push(l[i]) }  return n },
+        queued: || { return (r.out.len - heard_by(r, r.ns)) as int },
+        flush: || { return },
+        heard_at: |ns: long| { return heard_by(r, ns) }
+    }
+}
+
+ear(r: *Room) -> Input {
+    return Input {
+        channels: 2,
+        read: |into: float[], n: int| {
+            long ready = taken_by(r, r.ns) / 480 * 480
+            k = 0
+            while k < n && r.read < ready {
+                // Frame `read` was heard when the card's frame was this one.
+                long at = r.read - r.lead - r.began * 48 / MS
+                v = 0.0
+                if r.began >= 0 && at >= 0 && at < r.out.len { v = r.out[at as int] }
+                into[k * 2] = v
+                into[k * 2 + 1] = 0.25
+                r.read = r.read + 1
+                k = k + 1
+            }
+            return k
+        },
+        taken_at: |ns: long| { return taken_by(r, ns) },
+        lost: || { long z = 0  return z },
+        close: || { r.ended = r.ended + 100 }
+    }
+}
+
+keys(r: *Room) -> Keyboards {
+    return Keyboards {
+        scan: || { Port[] none_ = []  return none_ },
+        listen: |_i: int, _on: bool| { return "" },
+        take: || {
+            if r.given >= r.presses.len { return keyboard.no_press() }
+            if r.presses[r.given].ns > r.ns { return keyboard.no_press() }       // not played yet
+            r.given = r.given + 1
+            return r.presses[r.given - 1]
+        }
+    }
+}
+press(r: *Room, pitch: int, velocity: int, ns: long) { r.presses.push(Press { any: true, msg: 0x90 | (pitch << 8) | (velocity << 16), ns: ns }) }
+
+desk(r: *Room) -> *Player {
+    rec = recorder.new_recorder(|_t: ptr, xs: float[], _n: int| { for v in xs { r.tape.push(v) } }, |_t: ptr| { r.ended = r.ended + 1  return "" })
+    return player.new_player(render.new_renderer(RATE), card(r), keys(r), rec)
+}
+
+// `ms` of life, looked at every ten.
+live(pl: *Player, p: *Project, r: *Room, ms: int) {
+    for (i = 0; i < ms / 10; i++) { player.pump(pl, p, r.ns)  r.ns = r.ns + 10 * MS }
+}
+
+// A click at each half second, on the first track; the second is to be recorded.
+clicks() -> *Project {
+    p = model.default_project()
+    p.tracks[1].kind = TrackKind.Audio
+    p.assets.push(Asset { id: 9, path: "x", relative: "", rate: 48000.0, channels: 1, frames: 480000 })
+    p.tracks[0].clips.push(Clip { id: 8, asset: 9, name: "x", start: 0, source_offset: 0, source_length: 480000, gain: 1.0, disabled: false })
+    p.tracks[1].input = 0
+    p.tracks[1].arm = true
+    return p
+}
+click_sound() -> Sound {
+    xs = make([]float, 480000)
+    for (i = 0; i < 480000; i = i + 24000) { xs[i] = 1.0 }
+    return Sound { rate: 48000, channels: 1, frames: 480000, samples: xs }
+}
+reel(track: long, input: int, stereo: bool) -> Reel[] {
+    Reel[] out = []
+    float[] none_ = []
+    out.push(Reel { track: track, input: input, stereo: stereo, path: "take.wav", tape: null, peaks: none_, top: 0.0 })
+    return out
+}
+
+peak(xs: float[], from: int, to: int) -> float {
+    top = 0.0
+    for (i = from; i < to && i < xs.len; i++) { if math.abs_float(xs[i]) > top { top = math.abs_float(xs[i]) } }
+    return top
+}
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "a take") {
+        spec.it("is put where what was played was heard") callback {
+            r = room()
+            p = clicks()
+            pl = desk(r)
+            render.load_sound(pl.r, 9, click_sound())
+            player.set_microphone(pl, ear(r), true)
+            live(pl, p, r, 300)                     // the microphone open a while before
+            r.ns = r.ns + 3 * MS                    // and record pressed between two looks
+            long[] no_tracks = []
+            player.record(pl, p, reel(p.tracks[1].id, 0, false), no_tracks, r.ns)
+            live(pl, p, r, 2000)
+            ts = player.stop_recording(pl, p, 0, r.ns)
+            spec.assert_true(ts.len == 1 && ts[0].path == "take.wav" && r.ended == 1, "one, its tape ended")
+            // Every click on the tape is on a half second of the song.
+            found = 0
+            worst = 0.0
+            for (i = 0; i < r.tape.len; i++) {
+                if r.tape[i] > 0.9 {
+                    long at = ts[0].start + i
+                    off = (at + 12000) % 24000 - 12000
+                    if off < 0 { off = -off }
+                    if off * 1.0 > worst { worst = off * 1.0 }
+                    found = found + 1
+                }
+            }
+            spec.assert_eq(found, 4, "four of them")
+            spec.assert_true(worst <= 2.0, "to two samples: ${worst}")
+        }
+        spec.it("is put there too when the song was playing already, and had been round its loop") callback {
+            r = room()
+            p = clicks()
+            p.loop_on = true
+            p.loop_start = 0
+            p.loop_end = 1920                       // a second
+            pl = desk(r)
+            render.load_sound(pl.r, 9, click_sound())
+            player.set_microphone(pl, ear(r), true)
+            player.play(pl)
+            live(pl, p, r, 1300)
+            long[] no_tracks = []
+            player.record(pl, p, reel(p.tracks[1].id, 0, false), no_tracks, r.ns)
+            _e, early = recorder.played(pl.rec, pl.at, r.ns, 0)
+            spec.assert_false(early.looped, "that time round was not of this")
+            live(pl, p, r, 1500)
+            _e2, later = recorder.played(pl.rec, pl.at, r.ns, 0)
+            spec.assert_true(later.looped, "this one is")
+            ts = player.stop_recording(pl, p, 0, r.ns)
+            worst = 0
+            for (i = 0; i < r.tape.len; i++) {
+                if r.tape[i] > 0.9 {
+                    off = ((ts[0].start + i + 12000) % 24000 - 12000) as int
+                    if off < 0 { off = -off }
+                    if off > worst { worst = off }
+                }
+            }
+            spec.assert_true(worst <= 2, "each on its half second: ${worst}")
+            spec.assert_true(ts[0].start > 14000 && ts[0].start < 16000, "from where it was then: ${ts[0].start}")
+            spec.assert_true(recorder.slipped(pl.rec) < 5, "neither ran dry")
+        }
+        spec.it("is put as much earlier as is asked") callback {
+            r = room()
+            p = clicks()
+            pl = desk(r)
+            player.set_microphone(pl, ear(r), true)
+            long[] no_tracks = []
+            player.record(pl, p, reel(p.tracks[1].id, 0, false), no_tracks, r.ns)
+            live(pl, p, r, 200)
+            a = pl.rec
+            gap = a.gap / a.looks
+            ts = player.stop_recording(pl, p, 480, r.ns)
+            near(ts[0].start * 1.0, a.first + gap - 480.0, 1.0, "ten milliseconds")
+        }
+        spec.it("is known to have slipped when the card ran dry under it") callback {
+            r = room()
+            p = clicks()
+            pl = desk(r)
+            player.set_microphone(pl, ear(r), true)
+            long[] no_tracks = []
+            player.record(pl, p, reel(p.tracks[1].id, 0, false), no_tracks, r.ns)
+            live(pl, p, r, 900)
+            r.lead = r.lead + 4800                  // the microphone went on, the song did not
+            live(pl, p, r, 1400)
+            player.stop_recording(pl, p, 0, r.ns)
+            near(recorder.slipped(pl.rec) * 1.0, 4800.0, 5.0, "a tenth of a second")
+        }
+        spec.it("has the channels its track hears") callback {
+            r = room()
+            p = clicks()
+            pl = desk(r)
+            player.set_microphone(pl, ear(r), true)
+            long[] no_tracks = []
+            player.record(pl, p, reel(p.tracks[1].id, 0, true), no_tracks, r.ns)
+            live(pl, p, r, 100)
+            ts = player.stop_recording(pl, p, 0, r.ns)
+            spec.assert_eq_long(r.tape.len as long, ts[0].frames * 2, "both of a pair")
+            near(r.tape[101], 0.25, 0.0, "the second beside the first")
+        }
+    }
+    spec.describe(fw, "a keyboard") {
+        spec.it("is heard on the tracks that listen, though the song stands still") callback {
+            r = room()
+            p = model.default_project()
+            pl = desk(r)
+            live(pl, p, r, 50)
+            spec.assert_eq(r.out.len, 0, "no track listens: not a sound")
+            p.tracks[1].monitor = true
+            live(pl, p, r, 100)
+            quiet = r.out.len
+            near(peak(r.out, 0, quiet), 0.0, 0.0, "silence")
+            press(r, 69, 127, r.ns)
+            live(pl, p, r, 200)
+            spec.assert_true(peak(r.out, quiet, r.out.len) > 0.05, "a note")
+            press(r, 69, 0, r.ns)
+            live(pl, p, r, 500)
+            tail = r.out.len
+            live(pl, p, r, 100)
+            near(peak(r.out, tail, r.out.len), 0.0, 0.0001, "rung out")
+            spec.assert_eq(pl.r.voices.len, 0, "and forgotten")
+        }
+        spec.it("is kept further ahead of the card once it has run dry") callback {
+            r = room()
+            p = model.default_project()
+            pl = desk(r)
+            p.tracks[1].monitor = true
+            live(pl, p, r, 200)
+            spec.assert_eq(pl.live_ms, 35, "soon heard")
+            r.ns = r.ns + 90 * MS                   // the window was a while drawing
+            live(pl, p, r, 200)
+            spec.assert_true(pl.live_ms > 35 && pl.live_ms <= 95, "a little later, and whole")
+        }
+        spec.it("is let go when its track stops listening") callback {
+            r = room()
+            p = model.default_project()
+            pl = desk(r)
+            p.tracks[1].arm = true
+            press(r, 60, 100, r.ns)
+            live(pl, p, r, 100)
+            spec.assert_eq(pl.r.voices.len, 1, "held")
+            p.tracks[1].arm = false
+            live(pl, p, r, 600)
+            spec.assert_eq(pl.r.voices.len, 0, "no note hangs")
+        }
+        spec.it("is recorded at the song's frame sounding when each key moved") callback {
+            r = room()
+            p = model.default_project()
+            pl = desk(r)
+            p.tracks[1].arm = true
+            live(pl, p, r, 100)
+            Reel[] none_ = []
+            player.record(pl, p, none_, takes.armed_instruments(p), r.ns)
+            live(pl, p, r, 500)
+            // Seen only at the next look, but stamped when it was played.
+            press(r, 64, 90, r.ns - 4 * MS)
+            press(r, 64, 0, r.ns + 96 * MS)
+            live(pl, p, r, 300)
+            events, pass = recorder.played(pl.rec, pl.at, r.ns, 0)
+            spec.assert_eq(events.len, 2, "down and up")
+            spec.assert_eq_long(events[1].frame - events[0].frame, 4800, "a hundred milliseconds apart")
+            now_, _ok = player_heard(pl, r.ns)
+            spec.assert_eq_long(now_ - events[0].frame, 304 * 48, "as long ago in the song as by the clock")
+            spec.assert_true(pass.start == 0 && pass.stop == now_ && !pass.looped, "to here")
+        }
+        spec.it("is not in a file that is made") callback {
+            r = room()
+            p = model.default_project()
+            pl = desk(r)
+            p.tracks[1].monitor = true
+            press(r, 60, 100, r.ns)
+            live(pl, p, r, 50)
+            l, _b = render.render_song(pl.r, p, 0, 960)
+            near(peak(l, 0, l.len), 0.0, 0.0, "silence")
+        }
+    }
+    spec.describe(fw, "the microphone") {
+        spec.it("is heard when monitored, and only seen when armed") callback {
+            r = room()
+            p = model.default_project()
+            pl = desk(r)
+            player.set_microphone(pl, ear(r), true)
+            p.tracks[0].input = 1
+            p.tracks[0].arm = true
+            live(pl, p, r, 200)
+            near(peak(r.out, 0, r.out.len), 0.0, 0.0, "not heard")
+            l, _r2 = render.level_of(pl.r, p.tracks[0].id)
+            near(l, 0.25, 0.0001, "but its meter shows it")
+            p.tracks[0].monitor = true
+            from = r.out.len
+            live(pl, p, r, 200)
+            near(peak(r.out, from, r.out.len), 0.25, 0.0001, "heard")
+        }
+        spec.it("is closed for another") callback {
+            r = room()
+            pl = desk(r)
+            player.set_microphone(pl, ear(r), true)
+            player.set_microphone(pl, ear(r), false)
+            spec.assert_eq(r.ended, 100, "closed")
+            spec.assert_false(player.has_microphone(pl), "and none now")
+        }
+    }
+    return spec.run_summary(fw)
+}
+
+player_heard(pl: *Player, ns: long) -> (long, bool) { a, b = transport.heard(pl.at, ns)  return a, b }

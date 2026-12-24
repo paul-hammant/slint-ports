@@ -1,0 +1,134 @@
+// What a recording comes to. The cases and their numbers are the original's own.
+import core.command
+import core.command (Command, SetTrackInput, SetClipTake, SetTrackFlag, Flag, Batch)
+import core.document
+import core.model
+import core.model (Project, Clip, Asset, PPQ)
+import core.persist
+import core.takes
+import core.takes (Played, Pass, FrameNote)
+import std.spec
+
+const RATE: int = 48000
+const BEAT: long = 24000            // at 120 BPM
+const BAR: long = 96000
+const THREE: long[] = [-2000, -1000, 0]
+
+on(f: long, pitch: int, v: int) -> Played { return Played { frame: f, pitch: pitch, velocity: v } }
+off(f: long, pitch: int) -> Played { return Played { frame: f, pitch: pitch, velocity: 0 } }
+pass(a: long, b: long) -> Pass { return Pass { start: a, stop: b, looped: false, a: 0, b: 0 } }
+is_note(n: FrameNote, a: long, b: long, pitch: int, v: int, what: string) { spec.assert_true(n.start == a && n.end == b && n.pitch == pitch && n.velocity == v, "${what}: ${n.start}-${n.end} ${n.pitch}") }
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "notes played") {
+        spec.it("are paired, and those still held end with the recording") callback {
+            n = takes.pair_notes([on(100, 60, 90), on(200, 64, 80), off(300, 60), on(400, 60, 70), off(500, 99)], pass(0, 1000))
+            spec.assert_eq(n.len, 3, "three")
+            is_note(n[0], 100, 300, 60, 90, "let go")
+            is_note(n[1], 200, 1000, 64, 80, "held")
+            is_note(n[2], 400, 1000, 60, 70, "played again and held")
+        }
+        spec.it("end when the key goes down again") callback {
+            n = takes.pair_notes([on(0, 60, 100), on(50, 60, 90), off(80, 60)], pass(0, 1000))
+            spec.assert_true(n.len == 2 && n[0].end == 50 && n[1].end == 80, "at fifty")
+        }
+        spec.it("are a frame long at the least, looped or not") callback {
+            spec.assert_eq_long(takes.pair_notes([on(10, 60, 100), off(10, 60)], pass(0, BAR))[0].end, 11, "a frame")
+            looped = Pass { start: BAR, stop: BAR + BEAT, looped: true, a: BAR, b: 3 * BAR }
+            spec.assert_eq_long(takes.pair_notes([on(BAR + 10, 60, 100), off(BAR + 10, 60)], looped)[0].end, BAR + 11, "not the loop's end")
+        }
+        spec.it("make a clip from the bar it began in to the bar after the last") callback {
+            p = model.default_project()
+            q = pass(BEAT, BAR + 2 * BEAT)
+            c = takes.midi_clip(p, RATE, 9, "Keys", takes.pair_notes([on(BAR + BEAT, 69, 100)], q), q)
+            spec.assert_true(c.start == 0 && c.length == 8 * PPQ, "two bars")
+            spec.assert_true(c.notes[0].start == 5 * PPQ && c.notes[0].length == PPQ && c.notes[0].pitch == 69, "the note in the second")
+            r = pass(BAR, 3 * BAR)
+            d = takes.midi_clip(p, RATE, 9, "Keys", takes.pair_notes([on(BAR + 10, 60, 100), off(BAR + BEAT, 60)], r), r)
+            spec.assert_true(d.start == 4 * PPQ && d.length == 8 * PPQ, "no empty bar after a stop on the line")
+        }
+        spec.it("pile up in one clip as the loop goes round") callback {
+            p = model.default_project()
+            q = Pass { start: BAR, stop: BAR + BEAT, looped: true, a: BAR, b: 3 * BAR }
+            n = takes.pair_notes([on(BAR + BEAT, 60, 100), off(BAR + 2 * BEAT, 60), on(3 * BAR - 1000, 62, 90), off(BAR + 500, 62), on(2 * BAR, 64, 80), off(2 * BAR + BEAT, 64)], q)
+            spec.assert_eq_long(n[2].end, 3 * BAR, "one held as it went round ends with the loop")
+            c = takes.midi_clip(p, RATE, 9, "Keys", n, q)
+            spec.assert_true(c.start == 4 * PPQ && c.length == 8 * PPQ && c.notes.len == 3, "over the loop")
+        }
+        spec.it("go on every instrument track that was armed, in one step") callback {
+            d = document.new_document(model.default_project())
+            inst = d.project.tracks[1].id
+            document.execute(d, SetTrackFlag { track: inst, flag: Flag.Arm, on: true }, 0)
+            document.execute(d, SetTrackFlag { track: d.project.tracks[0].id, flag: Flag.Arm, on: true }, 0)
+            armed = takes.armed_instruments(d.project)
+            spec.assert_true(armed.len == 1 && armed[0] == inst, "not the audio track")
+            ev = [on(BEAT, 60, 100), off(2 * BEAT, 60)]
+            cs = takes.record_midi(d.project, RATE, armed, ev, pass(0, 2 * BAR), d.project.next_id)
+            Played[] silence = []
+            spec.assert_eq(takes.record_midi(d.project, RATE, armed, silence, pass(0, BAR), 50).len, 0, "nothing played, no clip")
+            spec.assert_str_eq(document.execute(d, Batch { label: "Record", commands: cs }, 0), "", "done")
+            spec.assert_true(d.project.tracks[1].midi.len == 1 && d.project.tracks[1].midi[0].length == 8 * PPQ, "there")
+            document.undo(d)
+            spec.assert_eq(d.project.tracks[1].midi.len, 0, "and gone at once")
+        }
+    }
+    spec.describe(fw, "a count-in") {
+        spec.it("is whole bars, and may be before the song") callback {
+            p = model.default_project()
+            spec.assert_eq_long(takes.bars_before(p, 4 * 3840, 1), 3 * 3840, "one")
+            spec.assert_eq_long(takes.bars_before(p, 0, 2), -2 * 3840, "two")
+        }
+        spec.it("leaves nothing of itself in the take") callback {
+            spec.assert_eq_long(takes.first_kept(-500, -1000000), 0, "nor before the song")
+            spec.assert_eq_long(takes.first_kept(96000, 192000), 192000, "from where it was to begin")
+            spec.assert_eq_long(takes.first_kept(1000, 0), 1000, "all of one that begins later")
+            e = takes.drop_early([on(500, 60, 90), off(900, 60), on(1000, 61, 90), off(1200, 61)], 1000)
+            spec.assert_true(e.len == 3 && e[0].velocity == 0, "the note begun before it is out")
+        }
+    }
+    spec.describe(fw, "sound recorded round a loop") {
+        spec.it("is a take for each whole time round") callback {
+            c = takes.loop_cut(500, 3700, 1000, 2000)
+            spec.assert_true(c.lead == 500 && c.start == 1000 && c.len == 1000, "after what led up to it")
+            spec.assert_true(c.passes.len == 3 && c.passes[0] == 500 && c.passes[2] == 2500, "three, the last not whole")
+            d = takes.loop_cut(1500, 2500, 1000, 2000)
+            spec.assert_true(d.start == 1500 && d.len == 500 && d.passes.len == 3 && d.passes[1] == 1000, "begun in the middle")
+        }
+        spec.it("is one clip when it never got round") callback {
+            spec.assert_eq(takes.loop_cut(500, 1500, 1000, 2000).passes.len, 0, "just to the end")
+            spec.assert_eq(takes.loop_cut(2500, 9000, 1000, 2000).passes.len, 0, "begun after it")
+        }
+        spec.it("plays the take chosen, and can go back") callback {
+            d = document.new_document(model.default_project())
+            p = d.project
+            p.assets.push(Asset { id: 9, path: "x", relative: "", rate: 48000.0, channels: 1, frames: 3000 })
+            p.tracks[0].clips.push(Clip { id: 8, asset: 9, name: "x", start: 0, source_offset: 2000, source_length: 1000, gain: 1.0, disabled: false, takes: THREE[..] })
+            document.execute(d, SetClipTake { clip: 8, take: 0 }, 0)
+            c = d.project.tracks[0].clips[0]
+            spec.assert_true(c.source_offset == 0 && c.takes[0] == 0 && c.takes[2] == 2000, "the first")
+            spec.assert_true(document.execute(d, SetClipTake { clip: 8, take: 3 }, 0) != "", "there is no fourth")
+            document.undo(d)
+            e = d.project.tracks[0].clips[0]
+            spec.assert_true(e.source_offset == 2000 && e.takes[2] == 0, "the third again")
+            text = persist.to_json(d.project)
+            q, _err = persist.from_json(text)
+            spec.assert_true(q.tracks[0].clips[0].takes.len == 3 && q.tracks[0].clips[0].takes[1] == -1000, "kept in the file")
+            spec.assert_str_eq(persist.left_out(text), "", "and nothing lost")
+        }
+    }
+    spec.describe(fw, "a track's input") {
+        spec.it("is an audio track's, undone and kept") callback {
+            d = document.new_document(model.default_project())
+            t = d.project.tracks[0].id
+            document.execute(d, SetTrackInput { track: t, input: 2, stereo: true }, 0)
+            q, _err = persist.from_json(persist.to_json(d.project))
+            spec.assert_true(q.tracks[0].input == 2 && q.tracks[0].input_stereo, "kept")
+            spec.assert_eq(q.tracks[1].input, -1, "none")
+            document.undo(d)
+            spec.assert_eq(d.project.tracks[0].input, -1, "undone")
+            spec.assert_true(document.execute(d, SetTrackInput { track: d.project.tracks[1].id, input: 0, stereo: false }, 0) != "", "an instrument has none")
+        }
+    }
+    return spec.run_summary(fw)
+}

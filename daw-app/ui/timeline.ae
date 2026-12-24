@@ -23,6 +23,7 @@ import engine.render
 import soundkit.wav
 import ui
 import ui.icons
+import ui.session
 import ui.studio
 import ui.studio (Studio)
 import ui.tokens
@@ -167,7 +168,7 @@ _lanes(_ctx: ptr, st: *Studio) {
             }
             _grid(st, w, st.lanes_h)
             for (i = 0; i < p.tracks.len; i++) {
-                if st.returns_shown || p.tracks[i].kind != TrackKind.Return { _clips(st, i, w) }
+                if st.returns_shown || p.tracks[i].kind != TrackKind.Return { _clips(st, i, w)  _growing(st, i, w) }
             }
         }
     }
@@ -560,6 +561,8 @@ _dots(_ctx: ptr, st: *Studio, m: MidiClip, w: float, hex: int) {
 _clip_menu(st: *Studio, id: long, disabled: bool, x: float, y: float) {
     studio.select_clip(st, id)
     MenuItem[] items = []
+    ci, cj = model.find_clip(st.doc.project, id)
+    if ci >= 0 { items = session.take_menu_items(st.doc.project.tracks[ci].clips[cj]) }
     items.push(menu.item(0, "Split at the playhead", "S", false))
     items.push(menu.item(1, "Duplicate", "Ctrl+D", false))
     if disabled { items.push(menu.item(2, "Enable", "0", false)) } else { items.push(menu.item(2, "Disable", "0", false)) }
@@ -570,6 +573,36 @@ _clip_menu(st: *Studio, id: long, disabled: bool, x: float, y: float) {
         if i == 1 { studio.duplicate_selected(st) }
         if i == 2 { studio.run(st, SetClipEnabled { clip: id, enabled: disabled }) }
         if i == 3 { studio.delete_selected(st) }
+        if i >= session.TAKES_FROM { session.pick_take(st, id, i - session.TAKES_FROM) }
+    }
+}
+
+// What is being recorded on a track, as far as it has got.
+_growing(_ctx: ptr, st: *Studio, i: int, w: float) {
+    g = session.growing(st, st.doc.project.tracks[i])
+    if !g.on || g.end <= g.start { return }
+    x = studio.tick_to_x(st, g.start)
+    cw = (g.end - g.start) * st.px_per_tick
+    h = st.row_h - 1.0
+    if x > w || x + cw < 0.0 { return }
+    element(_ctx, x, studio.row_top(st, i) - st.scroll_y, cw, h) {
+        wash(0.0, 0.0, cw, h, 2.5, tokens.RECORD_RED, 0.85)
+        text_elided(5.0, 7.2, cw - 8.0, "Recording", 7.75, paint.REGULAR, 0x15161a)
+        room = h - CLIP_HEAD - 4.0
+        if g.peaks.len > 0 && room > 6.0 {
+            px = g.step * st.px_per_tick
+            // One bar to a unit across: the loudest of those that fall in it.
+            for (k = 1.0; k < cw; k = k + 1.0) {
+                a = g.peaks.len - (k / px) as int - 1
+                b = g.peaks.len - ((k - 1.0) / px) as int
+                top = 0.0
+                for (n = a; n < b; n++) { if n >= 0 && n < g.peaks.len && g.peaks[n] > top { top = g.peaks[n] } }
+                v = top * room
+                if v < 0.6 { v = 0.6 }
+                if b > 0 { tint(cw - k, CLIP_HEAD + 1.0 + (room - v) / 2.0, 0.8, v, 0x3a0d10, 0.9) }
+            }
+        }
+        if g.notes.len > 0 { _dots(st, MidiClip { id: 0, name: "", start: g.start, length: g.end - g.start + 1, disabled: false, notes: g.notes }, cw, tokens.RECORD_RED) }
     }
 }
 
@@ -619,7 +652,7 @@ _header(_ctx: ptr, st: *Studio, i: int, number: string) {
     track_button(_ctx, 28.0, y, "M", t.mute, tokens.ACCENT, "Mute track ${id}") callback { studio.toggle_flag(st, id, Flag.Mute) }
     track_button(_ctx, 41.6, y, "S", t.solo, tokens.SOLO_ON, "Solo track ${id}") callback { studio.toggle_flag(st, id, Flag.Solo) }
     if t.kind != TrackKind.Return {
-        track_button(_ctx, 55.2, y, "R", t.arm, tokens.ARM_ON, "Arm track ${id}") callback { studio.toggle_flag(st, id, Flag.Arm) }
+        track_button(_ctx, 55.2, y, "R", t.arm, tokens.ARM_ON, "Arm track ${id}") callback { session.arm(st, id) }
         track_button(_ctx, 68.8, y, "I", t.monitor, tokens.MONITOR_ON, "Monitor track ${id}") callback { studio.toggle_flag(st, id, Flag.Monitor) }
     }
     knob(_ctx, 84.0, y - 5.0, 21.0, (t.pan + 1.0) / 2.0, 0.5, hex, "Pan of track ${id}",
