@@ -1,0 +1,109 @@
+// What was heard when, by the transport against a card that is only a clock; and
+// a take on its way to the disk.
+import soundkit.speaker (Output)
+import soundkit.tape
+import soundkit.transport
+import soundkit.wav
+import std.fs
+import std.math
+import std.os
+import std.spec
+
+const MS: long = 1000000             // of a second, in nanoseconds
+const RATE: int = 48000
+
+// A card that has played `heard` of what it was pushed at nanosecond 0, and
+// goes on evenly from there.
+struct Card { pushed: long  heard: long }
+
+card(c: @keep *Card) -> Output {
+    return Output {
+        push: |_l: float[], _r: float[], n: int| { c.pushed = c.pushed + n  return n },
+        queued: || { return (c.pushed - c.heard) as int },
+        flush: || { return },
+        heard_at: |ns: long| { return c.heard + ns * 48 / MS }
+    }
+}
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "what was heard when") {
+        spec.it("is the song's frame, by the clock") callback {
+            c = heap.new(Card)
+            t = transport.new_transport(RATE, card(c), |_f: long, _n: int, _l: float[], _r: float[]| { return })
+            transport.locate(t, 10000)
+            _at, any = transport.heard(t, 0)
+            spec.assert_false(any, "nothing is")
+            transport.play(t)
+            transport.pump(t)
+            c.heard = 1000
+            at, ok = transport.heard(t, 2 * MS)
+            spec.assert_true(ok && at == 11096, "a thousand and two milliseconds: ${at}")
+        }
+        spec.it("counts from where the song began, whatever was played before") callback {
+            c = heap.new(Card)
+            t = transport.new_transport(RATE, card(c), |_f: long, _n: int, _l: float[], _r: float[]| { return })
+            made = 0
+            transport.idle(t, |n: int, _l: float[], _r: float[]| { made = made + n })
+            spec.assert_true(made >= 3840, "live sound with the song standing still")
+            transport.play(t)
+            c.heard = 1000
+            transport.pump(t)          // room for the song after what is queued
+            _a, early = transport.heard(t, 0)
+            spec.assert_false(early, "still the live sound")
+            spec.assert_eq_long(transport.position(t), 0, "the song has not begun")
+            c.heard = made + 500
+            at, ok = transport.heard(t, 0)
+            spec.assert_true(ok && at == 500, "now it has: ${at}")
+        }
+        spec.it("goes round the loop with it, and says so only once heard") callback {
+            c = heap.new(Card)
+            t = transport.new_transport(RATE, card(c), |_f: long, _n: int, _l: float[], _r: float[]| { return })
+            transport.set_loop(t, true, 0, 2000)
+            transport.play(t)
+            transport.pump(t)
+            c.heard = 1900
+            at, _ok = transport.heard(t, 0)
+            spec.assert_true(at == 1900 && !transport.went_round(t, 0, 0), "not yet")
+            c.heard = 2100
+            on, _ok2 = transport.heard(t, 0)
+            spec.assert_true(on == 100 && transport.went_round(t, 0, 0), "round: ${on}")
+        }
+        spec.it("may begin before the song does") callback {
+            c = heap.new(Card)
+            long first = 0
+            t = transport.new_transport(RATE, card(c), |f: long, _n: int, _l: float[], _r: float[]| { if first == 0 { first = f } })
+            transport.locate(t, -48000)
+            transport.play(t)
+            transport.pump(t)
+            spec.assert_eq_long(first, -48000, "a second early")
+            spec.assert_eq_long(transport.position(t), -48000, "and there it is")
+        }
+    }
+    spec.describe(fw, "a tape") {
+        spec.it("can be read before it is ended, and after") callback {
+            dir, _e = fs.make_temp_dir("/tmp", "tape")
+            t, err = tape.start("${dir}/a.wav", 2, RATE)
+            spec.assert_ok(err, "begun")
+            xs = make([]float, 200)
+            for (i = 0; i < 200; i++) { xs[i] = (i - 100) / 100.0 }
+            tape.write(t, xs, 100)
+            tape.write(t, xs, 50)
+            half, bad = wav.read("${dir}/a.wav")
+            spec.assert_ok(bad, "not ended")
+            spec.assert_eq(half.frames, 150, "what there is of it")
+            spec.assert_str_eq(tape.end(t, RATE), "", "ended")
+            s, bad2 = wav.read("${dir}/a.wav")
+            spec.assert_ok(bad2, "read")
+            spec.assert_true(s.frames == 150 && s.channels == 2 && s.rate == RATE, "all of it")
+            spec.assert_true(math.abs_float(s.samples[50] + 0.5) < 0.00001, "as it was")
+            fs.delete("${dir}/a.wav")
+            fs.delete_dir(dir)
+        }
+        spec.it("says when it cannot be begun") callback {
+            _t, err = tape.start("/no/such/place/a.wav", 1, RATE)
+            spec.assert_true(err != "", "why")
+        }
+    }
+    return spec.run_summary(fw)
+}

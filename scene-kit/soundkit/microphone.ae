@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// microphone.ae: a sound input, as five functions, and the inputs there are. What
+// records knows only an Input, so a test can be one.
+
+exports ( Input, Device, inputs, microphone )
+
+import std.audio
+import std.string
+
+struct Input {
+    channels: int
+    read: fn             // |into: float[], n: int| -> int: up to n frames, interleaved
+    taken_at: fn         // |ns: long| -> long: how many it had heard at that moment
+    lost: fn             // || -> long: frames nobody read in time
+    close: fn            // || { }
+}
+
+struct Device { id: string  name: string }
+
+// The computer's inputs, its own choice first.
+inputs() -> Device[] {
+    Device[] out = []
+    rest = audio.capture_devices()
+    while rest != "" {
+        cut = string.index_of(rest, "\n")
+        line = rest
+        if cut >= 0 { line = string.substring(rest, 0, cut)  rest = string.substring(rest, cut + 1, string.length(rest)) } else { rest = "" }
+        tab = string.index_of(line, "\t")
+        if tab > 0 { out.push(Device { id: string.substring(line, 0, tab), name: string.substring(line, tab + 1, string.length(line)) }) }
+    }
+    return out
+}
+
+const ROOM: int = 5                  // seconds it holds while nobody reads
+
+// The input of that id, "" for the computer's choice, at `rate` whatever its own.
+microphone(id: string, rate: int) -> Input! {
+    mic, err = audio.capture_open(id, rate, rate * ROOM)
+    if err != "" { return _deaf(), err }
+    return Input {
+        channels: audio.capture_channels(mic),
+        read: |into: float[], n: int| { return audio.capture_read(mic, into as ptr, n) },
+        taken_at: |ns: long| { return audio.capture_taken_at(mic, ns) },
+        lost: || { return audio.capture_overruns(mic) },
+        close: || { audio.capture_close(mic) }
+    }
+}
+
+_deaf() -> Input {
+    return Input { channels: 0, read: |_i: float[], _n: int| { return 0 }, taken_at: |_t: long| { long z = 0  return z }, lost: || { long z = 0  return z }, close: || { return } }
+}

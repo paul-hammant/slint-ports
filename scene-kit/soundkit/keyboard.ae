@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// keyboard.ae: the MIDI keyboards plugged in, as three functions, so that a test
+// can be one.
+
+exports ( Keyboards, Port, Press, midi_keyboards, no_press )
+
+import contrib.midi
+
+struct Port { id: string  name: string }
+
+// A message as a keyboard sends it, status | first << 8 | second << 16, and when.
+struct Press { any: bool  msg: int  ns: long }
+
+struct Keyboards {
+    scan: fn             // || -> Port[]: those there now
+    listen: fn           // |i: int, on: bool| -> string: to the i-th of the last scan; "" or why not
+    take: fn             // || -> Press: the oldest not taken, `any` false when there is none
+}
+
+no_press() -> Press { return Press { any: false, msg: 0, ns: 0 } }
+
+// The computer's own. With no MIDI on it there are never any.
+midi_keyboards(client: string) -> Keyboards {
+    midi.open(client)
+    return Keyboards {
+        scan: || {
+            Port[] out = []
+            n = midi.scan()
+            for (i = 0; i < n; i++) { out.push(Port { id: midi.port_id(i), name: midi.port_name(i) }) }
+            return out
+        },
+        listen: |i: int, on: bool| { return midi.listen(i, on) },
+        take: || { any, msg, ns, _from = midi.take()  return Press { any: any, msg: msg, ns: ns } }
+    }
+}

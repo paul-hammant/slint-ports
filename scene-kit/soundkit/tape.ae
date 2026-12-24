@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// tape.ae: a WAV file written as it is recorded, so that what there is of a take
+// is on the disk if the program stops. Its header says it is longer than it is
+// until it is ended, which every reader takes for "to the end of the file".
+
+exports ( Tape, start, write, end )
+
+import soundkit.wav
+import std.bytes
+import std.fs
+
+const HEAD: int = 44
+const WIDTH: int = 3                 // bytes: 24 bits
+const MOST: long = 4294967295
+
+struct Tape { file: ptr  channels: int  at: long  error: string }
+
+_head(b: ptr, channels: int, rate: int, size: long) {
+    bytes.set_be32(b, 0, 0x52494646)
+    long whole = size + 36
+    if whole > MOST { whole = MOST }
+    bytes.set_le32(b, 4, whole as int)
+    bytes.set_be32(b, 8, 0x57415645)
+    bytes.set_be32(b, 12, 0x666d7420)
+    bytes.set_le32(b, 16, 16)
+    bytes.set_le16(b, 20, 1)
+    bytes.set_le16(b, 22, channels)
+    bytes.set_le32(b, 24, rate)
+    bytes.set_le32(b, 28, rate * channels * WIDTH)
+    bytes.set_le16(b, 32, channels * WIDTH)
+    bytes.set_le16(b, 34, WIDTH * 8)
+    bytes.set_be32(b, 36, 0x64617461)
+    bytes.set_le32(b, 40, size as int)
+}
+
+_put(t: *Tape, b: ptr, at: long) {
+    _n, err = fs.pwrite(t.file, bytes.view(b), at)
+    if err != "" && t.error == "" { t.error = err }
+    bytes.free(b)
+}
+
+start(path: string, channels: int, rate: int) -> *Tape! {
+    file, err = fs.open(path, "wb")
+    if err != "" { return null, "${path}: ${err}" }
+    t = heap.new(Tape)
+    t.file = file
+    t.channels = channels
+    t.at = HEAD
+    t.error = ""
+    b = bytes.new(HEAD)
+    _head(b, channels, rate, MOST)
+    _put(t, b, 0)
+    return t
+}
+
+// `n` frames of interleaved samples.
+write(t: *Tape, xs: float[], n: int) {
+    count = n * t.channels
+    if count == 0 { return }
+    b = bytes.new(count * WIDTH)
+    at = 0
+    for (i = 0; i < count; i++) { at = wav.put_sample(b, at, xs[i], 8388607.0, WIDTH) }
+    _put(t, b, t.at)
+    t.at = t.at + count * WIDTH
+}
+
+// "" or what went wrong while it was written; what there was before is there.
+end(t: *Tape, rate: int) -> string {
+    b = bytes.new(HEAD)
+    _head(b, t.channels, rate, t.at - HEAD)
+    _put(t, b, 0)
+    err = fs.close(t.file)
+    if t.error == "" { t.error = err }
+    out = t.error
+    heap.free(t)
+    return out
+}
