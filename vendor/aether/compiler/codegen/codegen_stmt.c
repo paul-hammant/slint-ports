@@ -7653,6 +7653,16 @@ void emit_struct_take(CodeGenerator* gen, ASTNode* e, const char* sname,
         fprintf(gen->output, ")");
         return;
     }
+    /* What a call hands over is moved in, unless a temporary of the statement
+     * holds it too (`_ae_stmpN = call`, collect_stmt_struct_temps) and destroys
+     * it when the statement is done: a variant, an optional's payload or a
+     * tuple's part, wrapped where it is passed. Then each needs its own. */
+    if (stmt_struct_temp_of(e)) {
+        fprintf(gen->output, "_aether_copy_%s(", sname);
+        generate_expression(gen, e);
+        fprintf(gen->output, ")");
+        return;
+    }
     if (!struct_take_shape(e) ||
         (e->type == AST_IDENTIFIER && target && e->value && strcmp(e->value, target) == 0)) {
         generate_expression(gen, e);
