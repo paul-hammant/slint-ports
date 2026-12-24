@@ -22,6 +22,12 @@ A change made here is a commit of its own after that one, so
 - **aether, `contrib/avcodec`**: `seek` to the keyframe before a time and `duration_ms`;
   it only decoded forward from the start. `pts_ms` is set for the frames a decoder
   held back to the end of the file, counts from the stream's start and is rounded.
+- **aether, `std/audio`**: capture (`capture_devices`, `capture_open`, `capture_read`), and
+  `stream_heard_at` and `capture_taken_at`, which say what was being played as each
+  captured frame was heard. `test_audio_capture.ae` plays clicks and finds them where
+  there is a loopback.
+- **aether, `contrib/midi`** (new): MIDI inputs by the ALSA sequencer, each message
+  with the time it came. `fake_seq.c` is a keyboard for tests.
 - **aether-ui, `backend/aether_ui_gtk4.c`**: a file dialog takes the answer a driver has
   queued (`POST /prompts/answer`) in a window on screen, not only headless, where GTK
   lays nothing out for a spec to read.
