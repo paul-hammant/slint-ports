@@ -5154,13 +5154,15 @@ static void on_file_chooser_response(GtkNativeDialog* dlg, int response,
 static char* aeui_run_file_chooser(const char* title, GtkFileChooserAction action,
                                    const char* default_name,
                                    const char* start_dir) {
-    if (aeui_is_headless()) {
-        if (action == GTK_FILE_CHOOSER_ACTION_SAVE)
-            return aether_ui_prompt_headless(AEUI_PROMPT_SAVE, title, default_name);
-        return aether_ui_prompt_headless(
-            action == GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER ? AEUI_PROMPT_FOLDER
-                                                            : AEUI_PROMPT_OPEN,
-            title, start_dir);
+    int kind = action == GTK_FILE_CHOOSER_ACTION_SAVE ? AEUI_PROMPT_SAVE
+             : action == GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER ? AEUI_PROMPT_FOLDER
+             : AEUI_PROMPT_OPEN;
+    // An answer a driver has queued is used in a window that shows too: a GTK
+    // spec runs mapped under Xvfb (headless there lays nothing out), where the
+    // dialog would open and wait for a person. Only the driver queues any.
+    if (aeui_is_headless() || aether_ui_prompt_queued(aether_ui_prompt_kind_name(kind)) > 0) {
+        return aether_ui_prompt_headless(kind, title,
+            action == GTK_FILE_CHOOSER_ACTION_SAVE ? default_name : start_dir);
     }
     ensure_gtk_init();
     const char* accept = "_Open";
