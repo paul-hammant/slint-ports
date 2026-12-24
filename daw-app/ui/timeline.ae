@@ -16,7 +16,7 @@ import scenekit.scene (within, element, rectangle, bordered, clipped, faded, tex
 import core.automation
 import core.command
 import core.command (SetTrackGain, SetTrackPan, SetTrackColor, SetSection, AddSection, RemoveSection, TrimClip, ResizeMidiClip,
-    SetClipEnabled, SetLoop, MoveTrack, Flag)
+    SetClipEnabled, SetClipFades, SetLoop, MoveTrack, Flag)
 import core.model
 import core.model (Project, Track, TrackKind, Clip, MidiClip, Section, What)
 import core.taper
@@ -427,8 +427,10 @@ _clips(_ctx: ptr, st: *Studio, i: int, w: float) {
         if x < w && x + cw > 0.0 {
             _clip_box(_ctx, st, x, y, cw, c.id, c.name, hex, c.disabled, c.start, t.id) {
                 _wave(st, c, cw, hex)
+                _fades(st, c, x, cw)
             }
             _audio_edges(_ctx, st, x, y, cw, c)
+            _fade_handles(_ctx, st, x, y, cw, c, hex)
         }
     }
     for m in t.midi {
@@ -549,6 +551,90 @@ _edge(_ctx: ptr, x: float, y: float, h: float, label: string, pull: @keep fn) {
             dragged() callback |phase: int, px: float, _y: float| { call(pull, phase, px - EDGE / 2.0) }
         }
     }
+}
+
+// ── Fades ──────────────────────────────────────────────────────────────────
+
+const HANDLE: float = 2.0            // half a fade handle's side
+const GRAB: float = 6.0              // how far from its middle a press takes it
+
+// What a fade takes away, dark over its line. `x` is where the clip is.
+_fades(_ctx: ptr, st: *Studio, c: Clip, x: float, w: float) {
+    fi, fo = model.clip_fades(st.doc.project, c)
+    if fi > 0 { _fade(_ctx, st, x, 0.0, fi * st.px_per_tick, true) }
+    if fo > 0 { _fade(_ctx, st, x, w - fo * st.px_per_tick, w, false) }
+}
+_fade(_ctx: ptr, st: *Studio, x: float, a: float, b: float, rises: bool) {
+    top = CLIP_HEAD + 1.0
+    foot = st.row_h - 1.0
+    if b - a < 1.0 || foot - top < 4.0 { return }
+    from = a
+    to = b
+    if x + from < 0.0 { from = -x }
+    if x + to > st.lanes_w { to = st.lanes_w - x }
+    at = from
+    while at < to {
+        up = (at + 0.5 - a) / (b - a)
+        if !rises { up = 1.0 - up }
+        tint(_ctx, at, top, 1.0, (foot - top) * (1.0 - up), 0x000000, 0.32)
+        at = at + 1.0
+    }
+    ya = top
+    yb = foot
+    if rises { ya = foot  yb = top }
+    if to > from { line_at(_ctx, from, ya + (yb - ya) * (from - a) / (b - a), to, ya + (yb - ya) * (to - a) / (b - a), 1.0, 0x000000, 0.7) }
+}
+
+// The two squares under a clip's name that pull its fades, while it is chosen or
+// the pointer is on it.
+_fade_handles(_ctx: ptr, st: *Studio, x: float, y: float, w: float, c: Clip, hex: int) {
+    if w < EDGE * 3.0 || st.row_h < CLIP_HEAD + 12.0 { return }
+    a = "Fade in of clip ${c.id}"
+    b = "Fade out of clip ${c.id}"
+    on = c.id == st.clip || hovering(_ctx, "Clip ${c.name} ${c.id}") || hovering(_ctx, a) || hovering(_ctx, b) ||
+        hovering(_ctx, "Start of clip ${c.id}") || hovering(_ctx, "End of clip ${c.id}")
+    if !on { return }
+    p = st.doc.project
+    fi, fo = model.clip_fades(p, c)
+    long len = model.clip_length(p, c)
+    _fade_handle(_ctx, st, x, y, w, w - fo * st.px_per_tick, hex, b) callback |by: long| {
+        long to = fo - by
+        if to < 0 { to = 0 }
+        if to > len - fi { to = len - fi }
+        _set_fades(st, c.id, fi, to)
+    }
+    // Over the other, so that where they meet neither is out of reach.
+    _fade_handle(_ctx, st, x, y, w, fi * st.px_per_tick, hex, a) callback |by: long| {
+        long to = fi + by
+        if to < 0 { to = 0 }
+        if to > len - fo { to = len - fo }
+        _set_fades(st, c.id, to, fo)
+    }
+}
+// `pull` is |by: long|: ticks from where the fade ended when it was pressed. It
+// follows the pointer, and not the grid.
+_fade_handle(_ctx: ptr, st: *Studio, x: float, y: float, w: float, at: float, hex: int, label: string, pull: @keep fn) {
+    mid = at
+    if mid < HANDLE + 1.0 { mid = HANDLE + 1.0 }
+    if mid > w - HANDLE - 1.0 { mid = w - HANDLE - 1.0 }
+    element(_ctx, x + mid - GRAB, y + CLIP_HEAD + HANDLE + 2.0 - GRAB, GRAB * 2.0, GRAB * 2.0) {
+        tint(GRAB - HANDLE - 1.0, GRAB - HANDLE - 1.0, HANDLE * 2.0 + 2.0, HANDLE * 2.0 + 2.0, 0x000000, 0.85)
+        tint(GRAB - HANDLE, GRAB - HANDLE, HANDLE * 2.0, HANDLE * 2.0, paint.mix(hex, 0xffffff, 0.6), 1.0)
+        touch_area(label) {
+            dragged() callback |phase: int, px: float, _y: float| {
+                if phase == scene.DRAG_START { st.grab_x = px  return }
+                call(pull, ((px - st.grab_x) / st.px_per_tick) as long)
+                if phase == scene.DRAG_END { studio.end_gesture(st) }
+            }
+        }
+    }
+}
+_set_fades(st: *Studio, id: long, a: long, b: long) {
+    p = st.doc.project
+    i, j = model.find_clip(p, id)
+    if i < 0 { return }
+    fi, fo = model.clip_fades(p, p.tracks[i].clips[j])
+    if fi != a || fo != b { studio.run(st, SetClipFades { clip: id, fade_in: a, fade_out: b }) }
 }
 
 // The waveform, a bar to each unit across that is in view.

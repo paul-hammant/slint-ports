@@ -4,7 +4,7 @@ import core.model (Project, Track, TrackKind, Clip, MidiClip, Note, Device, Para
 import core.command
 import core.command (Command, AddTrack, RemoveTrack, RenameTrack, MoveTrack, SetTrackColor, SetTrackGain,
     SetTrackPan, SetTrackTrim, SetTrackWidth, SetTrackMono, SetTrackFlag, SetMasterGain, SetMasterMute, AddSection, RemoveSection, SetSection, AddAsset,
-    RemoveAsset, AddClip, RemoveClip, MoveClip, TrimClip, SetClipEnabled, SetClipGain, AddMidiClip,
+    RemoveAsset, AddClip, RemoveClip, MoveClip, TrimClip, SetClipEnabled, SetClipGain, SetClipFades, AddMidiClip,
     RemoveMidiClip, MoveMidiClip, ResizeMidiClip, SetMidiNotes, SetTempo, SetTimeSignature, SetLoop,
     SetProjectKey, SetSynth, AddDevice, RemoveDevice, MoveDevice, SetDeviceEnabled, SetDeviceParam, SetSend,
     ClearSend, Batch, Flag)
@@ -109,6 +109,7 @@ main() {
             round_trips(SetClipEnabled { clip: CLIP, enabled: false })
             round_trips(SetClipEnabled { clip: MIDI, enabled: false })
             round_trips(SetClipGain { clip: CLIP, gain: 2.0 })
+            round_trips(SetClipFades { clip: CLIP, fade_in: 480, fade_out: 960 })
             round_trips(AddClip { track: AUDIO, clip: Clip { id: 30, asset: FILE_ID, name: "b", start: 0, source_offset: 0, source_length: 10, gain: 1.0, disabled: false } })
             round_trips(AddAsset { asset: Asset { id: 30, path: "/b.wav", relative: "", rate: 44100.0, channels: 1, frames: 5 } })
         }
@@ -163,6 +164,7 @@ main() {
             refused(MoveMidiClip { clip: MIDI, track: AUDIO, start: 0 }, "instrument track")
             refused(TrimClip { clip: CLIP, start: 0, source_offset: 90000, source_length: 9000 }, "past the end")
             refused(RemoveAsset { asset: FILE_ID }, "still plays")
+            refused(SetClipFades { clip: CLIP, fade_in: -1, fade_out: 0 }, "a fade")
             refused(SetTempo { bpm: 5.0, at: 0 }, "20 to 999")
             refused(SetTimeSignature { num: 4, den: 3 }, "a beat is")
             refused(SetLoop { on: true, start: 960, end: 960 }, "after it starts")
@@ -268,6 +270,42 @@ main() {
             spec.assert_eq(p.tracks.len, 1, "with its track")
             spec.assert_contains(persist.left_out(src), "automation", "and the lane is named")
             spec.assert_str_eq(persist.left_out(shape(song())), "", "a file of ours loses nothing")
+        }
+    }
+    spec.describe(fw, "fades") {
+        spec.it("are kept within the clip, and as they were set for when it is longer") callback {
+            p = song()                                             // four beats of sound
+            p.tracks[0].clips[0].fade_in = 3000
+            p.tracks[0].clips[0].fade_out = 3000
+            a, b = model.clip_fades(p, p.tracks[0].clips[0])
+            spec.assert_true(a == 3000 && b == 840, "the fade-out gives way: ${a} ${b}")
+            p.tracks[0].clips[0].source_length = 24000
+            a, b = model.clip_fades(p, p.tracks[0].clips[0])
+            spec.assert_true(a == 960 && b == 0, "a beat of it")
+            spec.assert_eq_long(p.tracks[0].clips[0].fade_out, 3000, "as it was set")
+        }
+        spec.it("go each with its own end when the clip is cut, and come back") callback {
+            p = song()
+            p.tracks[0].clips[0].fade_in = 480
+            p.tracks[0].clips[0].fade_out = 960
+            d = document.new_document(p)
+            c, _e = command.split_clip(p, CLIP, 2880)
+            spec.assert_str_eq(document.execute(d, c, 0), "", "cut")
+            l = p.tracks[0].clips[0]
+            r = p.tracks[0].clips[1]
+            spec.assert_true(l.fade_in == 480 && l.fade_out == 0 && r.fade_in == 0 && r.fade_out == 960, "none at the cut")
+            document.undo(d)
+            spec.assert_true(p.tracks[0].clips[0].fade_out == 960 && p.tracks[0].clips[0].source_length == 96000, "whole")
+        }
+        spec.it("are in the file, and put right when it is wrong") callback {
+            p = song()
+            p.tracks[0].clips[0].fade_in = 480
+            text = persist.to_json(p)
+            spec.assert_str_eq(persist.left_out(text), "", "known")
+            q, _e = persist.from_json(string.replace_all(text, "\"in\": 480", "\"in\": -7"))
+            spec.assert_eq_long(q.tracks[0].clips[0].fade_in, 0, "none is less than none")
+            r, _f = persist.from_json(text)
+            spec.assert_eq_long(r.tracks[0].clips[0].fade_in, 480, "read back")
         }
     }
     spec.describe(fw, "tapers") {

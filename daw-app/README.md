@@ -12,7 +12,7 @@ AGPL-3.0-or-later, see [LICENSE](LICENSE). The Inter typeface is under the
 
 ## Ported
 
-- Timeline: audio, instrument and return tracks; clips moved, trimmed, split,
+- Timeline: audio, instrument and return tracks; clips moved, trimmed, faded, split,
   duplicated; markers, loop, snapping, zoom.
 - Piano roll: draw, move, resize, velocity, quantise.
 - Mixer: faders, pan, sends, mute, solo, meters.
@@ -41,7 +41,7 @@ AGPL-3.0-or-later, see [LICENSE](LICENSE). The Inter typeface is under the
 The bends and other controllers of a keyboard; choosing a keyboard or channel for a
 track; MIDI on other than Linux; AU, VST3 and CLAP plugins; the other 39 or so devices
 and the presets; a search in the choice of a lane, and the value of a point under the
-pointer; groups, warping and clip fades; Smart Fill, the assistant and MCP; stems, MP3,
+pointer; groups and warping; Smart Fill, the assistant and MCP; stems, MP3,
 MIDI and Ableton export; the settings panel and the light theme.
 
 The engine runs on a thread of its own, with its own copy of the song, so a window busy

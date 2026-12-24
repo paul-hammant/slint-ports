@@ -8,7 +8,7 @@
 // This port knows less than that app does. What it does not know is not kept,
 // so `left_out` names it, and the shell says so before a save would lose it.
 
-exports ( to_json, from_json, left_out, save, load, FORMAT, PROJECT_FILE, EXTENSION )
+exports ( to_json, from_json, left_out, save, FORMAT, PROJECT_FILE, EXTENSION )
 
 import core.model
 import core.model (Project, Track, TrackKind, Clip, MidiClip, Note, Device, Param, Send, Section, Asset, Synth, Lane, Target, Point, What)
@@ -100,6 +100,12 @@ _clip(c: Clip) -> ptr {
     json.set(o, "source_length", json.from_int(c.source_length))
     json.set(o, "gain", json.num(c.gain))
     if c.disabled { json.set(o, "disabled", _b(true)) }
+    if c.fade_in != 0 || c.fade_out != 0 {
+        f = json.obj()
+        json.set(f, "in", json.from_int(c.fade_in))
+        json.set(f, "out", json.from_int(c.fade_out))
+        json.set(o, "fades", f)
+    }
     if c.takes.len > 0 {
         ts = json.arr()
         for v in c.takes { json.push(ts, json.from_int(v)) }
@@ -305,6 +311,14 @@ _str(o: ptr, k: string) -> string { v = _get(o, k)  if v == null { return "" } r
 _len(a: ptr) -> int { if a == null { return 0 } return json.array_size(a) }
 _at(a: ptr, i: int) -> ptr { v, _e = json.array_get(a, i)  return v }
 
+// A length of time, whatever the file says of it.
+_ticks_in(o: ptr, k: string) -> long {
+    v = _long(o, k, 0)
+    if v < 0 { return 0 }
+    if v > automation.MOST_TICKS { return automation.MOST_TICKS }
+    return v
+}
+
 _read_synth(o: ptr) -> Synth {
     s = model.new_synth()
     if o == null { return s }
@@ -391,10 +405,14 @@ _read_track(o: ptr) -> Track {
         long[] takes = []
         ts = _get(c, "takes")
         for (j = 0; j < _len(ts); j++) { takes.push(json.get_long(_at(ts, j))) }
+        long fi = 0
+        long fo = 0
+        f = _get(c, "fades")
+        if f != null { fi = _ticks_in(f, "in")  fo = _ticks_in(f, "out") }
         t.clips.push(Clip {
             id: _long(c, "id", 0), asset: _long(c, "asset", 0), name: _str(c, "name"), start: _long(c, "start", 0),
             source_offset: _long(c, "source_offset", 0), source_length: _long(c, "source_length", 0),
-            gain: _num(c, "gain", 1.0), disabled: _bool(c, "disabled"), takes: takes
+            gain: _num(c, "gain", 1.0), disabled: _bool(c, "disabled"), takes: takes, fade_in: fi, fade_out: fo
         })
     }
     ms = _get(o, "midi_clips")
@@ -498,7 +516,7 @@ _past_every_id(p: *Project) {
 
 // ── What is not kept ───────────────────────────────────────────────────────
 
-const KNOWN: string = " id kind name color gain pan trim width mono mute solo arm monitor clips midi_clips synth devices sends automation asset start source_offset source_length takes disabled length notes plugin enabled params transport master_gain master_mute tracks assets next_id sections input output state instrument_plugin master_automation "
+const KNOWN: string = " id kind name color gain pan trim width mono mute solo arm monitor clips midi_clips synth devices sends automation asset start source_offset source_length takes fades disabled length notes plugin enabled params transport master_gain master_mute tracks assets next_id sections input output state instrument_plugin master_automation "
 
 _note(out: string, what: string) -> string {
     if string.contains(out, what) == 1 { return out }
@@ -594,19 +612,4 @@ save(p: *Project, dir: string) -> string {
     }
     text = to_json(p)
     return fs.write_atomic("${dir}/${PROJECT_FILE}", string.bytes(text))
-}
-
-// The project, and the names of what this port could not keep of it.
-load(dir: string) -> (*Project, string, string) {
-    text, err = fs.read("${dir}/${PROJECT_FILE}")
-    if err != "" { return null, "", err }
-    p, why = from_json(text)
-    if why != "" { return null, "", why }
-    for (i = 0; i < p.assets.len; i++) {
-        if p.assets[i].relative != "" {
-            near = "${dir}/${p.assets[i].relative}"
-            if fs.file_exists(near) == 1 { p.assets[i].path = near }
-        }
-    }
-    return p, left_out(text), ""
 }

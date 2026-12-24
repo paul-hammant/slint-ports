@@ -11,7 +11,7 @@ exports (
     PPQ, TrackKind, Send, Param, Device, Note, MidiClip, Clip, Synth, What, Target, Point, Lane, Track, Section, Asset, Project,
     new_track, new_synth, new_project, default_project, copy_project, alloc_id,
     copy_midi, copy_device, track_index, find_clip, find_midi, find_device, find_section, asset_of,
-    clip_length, ticks_to_seconds, seconds_to_ticks, seconds_of, ticks_of, bpm_at, seconds_between, ticks_per_bar, ticks_per_beat, project_end,
+    clip_length, clip_fades, ticks_to_seconds, seconds_to_ticks, seconds_of, ticks_of, bpm_at, seconds_between, ticks_per_bar, ticks_per_beat, project_end,
     track_color, next_track_color, PALETTE_LEN, MAX_SEND, MAX_TRIM, section_start, param_value, is_audible, passes_solo, copy_lane
 )
 
@@ -61,6 +61,8 @@ struct Clip {
     disabled: bool
     takes: long[]            // what was recorded each time round a loop: where each
                              // is in the file from source_offset; the 0 is what plays
+    fade_in: long            // ticks from its start, and back from its end, that it comes
+    fade_out: long           // up from silence and goes down to it: see clip_fades
 }
 
 struct Synth {
@@ -322,6 +324,18 @@ clip_length(p: *Project, c: Clip) -> long {
     if a >= 0 { rate = p.assets[a].rate }
     if p.tempo.len == 0 { return seconds_to_ticks(p, c.source_length / rate) }
     return seconds_to_ticks(p, ticks_to_seconds(p, c.start) + c.source_length / rate) - c.start
+}
+
+// Its fades as they are played: within the clip, the fade-out giving way. The clip
+// keeps them as they were set, so one trimmed short and let out again has them still.
+clip_fades(p: *Project, c: Clip) -> (long, long) {
+    if c.fade_in == 0 && c.fade_out == 0 { return 0, 0 }
+    long len = clip_length(p, c)
+    long a = c.fade_in
+    long b = c.fade_out
+    if a > len { a = len }
+    if b > len - a { b = len - a }
+    return a, b
 }
 
 // Where the last clip ends, or a section past it.

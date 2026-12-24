@@ -280,18 +280,27 @@ _play_clips(p: *Project, r: *Renderer, ti: int, from: long, l: float[], b: float
             xs = snd.samples
             ch = snd.channels
             start = model.ticks_to_seconds(p, k.start)
+            // Its fades, in frames of the file: how long up from its start, and down to its end.
+            fi, fo = model.clip_fades(p, k)
+            up = 0.0
+            down = 0.0
+            if fi > 0 { up = model.seconds_between(p, k.start, k.start + fi) * snd.rate }
+            if fo > 0 { long end = k.start + model.clip_length(p, k)  down = model.seconds_between(p, end - fo, end) * snd.rate }
             for (i = 0; i < n; i++) {
                 at = ((from + i) / rate - start) * snd.rate
                 if at >= 0.0 && at < k.source_length {
                     pos = at + k.source_offset
                     f = pos as int
                     w = pos - f
+                    level = k.gain
+                    if at < up { level = level * at / up }
+                    if at > k.source_length - down { level = level * (k.source_length - at) / down }
                     if f + 1 < snd.frames {
                         a0 = xs[f * ch]
                         a1 = xs[(f + 1) * ch]
-                        l[i] = l[i] + (a0 + (a1 - a0) * w) * k.gain
+                        l[i] = l[i] + (a0 + (a1 - a0) * w) * level
                         if ch > 1 { a0 = xs[f * ch + 1]  a1 = xs[(f + 1) * ch + 1] }
-                        b[i] = b[i] + (a0 + (a1 - a0) * w) * k.gain
+                        b[i] = b[i] + (a0 + (a1 - a0) * w) * level
                     }
                 }
             }

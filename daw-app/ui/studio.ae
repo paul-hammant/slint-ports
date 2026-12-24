@@ -15,7 +15,7 @@ exports (
     place_clip, split_at, split_at_playhead, duplicate_selected, add_midi_clip, set_send_level, add_return, add_device,
     set_param, set_param_norm, toggle_play, rewind, seek, playhead, tap_tempo, tempo_drag, toggle_loop,
     open_menu, close_menu, ask, answer, cancel_ask, rename_track, edit_tempo,
-    new_song, open_song, save_song, save_as, import_audio, import_at, export_mix, adopt, title,
+    new_song, open_song, open_from, save_song, save_as, import_audio, import_at, export_mix, adopt, title,
     track_now, master_now, bpm_now,  is_automated, put_lane, automate, power_lane, toggle_arm_lanes, toggle_lanes, keep_writing, master_h, open_extras, EXTRA_H,
     snap_ticks, snap_text, snap_to, SNAP_COUNT, tick_to_x, x_to_tick, zoom_by, set_hzoom, set_vzoom, fit_song,
     row_height, row_top, tracks_height, row_at, scroll_rows, asset_sound, hold_sound, note_tool, set_notes, song_folder, now, follow
@@ -818,7 +818,12 @@ new_song(st: *Studio) { adopt(st, model.default_project(), "")  say(st, "")  cha
 open_song(st: *Studio) {
     f = st.host.choose_folder
     string dir = call(f, "Open project")
-    if dir == "" { return }
+    if dir != "" { open_from(st, dir) }
+}
+
+// The song in a folder, with its sound: each file from beside the song where it is
+// there, for a folder that has been moved, or else from where it was.
+open_from(st: *Studio, dir: string) {
     g = st.host.load
     string text = call(g, dir)
     if text == "" { say(st, "There is no project in ${dir}")  changed(st)  return }
@@ -826,9 +831,15 @@ open_song(st: *Studio) {
     if err != "" { say(st, err)  changed(st)  return }
     missing = 0
     read = st.host.read_sound
-    for a in p.assets {
-        Sound s = call(read, a.path)
-        if s.frames > 0 { hold_sound(st, a.id, s) } else { missing = missing + 1 }
+    for (i = 0; i < p.assets.len; i++) {
+        a = p.assets[i]
+        if a.relative != "" {
+            near = "${dir}/${a.relative}"
+            Sound s = call(read, near)
+            if s.frames > 0 { hold_sound(st, a.id, s)  p.assets[i].path = near  continue }
+        }
+        Sound far = call(read, a.path)
+        if far.frames > 0 { hold_sound(st, a.id, far) } else { missing = missing + 1 }
     }
     adopt(st, p, dir)
     lost = persist.left_out(text)

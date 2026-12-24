@@ -5,7 +5,7 @@ import core.demo
 import core.devices
 import core.document
 import core.model
-import core.model (Project, TrackKind, Target, Lane, Point, What)
+import core.model (Asset, Project, TrackKind, Target, Lane, Point, What)
 import core.persist
 import core.automation
 import core.prefs
@@ -342,6 +342,28 @@ main() {
             press(t, "Clip MIDI ${st.clip}")
             spec.assert_eq(st.doc.project.tracks[1].midi.len, 2, "two clips")
         }
+        spec.it("pulls a clip's fades by the squares it shows when chosen") callback {
+            st = fresh()
+            studio.import_at(st, "/a/Beat.wav", 1, 0)                 // a second: two beats
+            st.px_per_tick = 0.1
+            id = st.clip
+            t = show_timeline(st)
+            studio.select_clip(st, id)
+            a = "Fade in of clip ${id}"
+            spec.assert_true(has_touch(t, a) && has_touch(t, "Fade out of clip ${id}"), "both")
+            steps = st.doc.done.len
+            drag_to(t, a, 50.0, 3.0)
+            drag_to(t, "Fade out of clip ${id}", -30.0, 0.0)
+            c = st.doc.project.tracks[0].clips[0]
+            spec.assert_true(c.fade_in == 500 && c.fade_out == 300, "as far as they were pulled: ${c.fade_in} ${c.fade_out}")
+            spec.assert_true(c.start == 0 && c.source_length == 48000 && st.doc.done.len == steps + 2, "the clip where it was, a step each")
+            drag_to(t, a, 900.0, 0.0)
+            spec.assert_eq_long(st.doc.project.tracks[0].clips[0].fade_in, 1620, "no further than the other")
+            drag_to(t, a, -900.0, 0.0)
+            spec.assert_eq_long(st.doc.project.tracks[0].clips[0].fade_in, 0, "or back to none")
+            studio.select_track(st, 1)
+            spec.assert_false(has_touch(t, a), "gone when it is not")
+        }
         spec.it("makes a clip where an instrument lane is double-clicked") callback {
             st = fresh()
             t = show_timeline(st)
@@ -589,6 +611,23 @@ main() {
             studio.open_song(st)
             spec.assert_contains(st.status, "no project", "an empty folder")
             spec.assert_str_eq(st.doc.project.name, "Night Bus", "changes nothing")
+        }
+        spec.it("open finds each file beside the song, or where it was, and counts the lost") callback {
+            w = world()
+            w.folder = "/moved/A.dsproj"
+            p = model.default_project()
+            p.assets.push(Asset { id: 40, path: "/old/Beat.wav", relative: "../Beat.wav", rate: 48000.0, channels: 1, frames: 48000 })
+            p.assets.push(Asset { id: 41, path: "/old/Other.wav", relative: "", rate: 48000.0, channels: 1, frames: 48000 })
+            w.text = persist.to_json(p)
+            st = studio_with(model.default_project(), w)
+            studio.open_song(st)
+            spec.assert_contains(w.asked, "read:/moved/A.dsproj/../Beat.wav read:/old/Other.wav", "beside it first")
+            spec.assert_str_eq(st.doc.project.assets[0].path, "/moved/A.dsproj/../Beat.wav", "and remembered")
+            snd = studio.asset_sound(st, 41)
+            spec.assert_eq(snd.frames, 48000, "both held")
+            w.frames = 0
+            studio.open_song(st)
+            spec.assert_contains(st.status, "2 audio files are missing", "said")
         }
         spec.it("import puts sound on a new track when the selected one takes none") callback {
             w = world()

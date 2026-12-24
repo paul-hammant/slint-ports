@@ -10,7 +10,7 @@ exports (
     Command, AddTrack, RemoveTrack, RenameTrack, MoveTrack, SetTrackColor,
     SetTrackGain, SetTrackPan, SetTrackTrim, SetTrackWidth, SetTrackMono, SetTrackFlag, SetTrackInput,
     SetMasterGain, SetMasterMute, AddSection, RemoveSection, SetSection, AddAsset, RemoveAsset,
-    AddClip, RemoveClip, MoveClip, TrimClip, SetClipEnabled, SetClipGain, SetClipTake,
+    AddClip, RemoveClip, MoveClip, TrimClip, SetClipEnabled, SetClipGain, SetClipTake, SetClipFades,
     AddMidiClip, RemoveMidiClip, MoveMidiClip, ResizeMidiClip, SetMidiNotes,
     SetTempo, SetTempoMap, SetTimeSignature, SetLoop, SetProjectKey, SetSynth,
     AddDevice, RemoveDevice, MoveDevice, SetDeviceEnabled, SetDeviceParam, SetSend, ClearSend, SetLane, Batch,
@@ -55,6 +55,7 @@ struct TrimClip { clip: long  start: long  source_offset: long  source_length: l
 struct SetClipEnabled { clip: long  enabled: bool }
 struct SetClipGain { clip: long  gain: float }
 struct SetClipTake { clip: long  take: int }           // which of its takes plays
+struct SetClipFades { clip: long  fade_in: long  fade_out: long }
 struct AddMidiClip { track: long  clip: MidiClip }
 struct RemoveMidiClip { clip: long }
 struct MoveMidiClip { clip: long  track: long  start: long }
@@ -82,7 +83,7 @@ struct Batch { label: string  commands: Command[] }
 type Command = AddTrack | RemoveTrack | RenameTrack | MoveTrack | SetTrackColor
     | SetTrackGain | SetTrackPan | SetTrackTrim | SetTrackWidth | SetTrackMono | SetTrackFlag | SetTrackInput | SetMasterGain | SetMasterMute
     | AddSection | RemoveSection | SetSection | AddAsset | RemoveAsset
-    | AddClip | RemoveClip | MoveClip | TrimClip | SetClipEnabled | SetClipGain | SetClipTake
+    | AddClip | RemoveClip | MoveClip | TrimClip | SetClipEnabled | SetClipGain | SetClipTake | SetClipFades
     | AddMidiClip | RemoveMidiClip | MoveMidiClip | ResizeMidiClip | SetMidiNotes
     | SetTempo | SetTempoMap | SetTimeSignature | SetLoop | SetProjectKey | SetSynth
     | AddDevice | RemoveDevice | MoveDevice | SetDeviceEnabled | SetDeviceParam
@@ -117,6 +118,7 @@ label(c: Command) -> string {
         SetClipEnabled -> _enable_label(c.enabled, "Clip")
         SetClipGain -> "Clip Gain Change"
         SetClipTake -> "Choose Take"
+        SetClipFades -> "Clip Fade Change"
         AddMidiClip -> "Insert MIDI Clip"
         RemoveMidiClip -> "Delete Clip"
         MoveMidiClip -> "Move Clip"
@@ -177,6 +179,7 @@ coalesce_key(c: Command) -> string {
         SetSend -> "send:${c.track}:${c.target}"
         SetLane -> "lane:${c.track}:${c.written}:${automation.key_of(c.target)}"
         SetClipGain -> "clip-gain:${c.clip}"
+        SetClipFades -> "fades:${c.clip}"
         MoveClip -> "move:${c.clip}"
         TrimClip -> "trim:${c.clip}"
         MoveMidiClip -> "move:${c.clip}"
@@ -217,6 +220,7 @@ apply(p: *Project, c: Command) -> Command! {
         SetClipEnabled -> { return _set_clip_enabled(p, c) }
         SetClipGain -> { return _set_clip_gain(p, c) }
         SetClipTake -> { return _set_clip_take(p, c) }
+        SetClipFades -> { return _set_clip_fades(p, c) }
         AddMidiClip -> { return _add_midi_clip(p, c) }
         RemoveMidiClip -> { return _remove_midi_clip(p, c) }
         MoveMidiClip -> { return _move_midi_clip(p, c) }
@@ -530,6 +534,22 @@ _set_clip_gain(p: *Project, c: SetClipGain) -> Command! {
     was = p.tracks[i].clips[j].gain
     p.tracks[i].clips[j].gain = c.gain
     return _done(SetClipGain { clip: c.clip, gain: was })
+}
+
+_set_clip_fades(p: *Project, c: SetClipFades) -> Command! {
+    i, j = model.find_clip(p, c.clip)
+    if i < 0 { return _refused("no clip ${c.clip}") }
+    why = _fades_fault(c.fade_in, c.fade_out)
+    if why != "" { return _refused(why) }
+    back = SetClipFades { clip: c.clip, fade_in: p.tracks[i].clips[j].fade_in, fade_out: p.tracks[i].clips[j].fade_out }
+    p.tracks[i].clips[j].fade_in = c.fade_in
+    p.tracks[i].clips[j].fade_out = c.fade_out
+    return _done(back)
+}
+
+_fades_fault(a: long, b: long) -> string {
+    if a < 0 || b < 0 || a > automation.MOST_TICKS || b > automation.MOST_TICKS { return "a fade has a length" }
+    return ""
 }
 
 _add_midi_clip(p: *Project, c: AddMidiClip) -> Command! {
@@ -855,7 +875,7 @@ _clip_fault(p: *Project, c: Clip) -> string {
     if c.start < 0 { return "a clip starts at bar 1 or later" }
     if c.source_offset < 0 || c.source_length <= 0 { return "a clip plays some of its file" }
     if c.source_offset + c.source_length > p.assets[a].frames { return "the clip runs past the end of its file" }
-    return ""
+    return _fades_fault(c.fade_in, c.fade_out)
 }
 
 _notes_fault(notes: Note[]) -> string {
@@ -893,11 +913,15 @@ split_clip(p: *Project, clip: long, at: long) -> Command! {
         frames = k.source_length * (at - k.start) / length
         if p.tempo.len > 0 { frames = (k.source_length * model.seconds_between(p, k.start, at) / model.seconds_between(p, k.start, k.start + length)) as long }
         if frames <= 0 || frames >= k.source_length { return _refused("the clip is too short to split there") }
+        // Each part has the fade at its own end.
+        fi, fo = model.clip_fades(p, k)
+        if fi + fo > 0 { parts.push(SetClipFades { clip: k.id, fade_in: fi, fade_out: 0 }) }
         parts.push(TrimClip { clip: k.id, start: k.start, source_offset: k.source_offset, source_length: frames })
         right = Clip {
             id: p.next_id, asset: k.asset, name: k.name, start: at,
             source_offset: k.source_offset + frames, source_length: k.source_length - frames,
-            gain: k.gain, disabled: k.disabled, takes: k.takes      // so each part can choose its own
+            gain: k.gain, disabled: k.disabled, takes: k.takes,     // so each part can choose its own
+            fade_out: fo
         }
         parts.push(AddClip { track: p.tracks[i].id, clip: right })
         return _done(Batch { label: "Split Clip", commands: parts })
