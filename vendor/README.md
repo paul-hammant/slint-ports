@@ -19,6 +19,8 @@ A change made here is a commit of its own after that one, so
 - **aether, `compiler/codegen/codegen_stmt.c`**: `return v` from a `-> T!` function
   takes a reference and wraps a variant, as `return v, ""` did. Before, a struct or
   sum holding a slice was freed twice. `tests/syntax/test_result_value_slot_owned.ae`.
+- **aether, `contrib/avcodec`**: `seek` to the keyframe before a time and `duration_ms`;
+  it only decoded forward from the start.
 - **aether-ui, `backend/aether_ui_gtk4.c`**: a file dialog takes the answer a driver has
   queued (`POST /prompts/answer`) in a window on screen, not only headless, where GTK
   lays nothing out for a spec to read.
