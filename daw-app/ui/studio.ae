@@ -11,11 +11,11 @@
 exports (
     Kept, Studio, Host, Heard, Reeled, new_studio, watch, changed, moved,
     run, undo, redo, end_gesture, say,
-    select_track, select_clip, selected_track, set_gain, set_flag, toggle_flag, add_track, delete_selected,
+    select_track, select_clip, selected_track, set_gain, set_flag, toggle_flag, add_track, add_instrument_track, delete_selected,
     place_clip, split_at, split_at_playhead, duplicate_selected, add_midi_clip, set_send_level, add_return, group_selected, ungroup_selected, set_output, move_track, row_shown, is_folded, toggle_fold, add_device,
     set_param, set_param_norm, set_params, link, unlink, set_link, link_new, said_by, load_preset, step_preset, listen_to, may_listen, page_of, turn_page, band_of, turn_band, laid_out, Laid, layer_of, turn_layer, read_file, make_halves, transients_found, tempo_found, hunt_on, modifiers, Pull, Pulling, view_of, open_device, move_window, measured, toggle_play, rewind, seek, playhead, tap_tempo, tempo_drag, toggle_loop,
     open_menu, close_menu, ask, answer, cancel_ask, rename_track, edit_tempo,
-    new_song, open_song, open_from, open_live, save_song, save_as, import_audio, import_at, export_mix, export_stems, export_live, wav_of, mp3_of, export_midi, adopt, title,
+    new_song, open_song, open_from, open_last, keep_prefs, open_live, save_song, save_as, import_audio, import_at, export_mix, export_stems, export_live, wav_of, mp3_of, export_midi, adopt, title,
     track_now, master_now, bpm_now,  is_automated, put_lane, automate, power_lane, toggle_arm_lanes, toggle_lanes, keep_writing, master_h, open_extras, EXTRA_H,
     snap_ticks, snap_text, snap_to, SNAP_COUNT, tick_to_x, x_to_tick, zoom_by, set_hzoom, set_vzoom, fit_song,
     row_height, row_top, tracks_height, row_at, scroll_rows, asset_sound, hold_sound, note_tool, set_notes, song_folder, now, follow
@@ -49,6 +49,7 @@ import core.persist
 import core.taper
 import core.tempo
 import core.warp
+import core.windows
 import core.warp (Warp, Transient)
 import engine.desk
 import ui.auto
@@ -85,8 +86,8 @@ import scenekit.watchers (Watchers)
 
 struct Host {
     now: fn              // || -> long, milliseconds
-    choose_folder: fn    // |title| -> string, "" when nothing was chosen
-    choose_file: fn      // |title| -> string
+    choose_folder: fn    // |title, from| -> string, "" when nothing was chosen; `from` is where to begin, "" for anywhere
+    choose_file: fn      // |title, from| -> string
     choose_save: fn      // |title, name| -> string
     read_sound: fn       // |path| -> Sound, 0 frames when it cannot be read
     write_sound: fn      // |path, left, right, frames, rate, bits| -> string, "" or why not: a WAV
@@ -219,6 +220,10 @@ struct Studio {
     auto: *Auto          // see auto.ae and lanes.ae
     // Recording: see session.ae
     prefs: *Prefs
+    // Where playing last began, whether it has stopped since, and been put somewhere since that
+    began: long
+    paused: bool
+    placed: bool
     ports: Port[]        // the keyboards of the last look
     scanned: long        // and when that was
     key_trouble: string
@@ -562,6 +567,16 @@ add_track(st: *Studio, kind: TrackKind) {
     if run(st, AddTrack { index: -1, track: t }) { select_track(st, id) }
 }
 
+// One that begins with the instrument that is set for it, and is named for that.
+add_instrument_track(st: *Studio) {
+    if st.prefs.instrument == "" { add_track(st, TrackKind.Instrument)  return }
+    p = st.doc.project
+    d = devices.new_device(p.next_id + 1, devices.find(st.prefs.instrument))
+    t = model.new_track(p.next_id, TrackKind.Instrument, d.name, model.next_track_color(p))
+    t.devices.push(d)
+    if run(st, AddTrack { index: -1, track: t }) { select_track(st, t.id) }
+}
+
 // The selected track in a group of its own, for others to be put into.
 group_selected(st: *Studio) {
     p = st.doc.project
@@ -688,7 +703,10 @@ add_device(st: *Studio, def: int) {
     d = devices.new_device(p.next_id, def)
     st.tab = 1
     st.mixer = false
-    if !devices.is_instrument(def) { run(st, AddDevice { track: st.track, index: -1, device: d })  return }
+    if !devices.is_instrument(def) {
+        if run(st, AddDevice { track: st.track, index: -1, device: d }) && st.prefs.windows && windows.has_window(d.kind) { open_device(st, d.id) }
+        return
+    }
     i = selected_track(st)
     if i < 0 { return }
     if p.tracks[i].kind != TrackKind.Instrument {
@@ -854,11 +872,22 @@ set_param_norm(st: *Studio, device: long, id: string, norm: float) {
 
 playhead(st: *Studio) -> long { return desk.playhead(st.desk) }
 
-toggle_play(st: *Studio) { desk.toggle(st.desk)  changed(st) }
+// Playing begins where it last did, or where it stopped, as is set; but from a place that
+// was chosen since it stopped, whichever is set.
+toggle_play(st: *Studio) {
+    if desk.is_playing(st.desk) { st.paused = true  st.placed = false } else {
+        if st.paused && !st.placed && !st.prefs.in_place { desk.locate(st.desk, st.began) }
+        st.began = playhead(st)
+        st.paused = false
+        st.placed = false
+    }
+    desk.toggle(st.desk)
+    changed(st)
+}
 
 rewind(st: *Studio) { seek(st, 0)  st.scroll_x = 0.0  changed(st) }
 
-seek(st: *Studio, tick: long) { desk.locate(st.desk, tick)  changed(st) }
+seek(st: *Studio, tick: long) { st.placed = true  desk.locate(st.desk, tick)  changed(st) }
 
 toggle_loop(st: *Studio) {
     p = st.doc.project
@@ -1081,6 +1110,7 @@ adopt(st: *Studio, p: @keep *Project, folder: string) {
     st.folder = folder
     st.clip = 0
     st.track = 0
+    st.paused = false
     st.scroll_x = 0.0
     st.scroll_y = 0.0
     auto.reset(st.auto)
@@ -1105,9 +1135,14 @@ new_song(st: *Studio) { adopt(st, model.default_project(), "")  say(st, "")  cha
 
 open_song(st: *Studio) {
     f = st.host.choose_folder
-    string dir = call(f, "Open project")
+    string dir = call(f, "Open project", st.prefs.songs)
     if dir != "" { open_from(st, dir) }
 }
+
+keep_prefs(st: *Studio) { f = st.host.keep_prefs  call(f, prefs.text(st.prefs)) }
+// The song to have open again the next time.
+remember(st: *Studio, dir: string) { if st.prefs.last != dir { st.prefs.last = dir  keep_prefs(st) } }
+open_last(st: *Studio) { if st.prefs.reopen && st.prefs.last != "" { open_from(st, st.prefs.last) } }
 
 // The song in a folder, with its sound: each file from beside the song where it is
 // there, for a folder that has been moved, or else from where it was.
@@ -1131,6 +1166,7 @@ open_from(st: *Studio, dir: string) {
         if far.frames > 0 { found.push(Held { asset: a.id, sound: far }) } else { missing = missing + 1 }
     }
     adopt(st, p, dir)
+    remember(st, dir)
     for h in found { hold_sound(st, h.asset, h.sound) }
     make_halves(st)
     lost = persist.left_out(text)
@@ -1144,7 +1180,7 @@ open_from(st: *Studio, dir: string) {
 struct Fetched { path: string  sound: Sound }
 open_live(st: *Studio) {
     f = st.host.choose_file
-    string from = call(f, "Open an Ableton Live set")
+    string from = call(f, "Open an Ableton Live set", "")
     if from == "" { return }
     g = st.host.read_packed
     string text = call(g, from)
@@ -1183,6 +1219,7 @@ save_song(st: *Studio) {
     string err = call(f, st.doc.project as ptr, st.folder)
     if err != "" { say(st, "Not saved: ${err}")  changed(st)  return }
     document.mark_saved(st.doc)
+    remember(st, st.folder)
     say(st, "Saved")
     changed(st)
 }
@@ -1200,7 +1237,7 @@ save_as(st: *Studio) {
 
 import_audio(st: *Studio) {
     f = st.host.choose_file
-    string from = call(f, "Import audio")
+    string from = call(f, "Import audio", "")
     if from != "" { import_at(st, from, st.track, playhead(st)) }
 }
 
@@ -1326,7 +1363,7 @@ export_stems(st: *Studio, s: Sort) {
     those = stems.stem_tracks(p)
     if those.len == 0 || to <= 0 { say(st, "There is nothing to export yet")  changed(st)  return }
     f = st.host.choose_folder
-    string under = call(f, "Export stems into")
+    string under = call(f, "Export stems into", "")
     if under == "" { return }
     g = st.host.new_folder
     string dir = call(g, under, "${p.name} Stems")
@@ -1350,7 +1387,7 @@ export_stems(st: *Studio, s: Sort) {
 export_live(st: *Studio, convert: bool) {
     p = st.doc.project
     f = st.host.choose_folder
-    string under = call(f, "Export an Ableton Live project into")
+    string under = call(f, "Export an Ableton Live project into", "")
     if under == "" { return }
     g = st.host.new_folder
     name = stems.file_safe(p.name)

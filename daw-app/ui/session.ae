@@ -8,7 +8,7 @@
 
 exports (
     begin, pump, scan, toggle_record, start, stop, is_recording, arm, stop_play, Growing, growing,
-    input_label, input_menu, pick_input, pick_microphone, settings_menu, set_light, count_menu, take_menu_items, pick_take, TAKES_FROM
+    input_label, input_menu, pick_input, pick_microphone, settings_menu, set_light, set_mute, count_menu, take_menu_items, pick_take, TAKES_FROM
 )
 
 import core.command
@@ -43,7 +43,6 @@ begin(st: *Studio) {
     st.punch = NOWHERE
 }
 
-_keep(st: *Studio) { f = st.host.keep_prefs  call(f, prefs.text(st.prefs)) }
 _ns(st: *Studio) -> long { f = st.host.clock  long t = call(f)  return t }
 is_recording(st: *Studio) -> bool { return desk.is_recording(st.desk) }
 _project(st: *Studio) -> *Project { return st.doc.project }
@@ -90,7 +89,7 @@ _switch_keyboard(st: *Studio, id: string) {
     if !was { left.push(id) }
     st.prefs.deaf = left
     desk.let_go(st.desk)
-    _keep(st)
+    studio.keep_prefs(st)
     scan(st)
     studio.changed(st)
 }
@@ -99,6 +98,7 @@ _switch_keyboard(st: *Studio, id: string) {
 
 _open(st: *Studio) -> string {
     if desk.has_microphone(st.desk) { return "" }
+    if st.prefs.mute { return "audio input is muted, in Settings" }
     if st.prefs.microphone == "" { return "choose an input under In" }
     f = st.host.microphone
     Heard h = call(f, st.prefs.microphone)
@@ -115,7 +115,7 @@ _wants_microphone(p: *Project) -> bool {
 // Open only while a track that is armed or monitored hears it. One that will not
 // open is said once, and asked again only when something changes.
 _open_if_wanted(st: *Studio) {
-    wanted = _wants_microphone(_project(st))
+    wanted = _wants_microphone(_project(st)) && !st.prefs.mute
     if !wanted {
         desk.close_microphone(st.desk)
         st.mic_trouble = ""
@@ -131,7 +131,17 @@ pick_microphone(st: *Studio, id: string) {
     st.prefs.microphone = id
     desk.close_microphone(st.desk)
     st.mic_trouble = ""
-    _keep(st)
+    studio.keep_prefs(st)
+    studio.changed(st)
+}
+
+// Nothing is heard from the microphone, nor recorded from it, while it is muted.
+set_mute(st: *Studio, on: bool) {
+    if is_recording(st) { studio.say(st, "Stop recording to mute the input")  studio.changed(st)  return }
+    st.prefs.mute = on
+    if on { desk.close_microphone(st.desk) }
+    st.mic_trouble = ""
+    studio.keep_prefs(st)
     studio.changed(st)
 }
 
@@ -209,7 +219,7 @@ settings_menu(st: *Studio, x: float, y: float) {
 }
 
 const LIGHT: int = -3
-set_light(st: *Studio, on: bool) { st.prefs.light = on  _keep(st)  studio.changed(st) }
+set_light(st: *Studio, on: bool) { st.prefs.light = on  studio.keep_prefs(st)  studio.changed(st) }
 
 // Less is sooner heard; more is safer from gaps.
 _card_note(ms: int) -> string {
@@ -219,7 +229,7 @@ _card_note(ms: int) -> string {
 }
 _pick_card(st: *Studio, ms: int) {
     st.prefs.card = ms
-    _keep(st)
+    studio.keep_prefs(st)
     studio.say(st, "The sound card will take ${ms} ms at a time when this is next opened")
     studio.changed(st)
 }
@@ -229,7 +239,7 @@ _ask_offset(st: *Studio) {
         v, bad = string.to_float(string.trim(s))
         if bad != "" || v < -prefs.MOST_OFFSET || v > prefs.MOST_OFFSET { studio.say(st, "“${s}” is not −100 to 100")  studio.changed(st)  return }
         st.prefs.offset = v
-        _keep(st)
+        studio.keep_prefs(st)
         studio.changed(st)
     }
 }
@@ -239,7 +249,7 @@ const BARS[] = ["No count-in", "Count in 1 bar", "Count in 2 bars"]
 count_menu(st: *Studio, x: float, y: float) {
     MenuItem[] m = []
     for (i = 0; i < 3; i++) { m.push(menu.item(i, BARS[i], "", st.prefs.bars == i)) }
-    studio.open_menu(st, m, x, y) callback |i: int| { st.prefs.bars = i  _keep(st)  studio.changed(st) }
+    studio.open_menu(st, m, x, y) callback |i: int| { st.prefs.bars = i  studio.keep_prefs(st)  studio.changed(st) }
 }
 
 // What the clip menu offers of a clip that was recorded round a loop.

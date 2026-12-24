@@ -54,6 +54,7 @@ struct World { asked: string  folder: string  file: string  save_to: string  tex
     // played, what is plugged in, and what went on tape.
     ns: long  pushed: long  began: long  presses: Press[]  given: int  ports: Port[]  heard: string  deaf: bool  read: long
     tapes: int  no_tape: string  kept: string
+    from: string         // where a folder was last looked for
     chain: string        // the one chain that is kept
 }
 
@@ -65,6 +66,7 @@ world() -> *World {
     w.no_tape = ""
     w.kept = ""
     w.chain = ""
+    w.from = ""
     w.refuse = ""
     w.ns = 1000 * MS
     return w
@@ -113,8 +115,8 @@ mic_of(w: *World) -> Input {
 mock(w: @keep *World) -> Host {
     return Host {
         now: || { return w.clock },
-        choose_folder: |_t: string| { w.asked = "${w.asked}folder "  return w.folder },
-        choose_file: |_t: string| { w.asked = "${w.asked}file "  return w.file },
+        choose_folder: |_t: string, from: string| { w.from = from  w.asked = "${w.asked}folder "  return w.folder },
+        choose_file: |_t: string, _from: string| { w.asked = "${w.asked}file "  return w.file },
         choose_save: |_t: string, name: string| { w.asked = "${w.asked}save-as:${name} "  return w.save_to },
         read_sound: |from: string| {
             w.asked = "${w.asked}read:${from} "
@@ -1716,6 +1718,81 @@ main() {
             pass_(su, v, 600)
             session.stop(su)
             spec.assert_eq_long(early - su.doc.project.tracks[0].clips[0].source_offset, 960, "20 ms more of it is before the place")
+        }
+        spec.it("plays again from where it began, or from where it stopped, as is set") callback {
+            w = world()
+            st = studio_with(model.default_project(), w)
+            studio.seek(st, 1920)
+            studio.toggle_play(st)
+            pass_(st, w, 1000)
+            studio.toggle_play(st)
+            spec.assert_true(studio.playhead(st) > 1920, "it stays where it stopped")
+            studio.toggle_play(st)
+            spec.assert_true(studio.playhead(st) == 1920, "and goes back when it plays: ${studio.playhead(st)}")
+            pass_(st, w, 1000)
+            studio.toggle_play(st)
+            studio.seek(st, 7680)
+            studio.toggle_play(st)
+            spec.assert_true(studio.playhead(st) == 7680, "but not from where it has been put")
+            pass_(st, w, 1000)
+            studio.toggle_play(st)
+            st.prefs.in_place = true
+            long at = studio.playhead(st)
+            studio.toggle_play(st)
+            spec.assert_true(studio.playhead(st) == at && at > 7680, "nor when it is to go on")
+        }
+        spec.it("opens the last song, and looks where songs are kept") callback {
+            w = world()
+            w.text = persist.to_json(demo.demo_song())
+            w.kept = "reopen=yes\nsongs=/songs\nlast=/songs/Night.dsproj\n"
+            st = studio_with(model.default_project(), w)
+            studio.open_last(st)
+            spec.assert_true(st.doc.project.name == "Night Bus" && st.folder == "/songs/Night.dsproj", "that one")
+            w.folder = "/songs/Other.dsproj"
+            studio.open_song(st)
+            spec.assert_str_eq(w.from, "/songs", "there first")
+            spec.assert_contains(w.kept, "last=/songs/Other.dsproj", "and the next time, this")
+            st.prefs.reopen = false
+            st.prefs.last = "/nowhere"
+            studio.open_last(st)
+            spec.assert_str_eq(st.folder, "/songs/Other.dsproj", "unless it is not to")
+        }
+        spec.it("begins a new instrument track with the instrument that is set") callback {
+            st = fresh()
+            studio.add_instrument_track(st)
+            t = st.doc.project.tracks[2]
+            spec.assert_true(t.name == "Instrument" && t.devices.len == 0, "the plain synth")
+            st.prefs.instrument = "drum-rack"
+            studio.add_instrument_track(st)
+            t = st.doc.project.tracks[3]
+            spec.assert_true(t.name == "Drum Rack" && t.devices[0].kind == "drum-rack" && st.track == t.id, "or another, by its name")
+            studio.undo(st)
+            spec.assert_eq(st.doc.project.tracks.len, 3, "in one step")
+        }
+        spec.it("opens an effect's window as it is added, if it is to") callback {
+            st = fresh()
+            studio.select_track(st, 1)
+            studio.add_device(st, devices.find("utility"))
+            spec.assert_true(st.opened == 0, "not as it comes")
+            st.prefs.windows = true
+            studio.add_device(st, devices.find("distortion"))
+            spec.assert_true(st.opened == the_device(st).id, "when it is set")
+        }
+        spec.it("hears nothing from a microphone that is muted") callback {
+            w = world()
+            w.kept = "microphone=usb\n"
+            st = studio_with(model.default_project(), w)
+            session.pick_input(st, sound_track(st), 0, false)
+            session.arm(st, sound_track(st))
+            pass_(st, w, 50)
+            spec.assert_true(desk.has_microphone(st.desk), "open")
+            session.set_mute(st, true)
+            pass_(st, w, 50)
+            spec.assert_false(desk.has_microphone(st.desk), "shut")
+            spec.assert_contains(w.kept, "mute-input=yes", "and kept so")
+            session.set_mute(st, false)
+            pass_(st, w, 50)
+            spec.assert_true(desk.has_microphone(st.desk), "and open again")
         }
         spec.it("is in light colours when it is told, and the next time") callback {
             w = world()
