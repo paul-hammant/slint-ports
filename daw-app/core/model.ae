@@ -12,11 +12,12 @@ exports (
     new_track, new_synth, new_project, default_project, copy_project, alloc_id,
     copy_midi, copy_device, track_index, find_clip, find_midi, find_device, find_section, asset_of,
     clip_length, ticks_to_seconds, seconds_to_ticks, ticks_per_bar, ticks_per_beat, project_end,
-    track_color, next_track_color, PALETTE_LEN, MAX_SEND, section_start, param_value, is_audible
+    track_color, next_track_color, PALETTE_LEN, MAX_SEND, MAX_TRIM, section_start, param_value, is_audible
 )
 
 const PPQ: long = 960
 const MAX_SEND: float = 1.9952623           // +6 dB
+const MAX_TRIM: float = 24.0
 const PALETTE_LEN: int = 43
 const TRACK_CYCLE: int = 13
 
@@ -74,6 +75,9 @@ struct Track {
     color: int
     gain: float
     pan: float
+    trim: float              // dB, before the sends and the fader
+    width: float             // 0 mono, 1 as it is, 2 the sides doubled
+    mono: bool
     mute: bool
     solo: bool
     arm: bool
@@ -120,6 +124,7 @@ new_track(id: long, kind: TrackKind, name: string, color: int) -> Track {
     Send[] sends = []
     return Track {
         id: id, kind: kind, name: name, color: color, gain: 1.0, pan: 0.0,
+        trim: 0.0, width: 1.0, mono: false,
         mute: false, solo: false, arm: false, monitor: false,
         clips: clips, midi: midi, synth: new_synth(), devices: devices, sends: sends
     }
@@ -179,6 +184,9 @@ copy_project(p: *Project) -> *Project {
         c = new_track(t.id, t.kind, t.name, t.color)
         c.gain = t.gain
         c.pan = t.pan
+        c.trim = t.trim
+        c.width = t.width
+        c.mono = t.mono
         c.mute = t.mute
         c.solo = t.solo
         c.arm = t.arm

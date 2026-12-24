@@ -3,7 +3,7 @@
 import scenekit.scene
 import scenekit.scene (Surface, element, rectangle, touch_area, clicked, double_clicked,
     right_clicked, dragged, scrolled, clipped, within, surface_of, headless, refresh, press, touch_box,
-    has_touch, drag_to, wheel, press_right, press_double, pointer_move, hovering, touch_map)
+    has_touch, drag_to, wheel, press_right, press_double, pointer_down, pointer_move, pointer_up, set_zoom, hovering, nodes, shows, text_in, text_at)
 import std.spec
 
 main() {
@@ -19,7 +19,7 @@ main() {
             }
             x, y, w, h = touch_box(s, "inner")
             spec.assert_true(x == 15.0 && y == 26.0 && w == 30.0 && h == 10.0, "at 15,26 30x10")
-            spec.assert_str_eq(touch_map(s), "inner@15,26,30,10;", "and says so to the driver")
+            spec.assert_str_eq(nodes(s), "[{\"kind\":\"touch\",\"text\":\"inner\",\"x\":15,\"y\":26,\"w\":30,\"h\":10}]", "and says so to the driver")
         }
         spec.it("gives a press to the area on top") callback {
             hits = ""
@@ -72,6 +72,56 @@ main() {
             press(s, "knob")
             spec.assert_str_eq(log, "0:10,10 2:10,10 click", "a press that went nowhere is a click")
         }
+        spec.it("measures a drag from where the area was pressed, though it moves") callback {
+            at = 10.0
+            last = 0.0
+            s = headless(200, 100) callback |root: ptr| {
+                me = surface_of(root)
+                within(root) {
+                    element(at, 0.0, 20.0, 20.0) {
+                        touch_area("clip") {
+                            dragged() callback |_phase: int, x: float, _y: float| { last = x  at = x  refresh(me) }
+                        }
+                    }
+                }
+            }
+            pointer_down(s, 20.0, 5.0)
+            pointer_move(s, 50.0, 5.0)
+            pointer_move(s, 60.0, 5.0)
+            pointer_up(s, 60.0, 5.0)
+            spec.assert_true(last == 50.0, "60 is 50 from 10, wherever it is by now: ${last}")
+        }
+        spec.it("keeps a drag to the handler it began with, though the area is rebuilt") callback {
+            v = 10.0
+            s = headless(100, 100) callback |root: ptr| {
+                me = surface_of(root)
+                was = v
+                within(root) {
+                    touch_area("knob") { dragged() callback |_phase: int, x: float, _y: float| { v = was + x - 50.0  refresh(me) } }
+                }
+            }
+            pointer_down(s, 50.0, 50.0)
+            pointer_move(s, 55.0, 50.0)
+            pointer_move(s, 60.0, 50.0)
+            pointer_up(s, 60.0, 50.0)
+            spec.assert_true(v == 20.0, "10 further than where it began, not than where it was: ${v}")
+        }
+        spec.it("grows with the zoom, and speaks to its elements in their own units") callback {
+            seen = 0.0
+            s = headless(100, 100) callback |root: ptr| {
+                within(root) {
+                    element(10.0, 10.0, 20.0, 20.0) {
+                        touch_area("a") { dragged() callback |_phase: int, x: float, _y: float| { seen = x } }
+                    }
+                }
+            }
+            set_zoom(s, 2.0)
+            x, _y, w, _h = touch_box(s, "a")
+            spec.assert_true(x == 20.0 && w == 40.0, "twice the size on screen")
+            spec.assert_true(s.w == 50.0, "with half as many units across")
+            drag_to(s, "a", 5.0, 0.0)
+            spec.assert_true(seen == 15.0, "the middle and 5 more, in units: ${seen}")
+        }
         spec.it("routes right clicks, double clicks and the wheel") callback {
             log = ""
             s = headless(100, 100) callback |root: ptr| {
@@ -104,6 +154,17 @@ main() {
             _x, _y, _w, h = touch_box(s, "half")
             spec.assert_true(h == 10.0, "half shows 10 of its 20")
             spec.assert_false(press(s, "gone"), "and what is out of sight cannot be pressed")
+        }
+        spec.it("says what it shows, and only what it shows now") callback {
+            n = 0
+            s = headless(100, 100) callback |root: ptr| {
+                n = n + 1
+                within(root) { text_at(5.0, 5.0, "take \"${n}\"", 10.0, 0, 0)  text_in("Master", 10.0, 0, 1, 0) }
+            }
+            refresh(s)
+            spec.assert_true(shows(s, "Master") && shows(s, "take \"2\""), "both texts")
+            spec.assert_false(shows(s, "take \"1\""), "not the last build's")
+            spec.assert_contains(nodes(s), "take \\\"2\\\"", "quoted for the driver")
         }
         spec.it("knows what the pointer is over") callback {
             lit = 0

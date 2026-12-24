@@ -1,0 +1,677 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// timeline.ae: the arrangement. A header row, the ruler with its loop and its
+// markers, a header for each track, its lane beside it, and the master.
+
+exports ( timeline )
+
+import scenekit.paint
+import scenekit.scene
+import scenekit.scene (within, element, rectangle, bordered, clipped, faded, text_at, text_in, text_elided, path_icon,
+    tint, wash, line_at, touch_area, clicked, double_clicked, right_clicked, dragged, scrolled, width_of, height_of, hovering)
+import core.command
+import core.command (SetTrackGain, SetTrackPan, SetTrackColor, SetSection, AddSection, RemoveSection, TrimClip, ResizeMidiClip,
+    SetClipEnabled, SetLoop, MoveTrack, Flag)
+import core.model
+import core.model (Project, Track, TrackKind, Clip, MidiClip, Section)
+import core.taper
+import engine.render
+import engine.wav
+import ui
+import ui.icons
+import ui.studio
+import ui.studio (Studio, MenuItem)
+import ui.tokens
+import ui.widgets
+import ui.widgets (panel, icon_button, pill, knob, track_button, volume_slider, zoom_slider)
+
+const TOP: float = 27.5           // under the header row
+const LANES: float = 66.5         // under the ruler and the markers
+const MARKERS: float = 25.0       // the markers' band, from the ruler's top
+const CLIP_HEAD: float = 13.6
+const EDGE: float = 5.0           // how near a clip's end takes hold of it
+
+const SECTION_COLORS[] = [0x72b5d7, 0x5ee68f, 0xec5c9f, 0xe3aa4b, 0x9b88f6]
+
+timeline(_ctx: ptr, st: *Studio) {
+    w = width_of(_ctx)
+    h = height_of(_ctx)
+    st.lanes_w = w - tokens.LANE_X
+    st.lanes_h = h - LANES - tokens.MASTER_H
+    panel(_ctx, 0.0, 0.0, w, h) {
+        _header_row(st, w)
+        tint(0.0, 27.0, w, 0.5, tokens.SEPARATOR, 1.0)
+        clipped(tokens.LANE_X, TOP, st.lanes_w, h - TOP - 1.0) callback |box: ptr| { _lanes(box, st) }
+        element(0.0, TOP, tokens.LANE_X, 39.0) {
+            ink = 0x747579
+            if hovering("Add track") { ink = 0xbababc }
+            path_icon(icons.PLUS, 8.0, 13.5, 12.0, 1.6, ink)
+            text_at(25.5, 19.5, "Add track", 10.2, paint.BOLD, ink)
+            mx, my = widgets.window_xy(8.0, 30.0)
+            ox, oy = scene.offset_of()
+            touch_area("Add track") { clicked() callback { _add_menu(st, mx + ox, my + oy) } }
+        }
+        tint(0.0, 66.0, tokens.LANE_X, 0.5, tokens.SEPARATOR, 1.0)
+        clipped(0.0, LANES, tokens.LANE_X, st.lanes_h) callback |box: ptr| { _headers(box, st) }
+        tint(tokens.LANE_X - 0.5, TOP, 0.5, h - TOP, tokens.SEPARATOR, 1.0)
+        element(0.0, h - tokens.MASTER_H, tokens.LANE_X, tokens.MASTER_H) { _master_row(st) }
+        tint(0.0, h - tokens.MASTER_H - 0.5, w, 0.5, 0x5a5b60, 1.0)
+    }
+}
+
+_header_row(_ctx: ptr, st: *Studio, w: float) {
+    text_at(_ctx, 6.8, 13.6, "Timeline", 10.2, paint.BOLD, tokens.BRIGHT)
+    pill(_ctx, 60.0, 5.0, 62.0, 18.0, "Returns", icons.RETURNS, 8.75, st.returns_shown, "Show return tracks") callback {
+        st.returns_shown = !st.returns_shown
+        studio.changed(st)
+    }
+    right = w - 306.0
+    _minimap(_ctx, st, 200.0, 5.0, right - 210.0)
+    cut = st.tool == 1
+    icon_button(_ctx, right, 3.5, 20.0, icons.SCISSORS, 12.0, 1.2, 0x8e8f93, cut, "Scissors") callback {
+        st.tool = 1 - st.tool
+        studio.changed(st)
+    }
+    path_icon(_ctx, icons.V_RESIZE, right + 30.0, 7.0, 13.0, 1.1, 0x727377)
+    zoom_slider(_ctx, right + 48.0, 4.5, 68.0, (st.row_h - 17.0) / 133.0, "Track height") callback |v: float| { studio.set_vzoom(st, v) }
+    path_icon(_ctx, icons.H_RESIZE, right + 124.0, 7.0, 13.0, 1.1, 0x727377)
+    zoom_slider(_ctx, right + 142.0, 4.5, 68.0, _cube_root(st.px_per_tick / 0.25), "Timeline zoom") callback |v: float| { studio.set_hzoom(st, v) }
+    pill(_ctx, right + 218.0, 5.0, 30.0, 18.0, "Fit", "", 8.75, false, "Fit the song") callback { studio.fit_song(st) }
+    element(_ctx, right + 254.0, 4.0, 46.0, 20.0) {
+        ink = tokens.BRIGHT
+        if st.snap == studio.SNAP_COUNT - 1 { ink = 0x8e8f93 }
+        text_at(2.0, 10.0, studio.snap_text(st), 9.0, paint.BOLD, ink)
+        path_icon(icons.CHEVRON_DOWN, 30.0, 4.0, 12.0, 1.3, 0xc9c9cc)
+        mx, my = widgets.window_xy(0.0, 22.0)
+        ox, oy = scene.offset_of()
+        touch_area("Snap") { clicked() callback { _snap_menu(st, mx + ox, my + oy) } }
+    }
+}
+
+extern cbrt(x: float) -> float
+_cube_root(v: float) -> float { return cbrt(v) }
+
+_snap_menu(st: *Studio, x: float, y: float) {
+    MenuItem[] items = []
+    was = st.snap
+    for (i = 0; i < studio.SNAP_COUNT; i++) {
+        st.snap = i
+        items.push(studio.item(i, studio.snap_text(st), "", i == was))
+    }
+    st.snap = was
+    studio.open_menu(st, items, x, y) callback |i: int| { st.snap = i  studio.changed(st) }
+}
+
+_add_menu(st: *Studio, x: float, y: float) {
+    MenuItem[] items = []
+    items.push(studio.item(0, "Audio track", "", false))
+    items.push(studio.item(1, "Instrument track", "Shift+Ctrl+T", false))
+    items.push(studio.item(2, "Return track", "", false))
+    studio.open_menu(st, items, x, y) callback |i: int| {
+        if i == 0 { studio.add_track(st, TrackKind.Audio) }
+        if i == 1 { studio.add_track(st, TrackKind.Instrument) }
+        if i == 2 { studio.add_track(st, TrackKind.Return) }
+    }
+}
+
+// The whole song in one strip, with the part in view outlined.
+_minimap(_ctx: ptr, st: *Studio, x: float, y: float, w: float) {
+    if w < 40.0 { return }
+    p = st.doc.project
+    long end = model.project_end(p)
+    if end < 3840 { end = 3840 }
+    element(_ctx, x, y, w, 17.0) {
+        bordered(0.0, 0.0, w, 17.0, 4.0, 0.85, tokens.WHITE, 0.08)
+        rows = p.tracks.len
+        rh = 13.0 / (rows + 1)
+        for (i = 0; i < rows; i++) {
+            hex = model.track_color(p.tracks[i].color)
+            for c in p.tracks[i].clips { tint(c.start * w / end, 2.0 + i * rh, model.clip_length(p, c) * w / end, rh * 0.8, hex, 0.9) }
+            for m in p.tracks[i].midi { tint(m.start * w / end, 2.0 + i * rh, m.length * w / end, rh * 0.8, hex, 0.9) }
+        }
+        a = st.scroll_x / st.px_per_tick * w / end
+        b = st.lanes_w / st.px_per_tick * w / end
+        if a + b > w { b = w - a }
+        if b > 6.0 { bordered(a, 0.0, b, 17.0, 4.0, 0.85, tokens.TERTIARY, 1.0) }
+        tint(studio.playhead(st) * w / end, 1.7, 0.85, 13.6, tokens.WHITE, 0.8)
+        touch_area("Minimap") {
+            dragged() callback |_phase: int, px: float, _y: float| {
+                st.scroll_x = px / w * end * st.px_per_tick - st.lanes_w / 2.0
+                studio.scroll_rows(st, 0.0, 0.0)
+            }
+        }
+    }
+}
+
+// ── Lanes ──────────────────────────────────────────────────────────────────
+
+_lanes(_ctx: ptr, st: *Studio) {
+    p = st.doc.project
+    w = width_of(_ctx)
+    h = height_of(_ctx)
+    tint(_ctx, 0.0, 0.0, w, h, tokens.LANE, 1.0)
+    lanes_y = LANES - TOP
+    // The floor: a click clears, a double click makes a clip, the wheel moves.
+    element(_ctx, 0.0, lanes_y, w, h - lanes_y) {
+        touch_area("Lanes") {
+            clicked() callback { studio.select_track(st, st.track) }
+            scrolled() callback |dx: float, dy: float| { _wheel(st, dx, dy) }
+        }
+    }
+    clipped(_ctx, 0.0, lanes_y, w, st.lanes_h) callback |box: ptr| {
+        within(box) {
+            for (i = 0; i < p.tracks.len; i++) {
+                if st.returns_shown || p.tracks[i].kind != TrackKind.Return { _lane(st, i, w) }
+            }
+            _grid(st, w, st.lanes_h)
+            for (i = 0; i < p.tracks.len; i++) {
+                if st.returns_shown || p.tracks[i].kind != TrackKind.Return { _clips(st, i, w) }
+            }
+        }
+    }
+    _ruler(_ctx, st, w)
+    x = studio.tick_to_x(st, studio.playhead(st))
+    if x >= 0.0 && x <= w {
+        tint(_ctx, x - 0.5, 0.0, 1.0, h, tokens.WHITE, 0.7)
+    }
+}
+
+_wheel(st: *Studio, dx: float, dy: float) {
+    step = 1.0
+    if !ui.scroll_in_points() { step = 40.0 }
+    mods = ui.modifiers()
+    if (mods & 2) != 0 {
+        if dy < 0.0 { studio.zoom_by(st, 1.15, st.lanes_w / 2.0) } else { studio.zoom_by(st, 0.87, st.lanes_w / 2.0) }
+        return
+    }
+    if (mods & 4) != 0 { studio.set_vzoom(st, (st.row_h - 17.0) / 133.0 - dy * 0.03)  return }
+    if (mods & 1) != 0 { studio.scroll_rows(st, dy * step, 0.0)  return }
+    studio.scroll_rows(st, dx * step, dy * step)
+}
+
+_lane(_ctx: ptr, st: *Studio, i: int, w: float) {
+    p = st.doc.project
+    y = studio.row_top(st, i) - st.scroll_y
+    t = p.tracks[i]
+    id = t.id
+    kind = t.kind
+    element(_ctx, 0.0, y, w, st.row_h) {
+        if id == st.track { tint(0.0, 0.0, w, st.row_h, tokens.WHITE, 0.025) }
+        tint(0.0, st.row_h - 0.5, w, 0.5, tokens.SEPARATOR, 1.0)
+        mx, my = widgets.window_xy(0.0, 0.0)
+        touch_area("Lane ${id}") {
+            clicked() callback { studio.select_track(st, id) }
+            double_clicked() callback { if kind == TrackKind.Instrument { _new_clip(st, id) } }
+            right_clicked() callback |x: float, py: float| { _lane_menu(st, id, kind, x + mx, py + my) }
+        }
+    }
+}
+
+// Where the pointer is, for a double click or a menu: the surface knows.
+_tick_here(st: *Studio) -> long {
+    long t = studio.x_to_tick(st, scene.pointer_x(st.lanes_surface) - tokens.LANE_X)
+    long g = studio.snap_ticks(st)
+    if g > 0 { return t / g * g }
+    return t
+}
+
+_new_clip(st: *Studio, track: long) { studio.add_midi_clip(st, track, _tick_here(st)) }
+
+_lane_menu(st: *Studio, track: long, kind: TrackKind, x: float, y: float) {
+    long at = _tick_here(st)
+    MenuItem[] items = []
+    if kind == TrackKind.Instrument { items.push(studio.item(0, "Insert empty MIDI clip", "", false)) }
+    if kind == TrackKind.Audio { items.push(studio.item(1, "Import audio…", "Ctrl+I", false)) }
+    items.push(studio.item(2, "Add marker here", "", false))
+    items.push(studio.item(3, "Move the playhead here", "", false))
+    studio.open_menu(st, items, x, y) callback |i: int| {
+        if i == 0 { studio.add_midi_clip(st, track, at) }
+        if i == 1 { studio.select_track(st, track)  studio.import_audio(st) }
+        if i == 2 { _add_section(st) }
+        if i == 3 { studio.seek(st, at) }
+    }
+}
+
+// Bars, and beats once they are far enough apart to tell.
+_grid(_ctx: ptr, st: *Studio, w: float, h: float) {
+    p = st.doc.project
+    long bar = model.ticks_per_bar(p)
+    long beat = model.ticks_per_beat(p)
+    long step = bar
+    if beat * st.px_per_tick >= 9.0 { step = beat }
+    while step * st.px_per_tick < 6.0 { step = step * 2 }
+    long t = studio.x_to_tick(st, 0.0) / step * step
+    while true {
+        x = studio.tick_to_x(st, t)
+        if x > w { return }
+        a = 0.35
+        if t % bar == 0 { a = 0.9 }
+        if x >= 0.0 { tint(_ctx, x, 0.0, 0.5, h, tokens.LANE_LINE, a) }
+        t = t + step
+    }
+}
+
+_ruler(_ctx: ptr, st: *Studio, w: float) {
+    p = st.doc.project
+    tint(_ctx, 0.0, 0.0, w, LANES - TOP, 0x17181b, 1.0)
+    long bar = model.ticks_per_bar(p)
+    long step = bar
+    while step * st.px_per_tick < 26.0 { step = step * 2 }
+    long t = studio.x_to_tick(st, 0.0) / step * step
+    x = studio.tick_to_x(st, t)
+    while x < w {
+        if x >= -20.0 {
+            tint(_ctx, x, 0.0, 0.5, 16.0, 0x3a3b3f, 1.0)
+            text_at(_ctx, x + 4.5, 7.0, "${t / bar + 1}", 7.75, paint.BOLD, 0xbdbdbd)
+        }
+        t = t + step
+        x = studio.tick_to_x(st, t)
+    }
+    element(_ctx, 0.0, 0.0, w, 16.0) {
+        touch_area("Ruler") {
+            dragged() callback |_phase: int, px: float, _y: float| { studio.seek(st, studio.snap_to(st, studio.x_to_tick(st, px))) }
+            scrolled() callback |dx: float, dy: float| { _wheel(st, dx, dy) }
+        }
+    }
+    _loop_bar(_ctx, st, w)
+    tint(_ctx, 0.0, LANES - TOP - 0.5, w, 0.5, tokens.SEPARATOR, 1.0)
+    _markers(_ctx, st, w)
+}
+
+_loop_bar(_ctx: ptr, st: *Studio, w: float) {
+    p = st.doc.project
+    long a = p.loop_start
+    long b = p.loop_end
+    x1 = studio.tick_to_x(st, a)
+    x2 = studio.tick_to_x(st, b)
+    hex = 0x3a3b3f
+    if p.loop_on { hex = 0x8e8f93 }
+    element(_ctx, 0.0, 16.5, w, 8.0) {
+        tint(x1, 0.0, x2 - x1, 7.5, hex, 0.9)
+        touch_area("Loop lane") {
+            dragged() callback |phase: int, px: float, _y: float| {
+                long at = studio.snap_to(st, studio.x_to_tick(st, px))
+                if phase == scene.DRAG_START { st.loop_from = at  return }
+                long lo = st.loop_from
+                long hi = at
+                if hi < lo { lo = at  hi = st.loop_from }
+                if hi > lo { studio.run(st, SetLoop { on: true, start: lo, end: hi }) }
+                if phase == scene.DRAG_END { studio.end_gesture(st) }
+            }
+        }
+    }
+}
+
+_markers(_ctx: ptr, st: *Studio, w: float) {
+    p = st.doc.project
+    long at = 0
+    for s in p.sections {
+        x = studio.tick_to_x(st, at)
+        sw = s.length * st.px_per_tick
+        if x < w && x + sw > 0.0 {
+            rectangle(_ctx, x, MARKERS, sw - 0.5, 13.0, 1.0, s.color) {
+                text_elided(5.0, 6.5, sw - 10.0, s.name, 8.5, paint.BOLD, paint.darker(s.color, 4.5))
+                mx, my = widgets.window_xy(0.0, 0.0)
+                touch_area("Marker ${s.name}") {
+                    clicked() callback { return }
+                    double_clicked() callback { _rename_section(st, s) }
+                    right_clicked() callback |px: float, py: float| { _section_menu(st, s, px + mx, py + my) }
+                }
+                element(sw - 6.0, 0.0, 6.0, 13.0) {
+                    touch_area("End of marker ${s.name}") {
+                        dragged() callback |phase: int, px: float, _y: float| {
+                            long to = studio.snap_to(st, s.length + ((px - 3.0) / st.px_per_tick) as long)
+                            if to >= model.PPQ { studio.run(st, SetSection { section: s.id, name: s.name, color: s.color, length: to }) }
+                            if phase == scene.DRAG_END { studio.end_gesture(st) }
+                        }
+                    }
+                }
+            }
+        }
+        at = at + s.length
+    }
+    x = studio.tick_to_x(st, at)
+    element(_ctx, x + 2.0, MARKERS, 13.0, 13.0) {
+        path_icon(icons.PLUS, 1.0, 1.0, 11.0, 1.3, tokens.TERTIARY)
+        touch_area("Add marker") { clicked() callback { _add_section(st) } }
+    }
+}
+
+_add_section(st: *Studio) {
+    p = st.doc.project
+    n = p.sections.len
+    s = Section { id: p.next_id, name: "Marker ${n + 1}", color: SECTION_COLORS[n % 5], length: model.ticks_per_bar(p) * 4 }
+    studio.run(st, AddSection { index: -1, section: s })
+}
+
+_rename_section(st: *Studio, s: Section) {
+    studio.ask(st, "Rename marker", s.name) callback |name: string| {
+        studio.run(st, SetSection { section: s.id, name: name, color: s.color, length: s.length })
+    }
+}
+
+_section_menu(st: *Studio, s: Section, x: float, y: float) {
+    MenuItem[] items = []
+    items.push(studio.item(0, "Rename…", "", false))
+    items.push(studio.item(1, "Next colour", "", false))
+    items.push(studio.rule())
+    items.push(studio.item(2, "Delete marker", "", false))
+    studio.open_menu(st, items, x, y) callback |i: int| {
+        if i == 0 { _rename_section(st, s) }
+        if i == 1 {
+            k = 0
+            for (c = 0; c < 5; c++) { if SECTION_COLORS[c] == s.color { k = c + 1 } }
+            studio.run(st, SetSection { section: s.id, name: s.name, color: SECTION_COLORS[k % 5], length: s.length })
+        }
+        if i == 2 { studio.run(st, RemoveSection { section: s.id }) }
+    }
+}
+
+// ── Clips ──────────────────────────────────────────────────────────────────
+
+_clips(_ctx: ptr, st: *Studio, i: int, w: float) {
+    p = st.doc.project
+    t = p.tracks[i]
+    y = studio.row_top(st, i) - st.scroll_y
+    if y > st.lanes_h || y + st.row_h < 0.0 { return }
+    hex = model.track_color(t.color)
+    for c in t.clips {
+        long len = model.clip_length(p, c)
+        x = studio.tick_to_x(st, c.start)
+        cw = len * st.px_per_tick
+        if x < w && x + cw > 0.0 {
+            _clip_box(_ctx, st, x, y, cw, c.id, c.name, hex, c.disabled, c.start, t.id) {
+                _wave(st, c, cw, hex)
+            }
+            _audio_edges(_ctx, st, x, y, cw, c)
+        }
+    }
+    for m in t.midi {
+        x = studio.tick_to_x(st, m.start)
+        cw = m.length * st.px_per_tick
+        if x < w && x + cw > 0.0 {
+            _clip_box(_ctx, st, x, y, cw, m.id, m.name, hex, m.disabled, m.start, t.id) {
+                _dots(st, m, cw, hex)
+            }
+            _midi_edges(_ctx, st, x, y, cw, m)
+        }
+    }
+}
+
+// The box, its name and its handle; the block draws what is in it.
+_clip_box(_ctx: ptr, st: *Studio, x: float, y: float, w: float, id: long, name: string, hex: int, disabled: bool, start: long, track: long) -> ptr {
+    h = st.row_h - 1.0
+    chosen = id == st.clip
+    fill = hex
+    if chosen { fill = paint.mix(hex, 0xffffff, 0.45) }
+    alpha = 1.0
+    if disabled { alpha = 0.4 }
+    out = faded(_ctx, alpha)
+    rectangle(out, x, y, w - 0.5, h, 2.5, fill)
+    if h > 24.0 { tint(out, x, y + CLIP_HEAD, w - 0.5, 0.5, 0x000000, 0.18) }
+    if chosen { rectangle(out, x, y, w - 0.5, CLIP_HEAD, 2.5, hex) }
+    text_elided(out, x + 5.0, y + 7.2, w - 8.0, name, 7.75, paint.REGULAR, 0x15161a)
+    element(out, x, y, w, h) {
+        mx, my = widgets.window_xy(0.0, 0.0)
+        touch_area("Clip ${name} ${id}") {
+            dragged() callback |phase: int, px: float, py: float| { _drag_clip(st, id, track, start, phase, px, py) }
+            double_clicked() callback { st.tab = 0  studio.select_clip(st, id) }
+            right_clicked() callback |ax: float, ay: float| { _clip_menu(st, id, disabled, ax + mx, ay + my) }
+        }
+    }
+    return element(out, x, y, w, h)
+}
+
+// Pressed: chosen, or cut by the scissors. Moved: carried along its lane, or to
+// another that takes it.
+_drag_clip(st: *Studio, id: long, track: long, start: long, phase: int, px: float, py: float) {
+    if phase == scene.DRAG_START {
+        st.grab_x = px
+        st.grab_tick = start
+        st.grab_track = track
+        st.grab_y = py
+        st.grabbed = false
+        if st.tool == 1 {
+            long cut = studio.snap_to(st, start + (px / st.px_per_tick) as long)
+            studio.split_at(st, id, cut)
+            return
+        }
+        studio.select_clip(st, id)
+        return
+    }
+    if st.tool == 1 { return }
+    dx = px - st.grab_x
+    dy = py - st.grab_y
+    if !st.grabbed && dx < 3.0 && dx > -3.0 && dy < 3.0 && dy > -3.0 { return }
+    st.grabbed = true
+    long to = studio.snap_to(st, st.grab_tick + (dx / st.px_per_tick) as long)
+    if to < 0 { to = 0 }
+    p = st.doc.project
+    from = model.track_index(p, st.grab_track)
+    long lane = st.grab_track
+    row = studio.row_at(st, studio.row_top(st, from) - st.scroll_y + py)
+    if row >= 0 { if p.tracks[row].kind == p.tracks[from].kind { lane = p.tracks[row].id } }
+    studio.place_clip(st, id, lane, to)
+    if phase == scene.DRAG_END { studio.end_gesture(st) }
+}
+
+_audio_edges(_ctx: ptr, st: *Studio, x: float, y: float, w: float, c: Clip) {
+    if w < EDGE * 3.0 { return }
+    _edge(_ctx, x, y, st.row_h, "Start of clip ${c.id}") callback |phase: int, dx: float| {
+        long by = studio.snap_to(st, c.start + (dx / st.px_per_tick) as long) - c.start
+        _trim(st, c, by, 0, phase)
+    }
+    _edge(_ctx, x + w - EDGE, y, st.row_h, "End of clip ${c.id}") callback |phase: int, dx: float| {
+        long len = model.clip_length(st.doc.project, c)
+        long by = studio.snap_to(st, c.start + len + (dx / st.px_per_tick) as long) - c.start - len
+        _trim(st, c, 0, by, phase)
+    }
+}
+
+// `c` is the clip as it was when the drag began, so each step is measured from
+// there and a trim that is let back out loses nothing.
+_trim(st: *Studio, c: Clip, head: long, tail: long, phase: int) {
+    p = st.doc.project
+    a = model.asset_of(p, c.asset)
+    if a < 0 || phase == scene.DRAG_START { return }
+    rate = p.assets[a].rate
+    long skip = (model.ticks_to_seconds(p, 1) * head * rate) as long
+    long more = (model.ticks_to_seconds(p, 1) * tail * rate) as long
+    if c.source_offset + skip < 0 { skip = -c.source_offset }
+    long off = c.source_offset + skip
+    long len = c.source_length - skip + more
+    if off + len > p.assets[a].frames { len = p.assets[a].frames - off }
+    long start = c.start + model.seconds_to_ticks(p, skip / rate)
+    if skip < 0 { start = c.start - model.seconds_to_ticks(p, -skip / rate) }
+    if len > 0 && start >= 0 { studio.run(st, TrimClip { clip: c.id, start: start, source_offset: off, source_length: len }) }
+    if phase == scene.DRAG_END { studio.end_gesture(st) }
+}
+
+_midi_edges(_ctx: ptr, st: *Studio, x: float, y: float, w: float, m: MidiClip) {
+    if w < EDGE * 3.0 { return }
+    _edge(_ctx, x + w - EDGE, y, st.row_h, "End of clip ${m.id}") callback |phase: int, dx: float| {
+        if phase == scene.DRAG_START { return }
+        long end = studio.snap_to(st, m.start + m.length + (dx / st.px_per_tick) as long)
+        if end - m.start >= command.MIN_CLIP { studio.run(st, ResizeMidiClip { clip: m.id, start: m.start, length: end - m.start }) }
+        if phase == scene.DRAG_END { studio.end_gesture(st) }
+    }
+}
+
+_edge(_ctx: ptr, x: float, y: float, h: float, label: string, pull: @keep fn) {
+    element(_ctx, x, y, EDGE, h) {
+        if hovering(label) { tint(1.5, 2.0, 1.5, h - 5.0, 0x000000, 0.4) }
+        touch_area(label) {
+            dragged() callback |phase: int, px: float, _y: float| { call(pull, phase, px - EDGE / 2.0) }
+        }
+    }
+}
+
+// The waveform, a bar to each unit across that is in view.
+_wave(_ctx: ptr, st: *Studio, c: Clip, w: float, hex: int) {
+    s = studio.asset_sound(st, c.asset)
+    top = CLIP_HEAD + 1.0
+    h = st.row_h - top - 3.0
+    if s.frames == 0 || h < 6.0 { return }
+    n = w as int
+    if n < 1 { return }
+    x0 = studio.tick_to_x(st, c.start)
+    a = 0
+    if x0 < 0.0 { a = (-x0) as int }
+    b = n
+    if x0 + w > st.lanes_w { b = (st.lanes_w - x0) as int + 1 }
+    if b > n { b = n }
+    if b <= a { return }
+    long from = c.source_offset + c.source_length * a / n
+    long count = c.source_length * (b - a) / n
+    pk = wav.peaks(s, from, count, b - a)
+    ink = paint.darker(hex, 4.5)
+    for (i = 0; i < b - a; i++) {
+        v = pk[i] * h
+        if v < 0.6 { v = 0.6 }
+        tint(_ctx, (a + i) * 1.0, top + (h - v) / 2.0, 0.8, v, ink, 0.9)
+    }
+}
+
+// A MIDI clip's notes in miniature.
+_dots(_ctx: ptr, st: *Studio, m: MidiClip, w: float, hex: int) {
+    top = CLIP_HEAD + 2.0
+    h = st.row_h - top - 4.0
+    if m.notes.len == 0 || h < 5.0 { return }
+    lo = 127
+    hi = 0
+    for n in m.notes { if n.pitch < lo { lo = n.pitch }  if n.pitch > hi { hi = n.pitch } }
+    span = hi - lo
+    // Few pitches are drawn in the middle, not spread over the clip.
+    if span < 6 { hi = hi + (6 - span) / 2  span = 6 }
+    ink = paint.darker(hex, 4.5)
+    for n in m.notes {
+        if n.start < m.length {
+            nw = n.length * st.px_per_tick
+            x = n.start * st.px_per_tick
+            if x + nw > w { nw = w - x }
+            if nw < 1.0 { nw = 1.0 }
+            tint(_ctx, x, top + (h - 1.6) * (hi - n.pitch) / span, nw, 1.6, ink, 0.9)
+        }
+    }
+}
+
+_clip_menu(st: *Studio, id: long, disabled: bool, x: float, y: float) {
+    studio.select_clip(st, id)
+    MenuItem[] items = []
+    items.push(studio.item(0, "Split at the playhead", "S", false))
+    items.push(studio.item(1, "Duplicate", "Ctrl+D", false))
+    if disabled { items.push(studio.item(2, "Enable", "0", false)) } else { items.push(studio.item(2, "Disable", "0", false)) }
+    items.push(studio.rule())
+    items.push(studio.item(3, "Delete", "Del", false))
+    studio.open_menu(st, items, x, y) callback |i: int| {
+        if i == 0 { studio.split_at_playhead(st) }
+        if i == 1 { studio.duplicate_selected(st) }
+        if i == 2 { studio.run(st, SetClipEnabled { clip: id, enabled: disabled }) }
+        if i == 3 { studio.delete_selected(st) }
+    }
+}
+
+// ── Track headers ──────────────────────────────────────────────────────────
+
+_headers(_ctx: ptr, st: *Studio) {
+    p = st.doc.project
+    letter = 0
+    for (i = 0; i < p.tracks.len; i++) {
+        name = "${i + 1}"
+        if p.tracks[i].kind == TrackKind.Return { name = paint.letter(letter)  letter = letter + 1 }
+        if st.returns_shown || p.tracks[i].kind != TrackKind.Return {
+            element(_ctx, 0.0, studio.row_top(st, i) - st.scroll_y, tokens.LANE_X - 0.5, st.row_h) { _header(st, i, name) }
+        }
+    }
+}
+
+_header(_ctx: ptr, st: *Studio, i: int, number: string) {
+    t = st.doc.project.tracks[i]
+    id = t.id
+    h = st.row_h
+    hex = model.track_color(t.color)
+    if id == st.track { tint(_ctx, 0.0, 0.0, tokens.LANE_X, h, tokens.HEADER_SELECTED, 1.0) }
+    tint(_ctx, 0.0, h - 0.5, tokens.LANE_X, 0.5, tokens.SEPARATOR, 1.0)
+    mx, my = widgets.window_xy(_ctx, 0.0, 0.0)
+    touch_area(_ctx, "Track ${id}") {
+        dragged() callback |phase: int, _x: float, py: float| {
+            if phase == scene.DRAG_START { studio.select_track(st, id) }
+            if phase == scene.DRAG_END && (py < 0.0 || py > h) { _reorder(st, i, py) }
+        }
+        double_clicked() callback { studio.rename_track(st, id) }
+        right_clicked() callback |x: float, y: float| { _track_menu(st, id, x + mx, y + my) }
+    }
+    wash(_ctx, 0.0, 5.0, 5.1, h - 10.0, 2.0, hex, 1.0)
+    minimal = h < 28.0
+    top = h / 2.0 - 16.0
+    if minimal { top = (h - 13.6) / 2.0 }
+    element(_ctx, 8.5, (h - 13.6) / 2.0, 13.6, 13.6) { text_in(number, 8.5, paint.BOLD, paint.CENTER, tokens.WHITE) }
+    icon = icons.TRACK_AUDIO
+    stroke = 1.1
+    if t.kind == TrackKind.Instrument { icon = icons.TRACK_INSTRUMENT  stroke = 0.0 }
+    if t.kind == TrackKind.Return { icon = icons.RETURNS }
+    path_icon(_ctx, icon, 27.2, top, 13.6, stroke, tokens.TERTIARY)
+    text_elided(_ctx, 43.4, top + 6.8, 140.0, t.name, 9.35, paint.BOLD, tokens.TEXT)
+    if minimal { return }
+    y = top + 20.0
+    track_button(_ctx, 28.0, y, "M", t.mute, tokens.ACCENT, "Mute track ${id}") callback { studio.toggle_flag(st, id, Flag.Mute) }
+    track_button(_ctx, 41.6, y, "S", t.solo, tokens.SOLO_ON, "Solo track ${id}") callback { studio.toggle_flag(st, id, Flag.Solo) }
+    if t.kind != TrackKind.Return {
+        track_button(_ctx, 55.2, y, "R", t.arm, tokens.ARM_ON, "Arm track ${id}") callback { studio.toggle_flag(st, id, Flag.Arm) }
+        track_button(_ctx, 68.8, y, "I", t.monitor, tokens.MONITOR_ON, "Monitor track ${id}") callback { studio.toggle_flag(st, id, Flag.Monitor) }
+    }
+    knob(_ctx, 84.0, y - 5.0, 21.0, (t.pan + 1.0) / 2.0, 0.5, hex, "Pan of track ${id}",
+        |v: float, phase: int| {
+            studio.run(st, SetTrackPan { track: id, pan: v * 2.0 - 1.0 })
+            if phase == scene.DRAG_END { studio.end_gesture(st) }
+        },
+        || { studio.run(st, SetTrackPan { track: id, pan: 0.0 })  studio.end_gesture(st) })
+    l, r = render.level_of(st.mix, id)
+    volume_slider(_ctx, 112.0, y - 1.5, 70.0, taper.slider_from_gain(t.gain), taper.header_meter(l), taper.header_meter(r), hex, "Volume of track ${id}",
+        |v: float, phase: int| {
+            studio.set_gain(st, id, taper.gain_from_slider(v))
+            if phase == scene.DRAG_END { studio.end_gesture(st) }
+        },
+        || { studio.set_gain(st, id, 1.0)  studio.end_gesture(st) })
+}
+
+// Let go over another row: the track goes there.
+_reorder(st: *Studio, from: int, py: float) {
+    row = studio.row_at(st, studio.row_top(st, from) - st.scroll_y + py)
+    if row < 0 || row == from { return }
+    studio.run(st, MoveTrack { track: st.doc.project.tracks[from].id, index: row })
+}
+
+_track_menu(st: *Studio, id: long, x: float, y: float) {
+    studio.select_track(st, id)
+    MenuItem[] items = []
+    items.push(studio.item(0, "Rename…", "", false))
+    items.push(studio.item(1, "Next colour", "", false))
+    items.push(studio.item(2, "Duplicate track", "Ctrl+D", false))
+    items.push(studio.rule())
+    items.push(studio.item(3, "Delete track", "Del", false))
+    studio.open_menu(st, items, x, y) callback |i: int| {
+        k = model.track_index(st.doc.project, id)
+        if k < 0 { return }
+        if i == 0 { studio.rename_track(st, id) }
+        if i == 1 { studio.run(st, SetTrackColor { track: id, color: (st.doc.project.tracks[k].color + 1) % model.PALETTE_LEN }) }
+        if i == 2 { studio.duplicate_selected(st) }
+        if i == 3 { studio.delete_selected(st) }
+    }
+}
+
+_master_row(_ctx: ptr, st: *Studio) {
+    tint(_ctx, 0.0, 0.0, tokens.LANE_X - 0.5, tokens.MASTER_H, tokens.PANEL, 1.0)
+    wash(_ctx, 0.0, 5.0, 5.1, tokens.MASTER_H - 10.0, 2.0, tokens.MASTER, 1.0)
+    path_icon(_ctx, icons.MASTER, 24.0, 8.5, 13.6, 1.2, tokens.TERTIARY)
+    text_at(_ctx, 43.4, 15.3, "Master", 9.35, paint.BOLD, tokens.TEXT)
+    l, r = render.level_of(st.mix, 0)
+    volume_slider(_ctx, 112.0, 8.5, 70.0, taper.slider_from_gain(st.doc.project.master_gain), taper.header_meter(l), taper.header_meter(r), 0xabfcb6, "Master level",
+        |v: float, phase: int| {
+            studio.set_gain(st, 0, taper.gain_from_slider(v))
+            if phase == scene.DRAG_END { studio.end_gesture(st) }
+        },
+        || { studio.set_gain(st, 0, 1.0)  studio.end_gesture(st) })
+}

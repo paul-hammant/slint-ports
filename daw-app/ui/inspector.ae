@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// inspector.ae: the selected track, at the left of the bottom panel: its strip
+// (trim, width, pan, mono) or its sends, its buttons, its fader and meters.
+
+exports ( inspector, INSPECTOR_W, fader_of, level_at )
+
+import scenekit.paint
+import scenekit.scene
+import scenekit.scene (element, text_at, text_in, text_elided, path_icon, tint, wash, touch_area, clicked, double_clicked, height_of)
+import core.command (SetTrackPan, SetTrackTrim, SetTrackWidth, SetTrackMono, Flag)
+import core.model
+import core.model (Track, TrackKind)
+import core.taper
+import engine.render
+import ui.icons
+import ui.studio
+import ui.studio (Studio)
+import ui.tokens
+import ui.widgets
+import ui.widgets (knob, readout, strip_button, switch_, text_button, fader_strip)
+
+const INSPECTOR_W: float = 254.0
+const U: float = 0.85
+
+fader_of(gain: float) -> float { return taper.fader_from_db(taper.gain_to_db(gain)) }
+
+// A meter's height for the loudest sample, on the fader's own scale.
+level_at(v: float) -> float { return taper.fader_from_db(taper.gain_to_db(v)) }
+
+inspector(_ctx: ptr, st: *Studio) {
+    i = studio.selected_track(st)
+    if i < 0 {
+        text_at(_ctx, 37.0, 14.0, "No track selected", 10.0, paint.BOLD, tokens.BRIGHT)
+        return
+    }
+    t = st.doc.project.tracks[i]
+    id = t.id
+    hex = model.track_color(t.color)
+    ink = paint.mix(hex, 0x7d7e80, 0.62)
+    wash(_ctx, 0.0, 5.5, 3.4, 16.0, 1.7, hex, 1.0)
+    text_at(_ctx, 10.5, 13.5, "${i + 1}", 9.0, paint.BOLD, tokens.BRIGHT)
+    icon = icons.WAVE
+    if t.kind == TrackKind.Instrument { icon = icons.KEYS }
+    if t.kind == TrackKind.Return { icon = icons.RETURNS }
+    path_icon(_ctx, icon, 21.0, 8.0, 11.0, 1.2, 0xa8a8ab)
+    element(_ctx, 37.0, 3.0, 130.0, 21.0) {
+        text_elided(0.0, 10.5, 130.0, t.name, 10.0, paint.BOLD, tokens.BRIGHT)
+        touch_area("Selected track's name") { double_clicked() callback { studio.rename_track(st, id) } }
+    }
+    text_button(_ctx, 44.0, 48.0, 36.0, 14.0, "Input", 9.5, st.inspector_tab == 0, "Strip controls") callback { st.inspector_tab = 0  studio.changed(st) }
+    text_button(_ctx, 100.0, 48.0, 36.0, 14.0, "Sends", 9.5, st.inspector_tab == 1, "Sends") callback { st.inspector_tab = 1  studio.changed(st) }
+    tint(_ctx, 10.0, 68.0, 150.0, 0.5, tokens.WHITE, 0.08)
+    if st.inspector_tab == 0 { _strip(_ctx, st, t, ink) } else { _sends(_ctx, st, t) }
+
+    foot = 275.0
+    strip_button(_ctx, 42.5, foot, true, "M", t.mute, 0x1253ff, "Mute selected track") callback { studio.toggle_flag(st, id, Flag.Mute) }
+    strip_button(_ctx, 64.6, foot, true, "S", t.solo, tokens.SOLO_ON, "Solo selected track") callback { studio.toggle_flag(st, id, Flag.Solo) }
+    if t.kind != TrackKind.Return {
+        strip_button(_ctx, 86.7, foot, true, "R", t.arm, tokens.ARM_ON, "Arm selected track") callback { studio.toggle_flag(st, id, Flag.Arm) }
+        strip_button(_ctx, 108.8, foot, true, "I", t.monitor, tokens.MONITOR_ON, "Monitor selected track") callback { studio.toggle_flag(st, id, Flag.Monitor) }
+    }
+    l, r = render.level_of(st.mix, id)
+    readout(_ctx, 185.3, 37.8, 59.5, 17.0, taper.db_text(taper.gain_to_db(t.gain)), true, 0xcfcfd1)
+    fader_strip(_ctx, 166.6, 60.0, 210.8, fader_of(t.gain), level_at(l), level_at(r), hex, "Volume of selected track",
+        |pos: float, phase: int| {
+            studio.set_gain(st, id, taper.db_to_gain(taper.db_from_fader(pos)))
+            if phase == scene.DRAG_END { studio.end_gesture(st) }
+        },
+        || { studio.set_gain(st, id, 1.0)  studio.end_gesture(st) })
+    loud = l
+    if r > loud { loud = r }
+    readout(_ctx, 185.3, 275.8, 59.5, 17.0, taper.db_short(taper.gain_to_db(loud)), true, 0x9a9b9d)
+}
+
+_cell(_ctx: ptr, x: float, y: float, value: string, name: string, ink: int) {
+    element(_ctx, x, y, 74.0, 13.0) { text_in(value, 9.0, paint.BOLD, paint.CENTER, ink) }
+    element(_ctx, x, y + 14.0, 74.0, 14.0) { text_in(name, 9.5, paint.BOLD, paint.CENTER, tokens.TEXT) }
+}
+
+_strip(_ctx: ptr, st: *Studio, t: Track, ink: int) {
+    id = t.id
+    knob(_ctx, 28.0, 82.0, 38.0, (t.trim + model.MAX_TRIM) / (model.MAX_TRIM * 2.0), 0.5, ink, "Trim",
+        |v: float, phase: int| {
+            studio.run(st, SetTrackTrim { track: id, trim: v * model.MAX_TRIM * 2.0 - model.MAX_TRIM })
+            if phase == scene.DRAG_END { studio.end_gesture(st) }
+        },
+        || { studio.run(st, SetTrackTrim { track: id, trim: 0.0 })  studio.end_gesture(st) })
+    _cell(_ctx, 10.0, 122.0, "${taper.fixed(t.trim, 1)} dB", "Trim", ink)
+    knob(_ctx, 104.0, 82.0, 38.0, t.width / 2.0, 0.0, ink, "Width",
+        |v: float, phase: int| {
+            studio.run(st, SetTrackWidth { track: id, width: v * 2.0 })
+            if phase == scene.DRAG_END { studio.end_gesture(st) }
+        },
+        || { studio.run(st, SetTrackWidth { track: id, width: 1.0 })  studio.end_gesture(st) })
+    _cell(_ctx, 86.0, 122.0, "${(t.width * 100.0 + 0.5) as int}%", "Width", ink)
+    knob(_ctx, 28.0, 174.0, 38.0, (t.pan + 1.0) / 2.0, 0.5, ink, "Pan",
+        |v: float, phase: int| {
+            studio.run(st, SetTrackPan { track: id, pan: v * 2.0 - 1.0 })
+            if phase == scene.DRAG_END { studio.end_gesture(st) }
+        },
+        || { studio.run(st, SetTrackPan { track: id, pan: 0.0 })  studio.end_gesture(st) })
+    _cell(_ctx, 10.0, 214.0, taper.pan_text(t.pan), "Pan", ink)
+    switch_(_ctx, 113.0, 188.0, t.mono, tokens.VALUE_BLUE, "Mono") callback { studio.run(st, SetTrackMono { track: id, mono: !t.mono }) }
+    on = "Off"
+    if t.mono { on = "On" }
+    _cell(_ctx, 86.0, 214.0, on, "Mono", ink)
+}
+
+// A knob for each return this track can feed, two to a row.
+_sends(_ctx: ptr, st: *Studio, t: Track) {
+    p = st.doc.project
+    me = model.track_index(p, t.id)
+    n = 0
+    for (k = 0; k < p.tracks.len; k++) {
+        if p.tracks[k].kind == TrackKind.Return && k > me && n < 4 {
+            r = p.tracks[k]
+            level = 0.0
+            for s in t.sends { if s.target == r.id { level = s.level } }
+            x = 10.0 + (n % 2) * 76.0
+            y = 82.0 + (n / 2) * 92.0
+            hex = model.track_color(r.color)
+            from = t.id
+            to = r.id
+            knob(_ctx, x + 18.0, y, 38.0, taper.slider_from_gain(level), 0.0, hex, "Send to ${r.name}",
+                |v: float, phase: int| {
+                    studio.set_send_level(st, from, to, taper.gain_from_slider(v))
+                    if phase == scene.DRAG_END { studio.end_gesture(st) }
+                },
+                || { studio.set_send_level(st, from, to, 1.0)  studio.end_gesture(st) })
+            _cell(_ctx, x, y + 40.0, taper.db_short(taper.gain_to_db(level)), r.name, paint.mix(hex, 0x7d7e80, 0.62))
+            n = n + 1
+        }
+    }
+    if n == 0 {
+        text_at(_ctx, 10.0, 88.0, "No return track to send to", 9.0, paint.REGULAR, tokens.DIM)
+        if t.kind != TrackKind.Return {
+            id = t.id
+            text_button(_ctx, 10.0, 98.0, 120.0, 16.0, "+ Create a return", 9.5, true, "Create a return") callback { studio.add_return(st, id) }
+        }
+    }
+}

@@ -228,6 +228,20 @@ _db(v: float) -> float { return math.pow(10.0, v / 20.0) }
 
 _blend(dry: float, wet: float, mix: float) -> float { return dry + (wet - dry) * mix }
 
+// Trim, width and mono: after the devices, before the sends and the fader.
+_strip(t: Track, l: float[], b: float[], n: int) {
+    if t.trim == 0.0 && t.width == 1.0 && !t.mono { return }
+    g = _db(t.trim)
+    w = t.width
+    if t.mono { w = 0.0 }
+    for (i = 0; i < n; i++) {
+        mid = (l[i] + b[i]) / 2.0
+        side = (l[i] - b[i]) / 2.0 * w
+        l[i] = (mid + side) * g
+        b[i] = (mid - side) * g
+    }
+}
+
 _utility(d: Device, l: float[], b: float[], n: int) {
     g = _db(_val(d, "gain"))
     bal = _val(d, "balance") / 50.0
@@ -370,6 +384,7 @@ render_block(r: *Renderer, p: *Project, from: long, n: int, out_l: float[], out_
         ds = p.tracks[ti].devices
         for (k = 0; k < ds.len; k++) { _run_device(r, ds[k], l, b, n) }
 
+        _strip(p.tracks[ti], l, b, n)
         heard = model.is_audible(p, ti)
         if heard { _send(p, ti, true, l, b, ls, rs, n) }
         // Equal power, unity in the middle.

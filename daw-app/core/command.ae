@@ -8,8 +8,8 @@
 
 exports (
     Command, AddTrack, RemoveTrack, RenameTrack, MoveTrack, SetTrackColor,
-    SetTrackGain, SetTrackPan, SetTrackFlag, SetMasterGain, SetMasterMute,
-    AddSection, RemoveSection, SetSection, AddAsset, RemoveAsset,
+    SetTrackGain, SetTrackPan, SetTrackTrim, SetTrackWidth, SetTrackMono, SetTrackFlag,
+    SetMasterGain, SetMasterMute, AddSection, RemoveSection, SetSection, AddAsset, RemoveAsset,
     AddClip, RemoveClip, MoveClip, TrimClip, SetClipEnabled, SetClipGain,
     AddMidiClip, RemoveMidiClip, MoveMidiClip, ResizeMidiClip, SetMidiNotes,
     SetTempo, SetTimeSignature, SetLoop, SetProjectKey, SetSynth,
@@ -33,6 +33,9 @@ struct MoveTrack { track: long  index: int }
 struct SetTrackColor { track: long  color: int }
 struct SetTrackGain { track: long  gain: float }
 struct SetTrackPan { track: long  pan: float }
+struct SetTrackTrim { track: long  trim: float }
+struct SetTrackWidth { track: long  width: float }
+struct SetTrackMono { track: long  mono: bool }
 struct SetTrackFlag { track: long  flag: Flag  on: bool }
 struct SetMasterGain { gain: float }
 struct SetMasterMute { mute: bool }
@@ -67,7 +70,7 @@ struct ClearSend { track: long  target: long }
 struct Batch { label: string  commands: Command[] }
 
 type Command = AddTrack | RemoveTrack | RenameTrack | MoveTrack | SetTrackColor
-    | SetTrackGain | SetTrackPan | SetTrackFlag | SetMasterGain | SetMasterMute
+    | SetTrackGain | SetTrackPan | SetTrackTrim | SetTrackWidth | SetTrackMono | SetTrackFlag | SetMasterGain | SetMasterMute
     | AddSection | RemoveSection | SetSection | AddAsset | RemoveAsset
     | AddClip | RemoveClip | MoveClip | TrimClip | SetClipEnabled | SetClipGain
     | AddMidiClip | RemoveMidiClip | MoveMidiClip | ResizeMidiClip | SetMidiNotes
@@ -85,6 +88,9 @@ label(c: Command) -> string {
         SetTrackColor -> "Track Color Change"
         SetTrackGain -> "Volume Change"
         SetTrackPan -> "Pan Change"
+        SetTrackTrim -> "Trim Change"
+        SetTrackWidth -> "Width Change"
+        SetTrackMono -> "Mono Change"
         SetTrackFlag -> _flag_label(c.flag, c.on)
         SetMasterGain -> "Master Volume Change"
         SetMasterMute -> "Mute Master"
@@ -138,6 +144,8 @@ coalesce_key(c: Command) -> string {
     return match c {
         SetTrackGain -> "gain:${c.track}"
         SetTrackPan -> "pan:${c.track}"
+        SetTrackTrim -> "trim-db:${c.track}"
+        SetTrackWidth -> "width:${c.track}"
         SetMasterGain -> "master-gain"
         SetTempo -> "tempo"
         SetLoop -> "loop"
@@ -166,6 +174,9 @@ apply(p: *Project, c: Command) -> Command! {
         SetTrackColor -> { return _set_track_color(p, c) }
         SetTrackGain -> { return _set_track_gain(p, c) }
         SetTrackPan -> { return _set_track_pan(p, c) }
+        SetTrackTrim -> { return _set_track_trim(p, c) }
+        SetTrackWidth -> { return _set_track_width(p, c) }
+        SetTrackMono -> { return _set_track_mono(p, c) }
         SetTrackFlag -> { return _set_track_flag(p, c) }
         SetMasterGain -> { return _set_master_gain(p, c) }
         SetMasterMute -> { return _set_master_mute(p, c) }
@@ -278,6 +289,32 @@ _set_track_pan(p: *Project, c: SetTrackPan) -> Command! {
     was = p.tracks[i].pan
     p.tracks[i].pan = c.pan
     return _done(SetTrackPan { track: c.track, pan: was })
+}
+
+_set_track_trim(p: *Project, c: SetTrackTrim) -> Command! {
+    i = model.track_index(p, c.track)
+    if i < 0 { return _refused("no track ${c.track}") }
+    if !_within(c.trim, -model.MAX_TRIM, model.MAX_TRIM) { return _refused("a trim is -24 to +24 dB") }
+    was = p.tracks[i].trim
+    p.tracks[i].trim = c.trim
+    return _done(SetTrackTrim { track: c.track, trim: was })
+}
+
+_set_track_width(p: *Project, c: SetTrackWidth) -> Command! {
+    i = model.track_index(p, c.track)
+    if i < 0 { return _refused("no track ${c.track}") }
+    if !_within(c.width, 0.0, 2.0) { return _refused("a width is 0 to 200%") }
+    was = p.tracks[i].width
+    p.tracks[i].width = c.width
+    return _done(SetTrackWidth { track: c.track, width: was })
+}
+
+_set_track_mono(p: *Project, c: SetTrackMono) -> Command! {
+    i = model.track_index(p, c.track)
+    if i < 0 { return _refused("no track ${c.track}") }
+    was = p.tracks[i].mono
+    p.tracks[i].mono = c.mono
+    return _done(SetTrackMono { track: c.track, mono: was })
 }
 
 _set_track_flag(p: *Project, c: SetTrackFlag) -> Command! {
@@ -803,6 +840,9 @@ duplicate_track(p: *Project, track: long) -> Command! {
     next = next + 1
     d.gain = t.gain
     d.pan = t.pan
+    d.trim = t.trim
+    d.width = t.width
+    d.mono = t.mono
     d.synth = t.synth
     for c in t.clips { k = c  k.id = next  next = next + 1  d.clips.push(k) }
     for m in t.midi { k = m  k.id = next  next = next + 1  d.midi.push(k) }

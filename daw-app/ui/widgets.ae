@@ -1,0 +1,255 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// widgets.ae: the controls the panels are made of. Each draws the value it is
+// given and reports what was asked of it; none keeps a value.
+
+exports ( panel, icon_button, pill, text_button, track_button, strip_button, knob, volume_slider, zoom_slider, switch_, readout, fader_strip, meter_bar, window_xy, FADER_W )
+
+import scenekit.paint
+import scenekit.scene
+import scenekit.scene (element, rectangle, bordered, faded, text_at, text_in, text_elided, path_icon, circle, arc_at,
+    line_at, tint, wash, touch_area, clicked, double_clicked, right_clicked, dragged, width_of, height_of, hovering)
+import core.taper
+import ui
+import ui.icons
+import ui.tokens
+
+// A panel: rounded, with a light top edge.
+panel(_ctx: ptr, x: float, y: float, w: float, h: float) -> ptr {
+    rectangle(_ctx, x, y, w, h, tokens.PANEL_RADIUS, tokens.PANEL)
+    bordered(_ctx, x, y, w, h, tokens.PANEL_RADIUS, 0.5, tokens.EDGE_TOP, 0.55)
+    return element(_ctx, x, y, w, h)
+}
+
+// Where a point of an element's surface is in the window, for a menu to open at.
+window_xy(_ctx: ptr, x: float, y: float) -> (float, float) {
+    c, _ex, _ey, z = scene.canvas_of(_ctx)
+    if c <= 0 { return x, y }
+    wx, wy, _w, _h = ui.widget_rect(ui.canvas_widget(c))
+    return x + wx / z, y + wy / z
+}
+
+icon_button(_ctx: ptr, x: float, y: float, size: float, icon: string, icon_size: float, stroke: float, ink: int, active: bool, label: string, press: @keep fn) {
+    element(_ctx, x, y, size, size) {
+        shown = ink
+        if hovering(label) { shown = tokens.TEXT }
+        if active { shown = tokens.ACCENT }
+        at = (size - icon_size) / 2.0
+        path_icon(icon, at, at, icon_size, stroke, shown)
+        touch_area(label) { clicked() callback { call(press) } }
+    }
+}
+
+// A fully rounded button, filled with the accent while it is on.
+pill(_ctx: ptr, x: float, y: float, w: float, h: float, text: string, icon: string, size: float, active: bool, label: string, press: @keep fn) {
+    fill = tokens.CONTROL
+    rim = tokens.RIM
+    ink = 0xc9c9cc
+    if active { fill = tokens.ACCENT  rim = tokens.RIM_ACCENT  ink = tokens.ON_ACCENT }
+    if hovering(_ctx, label) && !active { fill = 0x313238 }
+    rectangle(_ctx, x, y, w, h, h / 2.0, fill) {
+        bordered(0.0, 0.0, w, h, h / 2.0, 0.5, rim, 0.7)
+        if icon != "" {
+            path_icon(icon, 8.0, (h - 11.0) / 2.0, 11.0, 1.3, ink)
+            element(17.0, 0.0, w - 22.0, h) { text_in(text, size, paint.BOLD, paint.CENTER, ink) }
+        } else {
+            text_in(text, size, paint.BOLD, paint.CENTER, ink)
+        }
+        touch_area(label) { clicked() callback { call(press) } }
+    }
+}
+
+// Words that act: a tab, a tool. White while it is the one chosen.
+text_button(_ctx: ptr, x: float, y: float, w: float, h: float, text: string, size: float, on: bool, label: string, press: @keep fn) {
+    ink = tokens.DIM
+    if hovering(_ctx, label) { ink = 0xa6a8ac }
+    if on { ink = tokens.BRIGHT }
+    element(_ctx, x, y, w, h) {
+        text_in(text, size, paint.BOLD, paint.LEFT, ink)
+        touch_area(label) { clicked() callback { call(press) } }
+    }
+}
+
+_state_button(_ctx: ptr, x: float, y: float, w: float, h: float, radius: float, text: string, size: float, on: bool, lit: int, label: string, press: @keep fn) {
+    element(_ctx, x, y, w, h) {
+        ink = 0x9c9da0
+        if on {
+            wash(0.0, 0.0, w, h, radius, lit, 1.0)
+            ink = tokens.WHITE
+            if lit == tokens.SOLO_ON || lit == tokens.MONITOR_ON { ink = 0x1a1a1a }
+        } else {
+            a = paint.alpha8(0x17)
+            if hovering(label) { a = paint.alpha8(0x26)  ink = tokens.WHITE }
+            wash(0.0, 0.0, w, h, radius, tokens.WHITE, a)
+        }
+        text_in(text, size, paint.BOLD, paint.CENTER, ink)
+        touch_area(label) { clicked() callback { call(press) } }
+    }
+}
+
+// M S R I on a track's header.
+track_button(_ctx: ptr, x: float, y: float, text: string, on: bool, lit: int, label: string, press: @keep fn) {
+    _state_button(_ctx, x, y, 10.2, 10.2, 1.7, text, 6.8, on, lit, label, press)
+}
+
+// And, larger, on a channel strip or in the inspector.
+strip_button(_ctx: ptr, x: float, y: float, big: bool, text: string, on: bool, lit: int, label: string, press: @keep fn) {
+    if big { _state_button(_ctx, x, y, 18.7, 17.0, 2.5, text, 8.5, on, lit, label, press) }
+    else { _state_button(_ctx, x, y, 15.3, 13.6, 1.7, text, 7.2, on, lit, label, press) }
+}
+
+// A knob `size` across, its value 0 to 1 and its arc from `origin`. Dragging up
+// or right turns it a full travel in 150 units; a double click puts it back.
+// `turn` is |norm: float, phase: int|.
+knob(_ctx: ptr, x: float, y: float, size: float, norm: float, origin: float, arc: int, label: string, turn: @keep fn, reset: @keep fn) {
+    element(_ctx, x, y, size, size) {
+        mid = size / 2.0
+        ring = size / 2.0 - 1.2
+        body = size * 0.36
+        angle = -135.0 + norm * 270.0
+        arc_at(mid, mid, ring, -135.0, 135.0, 1.8, tokens.WHITE, 0.07)
+        circle(mid, mid + 1.0, body + 0.6, 0x0c0d0f)
+        circle(mid, mid, body, tokens.KNOB_FACE)
+        gap = norm - origin
+        if gap > 0.004 || gap < -0.004 { arc_at(mid, mid, ring, -135.0 + origin * 270.0, angle, 1.8, arc, 1.0) }
+        rad = angle * 0.017453292519943295
+        sx = sin(rad)
+        cy = cos(rad)
+        line_at(mid + body * 0.45 * sx, mid - body * 0.45 * cy, mid + body * 0.9 * sx, mid - body * 0.9 * cy, 1.3, tokens.WHITE, 1.0)
+        touch_area(label) {
+            dragged() callback |phase: int, px: float, py: float| {
+                to = norm + ((px - mid) - (py - mid)) / KNOB_TRAVEL
+                if phase == scene.DRAG_START { to = norm }
+                call(turn, _unit(to), phase)
+            }
+            double_clicked() callback { call(reset) }
+        }
+    }
+}
+
+const KNOB_TRAVEL: float = 150.0
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+
+_unit(v: float) -> float {
+    if v < 0.0 { return 0.0 }
+    if v > 1.0 { return 1.0 }
+    return v
+}
+
+// The header's and the track rows' volume: a groove, the level under the
+// handle, and the handle. `move` is |pos: float, phase: int|.
+volume_slider(_ctx: ptr, x: float, y: float, w: float, pos: float, level_l: float, level_r: float, meter: int, label: string, move: @keep fn, reset: @keep fn) {
+    element(_ctx, x, y, w, 13.6) {
+        wash(0.0, 4.3, w, 5.0, 2.5, tokens.INSET, 1.0)
+        tint(1.5, 9.0, w - 3.0, 0.5, tokens.INSET_BOTTOM, 0.6)
+        if level_l > 0.0 { wash(0.5, 4.8, (w - 1.0) * level_l, 1.8, 0.9, meter, 0.9) }
+        if level_r > 0.0 { wash(0.5, 7.0, (w - 1.0) * level_r, 1.8, 0.9, meter, 0.9) }
+        circle(3.5 + (w - 7.0) * pos, 6.8, 3.5, tokens.HANDLE)
+        touch_area(label) {
+            dragged() callback |phase: int, px: float, _y: float| { call(move, _unit((px - 3.5) / (w - 7.0)), phase) }
+            double_clicked() callback { call(reset) }
+        }
+    }
+}
+
+// The same without a meter, for the timeline's zooms.
+zoom_slider(_ctx: ptr, x: float, y: float, w: float, pos: float, label: string, move: @keep fn) {
+    element(_ctx, x, y, w, 18.0) {
+        wash(0.0, 8.0, w, 2.0, 1.0, 0x33343a, 1.0)
+        wash(0.0, 8.0, w * pos, 2.0, 1.0, 0x9a9ba0, 1.0)
+        circle(3.5 + (w - 7.0) * pos, 9.0, 3.5, tokens.WHITE)
+        touch_area(label) { dragged() callback |_p: int, px: float, _y: float| { call(move, _unit((px - 3.5) / (w - 7.0))) } }
+    }
+}
+
+switch_(_ctx: ptr, x: float, y: float, on: bool, lit: int, label: string, press: @keep fn) {
+    element(_ctx, x, y, 20.0, 11.0) {
+        fill = 0x3a3b40
+        at = 5.5
+        if on { fill = lit  at = 14.5 }
+        wash(0.0, 0.0, 20.0, 11.0, 5.5, fill, 1.0)
+        circle(at, 5.5, 4.5, tokens.WHITE)
+        touch_area(label) { clicked() callback { call(press) } }
+    }
+}
+
+// A raised value box.
+readout(_ctx: ptr, x: float, y: float, w: float, h: float, text: string, boxed: bool, ink: int) {
+    element(_ctx, x, y, w, h) {
+        if boxed {
+            wash(0.0, 0.0, w, h, 2.5, tokens.CONTROL, 1.0)
+            bordered(0.0, 0.0, w, h, 2.5, 0.5, tokens.WHITE, paint.alpha8(0x17))
+        }
+        text_in(text, 8.5, paint.BOLD, paint.CENTER, ink)
+    }
+}
+
+// ── The channel strip's fader ──────────────────────────────────────────────
+
+const U: float = 0.85             // a point, in units
+const FADER_W: float = 78.2       // 92 points
+
+const MARKS[] = ["+6", "0", "−6", "−12", "−24", "−36", "−∞"]
+const MARK_AT[] = [0.0, 0.2, 0.4, 0.6, 0.78, 0.89, 1.0]
+
+// One meter: a clip light, a well, and the level in green to red.
+meter_bar(_ctx: ptr, x: float, y: float, h: float, level: float, clip: bool) {
+    element(_ctx, x, y, 5.0 * U, h) {
+        light = 0x3c3c42
+        if clip { light = 0xef4444 }
+        wash(0.0, 0.0, 5.0 * U, 3.0 * U, U, light, 0.9)
+        top = 5.0 * U
+        wash(0.0, top, 5.0 * U, h - top, U, 0x161619, 1.0)
+        if level < 0.999 {
+            full = h - top
+            from = top + level * full
+            _band(from, top, full, 0.0, 0.12, 0xe5484d)
+            _band(from, top, full, 0.12, 0.3, 0xe3c53a)
+            _band(from, top, full, 0.3, 1.0, tokens.METER_GREEN)
+        }
+    }
+}
+
+// The part of a meter's level that is between two heights, in one colour.
+_band(_ctx: ptr, from: float, top: float, full: float, lo: float, hi: float, hex: int) {
+    a = top + full * lo
+    b = top + full * hi
+    if from > a { a = from }
+    if a < b { tint(_ctx, 0.0, a, 5.0 * U, b - a, hex, 1.0) }
+}
+
+// Scale, rail, cap and two meters. `pos` and the levels run from 0 at the top
+// to 1 at the bottom; `move` is |pos: float, phase: int|.
+fader_strip(_ctx: ptr, x: float, y: float, h: float, pos: float, l: float, r: float, fill: int, label: string, move: @keep fn, reset: @keep fn) {
+    element(_ctx, x, y, FADER_W, h) {
+        rail_y = 6.0 * U
+        rail_h = h - 8.0 * U
+        travel = rail_h - 24.0 * U
+        top = rail_y + 12.0 * U
+        cap = top + pos * travel
+        for (i = 0; i < 7; i++) {
+            my = top + MARK_AT[i] * travel
+            tint(29.0 * U, my - 0.4, 8.0 * U, 0.85, 0x6f7073, 1.0)
+            element(0.0, my - 5.0, 25.0 * U, 10.0) { text_in(MARKS[i], 8.5, paint.REGULAR, paint.RIGHT, 0x919294) }
+        }
+        wash(38.0 * U, rail_y, 14.0 * U, rail_h, 7.0 * U, 0x222225, 1.0)
+        wash(39.1 * U, rail_y + 0.5, 11.8 * U, rail_h - 1.4, 6.0 * U, 0x161618, 1.0)
+        foot = rail_y + rail_h - 7.4 * U
+        if cap < foot { wash(42.75 * U, cap, 4.5 * U, foot - cap, 2.25 * U, fill, 1.0) }
+        wash(40.0 * U, cap - 10.5 * U, 10.0 * U, 24.0 * U, 5.0 * U, 0x000000, 0.3)
+        wash(40.0 * U, cap - 12.0 * U, 10.0 * U, 24.0 * U, 5.0 * U, 0xfdf8f0, 1.0)
+        tint(41.5 * U, cap - 0.4, 7.0 * U, 0.85, 0x000000, 0.45)
+        meter_bar(64.0 * U, rail_y, rail_h - 7.4 * U, l, l <= 0.0)
+        meter_bar(71.0 * U, rail_y, rail_h - 7.4 * U, r, r <= 0.0)
+        element(32.0 * U, 0.0, 26.0 * U, h) {
+            touch_area(label) {
+                dragged() callback |phase: int, _x: float, py: float| { call(move, _unit((py - top) / travel), phase) }
+                double_clicked() callback { call(reset) }
+            }
+        }
+    }
+}

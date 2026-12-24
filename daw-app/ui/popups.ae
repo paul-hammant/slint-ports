@@ -1,0 +1,62 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// popups.ae: what is drawn over the window: a menu, and behind it a floor that
+// takes the click that puts it away.
+
+exports ( menu_layer, MENU_W )
+
+import scenekit.paint
+import scenekit.scene
+import scenekit.scene (element, rectangle, bordered, text_at, text_in, path_icon, tint, wash, touch_area, clicked, right_clicked, width_of, height_of, hovering)
+import ui
+import ui.icons
+import ui.studio
+import ui.studio (Studio)
+import ui.tokens
+
+const MENU_W: float = 178.0
+const ROW: float = 19.5
+const RULE: float = 7.0
+
+menu_layer(_ctx: ptr, st: *Studio) {
+    if st.menu.len == 0 { return }
+    w = width_of(_ctx)
+    h = height_of(_ctx)
+    touch_area(_ctx, "Close menu") {
+        clicked() callback { studio.close_menu(st) }
+        right_clicked() callback |_x: float, _y: float| { studio.close_menu(st) }
+    }
+    tall = 8.0
+    for m in st.menu { if m.rule { tall = tall + RULE } else { tall = tall + ROW } }
+    // Asked for at a place in the window; this layer starts under the menu bar.
+    ox, oy, _ow, _oh = ui.widget_rect(st.window)
+    _c, _lx, _ly, z = scene.canvas_of(_ctx)
+    x = st.menu_x - ox / z
+    y = st.menu_y - oy / z
+    if x + MENU_W > w - 4.0 { x = w - 4.0 - MENU_W }
+    if y + tall > h - 4.0 { y = h - 4.0 - tall }
+    if y < 4.0 { y = 4.0 }
+    wash(_ctx, x + 1.0, y + 3.0, MENU_W, tall, 7.0, 0x000000, 0.35)
+    rectangle(_ctx, x, y, MENU_W, tall, 7.0, tokens.POPUP) {
+        bordered(0.0, 0.0, MENU_W, tall, 7.0, 0.7, tokens.POPUP_LINE, 1.0)
+        at = 4.0
+        for m in st.menu {
+            if m.rule {
+                tint(8.0, at + RULE / 2.0, MENU_W - 16.0, 0.5, tokens.WHITE, 0.12)
+                at = at + RULE
+            } else {
+                element(4.0, at, MENU_W - 8.0, ROW) {
+                    if hovering("Menu ${m.label}") { wash(0.0, 0.0, MENU_W - 8.0, ROW, 4.0, tokens.ACCENT, 1.0) }
+                    if m.on { path_icon(icons.CHECK, 5.0, 4.5, 10.0, 1.6, tokens.WHITE) }
+                    text_at(20.0, ROW / 2.0, m.label, 10.0, paint.BOLD, tokens.WHITE)
+                    if m.keys != "" { element(0.0, 0.0, MENU_W - 16.0, ROW) { text_in(m.keys, 8.8, paint.REGULAR, paint.RIGHT, 0x9a9ba0) } }
+                    id = m.id
+                    touch_area("Menu ${m.label}") { clicked() callback { studio.pick_menu(st, id) } }
+                }
+                at = at + ROW
+            }
+        }
+    }
+}

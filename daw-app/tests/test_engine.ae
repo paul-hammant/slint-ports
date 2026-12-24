@@ -118,6 +118,27 @@ main() {
             near(l, 0.0, 0.0001, "nothing on the left")
             near(b, 0.7071, 0.001, "all of it on the right, 3 dB up")
         }
+        spec.it("trims, widens and folds to mono") callback {
+            p, r = steady(0.5)
+            p.tracks[0].trim = -6.0206
+            l, _b = heard(p, r)
+            near(l, 0.25, 0.001, "6 dB down")
+            // Hard left before the strip: a stereo file with one side silent.
+            xs = make([]float, 48000)
+            for (i = 0; i < 24000; i++) { xs[i * 2] = 0.5 }
+            q, _r = steady(0.0)
+            r2 = render.new_renderer(RATE)
+            render.load_sound(r2, 9, Sound { rate: 48000, channels: 2, frames: 24000, samples: xs })
+            q.tracks[0].mono = true
+            l, b = heard(q, r2)
+            near(l, 0.25, 0.0001, "half on the left")
+            near(b, 0.25, 0.0001, "and half on the right")
+            q.tracks[0].mono = false
+            q.tracks[0].width = 2.0
+            l, b = heard(q, r2)
+            near(l, 0.75, 0.0001, "the side doubled")
+            near(b, -0.25, 0.0001, "both ways")
+        }
         spec.it("mutes, solos and disables") callback {
             p, r = steady(0.5)
             p.tracks[1].solo = true

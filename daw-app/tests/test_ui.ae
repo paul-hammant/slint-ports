@@ -1,0 +1,494 @@
+// The components, built with no window over a real document. The world outside
+// is a mock Host: each test says what it answers and checks what it was asked.
+import core.demo
+import core.document
+import core.model
+import core.model (Project, TrackKind)
+import core.persist
+import engine.player
+import engine.player (Output)
+import engine.render
+import engine.wav (Sound)
+import scenekit.scene
+import scenekit.scene (Surface, headless, press, press_double, press_right, drag_to, wheel, has_touch, shows, refresh, pointer_down, pointer_up, pointer_move, touch_box)
+import std.spec
+import std.string
+import ui.bottom (bottom_panel)
+import ui.browser (browser, FileRow)
+import ui.header (header)
+import ui.popups (menu_layer)
+import ui.studio
+import ui.studio (Studio, Host)
+import ui.timeline (timeline)
+
+// What the mock was asked for, a word each; and what it is to answer.
+struct World { asked: string  folder: string  file: string  save_to: string  text: string  frames: int  clock: long  refuse: string }
+
+world() -> *World {
+    w = heap.new(World)
+    w.asked = ""
+    w.frames = 48000
+    return w
+}
+
+mock(w: @keep *World) -> Host {
+    return Host {
+        now: || { return w.clock },
+        choose_folder: |_t: string| { w.asked = "${w.asked}folder "  return w.folder },
+        choose_file: |_t: string| { w.asked = "${w.asked}file "  return w.file },
+        choose_save: |_t: string, name: string| { w.asked = "${w.asked}save-as:${name} "  return w.save_to },
+        read_sound: |from: string| {
+            w.asked = "${w.asked}read:${from} "
+            return Sound { rate: 48000, channels: 1, frames: w.frames, samples: make([]float, w.frames) }
+        },
+        write_sound: |to: string, l: float[], _r: float[], _n: int, rate: int, bits: int| {
+            w.asked = "${w.asked}write:${to}:${l.len}:${rate}:${bits} "
+            return w.refuse
+        },
+        load: |dir: string| { w.asked = "${w.asked}load:${dir} "  return w.text },
+        save: |_p: ptr, dir: string| { w.asked = "${w.asked}save:${dir} "  return w.refuse }
+    }
+}
+
+studio_with(p: @keep *Project, w: @keep *World) -> *Studio {
+    mix = render.new_renderer(48000)
+    held = 0
+    out = Output { push: |_l: float[], _r: float[], n: int| { held = held + n  return n }, queued: || { return held }, flush: || { held = 0 } }
+    return studio.new_studio(p, player.new_player(mix, out), mix, mock(w))
+}
+
+fresh() -> *Studio { return studio_with(model.default_project(), world()) }
+
+show_timeline(st: @keep *Studio) -> *Surface {
+    s = headless(1200, 420) callback |root: ptr| { timeline(root, st) }
+    studio.watch(st, || { refresh(s) }, false)
+    st.lanes_surface = s
+    return s
+}
+
+show_bottom(st: @keep *Studio) -> *Surface {
+    s = headless(1430, 306) callback |root: ptr| { bottom_panel(root, st) }
+    studio.watch(st, || { refresh(s) }, false)
+    return s
+}
+
+show_header(st: @keep *Studio) -> *Surface {
+    s = headless(1430, 68) callback |root: ptr| { header(root, st) }
+    studio.watch(st, || { refresh(s) }, false)
+    return s
+}
+
+show_menu(st: @keep *Studio) -> *Surface {
+    s = headless(1430, 800) callback |root: ptr| { menu_layer(root, st) }
+    studio.watch(st, || { refresh(s) }, false)
+    return s
+}
+
+near(a: float, b: float, by: float, what: string) {
+    spec.assert_true(a - b < by && b - a < by, "${what}: ${a} is about ${b}")
+}
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "the header") {
+        spec.it("plays, stops and rewinds") callback {
+            st = fresh()
+            h = show_header(st)
+            spec.assert_true(press(h, "Play"), "there is a play button")
+            spec.assert_true(st.player.playing, "it plays")
+            spec.assert_true(press(h, "Stop"), "which is now a stop button")
+            spec.assert_false(st.player.playing, "it stops")
+            studio.seek(st, 3840)
+            spec.assert_true(shows(h, "2.1"), "bar 2")
+            press(h, "Rewind to the start")
+            spec.assert_true(shows(h, "1.1"), "bar 1")
+        }
+        spec.it("changes the tempo in one step for a drag, and by tapping") callback {
+            w = world()
+            st = studio_with(model.default_project(), w)
+            h = show_header(st)
+            drag_to(h, "Tempo", 10.0, 0.0)
+            spec.assert_true(shows(h, "130.0"), "ten to the right is ten faster")
+            studio.undo(st)
+            spec.assert_true(shows(h, "120.0"), "one undo")
+            for (i = 0; i < 4; i++) { w.clock = i * 600  press(h, "Tap tempo") }
+            spec.assert_true(shows(h, "100.0"), "600 ms apart is 100 BPM")
+        }
+        spec.it("asks for a tempo, and says so when it is not one") callback {
+            st = fresh()
+            h = show_header(st)
+            press_double(h, "Tempo")
+            spec.assert_str_eq(st.ask_title, "Tempo (BPM)", "the question")
+            studio.answer(st, "fast")
+            spec.assert_contains(st.status, "not a tempo", "said")
+            studio.edit_tempo(st)
+            studio.answer(st, "87.5")
+            spec.assert_true(shows(h, "87.5"), "typed")
+        }
+        spec.it("sets the key and the time signature from menus") callback {
+            st = fresh()
+            h = show_header(st)
+            m = show_menu(st)
+            spec.assert_false(has_touch(m, "Close menu"), "no menu yet")
+            press(h, "Key")
+            press(m, "Menu F#m")
+            spec.assert_true(shows(h, "F#m"), "F sharp minor")
+            press(h, "Time signature")
+            press(m, "Menu 6/8")
+            spec.assert_true(shows(h, "6/8"), "six eight")
+            press(h, "Key")
+            press(m, "Close menu")
+            spec.assert_eq(st.menu.len, 0, "a click outside puts it away")
+        }
+    }
+    spec.describe(fw, "the timeline") {
+        spec.it("mutes, solos and arms from a track's header") callback {
+            st = fresh()
+            t = show_timeline(st)
+            press(t, "Mute track 1")
+            press(t, "Solo track 2")
+            press(t, "Arm track 1")
+            p = st.doc.project
+            spec.assert_true(p.tracks[0].mute && p.tracks[1].solo && p.tracks[0].arm, "all three")
+            press(t, "Mute track 1")
+            spec.assert_false(p.tracks[0].mute, "and off again")
+        }
+        spec.it("moves a clip along the grid, and to another track that takes it") callback {
+            st = fresh()
+            t = show_timeline(st)
+            studio.set_hzoom(st, 0.3)
+            studio.add_track(st, TrackKind.Instrument)
+            studio.add_midi_clip(st, 2, 0)
+            id = st.clip
+            bar = 3840 * st.px_per_tick
+            drag_to(t, "Clip MIDI ${id}", bar * 2.1, 0.0)
+            i, j = model.find_midi(st.doc.project, id)
+            spec.assert_eq_long(st.doc.project.tracks[i].midi[j].start, 7680, "snapped to bar 3")
+            drag_to(t, "Clip MIDI ${id}", 0.0, st.row_h)
+            i, _j = model.find_midi(st.doc.project, id)
+            spec.assert_eq(i, 2, "on the track below")
+            drag_to(t, "Clip MIDI ${id}", 0.0, -st.row_h * 2.0)
+            i, _j = model.find_midi(st.doc.project, id)
+            spec.assert_eq(i, 2, "an audio track does not take it")
+            studio.undo(st)
+            i, _j = model.find_midi(st.doc.project, id)
+            spec.assert_eq(i, 1, "each drag is one undo")
+        }
+        spec.it("selects without moving when a press barely moves") callback {
+            st = fresh()
+            t = show_timeline(st)
+            studio.add_midi_clip(st, 2, 0)
+            id = st.clip
+            studio.select_track(st, 1)
+            drag_to(t, "Clip MIDI ${id}", 2.0, 1.0)
+            spec.assert_eq_long(st.clip, id, "selected")
+            spec.assert_str_eq(document.undo_label(st.doc), "Insert MIDI Clip", "and nothing done")
+        }
+        spec.it("trims an audio clip, and lets it back out") callback {
+            w = world()
+            w.file = "/x/loop.wav"
+            w.frames = 192000        // two bars at 120
+            st = studio_with(model.default_project(), w)
+            t = show_timeline(st)
+            studio.set_hzoom(st, 0.3)
+            studio.import_audio(st)
+            id = st.clip
+            bar = 3840 * st.px_per_tick
+            drag_to(t, "End of clip ${id}", -bar, 0.0)
+            c = st.doc.project.tracks[0].clips[0]
+            spec.assert_eq_long(c.source_length, 96000, "half of it")
+            drag_to(t, "End of clip ${id}", bar * 4.0, 0.0)
+            c = st.doc.project.tracks[0].clips[0]
+            spec.assert_eq_long(c.source_length, 192000, "no further than the file goes")
+            drag_to(t, "Start of clip ${id}", bar, 0.0)
+            c = st.doc.project.tracks[0].clips[0]
+            spec.assert_eq_long(c.source_offset, 96000, "a bar in")
+            spec.assert_eq_long(c.start, 3840, "and later by as much")
+        }
+        spec.it("cuts with the scissors") callback {
+            st = fresh()
+            t = show_timeline(st)
+            studio.set_hzoom(st, 0.3)
+            studio.add_midi_clip(st, 2, 0)
+            st.snap = 2
+            press(t, "Scissors")
+            press(t, "Clip MIDI ${st.clip}")
+            spec.assert_eq(st.doc.project.tracks[1].midi.len, 2, "two clips")
+        }
+        spec.it("makes a clip where an instrument lane is double-clicked") callback {
+            st = fresh()
+            t = show_timeline(st)
+            x, y, _w, _h = touch_box(t, "Lane 2")
+            pointer_move(t, x + 60.0, y + 10.0)
+            press_double(t, "Lane 2")
+            m = st.doc.project.tracks[1].midi
+            spec.assert_eq(m.len, 1, "a clip")
+            spec.assert_eq_long(m[0].start % 3840, 0, "on a bar")
+            spec.assert_true(m[0].start > 0, "where the pointer was")
+        }
+        spec.it("drags out a loop, and moves the playhead on the ruler") callback {
+            st = fresh()
+            t = show_timeline(st)
+            drag_to(t, "Loop lane", 100.0, 0.0)
+            spec.assert_true(st.doc.project.loop_on, "on")
+            spec.assert_true(st.doc.project.loop_end > st.doc.project.loop_start, "with a length")
+            press(t, "Ruler")
+            spec.assert_true(studio.playhead(st) > 0, "the middle of the ruler")
+            spec.assert_eq_long(studio.playhead(st) % 3840, 0, "on a bar")
+        }
+        spec.it("renames, recolours and deletes from a track's menu") callback {
+            st = fresh()
+            t = show_timeline(st)
+            m = show_menu(st)
+            press_right(t, "Track 1")
+            press(m, "Menu Rename…")
+            studio.answer(st, "Drums")
+            spec.assert_true(shows(t, "Drums"), "renamed")
+            was = st.doc.project.tracks[0].color
+            press_right(t, "Track 1")
+            press(m, "Menu Next colour")
+            spec.assert_eq(st.doc.project.tracks[0].color, was + 1, "recoloured")
+            press_right(t, "Track 1")
+            press(m, "Menu Delete track")
+            spec.assert_eq(st.doc.project.tracks.len, 1, "gone")
+            spec.assert_eq_long(st.track, 2, "another is selected")
+        }
+        spec.it("reorders tracks by dragging a header") callback {
+            st = fresh()
+            t = show_timeline(st)
+            x, y, _w, _h = touch_box(t, "Track 1")
+            pointer_down(t, x + 60.0, y + 12.0)
+            pointer_up(t, x + 60.0, y + 12.0 + st.row_h)
+            spec.assert_str_eq(st.doc.project.tracks[0].name, "Instrument", "it is first now")
+        }
+        spec.it("adds, resizes and deletes markers") callback {
+            st = fresh()
+            t = show_timeline(st)
+            m = show_menu(st)
+            press(t, "Add marker")
+            spec.assert_true(shows(t, "Marker 1"), "there")
+            drag_to(t, "End of marker Marker 1", 3840 * st.px_per_tick, 0.0)
+            spec.assert_eq_long(st.doc.project.sections[0].length, 3840 * 5, "a bar longer")
+            press_right(t, "Marker Marker 1")
+            press(m, "Menu Delete marker")
+            spec.assert_eq(st.doc.project.sections.len, 0, "gone")
+        }
+        spec.it("hides the returns, and zooms the song to fit") callback {
+            st = studio_with(demo.demo_song(), world())
+            t = show_timeline(st)
+            spec.assert_true(shows(t, "Echo"), "the return is there")
+            press(t, "Show return tracks")
+            spec.assert_false(shows(t, "Echo"), "and not")
+            press(t, "Fit the song")
+            near(studio.tick_to_x(st, model.project_end(st.doc.project)), st.lanes_w - 20.0, 1.0, "the end is at the edge")
+        }
+    }
+    spec.describe(fw, "the inspector and the mixer") {
+        spec.it("set a fader, and put it back with a double click") callback {
+            st = fresh()
+            b = show_bottom(st)
+            drag_to(b, "Volume of selected track", 0.0, 0.0)
+            spec.assert_true(st.doc.project.tracks[0].gain < 1.0, "the middle of the rail is below 0 dB")
+            press_double(b, "Volume of selected track")
+            near(st.doc.project.tracks[0].gain, 1.0, 0.0001, "0 dB")
+            press(b, "Mono")
+            spec.assert_true(st.doc.project.tracks[0].mono, "mono")
+        }
+        spec.it("turn a knob its whole travel in 150 units, one undo") callback {
+            st = fresh()
+            b = show_bottom(st)
+            drag_to(b, "Pan", 0.0, -37.5)
+            near(st.doc.project.tracks[0].pan, 0.5, 0.01, "a quarter of the travel up")
+            spec.assert_true(shows(b, "50R"), "50 to the right")
+            studio.undo(st)
+            near(st.doc.project.tracks[0].pan, 0.0, 0.0001, "back")
+        }
+        spec.it("make a return and send to it") callback {
+            st = fresh()
+            b = show_bottom(st)
+            press(b, "Sends")
+            press(b, "Create a return")
+            p = st.doc.project
+            spec.assert_eq(p.tracks.len, 3, "a return track")
+            spec.assert_eq(p.tracks[0].sends.len, 1, "and a send into it")
+            press_double(b, "Send to Return")
+            spec.assert_true(shows(b, "0.0"), "at 0 dB")
+            studio.undo(st)
+            studio.undo(st)
+            spec.assert_eq(p.tracks.len, 2, "undone together")
+        }
+        spec.it("show a strip a track, and the master") callback {
+            st = studio_with(demo.demo_song(), world())
+            b = show_bottom(st)
+            st.mixer = true
+            studio.changed(st)
+            spec.assert_true(shows(b, "Kick") && shows(b, "Echo") && shows(b, "Master"), "all of them")
+            id = st.doc.project.tracks[1].id
+            press(b, "Solo strip ${id}")
+            spec.assert_true(st.doc.project.tracks[1].solo, "solo")
+            press(b, "Mute master")
+            spec.assert_true(st.doc.project.master_mute, "silence")
+            press(b, "Back to clip and devices")
+            spec.assert_true(has_touch(b, "Clip tab"), "and back")
+        }
+    }
+    spec.describe(fw, "devices") {
+        spec.it("are added, turned, moved, switched off and removed") callback {
+            st = fresh()
+            b = show_bottom(st)
+            press(b, "Add Delay")
+            press(b, "Add Utility")
+            ds = st.doc.project.tracks[0].devices
+            spec.assert_true(ds[0].kind == "delay" && ds[1].kind == "utility", "in order")
+            drag_to(b, "Delay Feedback", 0.0, -30.0)
+            near(st.doc.project.tracks[0].devices[0].params[1].value, 70.0, 0.5, "a fifth of the travel on 50%")
+            spec.assert_true(shows(b, "70%"), "and it says so")
+            press(b, "Move Utility left")
+            spec.assert_str_eq(st.doc.project.tracks[0].devices[0].kind, "utility", "first now")
+            press(b, "Utility on")
+            spec.assert_false(st.doc.project.tracks[0].devices[0].enabled, "off")
+            press(b, "Utility Mono On")
+            near(st.doc.project.tracks[0].devices[0].params[3].value, 1.0, 0.001, "a choice")
+            press(b, "Remove Utility")
+            spec.assert_eq(st.doc.project.tracks[0].devices.len, 1, "one left")
+        }
+        spec.it("shape the synth of an instrument track") callback {
+            st = fresh()
+            b = show_bottom(st)
+            spec.assert_false(shows(b, "Synth"), "an audio track has none")
+            studio.select_track(st, 2)
+            press(b, "Wave Square")
+            spec.assert_eq(st.doc.project.tracks[1].synth.wave, 1, "square")
+            was = st.doc.project.tracks[1].synth.cutoff
+            drag_to(b, "Synth Cutoff", 0.0, 50.0)
+            spec.assert_true(st.doc.project.tracks[1].synth.cutoff < was / 2.0, "a third of the travel down")
+            press_double(b, "Synth Cutoff")
+            near(st.doc.project.tracks[1].synth.cutoff, 2093.0, 0.1, "as it starts")
+        }
+    }
+    spec.describe(fw, "the piano roll") {
+        spec.it("draws a note, moves it, takes it out") callback {
+            st = fresh()
+            b = show_bottom(st)
+            studio.add_midi_clip(st, 2, 0)
+            x, y, _w, _h = touch_box(b, "Note grid")
+            pointer_down(b, x + 5.0, y + 5.0)
+            pointer_up(b, x + 5.0, y + 5.0)
+            ns = st.doc.project.tracks[1].midi[0].notes
+            spec.assert_eq(ns.len, 1, "a note")
+            spec.assert_eq_long(ns[0].start, 0, "at the start")
+            pitch = ns[0].pitch
+            drag_to(b, "Note 1", 0.0, 20.0)
+            spec.assert_eq(st.doc.project.tracks[1].midi[0].notes[0].pitch, pitch - 2, "two rows down")
+            drag_to(b, "Velocity 1", 0.0, 0.0)
+            spec.assert_true(st.doc.project.tracks[1].midi[0].notes[0].velocity < 100, "softer")
+            press_double(b, "Note 1")
+            spec.assert_eq(st.doc.project.tracks[1].midi[0].notes.len, 0, "gone")
+        }
+        spec.it("runs the tools as one undo each") callback {
+            st = studio_with(demo.demo_song(), world())
+            b = show_bottom(st)
+            id = st.doc.project.tracks[3].midi[0].id
+            studio.select_clip(st, id)
+            st.tab = 0
+            studio.changed(st)
+            press(b, "Double")
+            m = st.doc.project.tracks[3].midi[0]
+            spec.assert_eq(m.notes.len, 14, "twice the notes")
+            spec.assert_eq_long(m.length, 3840 * 4, "twice the length")
+            studio.undo(st)
+            m = st.doc.project.tracks[3].midi[0]
+            spec.assert_eq(m.notes.len, 7, "back in one")
+        }
+    }
+    spec.describe(fw, "the browser") {
+        spec.it("finds a device by its name and adds it") callback {
+            st = fresh()
+            FileRow[] none_ = []
+            s = headless(222, 400) callback |root: ptr| { browser(root, st, || { return none_ }) }
+            press(s, "Effects")
+            refresh(s)
+            spec.assert_true(shows(s, "Delay") && shows(s, "Compressor"), "all of them")
+            st.search = "comp"
+            refresh(s)
+            spec.assert_false(shows(s, "Delay"), "not that one")
+            press_double(s, "Compressor, on the selected track")
+            spec.assert_eq(st.doc.project.tracks[0].devices.len, 1, "added")
+        }
+        spec.it("imports a file with a double click") callback {
+            w = world()
+            st = studio_with(model.default_project(), w)
+            FileRow[] rows = []
+            rows.push(FileRow { name: "kick.wav", path: "/s/kick.wav", folder: false })
+            s = headless(222, 400) callback |root: ptr| { browser(root, st, || { return rows }) }
+            press(s, "Browse files")
+            refresh(s)
+            press_double(s, "File kick.wav")
+            spec.assert_str_eq(w.asked, "read:/s/kick.wav ", "it was read")
+            spec.assert_str_eq(st.doc.project.tracks[0].clips[0].name, "kick", "and is on the track")
+        }
+    }
+    spec.describe(fw, "files") {
+        spec.it("save asks where the first time only") callback {
+            w = world()
+            w.save_to = "/songs/Mine"
+            st = studio_with(model.default_project(), w)
+            studio.toggle_loop(st)
+            spec.assert_str_eq(studio.title(st), "Untitled •", "edited")
+            studio.save_song(st)
+            studio.save_song(st)
+            spec.assert_str_eq(w.asked, "save-as:Untitled.dsproj save:/songs/Mine.dsproj save:/songs/Mine.dsproj ", "once, then twice there")
+            spec.assert_str_eq(studio.title(st), "Mine", "named for its folder, and clean")
+        }
+        spec.it("says why a save failed, and stays unsaved") callback {
+            w = world()
+            w.save_to = "/ro/X"
+            w.refuse = "read-only"
+            st = studio_with(model.default_project(), w)
+            studio.toggle_loop(st)
+            studio.save_song(st)
+            spec.assert_contains(st.status, "read-only", "why")
+            spec.assert_true(document.is_dirty(st.doc), "still to be saved")
+        }
+        spec.it("open what was saved, and says what it cannot keep") callback {
+            w = world()
+            w.folder = "/songs/A.dsproj"
+            w.text = string.replace_all(persist.to_json(demo.demo_song()), "\"tracks\": [", "\"master_automation\": [1], \"tracks\": [")
+            st = studio_with(model.default_project(), w)
+            studio.open_song(st)
+            spec.assert_str_eq(st.doc.project.name, "Night Bus", "opened")
+            spec.assert_contains(st.status, "master automation", "and warned")
+            w.text = ""
+            studio.open_song(st)
+            spec.assert_contains(st.status, "no project", "an empty folder")
+            spec.assert_str_eq(st.doc.project.name, "Night Bus", "changes nothing")
+        }
+        spec.it("import puts sound on a new track when the selected one takes none") callback {
+            w = world()
+            w.file = "/s/snare.WAV"
+            st = studio_with(model.default_project(), w)
+            studio.select_track(st, 2)
+            studio.import_audio(st)
+            p = st.doc.project
+            spec.assert_eq(p.tracks.len, 3, "a track for it")
+            spec.assert_str_eq(p.tracks[2].name, "snare", "named for it")
+            studio.undo(st)
+            spec.assert_eq(p.tracks.len + p.assets.len, 2, "all undone together")
+            w.frames = 0
+            studio.import_audio(st)
+            spec.assert_contains(st.status, "not a sound file", "and what is not sound is refused")
+        }
+        spec.it("export writes the song at the bits asked for") callback {
+            w = world()
+            w.save_to = "/out/mix.wav"
+            st = studio_with(model.default_project(), w)
+            studio.export_mix(st, 24, false)
+            spec.assert_contains(st.status, "nothing to export", "an empty song")
+            spec.assert_str_eq(w.asked, "", "and nobody is asked")
+            studio.add_midi_clip(st, 2, 0)
+            studio.export_mix(st, 24, false)
+            spec.assert_str_eq(w.asked, "save-as:Untitled.wav write:/out/mix.wav:96000:48000:24 ", "a bar is two seconds")
+        }
+    }
+    return spec.run_summary(fw)
+}

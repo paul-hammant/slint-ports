@@ -1,0 +1,220 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// main.ae: the window. Four surfaces (header, browser, timeline, bottom panel),
+// a layer for menus over them, the menu bar and the keys.
+//
+//   daw                 opens the demo song
+//   daw Song.dsproj     opens a project
+
+import core.command (Flag, SetClipEnabled, SetTrackMono)
+import core.demo
+import core.model
+import core.model (TrackKind)
+import core.persist
+import engine.player
+import engine.render
+import scenekit.scene
+import scenekit.scene (Surface, surface, refresh, set_zoom, surface_widget)
+import std.os
+import std.os (os_getenv)
+import ui
+import ui (window, zstack, vstack, hstack, text, btn, textfield, spacer, weight, width, height, margin, bg_color, text_color,
+    corner_radius, font_size, font_bold, enable_test_server)
+import ui.bottom (bottom_panel)
+import ui.browser (browser)
+import ui.header (header)
+import ui.host
+import ui.popups (menu_layer)
+import ui.studio
+import ui.studio (Studio)
+import ui.timeline (timeline)
+import ui.tokens
+
+const RATE: int = 48000
+const TICK_MS: int = 25
+
+main() {
+    mix = render.new_renderer(RATE)
+    out, no_sound = player.sound_card(RATE)
+    st = studio.new_studio(demo.demo_song(), player.new_player(mix, out), mix, host.desktop())
+    home = os_getenv("HOME")
+    st.files_dir = "/"
+    if home != null { st.files_dir = home }
+    if no_sound != "" { studio.say(st, no_sound) }
+
+    z = 1.1
+    if os.args_count() > 1 { _open_named(st, os.args_get(1)) }
+
+    window("Device DAW, ported to Aether", 1540, 900) {
+        whole = zstack() {
+            bg_color(0.063, 0.067, 0.078, 1.0)
+            vstack(tokens.GUTTER) {
+                margin(tokens.GUTTER, tokens.GUTTER, tokens.GUTTER, tokens.GUTTER)
+                top = surface(1200, _px(tokens.HEADER_H, z)) callback |root: ptr| { header(root, st) }
+                ui.style_height(surface_widget(top), _px(tokens.HEADER_H, z))
+                ui.fill_width(surface_widget(top))
+                _live(st, top, z, true)
+                hstack(tokens.GUTTER) {
+                    weight(1)
+                    side = zstack() { width(_px(tokens.BROWSER_W, z))  _browser(st, z) }
+                    studio.watch(st, || { ui.set_hidden(side, _is(!st.browser)) }, false)
+                    lanes = surface(900, 300) callback |root: ptr| { timeline(root, st) }
+                    ui.style_weight(surface_widget(lanes), 1)
+                    st.lanes_surface = lanes
+                    _live(st, lanes, z, true)
+                }
+                low = surface(1200, _px(tokens.BOTTOM_H, z)) callback |root: ptr| { bottom_panel(root, st) }
+                ui.style_height(surface_widget(low), _px(tokens.BOTTOM_H, z))
+                ui.fill_width(surface_widget(low))
+                _live(st, low, z, true)
+                status = text(st.status)
+                ui.style_text_color(status, 0.6, 0.6, 0.63)
+                ui.style_font_size(status, 8.5)
+                studio.watch(st, || { ui.set_text(status, st.status) }, false)
+            }
+            over = surface(1200, 700) callback |root: ptr| { menu_layer(root, st) }
+            _live(st, over, z, false)
+            shown = surface_widget(over)
+            ui.set_hidden(shown, 1)
+            studio.watch(st, || { ui.set_hidden(shown, _is(st.menu.len == 0)) }, false)
+        }
+        st.window = whole
+        studio.watch(st, || { _ask_if_asked(st) }, false)
+
+        _menus(st)
+        _keys(st)
+        ui.timer(TICK_MS) callback {
+            if st.player.playing {
+                player.pump(st.player, st.doc.project)
+                studio.moved(st)
+            }
+        }
+        if os_getenv("AETHER_UI_TEST_PORT") != null { enable_test_server(9222)  studio.changed(st) }
+    }
+}
+
+// Drawn at zoom `z`, and again whenever anything changes; `ticks`, as the song plays too.
+_live(st: *Studio, s: *Surface, z: float, ticks: bool) {
+    set_zoom(s, z)
+    studio.watch(st, || { refresh(s) }, ticks)
+}
+
+// The browser, with a native field over its place for one.
+_browser(_ctx: ptr, st: *Studio, z: float) {
+    list = surface(_ctx, _px(tokens.BROWSER_W, z), 300) callback |root: ptr| { browser(root, st, || { return host.sound_files(st.files_dir) }) }
+    _live(st, list, z, false)
+    find = textfield(_ctx, "Search") callback |s: string| { st.search = s  studio.changed(st) }
+    ui.style_bg_color(find, 0.145, 0.149, 0.169, 1.0)
+    ui.style_text_color(find, 0.9, 0.9, 0.91)
+    ui.style_font_size(find, 9.0)
+    ui.style_corner_radius(find, 10.0)
+    ui.set_width(find, _px(tokens.BROWSER_W - 16, z))
+    ui.set_height(find, _px(22, z))
+    ui.zstack_place(find, _px(8, z), _px(31, z))
+    _watch_typing(st, find)
+}
+
+// Plain keys belong to the song except while a field has them.
+_watch_typing(st: *Studio, field: Widget) {
+    ui.on_focus_change(field) callback |on: int| { st.typing = on == 1 }
+}
+
+_px(units: int, z: float) -> int { return (units * z + 0.5) as int }
+_is(v: bool) -> int { if v { return 1 } return 0 }
+
+_open_named(st: *Studio, dir: string) {
+    p, lost, err = persist.load(dir)
+    if err != "" { studio.say(st, err)  return }
+    studio.adopt(st, p, dir)
+    if lost != "" { studio.say(st, "This port does not know, and would not save: ${lost}") }
+}
+
+// ── A question ─────────────────────────────────────────────────────────────
+
+// One line of text wanted: a name, a tempo. Shown while studio.ask_title says so.
+_ask_if_asked(st: *Studio) {
+    if st.ask_title == "" {
+        if st.ask_shown > 0 { ui.dismiss_overlay(st.ask_shown)  st.ask_shown = 0  st.typing = false }
+        return
+    }
+    if st.ask_shown > 0 { return }
+    typed = st.ask_text
+    card = ui.root_vstack(10) {
+        margin(16, 16, 16, 16)
+        width(300)
+        bg_color(0.13, 0.133, 0.153, 1.0)
+        corner_radius(8.0)
+        text(st.ask_title) { text_color(1.0, 1.0, 1.0)  font_bold() }
+        field = textfield("") callback |s: string| { typed = s }
+        ui.set_text(field, st.ask_text)
+        _watch_typing(st, field)
+        ui.on_submit(field) callback |s: string| { studio.answer(st, s) }
+        hstack(8) {
+            spacer()
+            btn("Cancel") callback { studio.cancel_ask(st) }
+            btn("OK") callback { studio.answer(st, typed) }
+        }
+    }
+    st.ask_shown = ui.overlay(0, card, "center", 0, 0)
+}
+
+// ── Menu bar and keys ──────────────────────────────────────────────────────
+
+_menus(st: *Studio) {
+    bar = ui.menu_bar()
+    file = ui.menu("File")
+    ui.menu_item(file, "New project", || { studio.new_song(st) })
+    ui.menu_item(file, "Open…", || { studio.open_song(st) })
+    ui.menu_item(file, "Open the demo song", || { studio.adopt(st, demo.demo_song(), "") })
+    ui.menu_item(file, "Save", || { studio.save_song(st) })
+    ui.menu_item(file, "Save as…", || { studio.save_as(st) })
+    ui.menu_separator(file)
+    ui.menu_item(file, "Import audio…", || { studio.import_audio(st) })
+    ui.menu_item(file, "Export mix, 24-bit WAV…", || { studio.export_mix(st, 24, false) })
+    ui.menu_item(file, "Export mix, 16-bit WAV…", || { studio.export_mix(st, 16, false) })
+    ui.menu_item(file, "Export the loop, 24-bit WAV…", || { studio.export_mix(st, 24, true) })
+    ui.menu_bar_add(bar, file)
+    edit = ui.menu("Edit")
+    ui.menu_item(edit, "Undo", || { studio.undo(st) })
+    ui.menu_item(edit, "Redo", || { studio.redo(st) })
+    ui.menu_separator(edit)
+    ui.menu_item(edit, "Split at the playhead", || { studio.split_at_playhead(st) })
+    ui.menu_item(edit, "Duplicate", || { studio.duplicate_selected(st) })
+    ui.menu_item(edit, "Delete", || { studio.delete_selected(st) })
+    ui.menu_bar_add(bar, edit)
+    create = ui.menu("Create")
+    ui.menu_item(create, "Audio track", || { studio.add_track(st, TrackKind.Audio) })
+    ui.menu_item(create, "Instrument track", || { studio.add_track(st, TrackKind.Instrument) })
+    ui.menu_item(create, "Return track", || { studio.add_return(st, 0) })
+    ui.menu_item(create, "MIDI clip", || { studio.add_midi_clip(st, st.track, studio.snap_to(st, studio.playhead(st))) })
+    ui.menu_bar_add(bar, create)
+    ui.attach_menu_bar(0, bar)
+}
+
+_keys(st: *Studio) {
+    ui.shortcut("Primary+N", || { studio.new_song(st) })
+    ui.shortcut("Primary+O", || { studio.open_song(st) })
+    ui.shortcut("Primary+S", || { studio.save_song(st) })
+    ui.shortcut("Primary+Shift+S", || { studio.save_as(st) })
+    ui.shortcut("Primary+I", || { studio.import_audio(st) })
+    ui.shortcut("Primary+E", || { studio.export_mix(st, 24, false) })
+    ui.shortcut("Primary+Z", || { studio.undo(st) })
+    ui.shortcut("Primary+Shift+Z", || { studio.redo(st) })
+    ui.shortcut("Primary+D", || { studio.duplicate_selected(st) })
+    ui.shortcut("Primary+L", || { studio.toggle_loop(st) })
+    ui.shortcut("Primary+Shift+T", || { studio.add_track(st, TrackKind.Instrument) })
+    ui.shortcut("Primary+Alt+M", || { st.mixer = !st.mixer  studio.changed(st) })
+    // Plain keys are the song's, unless something is being typed.
+    free = || { return _is(!st.typing) }
+    ui.shortcut_when("Space", free, || { studio.toggle_play(st) })
+    ui.shortcut_when("Home", free, || { studio.rewind(st) })
+    ui.shortcut_when("Delete", free, || { studio.delete_selected(st) })
+    ui.shortcut_when("BackSpace", free, || { studio.delete_selected(st) })
+    ui.shortcut_when("S", free, || { studio.split_at_playhead(st) })
+    ui.shortcut_when("T", free, || { st.tool = 1 - st.tool  studio.changed(st) })
+    ui.shortcut_when("W", free, || { studio.fit_song(st) })
+    ui.shortcut_when("M", free, || { if st.track > 0 { studio.toggle_flag(st, st.track, Flag.Mute) } })
+    ui.shortcut_when("Escape", free, || { studio.close_menu(st) })
+}

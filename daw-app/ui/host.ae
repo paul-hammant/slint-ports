@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// host.ae: the world outside the window: the file system, the platform's
+// dialogs and its clock. The only place this app touches any of them.
+
+exports ( desktop, sound_files )
+
+import core.model (Project)
+import core.persist
+import engine.wav
+import engine.wav (Sound)
+import std.fs
+import std.os
+import std.path
+import std.string
+import ui
+import ui.browser (FileRow)
+import ui.studio (Host)
+
+desktop() -> Host {
+    return Host {
+        now: || { return os.now_monotonic_ms() },
+        choose_folder: |title: string| { return ui.pick_folder(title, "") },
+        choose_file: |title: string| { return ui.open_file(title, "") },
+        choose_save: |title: string, name: string| { return ui.save_file(title, name) },
+        read_sound: |from: string| { s, _e = wav.read(from)  return s },
+        write_sound: |to: string, l: float[], r: float[], n: int, rate: int, bits: int| { return wav.write(to, l, r, n, rate, bits) },
+        load: |dir: string| { t, _e = fs.read("${dir}/${persist.PROJECT_FILE}")  return t },
+        save: |p: ptr, dir: string| { return persist.save(p as *Project, dir) }
+    }
+}
+
+// The folders and the WAV files in `dir`, folders first, and the way back up.
+sound_files(dir: string) -> FileRow[] {
+    FileRow[] out = []
+    up = path.dirname(dir)
+    if up != dir && up != "" { out.push(FileRow { name: "..", path: up, folder: true }) }
+    names, err = fs.list_dir(dir)
+    if err != "" { return out }
+    n = fs.dir_list_count(names)
+    for (pass = 0; pass < 2; pass++) {
+        for (i = 0; i < n; i++) {
+            name = string.copy(fs.dir_list_get(names, i))
+            full = "${dir}/${name}"
+            is_dir = fs.dir_exists(full) == 1
+            if string.starts_with(name, ".") == 0 {
+                if pass == 0 && is_dir { out.push(FileRow { name: name, path: full, folder: true }) }
+                if pass == 1 && !is_dir && string.ends_with(string.to_lower(name), ".wav") == 1 { out.push(FileRow { name: name, path: full, folder: false }) }
+            }
+        }
+    }
+    fs.dir_list_free(names)
+    return out
+}

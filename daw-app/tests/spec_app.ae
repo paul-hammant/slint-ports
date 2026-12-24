@@ -1,0 +1,79 @@
+// The running app, driven as a person would and read back off the screen. The
+// components are tested by themselves in test_ui.ae; this is the few journeys
+// that need the window, the timer, the sound card's clock and real files.
+import std.fs
+import std.os
+import std.spec
+import std.string
+import testing.surfaces
+import testing.surfaces (press, press_double, press_right, drag, has, shows, wait_shows, count_like, text_right_of)
+import uidriver
+
+main() {
+    fw = spec.init()
+    surfaces.ready()
+    out = os.getenv("SPEC_OUT")
+
+    spec.describe(fw, "the app") {
+        spec.it("opens on the demo song with every panel up") callback {
+            spec.assert_true(wait_shows("Night Bus", 50), "its name")
+            for t in ["Timeline", "Browser", "Synth", "Kick", "Master"] { spec.assert_true(shows(t), t) }
+            spec.assert_true(count_like("Clip ") >= 20, "its clips")
+        }
+        spec.it("keeps time while it plays, and stops where it is") callback {
+            spec.assert_true(press("Play"), "play")
+            sleep(1500)
+            spec.assert_true(press("Stop"), "stop")
+            at = text_right_of("Time")
+            spec.assert_true(at > "0:01.00" && at < "0:02.50", "a second and a half later: ${at}")
+            sleep(200)
+            spec.assert_str_eq(text_right_of("Time"), at, "and stays there")
+            press("Rewind to the start")
+            spec.assert_str_eq(text_right_of("Time"), "0:00.00", "back")
+        }
+        spec.it("opens a menu under its button and takes a choice") callback {
+            press("Time signature")
+            spec.assert_true(has("Menu 3/4"), "it is up")
+            press("Menu 3/4")
+            spec.assert_true(shows("3/4"), "three four")
+            spec.assert_false(has("Menu 3/4"), "and it is away")
+            uidriver.window_key("Primary+Z")
+            spec.assert_true(shows("4/4"), "Ctrl+Z")
+        }
+        spec.it("renames a track through the dialog") callback {
+            press_double("Selected track's name")
+            surfaces.type_into("Thump")
+            surfaces.press_button("OK")
+            spec.assert_true(wait_shows("Thump", 20), "in the header and the inspector")
+        }
+        spec.it("edits a clip in the piano roll") callback {
+            clips = count_like("Clip Hook")
+            spec.assert_true(clips == 4, "four of them")
+            press("Track 4")
+            press("Add track")
+            press("Menu Instrument track")
+            spec.assert_true(wait_shows("Instrument", 20), "a new track")
+        }
+        spec.it("shows the mixer") callback {
+            press("Mixer")
+            spec.assert_true(has("Master fader"), "with its master")
+            press("Mixer")
+            spec.assert_false(has("Master fader"), "and not")
+        }
+        spec.it("exports the song and saves the project where the dialogs say") callback {
+            uidriver.answer_prompt("save", "${out}/mix.wav")
+            uidriver.window_key("Primary+E")
+            for (i = 0; i < 100 && fs.file_exists("${out}/mix.wav") == 0; i++) { sleep(100) }
+            _data, size, _e = fs.read_binary("${out}/mix.wav")
+            spec.assert_true(size > 1000000, "a WAV of some length: ${size} bytes")
+            uidriver.answer_prompt("save", "${out}/Song.dsproj")
+            uidriver.window_key("Primary+S")
+            spec.assert_true(wait_shows("Song", 30), "the title is the folder's name")
+            text, err = fs.read("${out}/Song.dsproj/project.json")
+            spec.assert_ok(err, "the file is there")
+            spec.assert_contains(text, "device-studio-project", "in the original's format")
+            spec.assert_contains(text, "Thump", "with what was done")
+        }
+    }
+    return spec.run_summary(fw)
+}

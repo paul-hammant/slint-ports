@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// notes.ae: the piano roll's tools. Each takes notes and gives back others; the
+// editor puts them in a clip with one command, so each is one step of undo.
+
+exports ( quantize, humanize, reverse, legato, double, transpose, set_velocity, next_id )
+
+import core.model (Note)
+
+_with(n: Note, start: long, length: long) -> Note {
+    return Note { id: n.id, pitch: n.pitch, start: start, length: length, velocity: n.velocity }
+}
+
+next_id(notes: Note[]) -> int {
+    top = 0
+    for n in notes { if n.id > top { top = n.id } }
+    return top + 1
+}
+
+// Starts pulled `amount` (0 to 1) of the way to the nearest line of the grid.
+quantize(notes: Note[], grid: long, amount: float) -> Note[] {
+    Note[] out = []
+    for n in notes {
+        long line = (n.start + grid / 2) / grid * grid
+        long to = n.start + ((line - n.start) * amount) as long
+        out.push(_with(n, to, n.length))
+    }
+    return out
+}
+
+// Starts and velocities moved a little either way: the same way each time for
+// the same `seed`, so it can be tested and undone and done again.
+humanize(notes: Note[], amount: float, seed: int, clip_length: long) -> Note[] {
+    Note[] out = []
+    x = seed * 7919 + 13
+    for n in notes {
+        x = (x * 1103 + 12345) & 0x3fffffff
+        push = ((x >> 8) % 201 - 100) / 100.0
+        x = (x * 1103 + 12345) & 0x3fffffff
+        lean = ((x >> 8) % 201 - 100) / 100.0
+        long start = n.start + (push * amount * 60.0) as long
+        if start < 0 { start = 0 }
+        if start >= clip_length { start = clip_length - 1 }
+        vel = n.velocity + (lean * amount * 30.0) as int
+        if vel < 1 { vel = 1 }
+        if vel > 127 { vel = 127 }
+        out.push(Note { id: n.id, pitch: n.pitch, start: start, length: n.length, velocity: vel })
+    }
+    return out
+}
+
+// Back to front within the clip.
+reverse(notes: Note[], clip_length: long) -> Note[] {
+    Note[] out = []
+    for n in notes {
+        long to = clip_length - n.start - n.length
+        if to < 0 { to = 0 }
+        out.push(_with(n, to, n.length))
+    }
+    return out
+}
+
+// Each note held until the next one starts, the last to the clip's end.
+legato(notes: Note[], clip_length: long) -> Note[] {
+    Note[] out = []
+    for n in notes {
+        long until = clip_length
+        for m in notes { if m.start > n.start && m.start < until { until = m.start } }
+        long len = until - n.start
+        if len < 1 { len = n.length }
+        out.push(_with(n, n.start, len))
+    }
+    return out
+}
+
+// The notes, and the notes again after them. The clip is to be twice as long.
+double(notes: Note[], clip_length: long) -> Note[] {
+    Note[] out = []
+    id = next_id(notes)
+    for n in notes { out.push(n) }
+    for n in notes {
+        out.push(Note { id: id, pitch: n.pitch, start: n.start + clip_length, length: n.length, velocity: n.velocity })
+        id = id + 1
+    }
+    return out
+}
+
+// Up or down by semitones; all of them or, where one would leave the keyboard, none.
+transpose(notes: Note[], by: int) -> Note[] {
+    Note[] out = []
+    for n in notes { if n.pitch + by < 0 || n.pitch + by > 127 { for k in notes { out.push(k) }  return out } }
+    for n in notes { out.push(Note { id: n.id, pitch: n.pitch + by, start: n.start, length: n.length, velocity: n.velocity }) }
+    return out
+}
+
+set_velocity(notes: Note[], id: int, velocity: int) -> Note[] {
+    v = velocity
+    if v < 1 { v = 1 }
+    if v > 127 { v = 127 }
+    Note[] out = []
+    for n in notes {
+        if n.id == id { out.push(Note { id: n.id, pitch: n.pitch, start: n.start, length: n.length, velocity: v }) } else { out.push(n) }
+    }
+    return out
+}

@@ -1,0 +1,286 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// device_panel.ae: the selected track's chain as cards: its synth, its effects
+// in order, and a place to add one. Every effect's card is laid out from its
+// declaration in core.devices.
+
+exports ( device_panel )
+
+import scenekit.paint
+import scenekit.scene
+import scenekit.scene (within, element, rectangle, bordered, clipped, faded, text_at, text_in, text_elided, path_icon,
+    tint, wash, line_at, touch_area, clicked, scrolled, width_of, height_of, hovering)
+import core.command (RemoveDevice, MoveDevice, SetDeviceEnabled, SetSynth)
+import core.devices
+import core.devices (ParamDef, Format)
+import core.model
+import core.model (Track, TrackKind, Device, Synth)
+import core.taper
+import engine.render
+import std.math
+import ui.icons
+import ui.studio
+import ui.studio (Studio)
+import ui.tokens
+import ui.widgets
+import ui.widgets (icon_button, knob, switch_, text_button)
+
+const CARD_H: float = 262.0
+const CELL: float = 64.0
+const WAVES[] = ["Saw", "Square", "Triangle", "Sine"]
+
+device_panel(_ctx: ptr, st: *Studio) {
+    w = width_of(_ctx)
+    i = studio.selected_track(st)
+    if i < 0 { return }
+    t = st.doc.project.tracks[i]
+    hex = model.track_color(t.color)
+    clipped(_ctx, 0.0, 0.0, w, height_of(_ctx)) callback |box: ptr| {
+        within(box) {
+            touch_area("Device chain") {
+                scrolled() callback |dx: float, dy: float| {
+                    st.chain_x = st.chain_x + (dx + dy) * 30.0
+                    if st.chain_x < 0.0 { st.chain_x = 0.0 }
+                    studio.changed(st)
+                }
+            }
+            x = 8.0 - st.chain_x
+            if t.kind == TrackKind.Instrument { x = x + _synth_card(st, t, x, hex) + 8.0 }
+            for (k = 0; k < t.devices.len; k++) { x = x + _card(st, t.devices[k], k, t.devices.len, x, hex) + 8.0 }
+            _add_card(st, x)
+        }
+    }
+}
+
+_frame(_ctx: ptr, x: float, w: float) -> ptr {
+    rectangle(_ctx, x, 7.0, w, CARD_H, 6.0, tokens.RAISED)
+    bordered(_ctx, x, 7.0, w, CARD_H, 6.0, 0.5, tokens.EDGE_TOP, 0.6)
+    tint(_ctx, x, 33.0, w, 0.5, 0x000000, 0.25)
+    return element(_ctx, x, 7.0, w, CARD_H)
+}
+
+// The knob, its value and its name.
+_knob_cell(_ctx: ptr, st: *Studio, x: float, y: float, d: Device, r: ParamDef, hex: int) {
+    v = model.param_value(d, r.id, r.start)
+    id = d.id
+    param = r.id
+    if r.format == Format.Choice {
+        _choice(_ctx, st, x, y, d, r, v, hex)
+    } else {
+        // A range that goes both ways is drawn from its middle.
+        origin = 0.0
+        if r.lo < 0.0 && r.hi > 0.0 { origin = devices.norm_of(r, 0.0) }
+        knob(_ctx, x + 15.0, y, 34.0, devices.norm_of(r, v), origin, hex, "${d.name} ${r.label}",
+            |norm: float, phase: int| {
+                studio.set_param_norm(st, id, param, norm)
+                if phase == scene.DRAG_END { studio.end_gesture(st) }
+            },
+            || { studio.set_param(st, id, param, r.start)  studio.end_gesture(st) })
+        element(_ctx, x - 4.0, y + 37.0, CELL + 8.0, 14.0) { text_in(devices.value_text(r, v), 9.6, paint.BOLD, paint.CENTER, tokens.TEXT) }
+    }
+    element(_ctx, x - 4.0, y + 52.0, CELL + 8.0, 14.0) { text_in(r.label, 9.4, paint.REGULAR, paint.CENTER, 0xa6a8ad) }
+}
+
+// Two or three values side by side, the chosen one lit.
+_choice(_ctx: ptr, st: *Studio, x: float, y: float, d: Device, r: ParamDef, v: float, hex: int) {
+    n = (r.hi - r.lo) as int + 1
+    w = (CELL - 4.0) / n
+    id = d.id
+    param = r.id
+    wash(_ctx, x + 2.0, y + 10.0, CELL - 4.0, 17.0, 8.5, 0x17181b, 1.0)
+    for (i = 0; i < n; i++) {
+        on = (v + 0.5) as int == i
+        name = devices.choice_text(r, i)
+        element(_ctx, x + 2.0 + i * w, y + 10.0, w, 17.0) {
+            ink = 0x8d8e92
+            if on { wash(0.0, 0.0, w, 17.0, 8.5, hex, 1.0)  ink = 0x17181b }
+            text_in(name, 8.6, paint.BOLD, paint.CENTER, ink)
+            touch_area("${d.name} ${r.label} ${name}") { clicked() callback { studio.set_param(st, id, param, i * 1.0) } }
+        }
+    }
+}
+
+_card(_ctx: ptr, st: *Studio, d: Device, at: int, count: int, x: float, hex: int) -> float {
+    def = devices.find(d.kind)
+    n = devices.param_count(def)
+    cols = (n + 1) / 2
+    w = cols * CELL + 24.0
+    if w < 190.0 { w = 190.0 }
+    id = d.id
+    box = _frame(_ctx, x, w)
+    switch_(box, 8.0, 7.5, d.enabled, hex, "${d.name} on") callback { studio.run(st, SetDeviceEnabled { device: id, enabled: !d.enabled }) }
+    text_at(box, 34.0, 13.0, d.name, 10.2, paint.BOLD, tokens.BRIGHT)
+    if at > 0 { icon_button(box, w - 62.0, 4.0, 18.0, icons.CHEVRON_LEFT, 11.0, 1.4, 0x8e8f93, false, "Move ${d.name} left") callback { studio.run(st, MoveDevice { device: id, index: at - 1 }) } }
+    if at < count - 1 { icon_button(box, w - 44.0, 4.0, 18.0, icons.CHEVRON_RIGHT, 11.0, 1.4, 0x8e8f93, false, "Move ${d.name} right") callback { studio.run(st, MoveDevice { device: id, index: at + 1 }) } }
+    icon_button(box, w - 24.0, 4.0, 18.0, icons.CLOSE, 10.0, 1.4, 0x8e8f93, false, "Remove ${d.name}") callback { studio.run(st, RemoveDevice { device: id }) }
+    inner = box
+    if !d.enabled { inner = faded(box, 0.5) }
+    _face(inner, d, 10.0, 34.0, w - 20.0, 70.0, hex)
+    for (k = 0; k < n; k++) {
+        _knob_cell(inner, st, 12.0 + (k % cols) * CELL, 114.0 + (k / cols) * 74.0, d, devices.param_at(def, k), hex)
+    }
+    return w
+}
+
+// What the device does, drawn: a filter's response, a curve, the echoes.
+_face(_ctx: ptr, d: Device, x: float, y: float, w: float, h: float, hex: int) {
+    wash(_ctx, x, y, w, h, 4.0, 0x17181b, 1.0)
+    line_at(_ctx, x + 4.0, y + h / 2.0, x + w - 4.0, y + h / 2.0, 0.5, tokens.WHITE, 0.08)
+    if d.kind == "delay" {
+        ms = model.param_value(d, "timeMs", 500.0)
+        fb = model.param_value(d, "feedback", 50.0) / 100.0
+        level = 1.0
+        for (t = 0.0; t < 4000.0; t = t + ms) {
+            bar = (h - 12.0) * level
+            tint(_ctx, x + 6.0 + (w - 12.0) * t / 4000.0, y + h - 6.0 - bar, 2.0, bar, hex, 0.95)
+            level = level * fb
+            if level < 0.02 || ms < 20.0 { return }
+        }
+        return
+    }
+    px = x
+    py = y + h / 2.0
+    for (i = 0; i <= 48; i++) {
+        u = i / 48.0
+        v = _curve(d, u)
+        nx = x + 4.0 + (w - 8.0) * u
+        ny = y + h - 5.0 - (h - 10.0) * v
+        if i > 0 { line_at(_ctx, px, py, nx, ny, 1.4, hex, 1.0) }
+        px = nx
+        py = ny
+    }
+}
+
+// 0 to 1 over 0 to 1.
+_curve(d: Device, u: float) -> float {
+    if d.kind == "auto-filter" {
+        hz = 20.0 * math.pow(1000.0, u)
+        r = hz / model.param_value(d, "frequency", 20000.0)
+        q = 0.707 + model.param_value(d, "resonance", 0.0) * 8.0
+        re = 1.0 - r * r
+        im = r / q
+        den = math.sqrt(re * re + im * im)
+        mode = model.param_value(d, "filter_type", 0.0) as int
+        g = 1.0 / den
+        if mode == 1 { g = r * r / den }
+        if mode == 2 { g = im / den }
+        return _clamp(0.62 + taper.gain_to_db(g) / 60.0)
+    }
+    if d.kind == "distortion" {
+        k = 1.0 + model.param_value(d, "drive", 0.0) * 0.3
+        s = (u * 2.0 - 1.0) * k
+        return _clamp(0.5 + s / (1.0 + math.abs_float(s)) * 0.5)
+    }
+    if d.kind == "compressor" {
+        db = -60.0 + u * 60.0
+        over = db - model.param_value(d, "threshold", -24.0)
+        if over > 0.0 { db = db - over * (1.0 - 1.0 / model.param_value(d, "ratio", 4.0)) }
+        return _clamp((db + 60.0) / 60.0)
+    }
+    g2 = model.param_value(d, "gain", 0.0)
+    return _clamp(0.5 + math.sin(u * 12.566) * 0.35 * taper.db_to_gain(g2))
+}
+
+_clamp(v: float) -> float {
+    if v < 0.0 { return 0.0 }
+    if v > 1.0 { return 1.0 }
+    return v
+}
+
+// ── The synth ──────────────────────────────────────────────────────────────
+
+_synth_card(_ctx: ptr, st: *Studio, t: Track, x: float, hex: int) -> float {
+    w = 412.0
+    box = _frame(_ctx, x, w)
+    path_icon(box, icons.KEYS, 9.0, 7.0, 12.0, 1.2, hex)
+    text_at(box, 28.0, 13.0, "Synth", 10.2, paint.BOLD, tokens.BRIGHT)
+    s = t.synth
+    id = t.id
+    for (i = 0; i < 4; i++) {
+        text_button(box, 14.0 + i * 52.0, 36.0, 48.0, 15.0, WAVES[i], 9.5, s.wave == i, "Wave ${WAVES[i]}") callback {
+            n = s
+            n.wave = i
+            studio.run(st, SetSynth { track: id, synth: n })
+            studio.end_gesture(st)
+        }
+    }
+    wash(box, 12.0, 56.0, w - 24.0, 74.0, 4.0, 0x17181b, 1.0)
+    px = 0.0
+    py = 0.0
+    for (i = 0; i <= 160; i++) {
+        ph = i / 80.0
+        ph = ph - math.floor(ph)
+        nx = 16.0 + (w - 32.0) * i / 160.0
+        ny = 93.0 - 28.0 * render.waveform(s.wave, ph, 0.012)
+        if i > 0 { line_at(box, px, py, nx, ny, 1.4, hex, 1.0) }
+        px = nx
+        py = ny
+    }
+    _synth_knob(box, st, t, 12.0, 0, "Cutoff", s.cutoff, 20.0, 18000.0, true, "${(s.cutoff + 0.5) as int} Hz", hex)
+    _synth_knob(box, st, t, 76.0, 1, "Resonance", s.resonance, 0.0, 1.0, false, "${(s.resonance * 100.0 + 0.5) as int}%", hex)
+    _synth_knob(box, st, t, 140.0, 2, "Attack", s.attack, 0.001, 4.0, true, _ms(s.attack), hex)
+    _synth_knob(box, st, t, 204.0, 3, "Decay", s.decay, 0.005, 6.0, true, _ms(s.decay), hex)
+    _synth_knob(box, st, t, 268.0, 4, "Sustain", s.sustain, 0.0, 1.0, false, "${(s.sustain * 100.0 + 0.5) as int}%", hex)
+    _synth_knob(box, st, t, 332.0, 5, "Release", s.release, 0.005, 6.0, true, _ms(s.release), hex)
+    return w
+}
+
+_ms(v: float) -> string {
+    if v >= 1.0 { return "${taper.fixed(v, 2)} s" }
+    return "${(v * 1000.0 + 0.5) as int} ms"
+}
+
+_synth_knob(_ctx: ptr, st: *Studio, t: Track, x: float, which: int, name: string, v: float, lo: float, hi: float, log: bool, text: string, hex: int) {
+    norm = (v - lo) / (hi - lo)
+    if log { norm = math.log(v / lo) / math.log(hi / lo) }
+    knob(_ctx, x + 13.0, 154.0, 38.0, norm, 0.0, hex, "Synth ${name}",
+        |to: float, phase: int| {
+            value = lo + (hi - lo) * to
+            if log { value = lo * math.pow(hi / lo, to) }
+            _set_synth(st, t, which, value)
+            if phase == scene.DRAG_END { studio.end_gesture(st) }
+        },
+        || {
+            fresh = model.new_synth()
+            _set_synth(st, t, which, _field(fresh, which))
+            studio.end_gesture(st)
+        })
+    element(_ctx, x, 194.0, CELL, 14.0) { text_in(text, 9.6, paint.BOLD, paint.CENTER, tokens.TEXT) }
+    element(_ctx, x, 209.0, CELL, 14.0) { text_in(name, 9.4, paint.REGULAR, paint.CENTER, 0xa6a8ad) }
+}
+
+_field(s: Synth, which: int) -> float {
+    if which == 0 { return s.cutoff }
+    if which == 1 { return s.resonance }
+    if which == 2 { return s.attack }
+    if which == 3 { return s.decay }
+    if which == 4 { return s.sustain }
+    return s.release
+}
+
+_set_synth(st: *Studio, t: Track, which: int, v: float) {
+    n = t.synth
+    if which == 0 { n.cutoff = v }
+    if which == 1 { n.resonance = v }
+    if which == 2 { n.attack = v }
+    if which == 3 { n.decay = v }
+    if which == 4 { n.sustain = v }
+    if which == 5 { n.release = v }
+    studio.run(st, SetSynth { track: t.id, synth: n })
+}
+
+_add_card(_ctx: ptr, st: *Studio, x: float) {
+    box = _frame(_ctx, x, 150.0)
+    text_at(box, 12.0, 13.0, "Add device", 10.2, paint.BOLD, tokens.SECONDARY)
+    for (i = 0; i < devices.DEVICE_COUNT; i++) {
+        name = devices.name_of(i)
+        element(box, 6.0, 34.0 + i * 24.0, 138.0, 22.0) {
+            if hovering("Add ${name}") { wash(0.0, 0.0, 138.0, 22.0, 4.0, tokens.WHITE, 0.07) }
+            path_icon(icons.EFFECT, 6.0, 5.0, 12.0, 1.2, tokens.TERTIARY)
+            text_at(24.0, 11.0, name, 9.5, paint.BOLD, tokens.TEXT)
+            touch_area("Add ${name}") { clicked() callback { studio.add_device(st, i) } }
+        }
+    }
+}

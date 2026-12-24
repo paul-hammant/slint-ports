@@ -1,0 +1,698 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// studio.ae: what the window shows and what can be asked of it. The components
+// read this and call these functions; none keeps anything of its own, and none
+// touches the project but through a command here.
+//
+// Everything outside the window (files, dialogs, the clock) is behind Host.
+
+exports (
+    Studio, Host, MenuItem, new_studio, watch, changed, moved,
+    run, undo, redo, end_gesture, say,
+    select_track, select_clip, selected_track, set_gain, set_flag, toggle_flag, add_track, delete_selected,
+    place_clip, split_at, split_at_playhead, duplicate_selected, add_midi_clip, set_send_level, add_return, add_device,
+    set_param, set_param_norm, toggle_play, rewind, seek, playhead, tap_tempo, tempo_drag, toggle_loop,
+    open_menu, close_menu, pick_menu, item, rule, ask, answer, cancel_ask, rename_track, edit_tempo,
+    new_song, open_song, save_song, save_as, import_audio, import_at, export_mix, adopt, title,
+    snap_ticks, snap_text, snap_to, SNAP_COUNT, tick_to_x, x_to_tick, zoom_by, set_hzoom, set_vzoom, fit_song,
+    row_height, row_top, tracks_height, row_at, scroll_rows, asset_sound, note_tool, set_notes, song_folder, now
+)
+
+import core.command
+import core.command (Command, AddTrack, RemoveTrack, RenameTrack, SetTrackGain, SetTrackPan, SetTrackFlag, SetMasterGain,
+    AddAsset, AddClip, AddMidiClip, SetMidiNotes, ResizeMidiClip, SetTempo, SetLoop, AddDevice, SetDeviceParam, SetSend, Batch, Flag)
+import core.devices
+import core.document
+import core.document (Document)
+import core.model
+import core.model (Project, TrackKind, Clip, MidiClip, Note, Asset, Param)
+import core.notes
+import core.persist
+import core.taper
+import engine.player
+import engine.player (Player)
+import engine.render
+import engine.render (Renderer)
+import engine.wav
+import engine.wav (Sound)
+import std.path
+import std.string
+import scenekit.scene (Surface)
+
+struct Host {
+    now: fn              // || -> long, milliseconds
+    choose_folder: fn    // |title| -> string, "" when nothing was chosen
+    choose_file: fn      // |title| -> string
+    choose_save: fn      // |title, name| -> string
+    read_sound: fn       // |path| -> Sound, 0 frames when it cannot be read
+    write_sound: fn      // |path, left, right, frames, rate, bits| -> string, "" or why not
+    load: fn             // |dir| -> string, the project file's text, "" when there is none
+    save: fn             // |project: ptr, dir| -> string, "" or why not
+}
+
+struct MenuItem { label: string  keys: string  on: bool  rule: bool  id: int }
+
+struct Studio {
+    doc: *Document
+    player: *Player
+    mix: *Renderer
+    host: Host
+    watchers: fn[]       // everything redrawn when anything changes
+    tickers: fn[]        // what is redrawn as the song plays
+    folder: string       // where the song is saved, "" until it is
+    status: string
+    // Selection
+    track: long
+    clip: long
+    note: int
+    device: long
+    // Panels
+    browser: bool
+    browser_tab: int     // 0 instruments, 1 effects
+    section: int         // 0 devices, 1 files
+    search: string
+    files_dir: string
+    mixer: bool
+    tab: int             // 0 clip, 1 devices
+    inspector_tab: int   // 0 input, 1 sends
+    sends_open: bool
+    returns_shown: bool
+    collapsed: bool
+    // The timeline's view
+    px_per_tick: float
+    scroll_x: float
+    scroll_y: float
+    row_h: float
+    snap: int
+    lanes_w: float
+    lanes_h: float
+    tool: int            // 0 select, 1 scissors
+    // The piano roll's view
+    roll_scroll: float
+    drawn: Note          // the note being drawn
+    mixer_x: float
+    chain_x: float
+    files_y: float
+    quantize: float
+    // A menu, and a question, over the window
+    menu: MenuItem[]
+    menu_x: float
+    menu_y: float
+    window: Widget       // what menus are placed in
+    menu_pick: fn        // |id: int| { }
+    ask_title: string
+    ask_text: string
+    ask_done: fn         // |text: string| { }
+    typing: bool         // a text field has the keys
+    ask_shown: int       // the overlay it is in, 0 while there is none
+    // A drag on the timeline: where it took hold
+    grab_x: float
+    grab_y: float
+    grab_tick: long
+    grab_track: long
+    grabbed: bool
+    loop_from: long
+    lanes_surface: *Surface
+    taps: long[]
+    tempo_from: float
+}
+
+// The original opens at its tallest, 74.8; this shows the demo's five tracks.
+const START_ROW: float = 58.0
+const SNAP_COUNT: int = 6
+const SNAPS[] = [3840, 1920, 960, 480, 240, 0]
+const SNAP_NAMES[] = ["Bar", "1/2", "1/4", "1/8", "1/16", "Off"]
+
+new_studio(p: @keep *Project, pl: @keep *Player, mix: @keep *Renderer, host: @keep Host) -> *Studio {
+    st = heap.new(Studio)
+    st.doc = document.new_document(p)
+    st.player = pl
+    st.mix = mix
+    st.host = host
+    st.browser = true
+    st.tab = 1
+    st.returns_shown = true
+    st.px_per_tick = 25.0 / 3840.0
+    st.row_h = START_ROW
+    st.snap = 0
+    st.lanes_w = 900.0
+    st.lanes_h = 300.0
+    st.quantize = 1.0
+    st.roll_scroll = 48.0
+    st.menu_pick = |_i: int| { return }
+    st.ask_done = |_t: string| { return }
+    if p.tracks.len > 0 { st.track = p.tracks[0].id }
+    return st
+}
+
+watch(st: *Studio, redraw: @keep fn, ticks: bool) {
+    st.watchers.push(redraw)
+    if ticks { st.tickers.push(redraw) }
+}
+
+changed(st: *Studio) { for (i = 0; i < st.watchers.len; i++) { f = st.watchers[i]  call(f) } }
+
+// The song has moved on and nothing else has: meters, clock and playhead.
+moved(st: *Studio) { for (i = 0; i < st.tickers.len; i++) { f = st.tickers[i]  call(f) } }
+
+now(st: *Studio) -> long { f = st.host.now  long t = call(f)  return t }
+
+say(st: *Studio, what: string) { st.status = what }
+
+// ── Commands ───────────────────────────────────────────────────────────────
+
+// Every edit goes through here. A refusal is said in the status line.
+run(st: *Studio, c: Command) -> bool {
+    err = document.execute(st.doc, c, now(st))
+    st.status = err
+    changed(st)
+    return err == ""
+}
+
+end_gesture(st: *Studio) { document.end_gesture(st.doc) }
+
+undo(st: *Studio) {
+    name = document.undo_label(st.doc)
+    err = document.undo(st.doc)
+    if err == "" { say(st, "Undid ${name}") } else { say(st, err) }
+    _forget_gone(st)
+    changed(st)
+}
+
+redo(st: *Studio) {
+    name = document.redo_label(st.doc)
+    err = document.redo(st.doc)
+    if err == "" { say(st, "Redid ${name}") } else { say(st, err) }
+    _forget_gone(st)
+    changed(st)
+}
+
+// Nothing stays selected that is not there.
+_forget_gone(st: *Studio) {
+    p = st.doc.project
+    i, _j = model.find_clip(p, st.clip)
+    m, _n = model.find_midi(p, st.clip)
+    if i < 0 && m < 0 { st.clip = 0 }
+    if model.track_index(p, st.track) < 0 {
+        st.track = 0
+        if p.tracks.len > 0 { st.track = p.tracks[0].id }
+    }
+}
+
+// ── Selection ──────────────────────────────────────────────────────────────
+
+select_track(st: *Studio, id: long) { st.track = id  st.clip = 0  changed(st) }
+
+select_clip(st: *Studio, id: long) {
+    p = st.doc.project
+    i, _j = model.find_clip(p, id)
+    if i < 0 { m, _n = model.find_midi(p, id)  i = m }
+    if i >= 0 { st.track = p.tracks[i].id }
+    if st.clip != id { st.note = 0 }
+    if st.clip != id { _show_notes(st, id) }
+    st.clip = id
+    st.mixer = false
+    changed(st)
+}
+
+// Scroll the piano roll to where the clip's notes are.
+_show_notes(st: *Studio, id: long) {
+    p = st.doc.project
+    i, j = model.find_midi(p, id)
+    if i < 0 { return }
+    lo = 128
+    for n in p.tracks[i].midi[j].notes { if n.pitch < lo { lo = n.pitch } }
+    if lo < 128 { st.roll_scroll = lo - 4.0 }
+    if st.roll_scroll < 0.0 { st.roll_scroll = 0.0 }
+}
+
+// The selected track's place, -1 with none.
+selected_track(st: *Studio) -> int { return model.track_index(st.doc.project, st.track) }
+
+// ── Tracks ─────────────────────────────────────────────────────────────────
+
+// Track 0 is the master.
+set_gain(st: *Studio, track: long, gain: float) {
+    if track == 0 { run(st, SetMasterGain { gain: gain }) } else { run(st, SetTrackGain { track: track, gain: gain }) }
+}
+
+set_flag(st: *Studio, track: long, flag: Flag, on: bool) { run(st, SetTrackFlag { track: track, flag: flag, on: on }) }
+
+toggle_flag(st: *Studio, track: long, flag: Flag) {
+    i = model.track_index(st.doc.project, track)
+    if i < 0 { return }
+    t = st.doc.project.tracks[i]
+    on = t.mute
+    if flag == Flag.Solo { on = t.solo }
+    if flag == Flag.Arm { on = t.arm }
+    if flag == Flag.Monitor { on = t.monitor }
+    set_flag(st, track, flag, !on)
+}
+
+add_track(st: *Studio, kind: TrackKind) {
+    p = st.doc.project
+    name = "Audio"
+    if kind == TrackKind.Instrument { name = "Instrument" }
+    if kind == TrackKind.Return { name = "Return" }
+    id = p.next_id
+    t = model.new_track(id, kind, name, model.next_track_color(p))
+    if run(st, AddTrack { index: -1, track: t }) { select_track(st, id) }
+}
+
+// A new return, and a send into it from `track` when it has one.
+add_return(st: *Studio, track: long) {
+    p = st.doc.project
+    id = p.next_id
+    Command[] parts = []
+    parts.push(AddTrack { index: -1, track: model.new_track(id, TrackKind.Return, "Return", model.next_track_color(p)) })
+    if track > 0 { parts.push(SetSend { track: track, target: id, level: 1.0 }) }
+    run(st, Batch { label: "Add Return Track", commands: parts })
+}
+
+set_send_level(st: *Studio, track: long, target: long, level: float) {
+    run(st, SetSend { track: track, target: target, level: level })
+}
+
+rename_track(st: *Studio, track: long) {
+    i = model.track_index(st.doc.project, track)
+    if i < 0 { return }
+    ask(st, "Rename track", st.doc.project.tracks[i].name) callback |name: string| {
+        run(st, RenameTrack { track: track, name: name })
+    }
+}
+
+// The selected clip, or with none the selected track.
+delete_selected(st: *Studio) {
+    if st.clip > 0 {
+        id = st.clip
+        st.clip = 0
+        run(st, command.delete_clip(st.doc.project, id))
+        return
+    }
+    if st.track > 0 { id = st.track  if run(st, RemoveTrack { track: id }) { _forget_gone(st)  changed(st) } }
+}
+
+duplicate_selected(st: *Studio) {
+    p = st.doc.project
+    id = p.next_id
+    i, j = model.find_clip(p, st.clip)
+    if i >= 0 {
+        c = p.tracks[i].clips[j]
+        c.start = c.start + model.clip_length(p, c)
+        c.id = id
+        if run(st, AddClip { track: p.tracks[i].id, clip: c }) { select_clip(st, id) }
+        return
+    }
+    i, j = model.find_midi(p, st.clip)
+    if i >= 0 {
+        m = model.copy_midi(p.tracks[i].midi[j])
+        m.start = m.start + m.length
+        m.id = id
+        if run(st, AddMidiClip { track: p.tracks[i].id, clip: m }) { select_clip(st, id) }
+        return
+    }
+    c2, err = command.duplicate_track(p, st.track)
+    if err != "" { say(st, err)  changed(st)  return }
+    if run(st, c2) { select_track(st, id) }
+}
+
+// A clip to a place, unless it is there: a drag that comes to nothing is not a
+// step of undo.
+place_clip(st: *Studio, id: long, track: long, start: long) {
+    p = st.doc.project
+    i, j = model.find_clip(p, id)
+    long at = 0
+    if i >= 0 { at = p.tracks[i].clips[j].start } else {
+        i, j = model.find_midi(p, id)
+        if i < 0 { return }
+        at = p.tracks[i].midi[j].start
+    }
+    if at == start && p.tracks[i].id == track { return }
+    run(st, command.move_clip(p, id, track, start))
+}
+
+split_at_playhead(st: *Studio) { split_at(st, st.clip, playhead(st)) }
+
+split_at(st: *Studio, clip: long, at: long) {
+    c, err = command.split_clip(st.doc.project, clip, at)
+    if err != "" { say(st, err)  changed(st)  return }
+    run(st, c)
+}
+
+// An empty clip, a bar long, on an instrument track.
+add_midi_clip(st: *Studio, track: long, at: long) {
+    p = st.doc.project
+    id = p.next_id
+    Note[] none_ = []
+    m = MidiClip { id: id, name: "MIDI", start: at, length: model.ticks_per_bar(p), disabled: false, notes: none_ }
+    if run(st, AddMidiClip { track: track, clip: m }) { st.tab = 0  select_clip(st, id) }
+}
+
+// ── Devices ────────────────────────────────────────────────────────────────
+
+add_device(st: *Studio, def: int) {
+    p = st.doc.project
+    d = devices.new_device(p.next_id, def)
+    st.tab = 1
+    st.mixer = false
+    run(st, AddDevice { track: st.track, index: -1, device: d })
+}
+
+set_param(st: *Studio, device: long, id: string, v: float) {
+    run(st, SetDeviceParam { device: device, param: id, value: v })
+}
+
+set_param_norm(st: *Studio, device: long, id: string, norm: float) {
+    i, j = model.find_device(st.doc.project, device)
+    if i < 0 { return }
+    def = devices.find(st.doc.project.tracks[i].devices[j].kind)
+    k = devices.param_index(def, id)
+    if k >= 0 { set_param(st, device, id, devices.value_at(devices.param_at(def, k), norm)) }
+}
+
+// ── Transport ──────────────────────────────────────────────────────────────
+
+playhead(st: *Studio) -> long { return player.position_ticks(st.player, st.doc.project) }
+
+toggle_play(st: *Studio) { player.toggle(st.player, st.doc.project)  changed(st) }
+
+rewind(st: *Studio) { seek(st, 0)  st.scroll_x = 0.0  changed(st) }
+
+seek(st: *Studio, tick: long) { player.locate(st.player, st.doc.project, tick)  changed(st) }
+
+toggle_loop(st: *Studio) {
+    p = st.doc.project
+    run(st, SetLoop { on: !p.loop_on, start: p.loop_start, end: p.loop_end })
+}
+
+// Two taps or more set the tempo to their average; a pause starts again.
+tap_tempo(st: *Studio) {
+    long t = now(st)
+    n = st.taps.len
+    if n > 0 { if t - st.taps[n - 1] > 2000 { long[] none_ = []  st.taps = none_ } }
+    st.taps.push(t)
+    n = st.taps.len
+    if n < 2 { return }
+    gap = (st.taps[n - 1] - st.taps[0]) / ((n - 1) * 1.0)
+    if gap > 0.0 { run(st, SetTempo { bpm: ((60000.0 / gap * 10.0 + 0.5) as int) / 10.0 }) }
+}
+
+// Right or up is faster, a BPM to a unit.
+tempo_drag(st: *Studio, phase: int, by: float) {
+    if phase == 0 { st.tempo_from = st.doc.project.bpm  return }
+    if by != 0.0 || st.doc.project.bpm != st.tempo_from { run(st, SetTempo { bpm: ((st.tempo_from + by) * 100.0) as int / 100.0 }) }
+    if phase == 2 { end_gesture(st) }
+}
+
+edit_tempo(st: *Studio) {
+    ask(st, "Tempo (BPM)", taper.fixed(st.doc.project.bpm, 2)) callback |t: string| {
+        v, err = string.to_float(t)
+        if err != "" { say(st, "not a tempo: ${t}")  changed(st)  return }
+        run(st, SetTempo { bpm: v })
+    }
+}
+
+// ── The timeline's view ────────────────────────────────────────────────────
+
+tick_to_x(st: *Studio, tick: long) -> float { return tick * st.px_per_tick - st.scroll_x }
+x_to_tick(st: *Studio, x: float) -> long {
+    long t = ((x + st.scroll_x) / st.px_per_tick + 0.5) as long
+    if t < 0 { t = 0 }
+    return t
+}
+
+snap_text(st: *Studio) -> string { return SNAP_NAMES[st.snap] }
+
+snap_ticks(st: *Studio) -> long {
+    if st.snap == 0 { return model.ticks_per_bar(st.doc.project) }
+    return SNAPS[st.snap] as long
+}
+
+snap_to(st: *Studio, tick: long) -> long {
+    long g = snap_ticks(st)
+    if g <= 0 { return tick }
+    return (tick + g / 2) / g * g
+}
+
+// Zoom by a factor with the tick under `x` staying where it is.
+zoom_by(st: *Studio, factor: float, x: float) {
+    held = (x + st.scroll_x) / st.px_per_tick
+    _set_scale(st, st.px_per_tick * factor)
+    st.scroll_x = held * st.px_per_tick - x
+    if st.scroll_x < 0.0 { st.scroll_x = 0.0 }
+    changed(st)
+}
+
+const MIN_SCALE: float = 0.0008      // 3 units to a bar of four
+const MAX_SCALE: float = 0.25
+_set_scale(st: *Studio, v: float) {
+    st.px_per_tick = v
+    if v < MIN_SCALE { st.px_per_tick = MIN_SCALE }
+    if v > MAX_SCALE { st.px_per_tick = MAX_SCALE }
+}
+
+// The sliders in the header, 0 to 1.
+set_hzoom(st: *Studio, v: float) { _set_scale(st, MIN_SCALE + (MAX_SCALE - MIN_SCALE) * v * v * v)  changed(st) }
+set_vzoom(st: *Studio, v: float) { st.row_h = 17.0 + v * 133.0  changed(st) }
+
+fit_song(st: *Studio) {
+    long end = model.project_end(st.doc.project)
+    if end > 0 { _set_scale(st, (st.lanes_w - 20.0) / end)  st.scroll_x = 0.0 }
+    changed(st)
+}
+
+row_height(st: *Studio, _i: int) -> float { return st.row_h }
+
+_shown(st: *Studio, i: int) -> bool { return st.returns_shown || st.doc.project.tracks[i].kind != TrackKind.Return }
+
+// Where a row starts, before scrolling.
+row_top(st: *Studio, i: int) -> float {
+    y = 0.0
+    for (k = 0; k < i; k++) { if _shown(st, k) { y = y + st.row_h } }
+    return y
+}
+
+tracks_height(st: *Studio) -> float { return row_top(st, st.doc.project.tracks.len) }
+
+// The track at `y` in the lanes, -1 past the last.
+row_at(st: *Studio, y: float) -> int {
+    for (i = 0; i < st.doc.project.tracks.len; i++) {
+        if _shown(st, i) {
+            top = row_top(st, i) - st.scroll_y
+            if y >= top && y < top + st.row_h { return i }
+        }
+    }
+    return -1
+}
+
+scroll_rows(st: *Studio, dx: float, dy: float) {
+    st.scroll_x = st.scroll_x + dx
+    st.scroll_y = st.scroll_y + dy
+    most = tracks_height(st) + st.row_h - st.lanes_h
+    if st.scroll_y > most { st.scroll_y = most }
+    if st.scroll_y < 0.0 { st.scroll_y = 0.0 }
+    if st.scroll_x < 0.0 { st.scroll_x = 0.0 }
+    changed(st)
+}
+
+// ── Notes ──────────────────────────────────────────────────────────────────
+
+set_notes(st: *Studio, clip: long, ns: Note[]) { run(st, SetMidiNotes { clip: clip, notes: ns }) }
+
+// A button of the piano roll's toolbar.
+note_tool(st: *Studio, what: string) {
+    p = st.doc.project
+    i, j = model.find_midi(p, st.clip)
+    if i < 0 { return }
+    m = p.tracks[i].midi[j]
+    if m.notes.len == 0 { return }
+    long grid = snap_ticks(st)
+    if grid <= 0 || st.snap == 0 { grid = 240 }
+    if what == "Quantize" { set_notes(st, m.id, notes.quantize(m.notes, grid, st.quantize)) }
+    if what == "Humanize" { set_notes(st, m.id, notes.humanize(m.notes, 0.5, st.doc.revision, m.length)) }
+    if what == "Reverse" { set_notes(st, m.id, notes.reverse(m.notes, m.length)) }
+    if what == "Legato" { set_notes(st, m.id, notes.legato(m.notes, m.length)) }
+    if what == "Up" { set_notes(st, m.id, notes.transpose(m.notes, 1)) }
+    if what == "Down" { set_notes(st, m.id, notes.transpose(m.notes, -1)) }
+    if what == "Double" {
+        Command[] parts = []
+        parts.push(ResizeMidiClip { clip: m.id, start: m.start, length: m.length * 2 })
+        parts.push(SetMidiNotes { clip: m.id, notes: notes.double(m.notes, m.length) })
+        run(st, Batch { label: "Double Clip", commands: parts })
+    }
+}
+
+// ── A menu, and a question ─────────────────────────────────────────────────
+
+item(id: int, label: string, keys: string, on: bool) -> MenuItem {
+    return MenuItem { label: label, keys: keys, on: on, rule: false, id: id }
+}
+rule() -> MenuItem { return MenuItem { label: "", keys: "", on: false, rule: true, id: -1 } }
+
+// Put up `items` with their corner at (x, y) of the window.
+open_menu(st: *Studio, items: @keep MenuItem[], x: float, y: float, pick: @keep fn) {
+    st.menu = items
+    st.menu_x = x
+    st.menu_y = y
+    st.menu_pick = pick
+    changed(st)
+}
+
+close_menu(st: *Studio) {
+    MenuItem[] none_ = []
+    st.menu = none_
+    changed(st)
+}
+
+pick_menu(st: *Studio, id: int) {
+    f = st.menu_pick
+    close_menu(st)
+    call(f, id)
+}
+
+ask(st: *Studio, title: string, text: string, done: @keep fn) {
+    st.ask_title = title
+    st.ask_text = text
+    st.ask_done = done
+    changed(st)
+}
+
+answer(st: *Studio, text: string) {
+    if st.ask_title == "" { return }
+    f = st.ask_done
+    st.ask_title = ""
+    changed(st)
+    call(f, text)
+}
+
+cancel_ask(st: *Studio) { st.ask_title = ""  changed(st) }
+
+// ── Files ──────────────────────────────────────────────────────────────────
+
+title(st: *Studio) -> string {
+    if document.is_dirty(st.doc) { return "${st.doc.project.name} •" }
+    return st.doc.project.name
+}
+
+song_folder(st: *Studio) -> string {
+    if st.folder != "" { return path.dirname(st.folder) }
+    return st.files_dir
+}
+
+// Show another project: its history begins here.
+adopt(st: *Studio, p: @keep *Project, folder: string) {
+    player.stop(st.player, st.doc.project)
+    st.doc = document.new_document(p)
+    st.folder = folder
+    st.clip = 0
+    st.track = 0
+    st.scroll_x = 0.0
+    st.scroll_y = 0.0
+    if p.tracks.len > 0 { st.track = p.tracks[0].id }
+    player.locate(st.player, p, 0)
+    changed(st)
+}
+
+new_song(st: *Studio) { adopt(st, model.default_project(), "")  say(st, "")  changed(st) }
+
+open_song(st: *Studio) {
+    f = st.host.choose_folder
+    string dir = call(f, "Open project")
+    if dir == "" { return }
+    g = st.host.load
+    string text = call(g, dir)
+    if text == "" { say(st, "There is no project in ${dir}")  changed(st)  return }
+    p, err = persist.from_json(text)
+    if err != "" { say(st, err)  changed(st)  return }
+    missing = 0
+    read = st.host.read_sound
+    for a in p.assets {
+        Sound s = call(read, a.path)
+        if s.frames > 0 { render.load_sound(st.mix, a.id, s) } else { missing = missing + 1 }
+    }
+    adopt(st, p, dir)
+    lost = persist.left_out(text)
+    if missing > 0 { say(st, "${missing} audio files are missing") }
+    if lost != "" { say(st, "This port does not know, and would not save: ${lost}") }
+    changed(st)
+}
+
+save_song(st: *Studio) {
+    if st.folder == "" { save_as(st)  return }
+    f = st.host.save
+    string err = call(f, st.doc.project as ptr, st.folder)
+    if err != "" { say(st, "Not saved: ${err}")  changed(st)  return }
+    document.mark_saved(st.doc)
+    say(st, "Saved")
+    changed(st)
+}
+
+save_as(st: *Studio) {
+    f = st.host.choose_save
+    string to = call(f, "Save project as", "${st.doc.project.name}${persist.EXTENSION}")
+    if to == "" { return }
+    if string.ends_with(to, persist.EXTENSION) == 0 { to = "${to}${persist.EXTENSION}" }
+    st.folder = to
+    base = path.basename(to)
+    st.doc.project.name = string.substring(base, 0, string.length(base) - string.length(persist.EXTENSION))
+    save_song(st)
+}
+
+import_audio(st: *Studio) {
+    f = st.host.choose_file
+    string from = call(f, "Import audio")
+    if from != "" { import_at(st, from, st.track, playhead(st)) }
+}
+
+// A file into the project, and a clip of it on `track` (a new audio track when
+// that is not one).
+import_at(st: *Studio, from: string, track: long, at: long) {
+    f = st.host.read_sound
+    Sound s = call(f, from)
+    if s.frames == 0 { say(st, "${path.basename(from)} is not a sound file this reads")  changed(st)  return }
+    p = st.doc.project
+    long id = p.next_id
+    name = path.basename(from)
+    if string.ends_with(string.to_lower(name), ".wav") == 1 { name = string.substring(name, 0, string.length(name) - 4) }
+    Command[] parts = []
+    parts.push(AddAsset { asset: Asset { id: id, path: from, relative: "", rate: s.rate * 1.0, channels: s.channels, frames: s.frames as long } })
+    long to = track
+    i = model.track_index(p, track)
+    fits = false
+    if i >= 0 { fits = p.tracks[i].kind == TrackKind.Audio }
+    if !fits {
+        to = id + 2
+        parts.push(AddTrack { index: -1, track: model.new_track(to, TrackKind.Audio, name, model.next_track_color(p)) })
+    }
+    parts.push(AddClip { track: to, clip: Clip { id: id + 1, asset: id, name: name, start: at, source_offset: 0, source_length: s.frames as long, gain: 1.0, disabled: false } })
+    render.load_sound(st.mix, id, s)
+    if run(st, Batch { label: "Import Audio", commands: parts }) { select_clip(st, id + 1) }
+}
+
+asset_sound(st: *Studio, id: long) -> Sound {
+    for (i = 0; i < st.mix.loaded.len; i++) { if st.mix.loaded[i].asset == id { return st.mix.loaded[i].sound } }
+    float[] none_ = []
+    return Sound { rate: 0, channels: 0, frames: 0, samples: none_ }
+}
+
+// The whole song, or its loop, as a WAV.
+export_mix(st: *Studio, bits: int, loop_only: bool) {
+    p = st.doc.project
+    long from = 0
+    long to = model.project_end(p)
+    if loop_only { from = p.loop_start  to = p.loop_end }
+    if to <= from { say(st, "There is nothing to export yet")  changed(st)  return }
+    f = st.host.choose_save
+    string out = call(f, "Export mix", "${p.name}.wav")
+    if out == "" { return }
+    // A renderer of its own: the one that is playing goes on undisturbed.
+    r = render.new_renderer(st.mix.rate)
+    for (i = 0; i < st.mix.loaded.len; i++) { render.load_sound(r, st.mix.loaded[i].asset, st.mix.loaded[i].sound) }
+    l, b = render.render_song(r, p, from, to)
+    w = st.host.write_sound
+    string err = call(w, out, l, b, l.len, r.rate, bits)
+    if err == "" { say(st, "Exported ${path.basename(out)}") } else { say(st, "Not exported: ${err}") }
+    changed(st)
+}

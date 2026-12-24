@@ -1,0 +1,66 @@
+// The piano roll's tools, by the notes they give back.
+import core.model (Note)
+import core.notes
+import std.spec
+
+two() -> Note[] {
+    Note[] ns = []
+    ns.push(Note { id: 1, pitch: 60, start: 100, length: 200, velocity: 90 })
+    ns.push(Note { id: 2, pitch: 64, start: 850, length: 100, velocity: 120 })
+    return ns
+}
+
+at(ns: Note[], i: int, start: long, length: long, what: string) {
+    spec.assert_eq_long(ns[i].start, start, "${what}: start")
+    spec.assert_eq_long(ns[i].length, length, "${what}: length")
+}
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "note tools") {
+        spec.it("quantize to the nearest line, or part of the way") callback {
+            q = notes.quantize(two(), 240, 1.0)
+            at(q, 0, 0, 200, "100 is nearer 0 than 240")
+            at(q, 1, 960, 100, "850 is nearer 960")
+            h = notes.quantize(two(), 240, 0.5)
+            at(h, 0, 50, 200, "half way")
+        }
+        spec.it("reverse within the clip, and twice is as before") callback {
+            r = notes.reverse(two(), 1920)
+            at(r, 0, 1620, 200, "the first is last")
+            at(notes.reverse(r, 1920), 0, 100, 200, "and back")
+        }
+        spec.it("hold each note to the next") callback {
+            l = notes.legato(two(), 1920)
+            at(l, 0, 100, 750, "to the second")
+            at(l, 1, 850, 1070, "to the end")
+        }
+        spec.it("double, with ids of their own") callback {
+            d = notes.double(two(), 1920)
+            spec.assert_eq(d.len, 4, "twice as many")
+            at(d, 2, 2020, 200, "a clip later")
+            spec.assert_eq(d[3].id, 4, "a new id")
+        }
+        spec.it("transpose all or none") callback {
+            u = notes.transpose(two(), 12)
+            spec.assert_eq(u[1].pitch, 76, "an octave up")
+            n = notes.transpose(two(), 64)
+            spec.assert_eq(n[0].pitch, 60, "one would leave the keyboard, so none move")
+        }
+        spec.it("humanize within reach, the same for the same seed") callback {
+            a = notes.humanize(two(), 1.0, 7, 1920)
+            b = notes.humanize(two(), 1.0, 7, 1920)
+            spec.assert_eq_long(a[0].start, b[0].start, "repeatable")
+            for (i = 0; i < 2; i++) {
+                spec.assert_true(a[i].start >= 0 && a[i].start < 1920, "in the clip")
+                spec.assert_true(a[i].velocity >= 1 && a[i].velocity <= 127, "a velocity")
+            }
+        }
+        spec.it("keep a velocity in range") callback {
+            v = notes.set_velocity(two(), 2, 400)
+            spec.assert_eq(v[1].velocity, 127, "at most 127")
+            spec.assert_eq(v[0].velocity, 90, "the other is as it was")
+        }
+    }
+    return spec.run_summary(fw)
+}

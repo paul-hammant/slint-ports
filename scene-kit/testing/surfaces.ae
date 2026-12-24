@@ -1,0 +1,122 @@
+// surfaces.ae: drive a running app's drawn surfaces by the names of their touch
+// areas, over AetherUIDriver. What a spec presses is where that area is now, and
+// what it reads is what is drawn.
+
+exports ( ready, press, press_right, press_double, drag, has, shows, wait_shows, count_like, text_right_of, type_into, press_button )
+
+import std.json
+import std.string
+import uidriver
+
+struct Spot { canvas: int  x: int  y: int  w: int  h: int }
+
+_text(o: ptr, k: string) -> string { v, _e = json.object_get(o, k)  if v == null { return "" } return json.get_string(v) or "" }
+_num(o: ptr, k: string) -> int { v, _e = json.object_get(o, k)  if v == null { return 0 } return json.get_int(v) }
+_flag(o: ptr, k: string) -> bool { v, _e = json.object_get(o, k)  if v == null { return false } return json.get_bool(v) == 1 }
+
+// Each node of `kind` on a visible canvas, front canvas last: |canvas, node|.
+_each(kind: string, see: fn) {
+    ws, err = json.parse(uidriver.get_body("/widgets"))
+    if err != "" { return }
+    for (i = 0; i < json.array_size(ws); i++) {
+        w, _e = json.array_get(ws, i)
+        if _text(w, "type") == "canvas" && _flag(w, "visible") {
+            c = _num(w, "canvas")
+            ns, bad = json.parse(uidriver.get_body("/canvas/${c}/nodes"))
+            if bad == "" {
+                for (k = 0; k < json.array_size(ns); k++) {
+                    n, _e2 = json.array_get(ns, k)
+                    if _text(n, "kind") == kind { call(see, c, n) }
+                }
+                json.free(ns)
+            }
+        }
+    }
+    json.free(ws)
+}
+
+_find(label: string) -> Spot {
+    out = Spot { canvas: 0, x: 0, y: 0, w: 0, h: 0 }
+    _each("touch", |c: int, n: ptr| {
+        if _text(n, "text") == label { out = Spot { canvas: c, x: _num(n, "x"), y: _num(n, "y"), w: _num(n, "w"), h: _num(n, "h") } }
+    })
+    return out
+}
+
+ready() { uidriver.wait_server()  has("") }
+
+has(label: string) -> bool { s = _find(label)  return s.canvas > 0 }
+
+_at(s: Spot, verb: string, dx: int, dy: int) {
+    uidriver.post_ok("/canvas/${s.canvas}/${verb}?x=${s.x + s.w / 2 + dx}&y=${s.y + s.h / 2 + dy}", "canvas ${verb}")
+}
+
+// False when there is no such area to press.
+press(label: string) -> bool {
+    s = _find(label)
+    if s.canvas == 0 { return false }
+    _at(s, "click", 0, 0)
+    _at(s, "release", 0, 0)
+    return true
+}
+
+press_right(label: string) -> bool { return _one(label, "rightclick") }
+press_double(label: string) -> bool { return _one(label, "dblclick") }
+_one(label: string, verb: string) -> bool {
+    s = _find(label)
+    if s.canvas == 0 { return false }
+    _at(s, "move", 0, 0)
+    _at(s, verb, 0, 0)
+    return true
+}
+
+drag(label: string, dx: int, dy: int) -> bool {
+    s = _find(label)
+    if s.canvas == 0 { return false }
+    _at(s, "click", 0, 0)
+    _at(s, "move", dx / 2, dy / 2)
+    _at(s, "move", dx, dy)
+    _at(s, "release", dx, dy)
+    return true
+}
+
+shows(text: string) -> bool {
+    found = false
+    _each("text", |_c: int, n: ptr| { if _text(n, "text") == text { found = true } })
+    return found
+}
+
+wait_shows(text: string, tries: int) -> bool {
+    for (i = 0; i < tries; i++) {
+        if shows(text) { return true }
+        sleep(100)
+    }
+    return false
+}
+
+// How many touch areas have names that begin so.
+count_like(start: string) -> int {
+    n = 0
+    _each("touch", |_c: int, k: ptr| { if string.starts_with(_text(k, "text"), start) == 1 { n = n + 1 } })
+    return n
+}
+
+// The nearest text to the right of `label` on its line: a field's value.
+text_right_of(label: string) -> string {
+    lx = -1
+    ly = -1
+    lc = 0
+    _each("text", |c: int, n: ptr| { if lx < 0 && _text(n, "text") == label { lx = _num(n, "x")  ly = _num(n, "y")  lc = c } })
+    best = 1000000
+    out = ""
+    _each("text", |c: int, n: ptr| {
+        x = _num(n, "x")
+        dy = _num(n, "y") - ly
+        if c == lc && x > lx && x < best && dy < 6 && dy > -6 { best = x  out = _text(n, "text") }
+    })
+    return out
+}
+
+// The last native field, or button of that name: a dialog's.
+type_into(text: string) { uidriver.post_ok("/widget/${uidriver.widget_id_last_of("textfield", "")}/set_text?v=${text}", "type") }
+press_button(name: string) { uidriver.click_widget(uidriver.widget_id_last_of("button", name)) }

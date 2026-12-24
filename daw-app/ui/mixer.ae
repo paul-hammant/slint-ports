@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// mixer.ae: a strip for each track and the master, in place of the bottom panel.
+
+exports ( mixer_panel, STRIP_W )
+
+import scenekit.paint
+import scenekit.scene
+import scenekit.scene (within, element, clipped, text_in, text_at, text_elided, path_icon, tint, wash, touch_area, clicked,
+    dragged, double_clicked, scrolled, width_of, height_of, hovering)
+import core.command (SetTrackPan, SetMasterMute, Flag)
+import core.model
+import core.model (Track, TrackKind)
+import core.taper
+import engine.render
+import ui.icons
+import ui.inspector
+import ui.studio
+import ui.studio (Studio)
+import ui.tokens
+import ui.widgets
+import ui.widgets (knob, readout, strip_button, fader_strip)
+
+const U: float = 0.85
+const STRIP_W: float = 91.8       // 108 points
+const HEAD: float = 26.5
+
+mixer_panel(_ctx: ptr, st: *Studio) {
+    w = width_of(_ctx)
+    h = height_of(_ctx)
+    p = st.doc.project
+    element(_ctx, 6.0, 5.0, 80.0, 17.0) {
+        text_at(0.0, 9.0, "Clip", 10.0, paint.BOLD, 0x6c6d71)
+        text_at(25.0, 9.0, "Devices", 10.0, paint.BOLD, 0x6c6d71)
+        touch_area("Back to clip and devices") { clicked() callback { st.mixer = false  studio.changed(st) } }
+    }
+    text_at(_ctx, 82.0, 14.0, "Mixer", 10.0, paint.BOLD, tokens.BRIGHT)
+    tint(_ctx, 0.0, HEAD, w, 0.5, tokens.SEPARATOR, 1.0)
+    view = w - STRIP_W
+    clipped(_ctx, 0.0, HEAD, view, h - HEAD - 1.0) callback |box: ptr| {
+        within(box) {
+            touch_area("Strips") {
+                scrolled() callback |dx: float, dy: float| {
+                    most = (p.tracks.len + 1) * STRIP_W - view
+                    st.mixer_x = st.mixer_x + (dx + dy) * 30.0
+                    if st.mixer_x > most { st.mixer_x = most }
+                    if st.mixer_x < 0.0 { st.mixer_x = 0.0 }
+                    studio.changed(st)
+                }
+            }
+            for (i = 0; i < p.tracks.len; i++) {
+                element(i * STRIP_W - st.mixer_x, 0.0, STRIP_W, h - HEAD) { _strip(st, i) }
+            }
+            element(p.tracks.len * STRIP_W - st.mixer_x, 0.0, STRIP_W, h - HEAD) {
+                ink = 0x76777b
+                if hovering("Add track to mixer") { ink = 0xb9babd }
+                path_icon(icons.PLUS, STRIP_W / 2.0 - 6.5, h / 2.0 - 32.0, 13.0, 1.4, ink)
+                element(0.0, h / 2.0 - 16.0, STRIP_W, 14.0) { text_in("Add track", 10.2, paint.BOLD, paint.CENTER, ink) }
+                touch_area("Add track to mixer") { clicked() callback { studio.add_track(st, TrackKind.Audio) } }
+            }
+        }
+    }
+    element(_ctx, view, HEAD, STRIP_W, h - HEAD - 1.0) { _master(st) }
+}
+
+_name_bar(_ctx: ptr, name: string, hex: int, ink: int) {
+    wash(_ctx, 0.0, 0.0, STRIP_W - 0.85, 17.0, 0.0, hex, 1.0)
+    text_elided(_ctx, 6.8, 8.5, STRIP_W - 14.0, name, 10.2, paint.BOLD, ink)
+}
+
+_strip(_ctx: ptr, st: *Studio, i: int) {
+    p = st.doc.project
+    t = p.tracks[i]
+    id = t.id
+    h = height_of(_ctx)
+    hex = model.track_color(t.color)
+    if id == st.track { tint(_ctx, 0.0, 0.0, STRIP_W, h, tokens.HEADER_SELECTED, 1.0) }
+    touch_area(_ctx, "Strip ${id}") { clicked() callback { studio.select_track(st, id) } }
+    _name_bar(_ctx, t.name, hex, paint.darker(hex, 4.5))
+    foot = h - 26.0 * U
+    canvas = h - 234.0 * U
+    gain_y = h - 280.0 * U
+    element(_ctx, 6.8, h - 302.0 * U, STRIP_W - 14.0, 18.7) {
+        n = t.sends.len
+        words = "Sends"
+        if n > 0 { words = "Sends · ${n}" }
+        text_at(1.7, 9.0, words, 8.5, paint.BOLD, 0x76777b)
+        touch_area("Sends of strip ${id}") { clicked() callback { st.mixer = false  st.inspector_tab = 1  studio.select_track(st, id) } }
+        element(STRIP_W - 30.0, 2.0, 14.0, 14.0) {
+            path_icon(icons.PLUS, 2.0, 2.0, 9.0, 1.5, 0xcfcfd1)
+            touch_area("New return from strip ${id}") { clicked() callback { studio.add_return(st, id) } }
+        }
+    }
+    // The first return is set off from the tracks before it.
+    if t.kind == TrackKind.Return && i > 0 { if p.tracks[i - 1].kind != TrackKind.Return { tint(_ctx, 0.0, 0.0, 1.7, h, 0x5a5b60, 1.0) } }
+    knob(_ctx, 5.0, gain_y + 3.0, 34.0, (t.pan + 1.0) / 2.0, 0.5, tokens.WHITE, "Pan of strip ${id}",
+        |v: float, phase: int| {
+            studio.run(st, SetTrackPan { track: id, pan: v * 2.0 - 1.0 })
+            if phase == scene.DRAG_END { studio.end_gesture(st) }
+        },
+        || { studio.run(st, SetTrackPan { track: id, pan: 0.0 })  studio.end_gesture(st) })
+    readout(_ctx, 49.3, gain_y + 14.0, 34.0, 15.3, taper.db_short(taper.gain_to_db(t.gain)), true, 0xcfcfd1)
+    l, r = render.level_of(st.mix, id)
+    fader_strip(_ctx, 6.8, canvas, 170.0, inspector.fader_of(t.gain), inspector.level_at(l), inspector.level_at(r), hex, "Fader ${id}",
+        |pos: float, phase: int| {
+            studio.set_gain(st, id, taper.db_to_gain(taper.db_from_fader(pos)))
+            if phase == scene.DRAG_END { studio.end_gesture(st) }
+        },
+        || { studio.set_gain(st, id, 1.0)  studio.end_gesture(st) })
+    strip_button(_ctx, 13.6, foot, false, "M", t.mute, 0x1253ff, "Mute strip ${id}") callback { studio.toggle_flag(st, id, Flag.Mute) }
+    strip_button(_ctx, 32.3, foot, false, "S", t.solo, 0xf1f607, "Solo strip ${id}") callback { studio.toggle_flag(st, id, Flag.Solo) }
+    _peak(_ctx, foot, l, r)
+    tint(_ctx, STRIP_W - 0.85, 0.0, 0.85, h, tokens.WHITE, 0.08)
+}
+
+_peak(_ctx: ptr, foot: float, l: float, r: float) {
+    top = l
+    if r > top { top = r }
+    readout(_ctx, 49.3, foot - 1.0, 34.0, 15.3, taper.db_short(taper.gain_to_db(top)), false, 0x9a9b9d)
+}
+
+_master(_ctx: ptr, st: *Studio) {
+    p = st.doc.project
+    h = height_of(_ctx)
+    tint(_ctx, 0.0, 0.0, STRIP_W, h, tokens.PANEL, 1.0)
+    tint(_ctx, 0.0, 0.0, 0.85, h, tokens.WHITE, 0.08)
+    _name_bar(_ctx, "Master", tokens.MASTER, 0x111215)
+    foot = h - 26.0 * U
+    readout(_ctx, 49.3, h - 280.0 * U + 14.0, 34.0, 15.3, taper.db_short(taper.gain_to_db(p.master_gain)), true, 0xcfcfd1)
+    l, r = render.level_of(st.mix, 0)
+    fader_strip(_ctx, 6.8, h - 234.0 * U, 170.0, inspector.fader_of(p.master_gain), inspector.level_at(l), inspector.level_at(r), tokens.MASTER, "Master fader",
+        |pos: float, phase: int| {
+            studio.set_gain(st, 0, taper.db_to_gain(taper.db_from_fader(pos)))
+            if phase == scene.DRAG_END { studio.end_gesture(st) }
+        },
+        || { studio.set_gain(st, 0, 1.0)  studio.end_gesture(st) })
+    strip_button(_ctx, 13.6, foot, false, "M", p.master_mute, 0x1253ff, "Mute master") callback { studio.run(st, SetMasterMute { mute: !p.master_mute }) }
+    _peak(_ctx, foot, l, r)
+}

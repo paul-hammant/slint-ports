@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// demo.ae: a short song of this port's own, so there is something to hear and
+// to take apart. Everything in it is made with the built-in synth and devices.
+
+exports ( demo_song )
+
+import core.devices
+import core.model
+import core.model (Project, Track, TrackKind, MidiClip, Note, Send, Section, Device)
+
+const BAR: long = 3840
+
+_track(p: *Project, name: string, kind: TrackKind, color: int) -> int {
+    p.tracks.push(model.new_track(model.alloc_id(p), kind, name, color))
+    return p.tracks.len - 1
+}
+
+// `steps` is pitch, start and length in sixteenths, three numbers a note; each
+// clip is `bars` long and stands at each of `at`, counted in bars from 0.
+_part(p: *Project, track: int, name: string, bars: int, steps: int[], at: int[]) {
+    for b in at {
+        Note[] ns = []
+        for (i = 0; i + 2 < steps.len; i = i + 3) {
+            ns.push(Note { id: i / 3 + 1, pitch: steps[i], start: steps[i + 1] * 240, length: steps[i + 2] * 240 - 20, velocity: 84 + (i * 7) % 40 })
+        }
+        p.tracks[track].midi.push(MidiClip { id: model.alloc_id(p), name: name, start: b * BAR, length: bars * BAR, disabled: false, notes: ns })
+    }
+}
+
+_device(p: *Project, track: int, kind: string, ids: string[], values: float[]) {
+    d = devices.new_device(model.alloc_id(p), devices.find(kind))
+    for (i = 0; i < d.params.len; i++) { for (k = 0; k < ids.len; k++) { if d.params[i].id == ids[k] { d.params[i].value = values[k] } } }
+    p.tracks[track].devices.push(d)
+}
+
+demo_song() -> *Project {
+    p = model.new_project()
+    p.name = "Night Bus"
+    p.bpm = 112.0
+    p.key_root = 9
+    p.key_minor = true
+    p.loop_end = BAR * 4
+
+    kick = _track(p, "Kick", TrackKind.Instrument, 0)
+    bass = _track(p, "Bass", TrackKind.Instrument, 7)
+    keys = _track(p, "Keys", TrackKind.Instrument, 5)
+    lead = _track(p, "Lead", TrackKind.Instrument, 2)
+    echo = _track(p, "Echo", TrackKind.Return, 6)
+
+    p.tracks[kick].synth.wave = 3
+    p.tracks[kick].synth.cutoff = 400.0
+    p.tracks[kick].synth.decay = 0.14
+    p.tracks[kick].synth.sustain = 0.0
+    p.tracks[kick].synth.release = 0.05
+    p.tracks[bass].synth.cutoff = 520.0
+    p.tracks[bass].synth.resonance = 0.35
+    p.tracks[bass].synth.release = 0.08
+    p.tracks[keys].synth.wave = 2
+    p.tracks[keys].synth.attack = 0.03
+    p.tracks[keys].synth.release = 0.6
+    p.tracks[keys].gain = 0.6
+    p.tracks[lead].synth.wave = 1
+    p.tracks[lead].synth.cutoff = 1800.0
+    p.tracks[lead].gain = 0.32
+    p.tracks[lead].pan = 0.2
+    p.tracks[keys].pan = -0.2
+    p.tracks[kick].gain = 1.3
+
+    _part(p, kick, "Four", 1, [33, 0, 2, 33, 4, 2, 33, 8, 2, 33, 12, 2], [2, 3, 4, 5, 6, 7, 8, 9, 12, 13, 14, 15])
+    _part(p, bass, "Bass verse", 2, [33, 0, 3, 33, 6, 2, 36, 10, 2, 31, 14, 2, 29, 16, 3, 29, 22, 2, 31, 26, 2, 31, 30, 2], [2, 4, 6, 8, 12, 14])
+    _part(p, keys, "Pads", 4, [57, 0, 16, 60, 0, 16, 64, 0, 16, 53, 16, 16, 57, 16, 16, 60, 16, 16, 55, 32, 16, 59, 32, 16, 62, 32, 16, 52, 48, 16, 56, 48, 16, 59, 48, 16], [0, 4, 8, 12])
+    _part(p, lead, "Hook", 2, [76, 0, 2, 74, 3, 2, 72, 6, 4, 69, 12, 2, 72, 16, 2, 74, 19, 2, 76, 22, 6], [6, 8, 12, 14])
+
+    _device(p, bass, "distortion", ["drive", "mix"], [18.0, 45.0])
+    _device(p, keys, "auto-filter", ["frequency", "resonance"], [2400.0, 0.1])
+    _device(p, echo, "delay", ["timeMs", "feedback", "mix"], [401.8, 42.0, 100.0])
+    to = p.tracks[echo].id
+    p.tracks[lead].sends.push(Send { target: to, level: 0.55, pre: false })
+    p.tracks[keys].sends.push(Send { target: to, level: 0.2, pre: false })
+
+    p.sections.push(Section { id: model.alloc_id(p), name: "Intro", color: 0x72b5d7, length: BAR * 2 })
+    p.sections.push(Section { id: model.alloc_id(p), name: "Verse", color: 0x5ee68f, length: BAR * 4 })
+    p.sections.push(Section { id: model.alloc_id(p), name: "Chorus", color: 0xec5c9f, length: BAR * 4 })
+    p.sections.push(Section { id: model.alloc_id(p), name: "Break", color: 0xe3aa4b, length: BAR * 2 })
+    p.sections.push(Section { id: model.alloc_id(p), name: "Chorus", color: 0xec5c9f, length: BAR * 4 })
+    return p
+}

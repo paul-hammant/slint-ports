@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// browser.ae: what can be put in the song. Devices, by kind, and the sound
+// files of a folder; the search field above them is a native one (main.ae).
+
+exports ( browser, FileRow )
+
+import scenekit.paint
+import scenekit.scene
+import scenekit.scene (within, element, clipped, text_at, text_in, text_elided, path_icon, tint, wash, bordered,
+    touch_area, clicked, double_clicked, scrolled, width_of, height_of, hovering)
+import core.devices
+import core.model (TrackKind)
+import std.string
+import ui.icons
+import ui.studio
+import ui.studio (Studio)
+import ui.tokens
+import ui.widgets
+import ui.widgets (panel, text_button)
+
+struct FileRow { name: string  path: string  folder: bool }
+
+const TABS[] = ["Instruments", "Effects"]
+
+// `list` is || -> FileRow[], the folder shown in Files.
+browser(_ctx: ptr, st: *Studio, list: @keep fn) {
+    w = width_of(_ctx)
+    h = height_of(_ctx)
+    panel(_ctx, 0.0, 0.0, w, h) {
+        text_button(10.0, 6.0, 46.0, 15.0, "Devices", 10.2, st.section == 0, "Browse devices") callback { st.section = 0  studio.changed(st) }
+        text_button(62.0, 6.0, 30.0, 15.0, "Files", 10.2, st.section == 1, "Browse files") callback { st.section = 1  studio.changed(st) }
+        tint(0.0, 27.0, w, 0.5, tokens.SEPARATOR, 1.0)
+        if st.section == 0 { _devices(st, w, h) } else { _files(st, w, h, list) }
+    }
+}
+
+_matches(st: *Studio, name: string) -> bool {
+    return st.search == "" || string.contains(string.to_lower(name), string.to_lower(st.search)) == 1
+}
+
+_devices(_ctx: ptr, st: *Studio, w: float, h: float) {
+    for (i = 0; i < 2; i++) {
+        text_button(_ctx, 10.0 + i * 68.0, 67.0, 62.0, 14.0, TABS[i], 9.35, st.browser_tab == i, TABS[i]) callback { st.browser_tab = i  studio.changed(st) }
+        if st.browser_tab == i { tint(_ctx, 10.0 + i * 68.0, 82.5, 54.0 - i * 20.0, 1.7, tokens.WHITE, 1.0) }
+    }
+    tint(_ctx, 0.0, 84.0, w, 0.5, tokens.SEPARATOR, 1.0)
+    y = 90.0
+    if st.browser_tab == 0 {
+        if _matches(st, "Synth") {
+            _row(_ctx, w, y, "Synth", icons.KEYS, 0, "Synth, on a new instrument track") callback { studio.add_track(st, TrackKind.Instrument)  st.tab = 1  studio.changed(st) }
+        } else { _nothing(_ctx, w) }
+        return
+    }
+    group = ""
+    shown = 0
+    // The groups in the order their first device comes.
+    for (g = 0; g < devices.DEVICE_COUNT; g++) {
+        first = true
+        for (k = 0; k < g; k++) { if devices.group_of(k) == devices.group_of(g) { first = false } }
+        if first {
+            group = devices.group_of(g)
+            headed = false
+            for (k = 0; k < devices.DEVICE_COUNT; k++) {
+                name = devices.name_of(k)
+                if devices.group_of(k) == group && _matches(st, name) {
+                    if !headed {
+                        path_icon(_ctx, icons.FOLDER, 12.0, y + 3.0, 12.0, 1.2, tokens.TERTIARY)
+                        text_at(_ctx, 30.0, y + 9.0, group, 9.5, paint.BOLD, tokens.TEXT)
+                        y = y + 20.0
+                        headed = true
+                    }
+                    _row(_ctx, w, y, name, icons.EFFECT, 1, "${name}, on the selected track") callback { studio.add_device(st, k) }
+                    y = y + 20.0
+                    shown = shown + 1
+                }
+            }
+        }
+    }
+    if shown == 0 { _nothing(_ctx, w) }
+}
+
+_nothing(_ctx: ptr, w: float) { element(_ctx, 0.0, 110.0, w, 16.0) { text_in("Nothing by that name", 9.35, paint.BOLD, paint.CENTER, 0x81838a) } }
+
+// A double click puts it in the song.
+_row(_ctx: ptr, w: float, y: float, name: string, icon: string, depth: int, label: string, use: @keep fn) {
+    element(_ctx, 4.0, y, w - 8.0, 19.0) {
+        if hovering(label) { wash(0.0, 0.0, w - 8.0, 19.0, 4.0, 0x2a2b30, 1.0) }
+        x = 8.0 + depth * 14.0
+        path_icon(icon, x, 3.5, 12.0, 1.2, tokens.TERTIARY)
+        text_elided(x + 18.0, 9.5, w - x - 34.0, name, 9.5, paint.BOLD, tokens.TEXT)
+        touch_area(label) { double_clicked() callback { call(use) } }
+    }
+}
+
+_files(_ctx: ptr, st: *Studio, w: float, h: float, list: @keep fn) {
+    text_elided(_ctx, 10.0, 74.0, w - 20.0, st.files_dir, 8.5, paint.REGULAR, 0x81838a)
+    tint(_ctx, 0.0, 84.0, w, 0.5, tokens.SEPARATOR, 1.0)
+    FileRow[] rows = call(list)
+    clipped(_ctx, 0.0, 85.0, w, h - 86.0) callback |box: ptr| {
+        within(box) {
+            touch_area("File list") {
+                scrolled() callback |_dx: float, dy: float| {
+                    st.files_y = st.files_y + dy * 20.0
+                    if st.files_y < 0.0 { st.files_y = 0.0 }
+                    studio.changed(st)
+                }
+            }
+            y = 5.0 - st.files_y
+            n = 0
+            for f in rows {
+                if f.folder || _matches(st, f.name) {
+                    if y > -20.0 && y < h {
+                        icon = icons.WAVE
+                        if f.folder { icon = icons.FOLDER }
+                        _row(w, y, f.name, icon, 0, "File ${f.name}") callback {
+                            if f.folder { st.files_dir = f.path  st.files_y = 0.0  studio.changed(st) }
+                            else { studio.import_at(st, f.path, st.track, studio.playhead(st)) }
+                        }
+                    }
+                    y = y + 20.0
+                    n = n + 1
+                }
+            }
+            if n == 0 { element(0.0, 30.0, w, 16.0) { text_in("No sound files here", 9.35, paint.BOLD, paint.CENTER, 0x81838a) } }
+        }
+    }
+}
