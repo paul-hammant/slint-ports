@@ -26,7 +26,10 @@ instruments and effects, and recording. It is a port of
 *A drum loop made at 100 to the minute in a song at 112. The pins hold two of its hits to
 the beat, one of them early.*
 
-![The same window in light colours](screenshots/light.png)
+![An equaliser's large window, with its meters](screenshots/window.png)
+*An effect's large window, with all its controls and its meters.*
+
+![The mixer in light colours](screenshots/light.png)
 *The light theme, from the gear menu.*
 
 ## A slice of the engine

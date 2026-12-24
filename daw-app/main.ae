@@ -34,6 +34,7 @@ import ui (window, zstack, vstack, hstack, text, btn, textfield, spacer, weight,
     corner_radius, font_size, font_bold, enable_test_server)
 import ui.bottom (bottom_panel)
 import ui.browser (browser)
+import ui.device_window (device_window, window_size, WINDOW_W)
 import ui.header (header)
 import ui.host
 import ui.session
@@ -101,6 +102,7 @@ main() {
                 ui.style_font_size(status, 8.5)
                 studio.watch(st, || { ui.set_text(status, st.status) }, false)
             }
+            _device(st, z)
             over = surface(1200, 700) callback |root: ptr| { menu_layer(root, st.menu, _skin(), || { studio.changed(st) }) }
             _live(st, over, z, false)
             shown = surface_widget(over)
@@ -124,7 +126,7 @@ main() {
                 studio.moved(st)
             }
             // Meters alone need no more than this.
-            if !going && beat % (REDRAW * 5) == 0 && desk.listening(st.desk) { studio.moved(st) }
+            if !going && beat % (REDRAW * 5) == 0 && (st.opened != 0 || desk.listening(st.desk)) { studio.moved(st) }
         }
         if os_getenv("AETHER_UI_TEST_PORT") != null { enable_test_server(9222)  studio.changed(st) }
     }
@@ -148,6 +150,22 @@ _native(st: *Studio, hex: int, put_: @keep fn) {
     }
     studio.watch(st, || { call(paint_) }, false)
     call(paint_)
+}
+
+// A device's large window, where it has been moved to.
+_device(_ctx: ptr, st: *Studio, z: float) {
+    s = surface(_ctx, _px(WINDOW_W as int, z), 300) callback |root: ptr| { device_window(root, st) }
+    _live(st, s, z, true)
+    pane = surface_widget(s)
+    put_ = || {
+        w, h = window_size(st)
+        ui.set_hidden(pane, _is(w == 0.0))
+        if w == 0.0 { return }
+        ui.set_height(pane, _px(h as int, z))
+        ui.zstack_place(pane, _px(st.window_x as int, z), _px(st.window_y as int, z))
+    }
+    call(put_)
+    studio.watch(st, || { call(put_) }, false)
 }
 
 // The browser, with a native field over its place for one.
@@ -237,5 +255,5 @@ _keys(st: *Studio) {
     ui.shortcut_when("M", free, || { if st.track > 0 { studio.toggle_flag(st, st.track, Flag.Mute) } })
     ui.shortcut_when("A", free, || { studio.toggle_lanes(st) })
     ui.shortcut_when("B", free, || { st.auto.draw = !st.auto.draw  studio.changed(st) })
-    ui.shortcut_when("Escape", free, || { studio.close_menu(st) })
+    ui.shortcut_when("Escape", free, || { if menu.is_shown(st.menu) { studio.close_menu(st) } else if st.opened != 0 { studio.open_device(st, 0) } })
 }

@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// device_window.ae: an effect's large window: its picture with room to work in, the
+// level going in and coming out beside it, and under it every control it has. It is
+// moved by its title.
+
+exports ( device_window, window_size, WINDOW_W )
+
+import core.automation
+import core.command (SetDeviceEnabled)
+import core.devices
+import core.links
+import core.meters
+import core.meters (Meters)
+import core.model
+import core.model (Device, Track)
+import core.presets
+import core.windows
+import core.windows (Row, Group)
+import scenekit.paint
+import scenekit.scene
+import scenekit.scene (element, rectangle, bordered, faded, text_at, text_in, tint, wash, touch_area, dragged, width_of, height_of)
+import std.math
+import ui.device_dials (dial, preset_strip, CELL)
+import ui.device_picture (effect_picture)
+import ui.icons
+import ui.lanes (offer)
+import ui.studio
+import ui.studio (Studio)
+import ui.tokens
+import ui.widgets (icon_button, switch_, text_button)
+
+const WINDOW_W: float = 816.0
+const TITLE_H: float = 24.0
+const BAR_H: float = 34.0
+const ROW_H: float = 88.0
+const NAMED: float = 16.0                // more, for a row whose groups have names
+const TALLEST: float = 640.0
+const EDGE: float = 12.0
+const ACROSS: int = 12                   // controls to a row
+const METERS_W: float = 112.0
+const PITCH: float = 39.0               // from one meter to the next
+const LARGE: float = 41.0
+const SMALL: float = 34.0
+const WELL: int = 0x0e0e11
+const MUTE: int = 0xa6a8ad
+const TICKS[] = [12, 6, 0, -12, -24, -36, -48]
+
+// Which of its two meters a device has a use for.
+_metered(kind: string) -> int {
+    if kind == "lfo" || kind == "trance-gate" { return 0 }
+    if kind == "tuner" || kind == "spectrum" { return 1 }
+    return 2
+}
+
+_rows(st: *Studio, d: Device) -> Row[] {
+    def = devices.find(d.kind)
+    laid = studio.laid_out(st, def)
+    return windows.rows_of(windows.groups_of(d, def, laid.pages, laid.bands, studio.page_of(st, d.id), studio.band_of(st, d.id)), ACROSS)
+}
+_tall(r: Row) -> float {
+    for g in r.groups { if g.name != "" { return ROW_H + NAMED } }
+    return ROW_H
+}
+
+// The device whose window is open, as it is now, on its track; false for none.
+_opened(st: *Studio) -> (Track, int, bool) {
+    i, j = model.find_device(st.doc.project, st.opened)
+    if st.opened == 0 || i < 0 { return Track { id: 0 }, 0, false }
+    t = studio.track_now(st, i)
+    t.devices = links.settled(t.devices)     // the knobs are where the macros have them
+    return t, j, true
+}
+
+// How large it is, in units; nothing when there is none.
+window_size(st: *Studio) -> (float, float) {
+    t, j, any = _opened(st)
+    if !any { return 0.0, 0.0 }
+    under = 0.0
+    for r in _rows(st, t.devices[j]) { under = under + _tall(r) + 6.0 }
+    return WINDOW_W, TITLE_H + BAR_H + _picture_h(under) + under + EDGE
+}
+_picture_h(under: float) -> float { return math.max_float(150.0, math.min_float(330.0, TALLEST - TITLE_H - BAR_H - EDGE - under)) }
+
+device_window(_ctx: ptr, st: *Studio) {
+    t, j, any = _opened(st)
+    if !any { return }
+    d = t.devices[j]
+    w = width_of(_ctx)
+    h = height_of(_ctx)
+    hex = model.track_color(t.color)
+    rectangle(_ctx, 0.0, 0.0, w, h, 7.0, WELL)
+    _title(_ctx, st, t, d, w)
+    _bar(_ctx, st, t, d, w, hex)
+    inner = _ctx
+    if !d.enabled { inner = faded(_ctx, 0.5) }
+    rows = _rows(st, d)
+    under = 0.0
+    for r in rows { under = under + _tall(r) + 6.0 }
+    y = TITLE_H + BAR_H
+    tall = _picture_h(under) - 8.0
+    wide = w - 2.0 * EDGE
+    n = _metered(d.kind)
+    if n > 0 {
+        wide = wide - METERS_W
+        _meters(inner, studio.measured(st, d), n, EDGE + wide + 10.0, y, tall)
+    }
+    effect_picture(inner, st, t.id, d, studio.page_of(st, d.id), EDGE, y, wide, tall, hex)
+    y = y + tall + 8.0
+    for r in rows { _row(inner, st, t.id, d, r, y, w - 2.0 * EDGE, hex)  y = y + _tall(r) + 6.0 }
+    bordered(_ctx, 0.0, 0.0, w, h, 7.0, 0.7, tokens.EDGE_TOP, 1.0)
+}
+
+_title(_ctx: ptr, st: *Studio, t: Track, d: Device, w: float) {
+    rectangle(_ctx, 0.0, 0.0, w, TITLE_H + 6.0, 7.0, 0x262629)
+    tint(_ctx, 0.0, TITLE_H - 2.0, w, 8.0, WELL, 1.0)
+    element(_ctx, 0.0, 0.0, w, TITLE_H - 2.0) {
+        text_in("${model.called(d)} · ${t.name}", 9.6, paint.BOLD, paint.CENTER, 0xa2a2a5)
+        touch_area("Window title") {
+            dragged() callback |phase: int, x: float, y: float| {
+                if phase == scene.DRAG_START { st.window_grab_x = x  st.window_grab_y = y }
+                if phase == scene.DRAG_MOVE { studio.move_window(st, x - st.window_grab_x, y - st.window_grab_y) }
+            }
+        }
+    }
+    icon_button(_ctx, 5.0, 3.0, 16.0, icons.CLOSE, 9.0, 1.4, 0x8e8f93, false, "Close window") callback { studio.open_device(st, 0) }
+}
+
+// Its name and preset, and which of its curves it is at.
+_bar(_ctx: ptr, st: *Studio, t: Track, d: Device, w: float, hex: int) {
+    id = d.id
+    def = devices.find(d.kind)
+    y = TITLE_H
+    power = switch_(_ctx, EDGE, y + 7.5, d.enabled, hex, "${d.name} on") callback { studio.run(st, SetDeviceEnabled { device: id, enabled: !d.enabled }) }
+    offer(power, st, t.id, automation.on_target(d))
+    text_at(_ctx, EDGE + 26.0, y + 13.0, model.called(d), 11.0, paint.BOLD, tokens.BRIGHT)
+    long_ = 300.0
+    if devices.has_key(def) { long_ = 420.0 }
+    if presets.preset_count(def) > 0 { element(_ctx, w - long_ - 2.0, y - 27.5, long_, BAR_H) { preset_strip(st, d, def, long_) } }
+    if d.kind != "shaper" { return }
+    laid = studio.laid_out(st, def)
+    for (k = 0; k < laid.pages.len; k++) {
+        text_button(_ctx, 92.0 + k * 38.0, y + 6.0, 37.0, 15.0, laid.pages[k], 9.0, k == studio.page_of(st, id), "${d.name} page ${laid.pages[k]}") callback { studio.turn_page(st, id, k) }
+    }
+}
+
+// A row of controls: the room that is left over goes evenly about the groups, with a
+// line down the middle of it.
+_row(_ctx: ptr, st: *Studio, track: long, d: Device, r: Row, y: float, w: float, hex: int) {
+    def = devices.find(d.kind)
+    h = _tall(r)
+    rectangle(_ctx, EDGE, y, w, h, 5.0, tokens.RAISED)
+    used = 0
+    for g in r.groups { used = used + g.cells.len }
+    room = (w - used * CELL) / r.groups.len
+    x = EDGE + room / 2.0
+    for (i = 0; i < r.groups.len; i++) {
+        g = r.groups[i]
+        if i > 0 { tint(_ctx, x - room / 2.0, y + 10.0, 0.8, h - 20.0, tokens.WHITE, 0.08) }
+        if g.name != "" { _named(_ctx, st, d, g, x, y + 5.0) }
+        for (k = 0; k < g.cells.len; k++) {
+            c = g.cells[k]
+            size = SMALL
+            if c.large { size = LARGE }
+            // The names are all on one line, whatever is over them.
+            dial(_ctx, st, track, x + k * CELL, y + h - 80.0 + LARGE - size, d, devices.param_at(def, c.at), size, hex)
+        }
+        x = x + g.cells.len * CELL + room
+    }
+}
+
+// A page's name; and of one with several bands, which it is, and the ones either side.
+_named(_ctx: ptr, st: *Studio, d: Device, g: Group, x: float, y: float) {
+    text_at(_ctx, x + 6.0, y + 7.0, g.name, 9.4, paint.BOLD, MUTE)
+    if g.bands < 2 { return }
+    id = d.id
+    at = math.min_int(studio.band_of(st, id), g.bands - 1)
+    from = x + 14.0 + paint.text_width(g.name, 9.4)
+    icon_button(_ctx, from, y, 14.0, icons.CHEVRON_LEFT, 8.0, 1.3, MUTE, false, "${g.name} before") callback { if at > 0 { studio.turn_band(st, id, at - 1) } }
+    element(_ctx, from + 14.0, y, 16.0, 14.0) { text_in("${at + 1}", 9.4, paint.BOLD, paint.CENTER, tokens.WHITE) }
+    icon_button(_ctx, from + 30.0, y, 14.0, icons.CHEVRON_RIGHT, 8.0, 1.3, MUTE, false, "${g.name} after") callback { if at + 1 < g.bands { studio.turn_band(st, id, at + 1) } }
+}
+
+// ── The meters ─────────────────────────────────────────────────────────────
+
+_meters(_ctx: ptr, m: *Meters, n: int, x: float, y: float, h: float) {
+    top = y + 18.0
+    tall = h - 36.0
+    for (k = 0; k < n; k++) {
+        at = x + k * PITCH
+        name = "In"
+        if k == 1 { name = "Out" }
+        element(_ctx, at - 8.0, y, 30.0, 14.0) { text_in(name, 9.4, paint.BOLD, paint.CENTER, MUTE) }
+        light = 0x3c3c42
+        if meters.clipped(m, k) { light = 0xef4444 }
+        wash(_ctx, at, top - 4.0, 14.0, 2.6, 1.0, light, 0.9)
+        for (side = 0; side < 2; side++) { _bar_of(_ctx, m, k * 2 + side, at + side * 7.6, top, tall) }
+        element(_ctx, at - 10.0, y + h - 14.0, 34.0, 14.0) { text_in(meters.reading(m, k), 7.6, paint.BOLD, paint.CENTER, tokens.TEXT) }
+    }
+    for db in TICKS {
+        said = "${db}"
+        if db > 0 { said = "+${db}" }
+        text_at(_ctx, x + n * PITCH - 8.0, top + tall * _down(db * 1.0), said, 7.4, paint.REGULAR, 0x767678)
+    }
+}
+// How far down the column a level in dB is.
+_down(db: float) -> float { return (meters.LOUDEST - db) / (meters.LOUDEST - meters.QUIETEST) }
+
+_bar_of(_ctx: ptr, m: *Meters, i: int, x: float, y: float, h: float) {
+    wash(_ctx, x, y, 6.4, h, 1.0, 0x161619, 1.0)
+    from = 1.0 - meters.height(m.level[i])
+    _part(_ctx, x, y, h, from, 0.0, _down(0.0), 0xe5484d)
+    _part(_ctx, x, y, h, from, _down(0.0), _down(-9.0), 0xe3c53a)
+    _part(_ctx, x, y, h, from, _down(-9.0), 1.0, tokens.METER_GREEN)
+    held = meters.height(m.held[i])
+    if held > 0.0 { tint(_ctx, x, y + h * (1.0 - held), 6.4, 1.2, tokens.WHITE, 0.8) }
+}
+// What there is of the level between two heights, in one colour.
+_part(_ctx: ptr, x: float, y: float, h: float, from: float, lo: float, hi: float, hex: int) {
+    a = math.max_float(from, lo)
+    if a < hi { tint(_ctx, x, y + h * a, 6.4, h * (hi - a), hex, 1.0) }
+}

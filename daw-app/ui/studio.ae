@@ -13,7 +13,7 @@ exports (
     run, undo, redo, end_gesture, say,
     select_track, select_clip, selected_track, set_gain, set_flag, toggle_flag, add_track, delete_selected,
     place_clip, split_at, split_at_playhead, duplicate_selected, add_midi_clip, set_send_level, add_return, group_selected, ungroup_selected, set_output, move_track, row_shown, is_folded, toggle_fold, add_device,
-    set_param, set_param_norm, set_params, link, unlink, set_link, link_new, said_by, load_preset, step_preset, listen_to, may_listen, page_of, turn_page, band_of, turn_band, laid_out, Laid, layer_of, turn_layer, read_file, make_halves, transients_found, tempo_found, hunt_on, modifiers, Pull, Pulling, view_of, toggle_play, rewind, seek, playhead, tap_tempo, tempo_drag, toggle_loop,
+    set_param, set_param_norm, set_params, link, unlink, set_link, link_new, said_by, load_preset, step_preset, listen_to, may_listen, page_of, turn_page, band_of, turn_band, laid_out, Laid, layer_of, turn_layer, read_file, make_halves, transients_found, tempo_found, hunt_on, modifiers, Pull, Pulling, view_of, open_device, move_window, measured, toggle_play, rewind, seek, playhead, tap_tempo, tempo_drag, toggle_loop,
     open_menu, close_menu, ask, answer, cancel_ask, rename_track, edit_tempo,
     new_song, open_song, open_from, save_song, save_as, import_audio, import_at, export_mix, export_stems, export_midi, adopt, title,
     track_now, master_now, bpm_now,  is_automated, put_lane, automate, power_lane, toggle_arm_lanes, toggle_lanes, keep_writing, master_h, open_extras, EXTRA_H,
@@ -31,6 +31,8 @@ import core.links
 import core.curves (Dot)
 import core.document
 import core.document (Document)
+import core.meters
+import core.meters (Meters)
 import core.model
 import core.model (Project, TrackKind, Clip, MidiClip, Note, Asset, Device, Link, Param, Lane, Target, Point, What)
 import core.notes
@@ -61,6 +63,7 @@ import soundkit.microphone (Input)
 import soundkit.wav
 import soundkit.wav (Sound)
 import std.path
+import std.math
 import std.string
 import scenekit.question
 import scenekit.question (Question)
@@ -172,6 +175,13 @@ struct Studio {
     kept: Kept[]         // see chaining.ae, which reads them
     chains_read: bool
     laid: Laid[]         // those that have been shown: to be found once
+    opened: long         // the device whose large window is open, 0 for none
+    window_x: float      // where that is, in units from this window's corner
+    window_y: float
+    window_grab_x: float // and where it was taken hold of
+    window_grab_y: float
+    gauges: *Meters      // what goes in there and comes out
+    gauged_at: long      // when that was last looked at
     seen: *Seen          // what the devices have said: see readouts.ae
     eq_held: int         // the band of an equaliser, or the point of a line, that is being dragged
     pressed: Dot         // and where a line was pressed
@@ -233,6 +243,9 @@ new_studio(p: @keep *Project, d: @keep *Desk, host: @keep Host) -> *Studio {
     st.asking = question.new_question()
     st.prefs = prefs.new_prefs()
     st.seen = readouts.new_seen()
+    st.gauges = meters.new_meters()
+    st.window_x = 330.0
+    st.window_y = 90.0
     st.auto = auto.new_auto()
     st.key_trouble = ""
     st.mic_trouble = ""
@@ -785,6 +798,29 @@ _turn(st: *Studio, to: Page) {
     if !found { st.pages.push(to) }
     changed(st)
 }
+// ── A device's large window ────────────────────────────────────────────────
+
+// Open `device`'s, in place of any that is; or, if it is its own, or 0, none.
+open_device(st: *Studio, device: long) {
+    if st.opened == device { st.opened = 0 } else { st.opened = device }
+    heap.free(st.gauges)
+    st.gauges = meters.new_meters()
+    st.gauged_at = now(st)
+    changed(st)
+}
+move_window(st: *Studio, dx: float, dy: float) {
+    st.window_x = math.max_float(0.0, st.window_x + dx)
+    st.window_y = math.max_float(0.0, st.window_y + dy)
+    changed(st)
+}
+// The levels in and out of the one that is open, moved on to now.
+measured(st: *Studio, d: Device) -> *Meters {
+    t = now(st)
+    meters.push(st.gauges, desk.gauge(st.desk, d.id), (t - st.gauged_at) / 1000.0)
+    st.gauged_at = t
+    return st.gauges
+}
+
 // What a device says of the sound going through it, and has said: see readouts.
 said_by(st: *Studio, d: Device) -> float[] { return desk.readings(st.desk, d.id, d.kind) }
 view_of(st: *Studio, d: Device, bands: int, averaging: float, depth: int) -> View {

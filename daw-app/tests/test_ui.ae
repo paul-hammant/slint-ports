@@ -10,6 +10,7 @@ import core.routes
 import core.document
 import core.model
 import core.warp
+import core.windows
 import core.model (Asset, Clip, Project, TrackKind, Target, Lane, Point, What)
 import core.persist
 import core.automation
@@ -36,6 +37,7 @@ import ui.auto
 import ui.bottom (bottom_panel)
 import engine.modulation
 import ui.device_face (curve)
+import ui.device_window (device_window, window_size)
 import ui.browser (browser, FileRow)
 import ui.header (header)
 import ui.session
@@ -172,6 +174,14 @@ show_bottom(st: @keep *Studio) -> *Surface {
     studio.watch(st, || { refresh(s) }, false)
     return s
 }
+
+show_window(st: @keep *Studio) -> *Surface {
+    s = headless(816, 640) callback |root: ptr| { device_window(root, st) }
+    studio.watch(st, || { refresh(s) }, false)
+    return s
+}
+// The last of the first track's.
+the_device(st: *Studio) -> model.Device { ds = st.doc.project.tracks[0].devices  return ds[ds.len - 1] }
 
 show_header(st: @keep *Studio) -> *Surface {
     s = headless(1430, 68) callback |root: ptr| { header(root, st) }
@@ -1449,6 +1459,90 @@ main() {
             studio.add_midi_clip(st, 2, 0)
             studio.export_mix(st, 24, false)
             spec.assert_str_eq(w.asked, "save-as:Untitled.wav write:/out/mix.wav:96000:48000:24 ", "a bar is two seconds")
+        }
+    }
+    spec.describe(fw, "a device's large window") {
+        spec.it("opens from the card, on all it has, and closes") callback {
+            st = fresh()
+            studio.select_track(st, 1)
+            studio.add_device(st, devices.find("distortion"))
+            b = show_bottom(st)
+            s = show_window(st)
+            w0, _h0 = window_size(st)
+            spec.assert_true(w0 == 0.0, "none yet")
+            press(b, "Open Distortion")
+            w, h = window_size(st)
+            spec.assert_true(w > 0.0 && h > 300.0, "now there is")
+            for name in ["Distortion Drive", "Distortion Tone", "Distortion Output", "Distortion preset"] { spec.assert_true(has_touch(s, name), name) }
+            press(b, "Open Distortion")
+            spec.assert_false(has_touch(s, "Distortion Drive"), "gone")
+            press(b, "Open Distortion")
+            press(s, "Close window")
+            spec.assert_true(st.opened == 0, "by its own button")
+        }
+        spec.it("turns the same knobs") callback {
+            st = fresh()
+            studio.select_track(st, 1)
+            studio.add_device(st, devices.find("distortion"))
+            d = the_device(st)
+            studio.open_device(st, d.id)
+            s = show_window(st)
+            drag_to(s, "Distortion Drive", 60.0, -10.0)
+            now = the_device(st)
+            spec.assert_true(model.param_value(now, "drive", 0.0) > model.param_value(d, "drive", 0.0), "more")
+            press(s, "Distortion on")
+            now = the_device(st)
+            spec.assert_false(now.enabled, "and switches it off")
+        }
+        spec.it("is made for every effect there is") callback {
+            st = fresh()
+            studio.select_track(st, 1)
+            for (i = 0; i < devices.DEVICE_COUNT; i++) {
+                if !windows.has_window(devices.kind_of(i)) { continue }
+                studio.add_device(st, i)
+                d = the_device(st)
+                studio.open_device(st, d.id)
+                _w, h = window_size(st)
+                spec.assert_true(h > 200.0 && h < 720.0, "${d.name} is ${h} tall")
+                s = show_window(st)
+                spec.assert_true(has_touch(s, "${d.name} on"), d.name)
+                studio.undo(st)
+            }
+        }
+        spec.it("goes to the next band of those a page has") callback {
+            st = fresh()
+            studio.select_track(st, 1)
+            studio.add_device(st, devices.find("channeleq"))
+            d = the_device(st)
+            studio.open_device(st, d.id)
+            s = show_window(st)
+            press(s, "Band before")
+            spec.assert_eq(studio.band_of(st, d.id), 0, "there is none before the first")
+            press(s, "Band after")
+            spec.assert_eq(studio.band_of(st, d.id), 1, "the second")
+        }
+        spec.it("is moved by its title, and not off the corner") callback {
+            st = fresh()
+            studio.select_track(st, 1)
+            studio.add_device(st, devices.find("utility"))
+            d = the_device(st)
+            studio.open_device(st, d.id)
+            s = show_window(st)
+            x = st.window_x
+            drag_to(s, "Window title", 40.0, 0.0)
+            spec.assert_true(st.window_x > x, "along")
+            studio.move_window(st, -5000.0, -5000.0)
+            spec.assert_true(st.window_x == 0.0 && st.window_y == 0.0, "to the corner")
+        }
+        spec.it("goes with its device") callback {
+            st = fresh()
+            studio.select_track(st, 1)
+            studio.add_device(st, devices.find("utility"))
+            d = the_device(st)
+            studio.open_device(st, d.id)
+            studio.undo(st)
+            w, _h = window_size(st)
+            spec.assert_true(w == 0.0, "none")
         }
     }
     spec.describe(fw, "recording") {
