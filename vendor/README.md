@@ -19,6 +19,13 @@ A change made here is a commit of its own after that one, so
 - **aether, `compiler/codegen/codegen_stmt.c`**: `return v` from a `-> T!` function
   takes a reference and wraps a variant, as `return v, ""` did. Before, a struct or
   sum holding a slice was freed twice. `tests/syntax/test_result_value_slot_owned.ae`.
+- **aether, `compiler/codegen/codegen_expr.c`**: a struct a call returns, passed where a sum
+  or an optional is wanted, is released once and not twice
+  (`test_variant_argument_owned_once.ae`); `f([1, 2][..])` compiles
+  (`test_array_literal_viewed.ae`).
+- **aether, `compiler/parser/parser.c`**: `for (long i = …)` (`test_for_long.ae`).
+- **aether, `compiler/analysis/typechecker.c`**: W1008, for a push into a struct
+  parameter's slice that nothing sees (`test_lost_push_warns.sh`).
 - **aether, `contrib/avcodec`**: `seek` to the keyframe before a time and `duration_ms`;
   it only decoded forward from the start. `pts_ms` is set for the frames a decoder
   held back to the end of the file, counts from the stream's start and is rounded.
