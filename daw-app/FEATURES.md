@@ -86,7 +86,10 @@ And how, where it is not plain from the window. Back to [the README](README.md).
   in, meters of what goes in and comes out, and every control it has at once. One is open at a
   time. The original draws more in some of its pictures there: the history of a compressor's
   levels, a spectrum behind an EQ.
-- A light theme, in the menu under the gear: every colour is written for the dark, and turned
+- Settings, under the gear (Ctrl+,), found by typing: the last song opened again, a folder for
+  songs, whether playing goes back to where it began, the theme, effect windows; the input, its
+  mute, the buffer and the recording offset; the instrument of new tracks and the keyboards.
+- A light theme: every colour is written for the dark, and turned
   as it is drawn, by the original's own rule.
 - An Ableton Live project (File menu), for Live 11 and later: each track played into a file
   after its devices, its notes beside it on a track that is turned off, the returns and their
@@ -107,7 +110,7 @@ And how, where it is not plain from the window. Back to [the README](README.md).
 ## Not ported
 
 MIDI on other than Linux; AU, VST3 and CLAP plugins; Smart Fill, the assistant and MCP;
-the settings panel, for which there is the menu under the gear.
+changing the keys; the settings' pages for plugins, downloads and privacy.
 
 ## Sound and time
 

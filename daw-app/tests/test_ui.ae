@@ -15,6 +15,7 @@ import core.model (Asset, Clip, Project, TrackKind, Target, Lane, Point, What)
 import core.persist
 import core.automation
 import core.prefs
+import core.settings
 import core.takes
 import engine.desk
 import engine.player
@@ -44,6 +45,7 @@ import ui.session
 import ui.chaining
 import ui.routing
 import ui.sampling
+import ui.panel (settings_panel, open_settings)
 import ui.studio
 import ui.studio (Studio, Host, Heard, Reeled)
 import ui.timeline (timeline)
@@ -193,6 +195,14 @@ show_window(st: @keep *Studio) -> *Surface {
 }
 // The last of the first track's.
 the_device(st: *Studio) -> model.Device { ds = st.doc.project.tracks[0].devices  return ds[ds.len - 1] }
+
+// The settings, open at a page.
+show_settings(st: @keep *Studio, page: int) -> *Surface {
+    open_settings(st, page)
+    s = headless(1430, 800) callback |root: ptr| { settings_panel(root, st) }
+    studio.watch(st, || { refresh(s) }, false)
+    return s
+}
 
 show_header(st: @keep *Studio) -> *Surface {
     s = headless(1430, 68) callback |root: ptr| { header(root, st) }
@@ -1551,6 +1561,60 @@ main() {
             spec.assert_contains(w.asked, "Instrument.mp3:", "a stem")
         }
     }
+    spec.describe(fw, "the settings") {
+        spec.it("open from the gear, and go by their button or a press beside them") callback {
+            st = fresh()
+            g = show_settings(st, -1)
+            spec.assert_false(has_touch(g, "Settings"), "shut")
+            h = show_header(st)
+            press(h, "Settings")
+            spec.assert_true(has_touch(g, "General settings") && shows(g, "Always load last session"), "at the first page")
+            press(g, "Close settings")
+            spec.assert_false(st.panel.shown, "shut again")
+            press(h, "Settings")
+            press(g, "Settings")
+            spec.assert_true(st.panel.shown, "a press on them is no press beside")
+            scene.pointer_down(g, 20.0, 700.0)
+            scene.pointer_up(g, 20.0, 700.0)
+            spec.assert_false(st.panel.shown, "and one beside is")
+        }
+        spec.it("turn to a page, and show those that what is typed finds") callback {
+            st = fresh()
+            g = show_settings(st, settings.GENERAL)
+            press(g, "Audio settings")
+            spec.assert_true(shows(g, "Mute audio input"), "the page")
+            st.panel.typed = "keyboard"
+            studio.changed(st)
+            spec.assert_true(has_touch(g, "MIDI settings") && !has_touch(g, "Audio settings"), "only those")
+            st.panel.typed = "zzz"
+            studio.changed(st)
+            spec.assert_true(shows(g, "No settings match"), "or none")
+        }
+        spec.it("are kept as they are changed") callback {
+            w = world()
+            st = studio_with(model.default_project(), w)
+            g = show_settings(st, settings.GENERAL)
+            press(g, "Always load last session")
+            press(g, "Stop in place")
+            press(g, "Auto-show effect windows")
+            w.folder = "/songs"
+            press(g, "Choose projects folder")
+            for one in ["reopen=yes", "stop=in-place", "effect-windows=yes", "songs=/songs"] { spec.assert_contains(w.kept, one, one) }
+            press(g, "Return to start")
+            spec.assert_true(string.contains(w.kept, "stop=") == 0, "and back")
+            m = show_menu(st)
+            press(g, "MIDI settings")
+            press(g, "Setting Default instrument")
+            press(m, "Menu Drum Rack")
+            spec.assert_contains(w.kept, "instrument=drum-rack", "one of a menu")
+            press(g, "Audio settings")
+            press(g, "Mute audio input")
+            spec.assert_true(st.prefs.mute, "and the input")
+            press(g, "Setting Input device")
+            press(m, "Menu USB Mic")
+            spec.assert_contains(w.kept, "microphone=usb", "which one")
+        }
+    }
     spec.describe(fw, "a device's large window") {
         spec.it("opens from the card, on all it has, and closes") callback {
             st = fresh()
@@ -1797,16 +1861,14 @@ main() {
         spec.it("is in light colours when it is told, and the next time") callback {
             w = world()
             st = studio_with(model.default_project(), w)
-            m = show_menu(st)
-            session.settings_menu(st, 0.0, 0.0)
-            press(m, "Menu Light theme")
+            g = show_settings(st, settings.GENERAL)
+            press(g, "Light")
             spec.assert_true(st.prefs.light, "light")
             spec.assert_contains(w.kept, "theme=light", "kept")
             again = studio_with(model.default_project(), w)
             spec.assert_true(again.prefs.light, "the next time")
-            session.settings_menu(again, 0.0, 0.0)
-            m = show_menu(again)
-            press(m, "Menu Light theme")
+            g = show_settings(again, settings.GENERAL)
+            press(g, "Dark")
             spec.assert_false(again.prefs.light || string.contains(w.kept, "theme") == 1, "and dark again")
         }
         spec.it("counts in with the click, and keeps none of it") callback {
@@ -1930,9 +1992,9 @@ main() {
             w.clock = 5000
             pass_(st, w, 10)
             spec.assert_contains(w.heard, "keys:on", "found by itself")
-            press(show_header(st), "Inputs")
+            g = show_settings(st, settings.MIDI)
             w.heard = ""
-            press(show_menu(st), "Menu Big Keys")
+            press(g, "Big Keys")
             spec.assert_contains(w.heard, "keys:off", "off")
             spec.assert_contains(w.kept, "keyboard-off=keys", "and kept so")
         }
@@ -1953,8 +2015,8 @@ main() {
             w = world()
             st = studio_with(model.default_project(), w)
             m = show_menu(st)
-            press(show_header(st), "Inputs")
-            press(m, "Menu Sound card: 5 ms at a time")
+            press(show_settings(st, settings.AUDIO), "Setting Buffer size")
+            press(m, "Menu 5 ms at a time")
             spec.assert_contains(w.kept, "card=5", "kept")
             spec.assert_contains(st.status, "when this is next opened", "said")
             spec.assert_eq(prefs.read(w.kept).card, 5, "read back")
@@ -1963,16 +2025,17 @@ main() {
         spec.it("have an offset typed in milliseconds") callback {
             w = world()
             st = studio_with(model.default_project(), w)
-            h = show_header(st)
-            m = show_menu(st)
-            press(h, "Inputs")
-            press(m, "Menu Recording offset…")
+            g = show_settings(st, settings.AUDIO)
+            press(g, "Recording offset")
             studio.answer(st, "12.5")
             spec.assert_contains(w.kept, "offset=12.5", "kept")
-            press(h, "Inputs")
-            press(m, "Menu Recording offset…")
+            press(g, "Recording offset")
             studio.answer(st, "900")
             spec.assert_true(st.prefs.offset == 12.5, "and not by that much: ${st.status}")
+            press(g, "Move takes earlier")
+            press(g, "Move takes earlier")
+            press(g, "Move takes later")
+            spec.assert_true(st.prefs.offset == 13.0, "or by half of one at a time: ${st.prefs.offset}")
         }
     }
     spec.describe(fw, "automation") {

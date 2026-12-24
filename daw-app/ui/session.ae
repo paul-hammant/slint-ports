@@ -8,7 +8,7 @@
 
 exports (
     begin, pump, scan, toggle_record, start, stop, is_recording, arm, stop_play, Growing, growing,
-    input_label, input_menu, pick_input, pick_microphone, settings_menu, set_light, set_mute, count_menu, take_menu_items, pick_take, TAKES_FROM
+    input_label, input_menu, pick_input, pick_microphone, microphones, pick_card, ask_offset, set_offset, is_deaf, switch_keyboard, set_light, set_mute, count_menu, take_menu_items, pick_take, TAKES_FROM
 )
 
 import core.command
@@ -63,7 +63,7 @@ pump(st: *Studio) -> bool {
 
 // ── Keyboards ──────────────────────────────────────────────────────────────
 
-_deaf(st: *Studio, id: string) -> bool { for d in st.prefs.deaf { if d == id { return true } } return false }
+is_deaf(st: *Studio, id: string) -> bool { for d in st.prefs.deaf { if d == id { return true } } return false }
 
 // Look for keyboards, and listen to each that is not switched off. One that has
 // gone leaves no note hanging.
@@ -76,13 +76,13 @@ scan(st: *Studio) {
         if !there { desk.let_go(st.desk) }
     }
     for (i = 0; i < found.len; i++) {
-        why = desk.listen(st.desk, i, !_deaf(st, found[i].id))
+        why = desk.listen(st.desk, i, !is_deaf(st, found[i].id))
         if why != "" && why != st.key_trouble { studio.say(st, why)  st.key_trouble = why  studio.changed(st) }
     }
     st.ports = found
 }
 
-_switch_keyboard(st: *Studio, id: string) {
+switch_keyboard(st: *Studio, id: string) {
     string[] left = []
     was = false
     for d in st.prefs.deaf { if d == id { was = true } else { left.push(d) } }
@@ -155,7 +155,6 @@ pick_input(st: *Studio, track: long, input: int, stereo: bool) { studio.run(st, 
 
 const MICS_FROM: int = 1000
 const PAIRS_FROM: int = 500
-const CARDS_FROM: int = 600
 
 // None; each channel of the microphone and each pair; and under them which
 // microphone that is.
@@ -190,57 +189,31 @@ input_menu(st: *Studio, track: long, x: float, y: float) {
     }
 }
 
-// ── Menus ──────────────────────────────────────────────────────────────────
+// ── Settings ───────────────────────────────────────────────────────────────
 
-settings_menu(st: *Studio, x: float, y: float) {
-    scan(st)
-    f = st.host.inputs
-    Device[] mics = call(f)
-    MenuItem[] m = []
-    for (i = 0; i < st.ports.len; i++) { m.push(menu.item(i, st.ports[i].name, "MIDI", !_deaf(st, st.ports[i].id))) }
-    if st.ports.len == 0 { m.push(menu.item(-2, "No MIDI keyboard is plugged in", "", false)) }
-    m.push(menu.rule())
-    for (k = 0; k < mics.len; k++) { m.push(menu.item(MICS_FROM + k, mics[k].name, "Audio in", mics[k].id == st.prefs.microphone)) }
-    if mics.len == 0 { m.push(menu.item(-2, "This computer has no audio input", "", false)) }
-    m.push(menu.rule())
-    m.push(menu.item(PAIRS_FROM, "Recording offset…", "${taper.fixed(st.prefs.offset, 1)} ms", false))
-    m.push(menu.rule())
-    for ms in prefs.CARDS { m.push(menu.item(CARDS_FROM + ms, "Sound card: ${ms} ms at a time", _card_note(ms), st.prefs.card == ms)) }
-    m.push(menu.rule())
-    m.push(menu.item(LIGHT, "Light theme", "", st.prefs.light))
-    ports = st.ports
-    studio.open_menu(st, m, x, y) callback |id: int| {
-        if id >= 0 && id < PAIRS_FROM { _switch_keyboard(st, ports[id].id) }
-        if id == PAIRS_FROM { _ask_offset(st) }
-        if id == LIGHT { set_light(st, !st.prefs.light) }
-        if id >= CARDS_FROM && id < MICS_FROM { _pick_card(st, id - CARDS_FROM) }
-        if id >= MICS_FROM { pick_microphone(st, mics[id - MICS_FROM].id) }
-    }
-}
-
-const LIGHT: int = -3
+microphones(st: *Studio) -> Device[] { f = st.host.inputs  Device[] mics = call(f)  return mics }
 set_light(st: *Studio, on: bool) { st.prefs.light = on  studio.keep_prefs(st)  studio.changed(st) }
 
-// Less is sooner heard; more is safer from gaps.
-_card_note(ms: int) -> string {
-    if ms == prefs.CARDS[0] { return "soonest" }
-    if ms == prefs.CARDS[prefs.CARDS.len - 1] { return "safest" }
-    return ""
-}
-_pick_card(st: *Studio, ms: int) {
+pick_card(st: *Studio, ms: int) {
     st.prefs.card = ms
     studio.keep_prefs(st)
     studio.say(st, "The sound card will take ${ms} ms at a time when this is next opened")
     studio.changed(st)
 }
 
-_ask_offset(st: *Studio) {
+set_offset(st: *Studio, ms: float) {
+    v = ms
+    if v > prefs.MOST_OFFSET { v = prefs.MOST_OFFSET }
+    if v < -prefs.MOST_OFFSET { v = -prefs.MOST_OFFSET }
+    st.prefs.offset = v
+    studio.keep_prefs(st)
+    studio.changed(st)
+}
+ask_offset(st: *Studio) {
     studio.ask(st, "Put takes earlier by (ms, −100 to 100)", taper.fixed(st.prefs.offset, 1)) callback |s: string| {
         v, bad = string.to_float(string.trim(s))
         if bad != "" || v < -prefs.MOST_OFFSET || v > prefs.MOST_OFFSET { studio.say(st, "“${s}” is not −100 to 100")  studio.changed(st)  return }
-        st.prefs.offset = v
-        studio.keep_prefs(st)
-        studio.changed(st)
+        set_offset(st, v)
     }
 }
 
