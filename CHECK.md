@@ -12,6 +12,7 @@ the rest of what it wrote is in `build/tests/`.
 | `tests/test_ui.ae` | every pane pressed, dragged and typed into, against a mock of all that is outside the window | no display |
 | `tests/spec_app.ae` | a few journeys through the real window: play, edit, record, export, save | Xvfb; PulseAudio, for recording, or that part is left out |
 | `daw-app/tests/test_desk.ae`, again | that the window and the engine's thread never touch the same thing at once | ThreadSanitizer, or it is skipped |
+| `addresses.awk` | the C that is made of each app, for a fault of Aether's that a test can miss: see [`GAPS.md`](GAPS.md) | nothing |
 | `./check-docs.sh` | these pages: links, the numbers in the table, and that excerpts are the files' own lines | the network, for the originals' side; `--offline` leaves that out |
 
 Edits are undone and compared with the file they began as, so a command that undoes

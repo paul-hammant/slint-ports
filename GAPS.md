@@ -29,24 +29,31 @@ Until it is fixed, give each its own name.
 
 ## A string field of another module's constants is compared by its address
 
-In the file that has `main`, in a function above it, `==` on such a field compares where the
-two strings are and not what is in them. A literal is found and the same words made at run
-time are not, with nothing said:
+A module that reads another's table of structs does not know what type a field of it has, and
+`==` on a string then compares where the two are and not what is in them. Nothing is said:
 
 ```
-// tab.ae
+// table.ae
 exports ( Row, ROWS )
 struct Row { id: string }
 const ROWS[] = [ Row { id: "one" }, Row { id: "two" } ]
 
+// uses.ae
+import table
+exports ( is_second )
+is_second(s: string) -> bool { return table.ROWS[1].id == s }
+
 // main.ae
-import tab
+import uses
 import std.string
-place(id: string) -> int { for (i = 0; i < tab.ROWS.len; i++) { if tab.ROWS[i].id == id { return i } } return -1 }
-main() { println("${place("two")} ${place(string.substring("xtwox", 1, 4))}") }
+main() { println("${uses.is_second(string.substring("xtwox", 1, 4))}") }
 ```
 
-> 1 -1
+> false
 
-It is right when `place` comes after `main`, when it is in a module, and for a constant list of
-plain strings. Until it is fixed, look things up in the module that has them.
+It is right when `main.ae` imports `table` before `uses`, and so a test of the same module can
+pass where the program fails. In a function above `main` it is wrong even then. A list of plain
+strings is not affected.
+
+Until it is fixed, let the module that has the table do the looking up. `run-tests.sh` looks for
+such a comparison in the C made of each app.

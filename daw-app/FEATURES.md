@@ -89,6 +89,7 @@ And how, where it is not plain from the window. Back to [the README](README.md).
 - Settings, under the gear (Ctrl+,), found by typing: the last song opened again, a folder for
   songs, whether playing goes back to where it began, the theme, effect windows; the input, its
   mute, the buffer and the recording offset; the instrument of new tracks and the keyboards.
+- Keys as the original has them, where there is the same to do: S solos and Ctrl+E splits.
 - A light theme: every colour is written for the dark, and turned
   as it is drawn, by the original's own rule.
 - An Ableton Live project (File menu), for Live 11 and later: each track played into a file

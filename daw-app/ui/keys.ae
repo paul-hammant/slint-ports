@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// keys.ae: what a key that is pressed does, by the keymap; or becomes the key of, while the
+// settings are asking for one.
+
+exports ( load_keys, pressed, act, record_key, clear_key, reset_keys, pick_preset, is_mac )
+
+import core.command (Flag, RemoveTrack)
+import core.keymap
+import core.keymap (Keymap)
+import core.model
+import core.model (TrackKind)
+import engine.desk
+import std.os
+import scenekit.menu
+import ui.panel (open_settings)
+import ui.session
+import ui.studio
+import ui.studio (Studio)
+import ui.warping
+
+is_mac() -> bool { return os.platform() == "macos" }
+
+// As they were kept.
+load_keys(st: *Studio) { st.keys = keymap.new_map(st.prefs.preset, st.prefs.keys) }
+
+_kept(st: *Studio) {
+    st.prefs.keys = keymap.changes(st.keys, st.prefs.preset)
+    studio.keep_prefs(st)
+    studio.changed(st)
+}
+
+// Asks for a key for action `i`, or with it asked for already, no longer does.
+record_key(st: *Studio, i: int) {
+    if st.panel.asks_key && st.panel.asked == i { st.panel.asks_key = false } else { st.panel.asks_key = true  st.panel.asked = i }
+    studio.changed(st)
+}
+clear_key(st: *Studio, i: int) { st.panel.asks_key = false  keymap.assign(st.keys, i, "")  _kept(st) }
+reset_keys(st: *Studio) { pick_preset(st, st.prefs.preset) }
+// Another program's keys, without what was changed of the last one's.
+pick_preset(st: *Studio, name: string) {
+    string[] none_ = []
+    st.panel.asks_key = false
+    st.prefs.preset = keymap.preset_name(name)
+    st.keys = keymap.new_map(st.prefs.preset, none_)
+    _kept(st)
+}
+
+// A key by the toolkit's name for it, and what is held with it: 1 shift, 2 control, 4 alt,
+// 8 command. Whether it did anything.
+pressed(st: *Studio, key: string, mods: int, mac: bool) -> bool {
+    chord = keymap.chord_of(key, mods, mac)
+    if chord == "" { return false }
+    if st.panel.shown && st.panel.asks_key {
+        st.panel.asks_key = false
+        if chord == "escape" { studio.changed(st)  return true }
+        keymap.assign(st.keys, st.panel.asked, chord)
+        _kept(st)
+        return true
+    }
+    if chord == "escape" { return _escape(st) }
+    i = keymap.action_for(st.keys, chord, st.track > 0, st.clip > 0, st.asking.typing)
+    if i < 0 { return false }
+    // The song waits while the settings are over it.
+    if st.panel.shown && keymap.id_of(i) != "app.settings" { return false }
+    act(st, i)
+    return true
+}
+
+// What is uppermost goes: this is no action, and is not to be changed.
+_escape(st: *Studio) -> bool {
+    if menu.is_shown(st.menu) { studio.close_menu(st)  return true }
+    if st.panel.shown { open_settings(st, -1)  return true }
+    if st.opened != 0 { studio.open_device(st, 0)  return true }
+    return false
+}
+
+// The track above or below among those whose rows are shown.
+_step(st: *Studio, by: int) {
+    i = studio.selected_track(st)
+    if i < 0 { return }
+    ts = st.doc.project.tracks
+    k = i + by
+    while k >= 0 && k < ts.len { if studio.row_shown(st, k) { studio.select_track(st, ts[k].id)  return }  k = k + by }
+}
+
+act(st: *Studio, i: int) {
+    id = keymap.id_of(i)
+    if id == "transport.play_pause" { session.stop_play(st) }
+    if id == "transport.stop_return" { if desk.is_playing(st.desk) { session.stop_play(st) }  studio.rewind(st) }
+    if id == "transport.record" { session.toggle_record(st) }
+    if id == "transport.loop_toggle" { studio.toggle_loop(st) }
+    if id == "transport.tap_tempo" { studio.tap_tempo(st) }
+    if id == "edit.undo" { studio.undo(st) }
+    if id == "edit.redo" { studio.redo(st) }
+    if id == "clip.split_at_marker" { studio.split_at_playhead(st) }
+    if id == "clip.reverse" { t, k = model.find_clip(st.doc.project, st.clip)  if t >= 0 { warping.toggle_reverse(st, st.doc.project.tracks[t].clips[k]) } }
+    if id == "clip.duplicate" || id == "track.duplicate" { studio.duplicate_selected(st) }
+    if id == "clip.insert_midi" { studio.add_midi_clip(st, st.track, studio.snap_to(st, studio.playhead(st))) }
+    if id == "clip.delete" || id == "track.delete" { studio.delete_selected(st) }
+    if id == "tool.scissors" { st.tool = 1 - st.tool  studio.changed(st) }
+    if id == "track.group" { studio.group_selected(st) }
+    if id == "track.ungroup" { studio.ungroup_selected(st) }
+    if id == "track.add_instrument" { studio.add_instrument_track(st) }
+    if id == "track.add_audio" { studio.add_track(st, TrackKind.Audio) }
+    if id == "track.arm" { session.arm(st, st.track) }
+    if id == "view.toggle_automation" { studio.toggle_lanes(st) }
+    if id == "track.mute" { studio.toggle_flag(st, st.track, Flag.Mute) }
+    if id == "track.solo" { studio.toggle_flag(st, st.track, Flag.Solo) }
+    if id == "track.monitor" { studio.toggle_flag(st, st.track, Flag.Monitor) }
+    if id == "track.fold" { _fold(st) }
+    if id == "track.rename" { studio.rename_track(st, st.track) }
+    if id == "view.toggle_mixer" { st.mixer = !st.mixer  studio.changed(st) }
+    if id == "view.switch_bottom_tab" { st.tab = 1 - st.tab  st.mixer = false  studio.changed(st) }
+    if id == "view.fit_width" { studio.fit_song(st) }
+    if id == "draw_mode.toggle" { st.auto.draw = !st.auto.draw  studio.changed(st) }
+    if id == "track.select_prev" { _step(st, -1) }
+    if id == "track.select_next" { _step(st, 1) }
+    if id == "view.zoom_in" { studio.zoom_by(st, 1.25, st.lanes_w / 2.0) }
+    if id == "file.new" { studio.new_song(st) }
+    if id == "file.open" { studio.open_song(st) }
+    if id == "file.open_live" { studio.open_live(st) }
+    if id == "file.save" { studio.save_song(st) }
+    if id == "file.save_as" { studio.save_as(st) }
+    if id == "file.import_audio" { studio.import_audio(st) }
+    if id == "file.export_audio" { studio.export_mix(st, studio.wav_of(24), false) }
+    if id == "file.export_live" { studio.export_live(st, false) }
+    if id == "app.settings" { page = st.panel.page  if st.panel.shown { page = -1 }  open_settings(st, page) }
+}
+// The group that is selected, or that the track plays into.
+_fold(st: *Studio) {
+    i = studio.selected_track(st)
+    if i < 0 { return }
+    t = st.doc.project.tracks[i]
+    long group = 0
+    if t.kind == TrackKind.Group { group = t.id } else { k = model.track_index(st.doc.project, t.output)  if k >= 0 { if st.doc.project.tracks[k].kind == TrackKind.Group { group = t.output } } }
+    if group > 0 { studio.toggle_fold(st, group)  studio.changed(st) }
+}

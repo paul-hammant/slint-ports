@@ -39,6 +39,8 @@ import core.live_set
 import core.curves (Dot)
 import core.document
 import core.document (Document)
+import core.keymap
+import core.keymap (Keymap)
 import core.meters
 import core.meters (Meters)
 import core.model
@@ -220,6 +222,7 @@ struct Studio {
     auto: *Auto          // see auto.ae and lanes.ae
     // Recording: see session.ae
     panel: *Panel
+    keys: *Keymap        // see keys.ae
     prefs: *Prefs
     // Where playing last began, whether it has stopped since, and been put somewhere since that
     began: long
@@ -244,7 +247,9 @@ const SNAPS[] = [3840, 1920, 960, 480, 240, 0]
 const SNAP_NAMES[] = ["Bar", "1/2", "1/4", "1/8", "1/16", "Off"]
 
 // The settings, while they are `shown`: which page, and what is `typed` to find one.
-struct Panel { shown: bool  page: int  typed: string }
+// `asks_key` when the next key pressed is to be that of the action `asked`; `sought` and
+// `past` are what is typed over the list of them, and how far it is scrolled.
+struct Panel { shown: bool  page: int  typed: string  asks_key: bool  asked: int  sought: string  past: float }
 
 new_studio(p: @keep *Project, d: @keep *Desk, host: @keep Host) -> *Studio {
     st = heap.new(Studio)
@@ -269,6 +274,9 @@ new_studio(p: @keep *Project, d: @keep *Desk, host: @keep Host) -> *Studio {
     st.prefs = prefs.new_prefs()
     st.panel = heap.new(Panel)
     st.panel.typed = ""
+    st.panel.sought = ""
+    string[] as_they_come = []
+    st.keys = keymap.new_map("Device", as_they_come)
     st.seen = readouts.new_seen()
     st.gauges = meters.new_meters()
     st.window_x = 330.0

@@ -5,6 +5,7 @@ import core.demo
 import core.curves
 import core.curves (Dot)
 import core.devices
+import core.keymap
 import core.links
 import core.routes
 import core.document
@@ -45,6 +46,7 @@ import ui.session
 import ui.chaining
 import ui.routing
 import ui.sampling
+import ui.keys (load_keys, pressed, act, record_key, clear_key, reset_keys, pick_preset)
 import ui.panel (settings_panel, open_settings)
 import ui.studio
 import ui.studio (Studio, Host, Heard, Reeled)
@@ -1613,6 +1615,73 @@ main() {
             press(g, "Setting Input device")
             press(m, "Menu USB Mic")
             spec.assert_contains(w.kept, "microphone=usb", "which one")
+        }
+    }
+    spec.describe(fw, "the keys") {
+        spec.it("do what they are for") callback {
+            st = fresh()
+            studio.select_track(st, 1)
+            spec.assert_true(pressed(st, "s", 0, false) && st.doc.project.tracks[0].solo, "solo")
+            spec.assert_true(pressed(st, "z", 2, false) && !st.doc.project.tracks[0].solo, "undone")
+            pressed(st, "t", 2, false)
+            spec.assert_eq(st.doc.project.tracks.len, 3, "a track")
+            pressed(st, "Delete", 0, false)
+            spec.assert_eq(st.doc.project.tracks.len, 2, "and gone")
+            studio.select_track(st, 1)
+            pressed(st, "Down", 0, false)
+            spec.assert_true(st.track == 2, "down to the next")
+            pressed(st, "Up", 0, false)
+            spec.assert_true(st.track == 1, "and up")
+            spec.assert_false(pressed(st, "q", 0, false), "one that is for nothing does nothing")
+        }
+        spec.it("are all for something, and none stops the window") callback {
+            for (i = 0; i < keymap.ACTIONS.len; i++) {
+                w = world()
+                st = studio_with(demo.demo_song(), w)
+                studio.select_track(st, st.doc.project.tracks[0].id)
+                act(st, i)
+                spec.assert_true(st.doc != null, keymap.ACTIONS[i].label)
+            }
+        }
+        spec.it("are the field's while something is typed, and the settings' while they are open") callback {
+            st = fresh()
+            studio.select_track(st, 1)
+            st.asking.typing = true
+            spec.assert_false(pressed(st, "s", 0, false), "typed")
+            st.asking.typing = false
+            g = show_settings(st, settings.GENERAL)
+            spec.assert_false(pressed(st, "s", 0, false) || st.doc.project.tracks[0].solo, "the song waits")
+            spec.assert_true(pressed(st, "Escape", 0, false) && !has_touch(g, "Settings"), "Escape puts them away")
+            spec.assert_true(pressed(st, "comma", 2, false) && st.panel.shown, "and Ctrl+, brings them back")
+        }
+        spec.it("can be another's, and are kept") callback {
+            w = world()
+            st = studio_with(model.default_project(), w)
+            load_keys(st)
+            open_settings(st, settings.GENERAL)
+            record_key(st, keymap.index_of("transport.loop_toggle"))
+            pressed(st, "Control_L", 2, false)
+            spec.assert_true(st.panel.asks_key, "not a modifier by itself")
+            pressed(st, "y", 2, false)
+            spec.assert_contains(w.kept, "key=transport.loop_toggle=primary+y", "kept")
+            open_settings(st, -1)
+            was = st.doc.project.loop_on
+            pressed(st, "y", 2, false)
+            spec.assert_true(st.doc.project.loop_on != was, "and does it")
+            open_settings(st, settings.GENERAL)
+            record_key(st, keymap.index_of("transport.record"))
+            pressed(st, "Escape", 0, false)
+            spec.assert_true(st.panel.shown && !st.panel.asks_key, "Escape asks no more")
+            again = studio_with(model.default_project(), w)
+            load_keys(again)
+            spec.assert_true(pressed(again, "y", 2, false), "the next time as well")
+            pick_preset(again, "Logic Pro")
+            spec.assert_contains(w.kept, "keys-of=Logic Pro", "or another program's")
+            spec.assert_true(string.contains(w.kept, "key=") == 0, "without the change")
+            clear_key(again, keymap.index_of("transport.loop_toggle"))
+            spec.assert_false(pressed(again, "c", 0, false), "or none")
+            reset_keys(again)
+            spec.assert_true(pressed(again, "c", 0, false), "and as it came")
         }
     }
     spec.describe(fw, "a device's large window") {

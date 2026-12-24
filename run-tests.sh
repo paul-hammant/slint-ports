@@ -42,6 +42,17 @@ races() {  # races part file
     fi
 }
 
+# A fault of Aether's that a test need not meet: see GAPS.md.
+addresses() {  # addresses part
+    local c="$OUT/$1-main.c"
+    if ! (cd "$ROOT/$1" && aetherc --lib . "${LIBS[@]}" main.ae "$c") >"$OUT/$1-main.log" 2>&1; then echo "FAIL $1: no C is made of it"; return 1; fi
+    if awk -f "$ROOT/addresses.awk" "$c" >"$OUT/$1-main.log"; then
+        echo "ok   $1 compares no string by its address"
+    else
+        echo "FAIL $1 compares a string by its address"; cut -c1-200 "$OUT/$1-main.log" | head -10; return 1
+    fi
+}
+
 app() {    # app part port
     local name="$1-app"
     if ! (cd "$ROOT/$1" && ae build main.ae --quick --lib . "${LIBS[@]}" -DAETHER_UI_WITH_DRIVER -o "$OUT/$name" &&
@@ -61,7 +72,7 @@ for part in "${parts[@]}"; do
     for t in "$ROOT/$part"/tests/test_*.ae; do unit "$part" "tests/$(basename "$t")" & jobs+=($!); done
     if [ "$part" = daw-app ]; then races "$part" tests/test_desk.ae & jobs+=($!); fi
     port=$((port + 1))
-    if [ -f "$ROOT/$part/main.ae" ]; then app "$part" $port & jobs+=($!); fi
+    if [ -f "$ROOT/$part/main.ae" ]; then app "$part" $port & jobs+=($!); addresses "$part" & jobs+=($!); fi
 done
 [ $# -gt 0 ] || { "$ROOT/check-docs.sh" --offline & jobs+=($!); }
 bad=0; for j in "${jobs[@]}"; do wait "$j" || bad=1; done

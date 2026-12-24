@@ -39,6 +39,7 @@ import ui.header (header)
 import ui.host
 import ui.session
 import core.settings
+import ui.keys (load_keys, pressed, is_mac)
 import ui.panel (settings_panel, open_settings, PANEL_X, PANEL_Y, SIDE_W)
 import ui.studio
 import ui.studio (Studio)
@@ -60,6 +61,7 @@ main() {
     engine = desk.new_desk(player.new_player(mix, out, keyboard.midi_keyboards("Device DAW port"), host.tape_recorder(RATE)), song, guard)
     st = studio.new_studio(song, engine, world)
     session.begin(st)
+    load_keys(st)
     home = os_getenv("HOME")
     st.files_dir = "/"
     if home != null { st.files_dir = home }
@@ -269,36 +271,6 @@ _menus(st: *Studio) {
 }
 
 _keys(st: *Studio) {
-    ui.shortcut("Primary+N", || { studio.new_song(st) })
-    ui.shortcut("Primary+O", || { studio.open_song(st) })
-    ui.shortcut("Primary+Shift+O", || { studio.open_live(st) })
-    ui.shortcut("Primary+comma", || { open_settings(st, st.panel.page) })
-    ui.shortcut("Primary+S", || { studio.save_song(st) })
-    ui.shortcut("Primary+Shift+S", || { studio.save_as(st) })
-    ui.shortcut("Primary+I", || { studio.import_audio(st) })
-    ui.shortcut("Primary+E", || { studio.export_mix(st, studio.wav_of(24), false) })
-    ui.shortcut("Primary+Shift+E", || { studio.export_live(st, false) })
-    ui.shortcut("Primary+Z", || { studio.undo(st) })
-    ui.shortcut("Primary+Shift+Z", || { studio.redo(st) })
-    ui.shortcut("Primary+D", || { studio.duplicate_selected(st) })
-    ui.shortcut("Primary+G", || { studio.group_selected(st) })
-    ui.shortcut("Primary+Shift+G", || { studio.ungroup_selected(st) })
-    ui.shortcut("Primary+L", || { studio.toggle_loop(st) })
-    ui.shortcut("Primary+Shift+T", || { studio.add_instrument_track(st) })
-    ui.shortcut("Primary+Alt+M", || { st.mixer = !st.mixer  studio.changed(st) })
-    // Plain keys are the song's, unless something is being typed.
-    free = || { return _is(!st.asking.typing) }
-    ui.shortcut_when("Space", free, || { session.stop_play(st) })
-    ui.shortcut_when("R", free, || { session.toggle_record(st) })
-    ui.shortcut_when("Shift+R", free, || { if st.track > 0 { session.arm(st, st.track) } })
-    ui.shortcut_when("Home", free, || { studio.rewind(st) })
-    ui.shortcut_when("Delete", free, || { studio.delete_selected(st) })
-    ui.shortcut_when("BackSpace", free, || { studio.delete_selected(st) })
-    ui.shortcut_when("S", free, || { studio.split_at_playhead(st) })
-    ui.shortcut_when("T", free, || { st.tool = 1 - st.tool  studio.changed(st) })
-    ui.shortcut_when("W", free, || { studio.fit_song(st) })
-    ui.shortcut_when("M", free, || { if st.track > 0 { studio.toggle_flag(st, st.track, Flag.Mute) } })
-    ui.shortcut_when("A", free, || { studio.toggle_lanes(st) })
-    ui.shortcut_when("B", free, || { st.auto.draw = !st.auto.draw  studio.changed(st) })
-    ui.shortcut_when("Escape", free, || { if menu.is_shown(st.menu) { studio.close_menu(st) } else if st.panel.shown { open_settings(st, -1) } else if st.opened != 0 { studio.open_device(st, 0) } })
+    mac = is_mac()
+    ui.window_on_key(|key: string, mods: int| { if pressed(st, key, mods, mac) { ui.key_claim() } })
 }
