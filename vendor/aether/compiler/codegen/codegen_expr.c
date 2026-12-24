@@ -3841,9 +3841,7 @@ static int is_written_through(ASTNode* node, const char* name) {
     ASTNode* target = NULL;
     if ((node->type == AST_BINARY_EXPRESSION && is_assignment_op(node->value)) ||
         node->type == AST_ASSIGNMENT) {
-        /* A struct literal's field is an AST_ASSIGNMENT of one child, its
-         * value: `Out { v: k.a }` reads `k` and writes nothing. */
-        target = node->child_count >= 2 ? node->children[0] : NULL;
+        target = node->child_count >= 1 ? node->children[0] : NULL;
     } else if (node->type == AST_UNARY_EXPRESSION && node->value && node->child_count == 1 &&
                (strcmp(node->value, "++") == 0 || strcmp(node->value, "--") == 0)) {
         target = node->children[0];
@@ -4556,46 +4554,6 @@ static void quote_add_closure_captures(CodeGenerator* gen) {
     }
 }
 
-/* The other way from promote_up_from: a name in a cell, because a closure
- * writes it, is in that cell in a sibling closure too, and in every closure
- * within that. One that captures it only to hand it on to a closure of its own
- * holds a `T*`, and has to tell that one so: told nothing, it gave a `T*` to an
- * environment with a slot for a `T`, which did not compile. */
-static void promote_down(CodeGenerator* gen) {
-    int changed = 1;
-    while (changed) {
-        changed = 0;
-        for (int ci = 0; ci < gen->closure_count; ci++) {
-            const char* parent = gen->closures[ci].parent_func;
-            if (!parent || strncmp(parent, "__closure_", 10) != 0) continue;
-            ASTNode* pnode = find_closure_by_name(gen->program, parent);
-            if (!pnode) continue;
-            const char* up = find_enclosing_scope_name(gen->program, NULL, pnode);
-            char** above = NULL;
-            char** here = NULL;
-            int above_count = 0, here_count = 0;
-            get_promoted_names_for_func(gen, up, &above, &above_count);
-            if (above_count == 0) continue;
-            for (int j = 0; j < gen->closures[ci].capture_count; j++) {
-                const char* cap = gen->closures[ci].captures[j];
-                if (!cap || is_closure_param(pnode, cap) ||
-                    subtree_declares(last_block_child(pnode), cap)) continue;
-                int in_cell = 0, known = 0;
-                get_promoted_names_for_func(gen, up, &above, &above_count);
-                for (int p = 0; p < above_count; p++)
-                    if (strcmp(above[p], cap) == 0) in_cell = 1;
-                if (!in_cell) continue;
-                get_promoted_names_for_func(gen, parent, &here, &here_count);
-                for (int p = 0; p < here_count; p++)
-                    if (strcmp(here[p], cap) == 0) known = 1;
-                if (known) continue;
-                add_promoted_name(gen, parent, cap);
-                changed = 1;
-            }
-        }
-    }
-}
-
 static void quote_promote_captures(CodeGenerator* gen) {
     for (int qi = 0; qi < quote_count(); qi++) {
         QuoteInfo* q = quote_at(qi);
@@ -4620,7 +4578,6 @@ void discover_closures(CodeGenerator* gen, ASTNode* node) {
     quote_promote_captures(gen);
     // Fourth pass: compute which captures need heap promotion per function.
     compute_promoted_captures(gen);
-    promote_down(gen);
 }
 
 // Find the enclosing AST_ACTOR_DEFINITION that contains `arm_node`.
@@ -6191,8 +6148,11 @@ const char* call_c_name(CodeGenerator* gen, const char* func_name) {
     const char* qdot = strchr(func_name, '.');
     /* `<module>_<name>` may be an Aether wrapper rather than an
        extern; redirecting past it would call the raw extern and
-       skip the wrapper's ownership handling. */
-    int qknown = is_extern_func(gen, out);
+       skip the wrapper's ownership handling. An `@extern("sym")` found
+       under its own name is known too: `out` is its C symbol, which is no
+       Aether name, and `math.floor` in a program with an `extern floor` of
+       its own called that one (#4200). */
+    int qknown = is_extern_func(gen, func_name) || is_extern_func(gen, out);
     if (!qknown && gen->program &&
         find_function_definition_by_name(gen->program, out)) {
         qknown = 1;
@@ -7359,10 +7319,12 @@ int is_empty_slice_value(const ASTNode* e) {
 void generate_expression_as_slice(CodeGenerator* gen, ASTNode* expr) {
     if (expr && type_is_sized_array(expr->node_type) && expr->node_type->array_size > 0) {
         fprintf(gen->output, "aether_slice_borrowed(aether_slice_make((void*)(");
-        /* An array literal is C's compound literal, as AST_SLICE_FROM_ARRAY
-         * makes it: bare, `f([1, 2][..])` was `(void*)({1, 2})`. */
-        if (expr->type == AST_ARRAY_LITERAL)
-            fprintf(gen->output, "(%s[])", slice_elem_c_type(expr->node_type));
+        /* An array literal is a brace list, which C takes only as an
+         * initializer: give it its type, a compound literal, as
+         * AST_SLICE_FROM_ARRAY does. `total([1, 2][..])` emitted
+         * `(void*)({1, 2})`, which gcc rejects. */
+        if (expr->type == AST_ARRAY_LITERAL && expr->node_type->element_type)
+            fprintf(gen->output, "(%s[])", get_c_type(expr->node_type->element_type));
         generate_expression(gen, expr);
         fprintf(gen->output, "), %d))", expr->node_type->array_size);
         return;
@@ -12292,10 +12254,12 @@ void generate_expression(CodeGenerator* gen, ASTNode* expr) {
                          * a string stored through it is its characters. */
                         emit_string_as_c_chars(gen, expr->children[1]);
                     } else if (is_assignment && ltype && ltype->kind == TYPE_OPTIONAL &&
-                               expr->children[0]->type == AST_MEMBER_ACCESS) {
+                               (expr->children[0]->type == AST_MEMBER_ACCESS ||
+                                expr->children[0]->type == AST_ARRAY_ACCESS)) {
                         /* #2820: a store into an optional field takes the
                          * value as an optional binding does, a bare value
-                         * wrapped and `none` the empty one. */
+                         * wrapped and `none` the empty one; so does a store
+                         * into an element of an array of optionals. */
                         emit_optional_coerced(gen, expr->children[1], ltype);
                     } else if (is_assignment && ltype && ltype->kind == TYPE_SUM &&
                                needs_sum_coerce(expr->children[1], ltype)) {
@@ -14642,6 +14606,14 @@ void generate_expression(CodeGenerator* gen, ASTNode* expr) {
                 Type* at = expr->node_type;
                 if (at && at->kind == TYPE_ARRAY && emit_sum_element(gen, el, at->element_type))
                     continue;
+                /* In an array of optionals (`int?[]`), a bare value or
+                 * `none` is wrapped as the optional, as in a tuple's slot. */
+                if (at && at->kind == TYPE_ARRAY && at->element_type &&
+                    at->element_type->kind == TYPE_OPTIONAL &&
+                    needs_optional_coerce(el, at->element_type)) {
+                    emit_optional_coerced(gen, el, at->element_type);
+                    continue;
+                }
                 const char* el_struct = struct_owning_strings(gen, el ? el->node_type : NULL);
                 if (el_struct && struct_take_shape(el)) emit_struct_take(gen, el, el_struct, NULL);
                 else if (at && at->kind == TYPE_ARRAY && emit_float_to_int(gen, el, at->element_type)) {
@@ -15301,7 +15273,14 @@ void generate_expression(CodeGenerator* gen, ASTNode* expr) {
             } else {
                 fprintf(gen->output, "(void*[]){ ");
                 for (int k = 0; k < q->ncaps; k++) {
-                    ASTNode* id = create_ast_node(AST_IDENTIFIER, q->caps[k].name,
+                    /* The capture list was made before mangle_value_idents_in
+                     * renamed the tree, so a global's name is given the C
+                     * spelling its declaration has (`var sun` is `ae_sun`). A
+                     * local's cell is found by the name as written. */
+                    ASTNode* id = create_ast_node(AST_IDENTIFIER,
+                                                  q->caps[k].global
+                                                      ? mangled_value_name(gen->program, q->caps[k].name)
+                                                      : q->caps[k].name,
                                                   expr->line, expr->column);
                     codegen_own_node(gen, id);
                     if (k) fprintf(gen->output, ", ");

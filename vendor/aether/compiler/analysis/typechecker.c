@@ -295,10 +295,18 @@ static int qualified_member_blocked(SymbolTable* table, const char* ns, const ch
 // qualified_prefix_blocked(): `fs.exists` resolves through the mangled
 // `fs_exists`, a name the user never wrote and could never whitelist.
 // Checking it against hide/seal again made `seal except fs` refuse every
-// `fs.<member>` call, so walk the chain without those checks.
+// `fs.<member>` call, so walk the chain without those checks. A module's
+// members are at file scope: a parameter `geo_top` is not `geo.top` (#4200).
+// Type inference keeps the locals of the function it walks in that scope too,
+// marked with its walk_id.
 static const char* enum_member_source_prefix(const ASTNode* nd);
 
 static Symbol* lookup_member_symbol(SymbolTable* table, const char* name) {
+    SymbolTable* file = table;
+    while (file && file->parent) file = file->parent;
+    Symbol* member = file ? lookup_symbol_local(file, name) : NULL;
+    for (Symbol* s = member; s; s = s->next)
+        if (!s->walk_id && strcmp(s->name, name) == 0) return s;
     for (SymbolTable* t = table; t; t = t->parent) {
         Symbol* s = lookup_symbol_local(t, name);
         if (s) return s;
@@ -5548,6 +5556,8 @@ static Type* infer_member_access(ASTNode* expr, SymbolTable* table, Type* obj) {
         if (sym && sym->type) {
             // Rewrite node in-place for codegen
             expr->type = AST_IDENTIFIER;
+            expr->annotation = annotation_add_marker(expr->annotation,
+                aether_internf("member_of:%s", expr->children[0]->value));
             free(expr->value);
             expr->value = strdup(qualified);
             set_node_type(expr, clone_type(sym->type));
@@ -6978,78 +6988,6 @@ children:
     return var_count;
 }
 
-/* `l.xs.push(v)` where `l` is a struct parameter grows the function's own
- * copy of `l`: the caller's `l.xs` does not see it. Nothing is wrong with
- * that while the function goes on to use `l` (`return l` hands the grown one
- * back), so only a push after which it does not is warned of: it does
- * nothing at all, where a slice parameter's is refused (E0901). */
-typedef struct {
-    const char* name;
-    int at;              /* the node being visited, in reading order */
-    int last_use;        /* the last that reads the parameter past a push */
-    ASTNode* push;       /* the last push into it, and where that ends */
-    int push_end;
-    int rebound;
-} LostPush;
-
-/* Is `call` a push into a slice that the by-value struct `name` holds,
- * through structs held by value all the way? */
-static int pushes_into_value(ASTNode* call, const char* name) {
-    if (call->type != AST_FUNCTION_CALL || !call->value ||
-        strcmp(call->value, "__slice_push") != 0 || call->child_count != 2) return 0;
-    ASTNode* p = call->children[0];
-    if (!p || p->type != AST_MEMBER_ACCESS) return 0;
-    while (p && p->type == AST_MEMBER_ACCESS) {
-        p = p->child_count > 0 ? p->children[0] : NULL;
-        if (!p || !p->node_type || p->node_type->kind != TYPE_STRUCT) return 0;
-    }
-    return p && p->type == AST_IDENTIFIER && p->value && strcmp(p->value, name) == 0;
-}
-
-static void lost_push_walk(ASTNode* n, LostPush* w) {
-    if (!n) return;
-    w->at++;
-    if (n->type == AST_IDENTIFIER && n->value && strcmp(n->value, w->name) == 0)
-        w->last_use = w->at;
-    if (n->type == AST_VARIABLE_DECLARATION && n->value && strcmp(n->value, w->name) == 0)
-        w->rebound = 1;
-    if (pushes_into_value(n, w->name)) {
-        lost_push_walk(n->children[1], w);
-        w->push = n;
-        w->push_end = ++w->at;
-        return;
-    }
-    int loops = n->type == AST_FOR_LOOP || n->type == AST_WHILE_LOOP;
-    int start = w->at;
-    ASTNode* before = w->push;
-    for (int i = 0; i < n->child_count; i++) lost_push_walk(n->children[i], w);
-    /* Round a loop, what is read before the push is read after it too; a
-     * closure or a deferred statement runs who knows when. */
-    int later = loops || n->type == AST_CLOSURE || n->type == AST_DEFER_STATEMENT;
-    if (later && w->push != before && w->last_use > start) w->last_use = ++w->at;
-}
-
-static void check_lost_pushes(ASTNode* fn, ASTNode* body) {
-    for (int i = 0; i + 1 < fn->child_count; i++) {
-        ASTNode* p = fn->children[i];
-        if (!p || !p->value || !p->node_type || p->node_type->kind != TYPE_STRUCT) continue;
-        LostPush w = { p->value, 0, 0, NULL, 0, 0 };
-        lost_push_walk(body, &w);
-        if (!w.push || w.rebound || w.last_use > w.push_end) continue;
-        char msg[320];
-        snprintf(msg, sizeof(msg), "this push is lost: '%s' is a parameter, and a copy of the "
-                 "caller's struct", p->value);
-        AetherError warn = {
-            .filename = w.push->source_file, .source_code = NULL,
-            .line = w.push->line, .column = w.push->column, .message = msg,
-            .suggestion = "take a pointer to the struct, or return the changed one",
-            .context = NULL, .code = AETHER_WARN_LOST_PUSH
-        };
-        aether_warning_report(&warn);
-        warning_count++;
-    }
-}
-
 static void check_unused_variables(ASTNode* body, const char** global_names,
                                    int global_count) {
     if (!body) return;
@@ -7283,6 +7221,8 @@ static void resolve_distinct_types(ASTNode* program);
 static void collect_owned_types(ASTNode* program);   /* #3142 */
 static void check_owned_types(ASTNode* program);     /* #3142 */
 static void check_owned_rules(ASTNode* program);     /* #3142 */
+static void erased_int_note(ASTNode* decl);
+static void check_erased_int_flows(ASTNode* program);
 static void resolve_cfn_types(ASTNode* program);   /* #2200 */
 // #914: resolve `type Name = A | B | C` references into TYPE_SUM.
 static void resolve_sum_types(ASTNode* program);
@@ -7529,11 +7469,13 @@ static int is_borrowed_view_source(const ASTNode* e) {
  * a `Square` beside it was refused. So does a place whose elements are
  * typed function pointers (`let fs: Op[2] = [twice, half]`), where a named
  * function element is its address (#3098), and one of `ptr`s, where it is
- * its C symbol. */
+ * its C symbol. So does one of optionals (`let xs: int?[] = [1, none]`):
+ * each element is wrapped as the optional, `none` among them. */
 static void place_to_array_literal(ASTNode* value, Type* place) {
     if (!value || value->type != AST_ARRAY_LITERAL || value->child_count == 0 || !place ||
         place->kind != TYPE_ARRAY || !place->element_type ||
         !(place->element_type->kind == TYPE_SUM || place->element_type->kind == TYPE_PTR ||
+          place->element_type->kind == TYPE_OPTIONAL ||
           (place->element_type->kind == TYPE_FUNCTION && place->element_type->is_fnptr)))
         return;
     set_node_type(value, create_array_type(clone_type(place->element_type), value->child_count));
@@ -10072,7 +10014,6 @@ static int typecheck_program_checked(ASTNode* program) {
         if ((child->type == AST_FUNCTION_DEFINITION || child->type == AST_BUILDER_FUNCTION) && child->child_count > 0) {
             ASTNode* body = child->children[child->child_count - 1];
             check_unused_variables(body, global_var_names, global_var_count);
-            check_lost_pushes(child, body);
             check_unreachable_code(body);
             scoped_check_bindings(body, body);  // #521
             iso_check_function(child, body);    // #479 Isolated[T] move check
@@ -10129,6 +10070,9 @@ static int typecheck_program_checked(ASTNode* program) {
         check_owned_types(program);
         check_owned_rules(program);
     }
+    /* An untyped binding of an erased call's result is an int; where it then
+     * goes as a pointer, a string or a struct, that is an error at the use. */
+    if (error_count == 0) check_erased_int_flows(program);
 
     // #522: fold `__pure(fn)` queries to bool constants (typed bool by the
     // parser) over the merged call graph; module globals make a write
@@ -12775,6 +12719,137 @@ static void check_owned_rules(ASTNode* program) {
                 break;
         }
     }
+}
+
+/* ---- An erased call's untyped result, used as more than an int ----------
+ *
+ * `r = call(f)` through an erased `fn` binds an int (#2054 warns). Returned
+ * from a function that gives a pointer, a string or a struct, or passed where
+ * one is wanted, that int is the low half of a pointer: the program crashed
+ * later, somewhere unrelated. Those uses are errors here, naming the binding
+ * and the type to give it. */
+static ASTNode** g_erased_int_decls = NULL;
+static int g_erased_int_count = 0;
+static int g_erased_int_cap = 0;
+
+static void erased_int_note(ASTNode* decl) {
+    if (!decl || !decl->value) return;
+    if (g_erased_int_count == g_erased_int_cap) {
+        int cap = g_erased_int_cap ? g_erased_int_cap * 2 : 16;
+        ASTNode** grown = realloc(g_erased_int_decls, (size_t)cap * sizeof *grown);
+        if (!grown) return;
+        g_erased_int_decls = grown;
+        g_erased_int_cap = cap;
+    }
+    g_erased_int_decls[g_erased_int_count++] = decl;
+}
+
+static int erased_int_flagged(ASTNode* decl) {
+    for (int i = 0; i < g_erased_int_count; i++)
+        if (g_erased_int_decls[i] == decl) return 1;
+    return 0;
+}
+
+/* A type an int cannot stand for: what holds or is a pointer. */
+static int erased_int_wants_pointer(Type* t) {
+    if (!t) return 0;
+    switch (t->kind) {
+        case TYPE_STRING: case TYPE_ARRAY: case TYPE_STRUCT: case TYPE_PTR:
+        case TYPE_FUNCTION: case TYPE_OPTIONAL: case TYPE_TUPLE: case TYPE_ACTOR_REF:
+        case TYPE_SUM:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+typedef struct { const char* name; ASTNode* decl; } ErasedIntLocal;
+typedef struct { ErasedIntLocal* v; int n; int cap; } ErasedIntSet;
+
+static ASTNode* erased_int_find(ErasedIntSet* set, const char* name) {
+    if (!name) return NULL;
+    for (int i = set->n - 1; i >= 0; i--)
+        if (strcmp(set->v[i].name, name) == 0) return set->v[i].decl;
+    return NULL;
+}
+
+static void erased_int_forget(ErasedIntSet* set, const char* name) {
+    for (int i = 0; i < set->n; i++)
+        if (strcmp(set->v[i].name, name) == 0) set->v[i--] = set->v[--set->n];
+}
+
+static void erased_int_report(ASTNode* use, ASTNode* decl, Type* want, const char* where) {
+    const char* tname = type_to_string(want);
+    const char* msg = "";
+    msg = aether_internf("'%s' is an int, which %s wants as %s: the closure called on line %d "
+                         "has no known result type, so a pointer it gave was cut to 32 bits",
+                         use->value, where, tname, decl->line);
+    const char* hint = "";
+    hint = aether_internf("give the binding its type: `let %s: %s = call(...)`", use->value, tname);
+    type_error_code_hint(msg, hint, use->line, use->column, AETHER_ERR_TYPE_MISMATCH);
+}
+
+static void erased_int_walk(ASTNode* program, ASTNode* fn, ASTNode* n, ErasedIntSet* set) {
+    if (!n) return;
+    if (n != fn && ast_is_own_function(n)) return;   /* a closure is its own body */
+    if (n->type == AST_VARIABLE_DECLARATION && n->value) {
+        for (int i = 0; i < n->child_count; i++) erased_int_walk(program, fn, n->children[i], set);
+        erased_int_forget(set, n->value);
+        if (erased_int_flagged(n)) {
+            if (set->n == set->cap) {
+                int cap = set->cap ? set->cap * 2 : 8;
+                ErasedIntLocal* grown = realloc(set->v, (size_t)cap * sizeof *grown);
+                if (!grown) return;
+                set->v = grown;
+                set->cap = cap;
+            }
+            set->v[set->n].name = n->value;
+            set->v[set->n].decl = n;
+            set->n++;
+        }
+        return;
+    }
+    if (set->n > 0 && n->type == AST_RETURN_STATEMENT && n->child_count > 0) {
+        ASTNode* v = n->children[0];
+        ASTNode* d = v && v->type == AST_IDENTIFIER ? erased_int_find(set, v->value) : NULL;
+        if (d && fn && erased_int_wants_pointer(fn->node_type))
+            erased_int_report(v, d, fn->node_type, "the function's return");
+    }
+    if (set->n > 0 && n->type == AST_FUNCTION_CALL && n->value) {
+        ASTNode* decl = call_callee_decl(program, n);
+        for (int i = 0; decl && i < n->child_count; i++) {
+            ASTNode* a = n->children[i];
+            ASTNode* d = a && a->type == AST_IDENTIFIER ? erased_int_find(set, a->value) : NULL;
+            if (!d) continue;
+            ASTNode* p = call_decl_param(decl, n, i);
+            /* A plain `ptr` parameter takes ints as a matter of course (a
+             * list of ints): only a type that is a pointer to something is
+             * refused here. */
+            if (p && erased_int_wants_pointer(p->node_type) &&
+                !(p->node_type->kind == TYPE_PTR && !p->node_type->element_type)) {
+                const char* where = "";
+                where = aether_internf("%s's parameter '%s'", n->value, p->value ? p->value : "?");
+                erased_int_report(a, d, p->node_type, where);
+            }
+        }
+    }
+    for (int i = 0; i < n->child_count; i++) erased_int_walk(program, fn, n->children[i], set);
+}
+
+static void check_erased_int_flows(ASTNode* program) {
+    if (g_erased_int_count == 0 || !program) return;
+    ErasedIntSet set = { 0 };
+    for (int i = 0; i < program->child_count; i++) {
+        ASTNode* d = program->children[i];
+        if (d && d->type == AST_EXPORT_STATEMENT && d->child_count > 0) d = d->children[0];
+        if (!d) continue;
+        if (d->type == AST_FUNCTION_DEFINITION || d->type == AST_BUILDER_FUNCTION ||
+            d->type == AST_FUNCTION_CLAUSE || d->type == AST_MAIN_FUNCTION) {
+            set.n = 0;
+            erased_int_walk(program, d, d, &set);
+        }
+    }
+    free(set.v);
 }
 
 /* The declared result of the callee of `call`, or NULL when not known. */
@@ -18035,6 +18110,7 @@ int typecheck_statement(ASTNode* stmt, SymbolTable* table) {
                             "call(...)`) for any other result",
                             stmt->value, stmt->value);
                         type_warning(wmsg, stmt->line, stmt->column);
+                        erased_int_note(stmt);
                     }
                 }
 
@@ -24994,11 +25070,14 @@ static int typecheck_function_call_inner(ASTNode* call, SymbolTable* table) {
      * exports-gated fallback in lookup_qualified_symbol). Codegen
      * lowers dots to underscores, so `os.aether_argv_raw` would
      * otherwise emit the non-existent `os_aether_argv_raw`; rewrite
-     * call->value to the bare name the symbol actually carries. */
+     * call->value to the bare name the symbol actually carries. Not where
+     * a local has that name (#4200): the bare name is the local there, and
+     * codegen reaches the extern from the qualified one (call_c_name). */
     if (symbol && call->value && symbol->name) {
         char* dot = strchr(call->value, '.');
         if (dot && strcmp(symbol->name, dot + 1) == 0 &&
-            strcmp(symbol->name, call->value) != 0) {
+            strcmp(symbol->name, call->value) != 0 &&
+            lookup_symbol(table, symbol->name) == symbol) {
             char* bare = strdup(symbol->name);
             if (bare) {
                 free(call->value);

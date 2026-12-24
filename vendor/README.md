@@ -2,13 +2,13 @@
 
 | Directory | From | Commit | Licence |
 |---|---|---|---|
-| `aether/` | https://github.com/aether-lang-dev/aether | `c6a9f5b0b7a49c61175120d6d19dc24e17e26745` (0.1025.0) | MIT, `aether/LICENSE` |
+| `aether/` | https://github.com/aether-lang-dev/aether | `4a6e54ddde61890e2ee54a97b70155bf6dafbade` (0.1027.0) | MIT, `aether/LICENSE` |
 | `aether-ui/` | https://github.com/aether-lang-dev/aether-ui | `6ab7fbe0f04a6b9641c8a06aef290039371014b5` | MIT, stated in `aether-ui/README.md` |
 
 The first commit of each, and of each later version, is upstream's files, unchanged. What was left out is
 whole directories a build does not read: Aether's `tests`, `docs` (but for
 `closures-and-builder-dsl.md`), `examples`, `benchmarks`, `editor` and `contrib`
-(but for `avcodec`); aether-ui's `apps`, `examples`, `docs/design`, `vg/test` and
+(but for `avcodec` and `midi`); aether-ui's `apps`, `examples`, `docs/design`, `vg/test` and
 `tests` (but for `tests/lib`).
 
 A change made here is a commit of its own after that one, so `git log -p -- vendor/aether`

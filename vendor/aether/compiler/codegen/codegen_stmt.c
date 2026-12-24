@@ -6845,6 +6845,27 @@ static ASTNode* optional_operand_temp(CodeGenerator* gen, ASTNode* e) {
     if (!xt || xt->kind != TYPE_OPTIONAL || !xt->element_type || is_opt_string_type(xt) ||
         xt->element_type->kind == TYPE_FUNCTION || !struct_value_handed_over(x) ||
         !own_value_composite(gen, xt)) return NULL;
+    /* `f()!` over a slice optional: the slice is the reference the call
+     * handed over, which the slice pass moves into what keeps it or releases
+     * as a temporary of its own (unwrap_of_fresh in slice_own.c). Dropped
+     * here too, the buffer was freed while the loop or local still read it. */
+    if (e->type == AST_TUPLE_UNWRAP && type_is_slice(xt->element_type)) return NULL;
+    return x;
+}
+
+/* `f()!.len`, `f()![i]`: a slice read in place out of a call's optional,
+ * which the slice pass neither moves nor releases, so the optional is the
+ * statement's temporary after all. */
+static ASTNode* slice_unwrap_read_temp(CodeGenerator* gen, ASTNode* e) {
+    if (!e || (e->type != AST_MEMBER_ACCESS && e->type != AST_ARRAY_ACCESS) ||
+        e->child_count < 1) return NULL;
+    ASTNode* u = e->children[0];
+    if (!u || u->type != AST_TUPLE_UNWRAP || u->child_count < 1) return NULL;
+    ASTNode* x = u->children[0];
+    Type* xt = x ? x->node_type : NULL;
+    if (!xt || xt->kind != TYPE_OPTIONAL || !xt->element_type ||
+        !type_is_slice(xt->element_type) || !struct_value_handed_over(x) ||
+        !own_value_composite(gen, xt)) return NULL;
     return x;
 }
 
@@ -6880,6 +6901,7 @@ void collect_stmt_struct_temps(CodeGenerator* gen, ASTNode* e,
     /* #4067: the optional a call hands `?.`, `!` or `??`; the statement keeps
      * nothing of it. */
     ASTNode* opt_temp = optional_operand_temp(gen, e);
+    if (!opt_temp) opt_temp = slice_unwrap_read_temp(gen, e);
     if (opt_temp) add_value_temp(opt_temp, nodes, count, cap);
     /* `xs.push(v)` keeps `v`: the element takes it (emit_value_take moves a
      * call's result in), so a struct a call returns there is the slice's,
@@ -7184,6 +7206,7 @@ static void collect_value_struct_temps(CodeGenerator* gen, ASTNode* e, int kept,
      * is (TEMP_RAW), as a field read's object is not. */
     if (kept != TEMP_RAW) {
         ASTNode* opt_temp = optional_operand_temp(gen, e);
+        if (!opt_temp) opt_temp = slice_unwrap_read_temp(gen, e);
         if (opt_temp) add_value_temp(opt_temp, nodes, count, cap);
     }
     for (int i = 0; i < e->child_count; i++) {
@@ -7508,16 +7531,6 @@ void emit_struct_take(CodeGenerator* gen, ASTNode* e, const char* sname,
         emit_struct_take(gen, e->children[1], sname, target);
         fprintf(gen->output, " : ");
         emit_struct_take(gen, e->children[2], sname, target);
-        fprintf(gen->output, ")");
-        return;
-    }
-    /* What a call hands over is moved in, unless a temporary of the statement
-     * holds it too (`_ae_stmpN = call`, collect_stmt_struct_temps) and destroys
-     * it when the statement is done: a variant, an optional's payload or a
-     * tuple's part, wrapped where it is passed. Then each needs its own. */
-    if (stmt_struct_temp_of(e)) {
-        fprintf(gen->output, "_aether_copy_%s(", sname);
-        generate_expression(gen, e);
         fprintf(gen->output, ")");
         return;
     }
@@ -12665,10 +12678,36 @@ static void generate_statement_body(CodeGenerator* gen, ASTNode* stmt) {
                              * slice then views. */
                             if (is_array_init && init_lit->child_count > 0) {
                                 slice_lit_len = init_lit->child_count;
-                                fprintf(gen->output, "%s _ae_slit_%s[%d] = ",
-                                        elem_type, stmt->value, slice_lit_len);
-                                generate_expression(gen, init_lit);
-                                fprintf(gen->output, ";\n");
+                                /* The hidden array owns what it holds when
+                                 * its elements own anything (a string, an
+                                 * optional of one, a closure): it starts
+                                 * empty, takes each element as a fixed
+                                 * array does (emit_array_fill), and drops
+                                 * them at scope exit. A store through the
+                                 * slice releases the element it replaces,
+                                 * so the elements must be the array's own;
+                                 * `["a ${i}"]` leaked its string. */
+                                Type* hid = create_array_type(
+                                    clone_type(stmt->node_type->element_type), slice_lit_len);
+                                int hid_owns = own_type_owns(gen, hid) &&
+                                               !is_promoted_capture(gen, stmt->value) &&
+                                               !is_module_global_var(gen, stmt->value) &&
+                                               !is_actor_state_var(gen, stmt->value);
+                                const char* hid_name = cg_internf("_ae_slit_%s", stmt->value);
+                                if (hid_owns) {
+                                    fprintf(gen->output, "%s %s[%d] = {0};\n", elem_type,
+                                            hid_name, slice_lit_len);
+                                    print_indent(gen);
+                                    emit_array_fill(gen, hid_name, init_lit, hid);
+                                    fprintf(gen->output, ";\n");
+                                    push_own_drop(gen, hid_name, hid, stmt->line, stmt->column);
+                                } else {
+                                    fprintf(gen->output, "%s %s[%d] = ", elem_type, hid_name,
+                                            slice_lit_len);
+                                    generate_expression(gen, init_lit);
+                                    fprintf(gen->output, ";\n");
+                                }
+                                free_type(hid);
                                 print_indent(gen);
                             } else if (is_array_init) {
                                 slice_lit_len = 0;
