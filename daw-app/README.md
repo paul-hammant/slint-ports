@@ -32,6 +32,61 @@ the beat, one of them early.*
 ![The mixer in light colours](screenshots/light.png)
 *The light theme, from the gear menu.*
 
+## A slice of the interface
+
+The switch that turns an effect on and off. The original, in Slint, from
+[`widgets.slint`](https://github.com/devicedaw/device/blob/2988be7fbffcc00a51604752149894da3efd2ad3/crates/dstudio-app/ui/widgets.slint):
+
+<!-- from https://github.com/devicedaw/device/blob/2988be7fbffcc00a51604752149894da3efd2ad3/crates/dstudio-app/ui/widgets.slint -->
+```slint
+export component Switch inherits Rectangle {
+    in property <bool> on;
+    callback toggled;
+    // Right press: the control menu (absolute window position; callers subtract the menu bar).
+    callback context(length, length);
+    width: 20px; height: 11px;
+    border-radius: self.height / 2;
+    background: on ? Tokens.value-blue : Tokens.ink(#3a3b40);
+    Rectangle {
+        x: root.on ? root.width - self.width - 1px : 1px;
+        width: 9px; height: 9px; border-radius: 4.5px;
+        background: Tokens.ink(#ffffff);
+    }
+    TouchArea {
+        clicked => { root.toggled(); }
+        pointer-event(e) => { if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) { root.context(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y); } }
+    }
+}
+```
+
+The port, from [`ui/widgets.ae`](ui/widgets.ae). A function takes the place of a component,
+and the blocks after its elements say what is in them, down to the closure that a click
+calls:
+
+<!-- from daw-app/ui/widgets.ae -->
+```
+switch_(_ctx: ptr, x: float, y: float, on: bool, lit: int, label: string, press: @keep fn) -> ptr {
+    ptr hit = null
+    element(_ctx, x, y, 20.0, 11.0) {
+        fill = 0x3a3b40
+        at = 5.5
+        if on { fill = lit  at = 14.5 }
+        wash(0.0, 0.0, 20.0, 11.0, 5.5, fill, 1.0)
+        circle(at, 5.5, 4.5, tokens.WHITE)
+        hit = touch_area(label) { clicked() callback { call(press) } }
+    }
+    return hit
+}
+```
+
+Slint works out again whatever depends on `on` when it changes. Here the surface is built
+again from the song, and draws what it finds. The original's right-click menu is put on by
+whoever uses the switch, which is what `hit` is given back for.
+
+`element`, `wash`, `circle` and `touch_area` are [`scene-kit`](../scene-kit)'s, drawn on a
+canvas of aether-ui's. The window around them is laid out with aether-ui's own `window`,
+`vstack` and `hstack`, in the same style of blocks, in [`main.ae`](main.ae).
+
 ## A slice of the engine
 
 One slice of a drum loop at a moment in the song, going quiet as it runs out. The original,
