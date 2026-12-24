@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// player.ae: play, stop, loop, and where the song is. It keeps the sound
+// card's queue a little ahead of what is heard and knows the card only as an
+// Output, so a test can be one.
+
+exports ( Output, Player, new_player, play, stop, toggle, locate, pump, position_ticks, sound_card, AHEAD_MS )
+
+import core.model
+import core.model (Project)
+import engine.render
+import engine.render (Renderer)
+import std.audio
+import std.bytes
+import std.string
+
+const AHEAD_MS: int = 80
+
+struct Output {
+    push: fn             // |left: float[], right: float[], n: int| -> int, the frames it took
+    queued: fn           // || -> int, frames it holds and has not played
+    flush: fn            // || { }, drop what it holds
+}
+
+struct Player {
+    out: Output
+    r: *Renderer
+    playing: bool
+    next: long           // the next frame of the song to render
+    origin: long         // where the song was when play was pressed
+}
+
+new_player(r: @keep *Renderer, out: @keep Output) -> *Player {
+    p = heap.new(Player)
+    p.r = r
+    p.out = out
+    return p
+}
+
+play(pl: *Player) {
+    if pl.playing { return }
+    render.reset(pl.r)
+    pl.playing = true
+    pl.origin = pl.next
+}
+
+stop(pl: *Player, p: *Project) {
+    if !pl.playing { return }
+    // The song is where it was heard to stop, not where rendering had got to.
+    heard = position_frames(pl, p)
+    pl.playing = false
+    f = pl.out.flush
+    call(f)
+    pl.next = heard
+}
+
+toggle(pl: *Player, p: *Project) { if pl.playing { stop(pl, p) } else { play(pl) } }
+
+locate(pl: *Player, p: *Project, tick: long) {
+    f = pl.out.flush
+    if pl.playing { call(f)  render.reset(pl.r) }
+    long t = tick
+    if t < 0 { t = 0 }
+    pl.next = (model.ticks_to_seconds(p, t) * pl.r.rate + 0.5) as long
+}
+
+_loop(pl: *Player, p: *Project) -> (long, long) {
+    long a = (model.ticks_to_seconds(p, p.loop_start) * pl.r.rate + 0.5) as long
+    long b = (model.ticks_to_seconds(p, p.loop_end) * pl.r.rate + 0.5) as long
+    return a, b
+}
+
+// Top the queue up. Called from a timer while the song plays.
+pump(pl: *Player, p: *Project) {
+    if !pl.playing { return }
+    want = pl.r.rate * AHEAD_MS / 1000
+    q = pl.out.queued
+    push = pl.out.push
+    int held = call(q)
+    a, b = _loop(pl, p)
+    while held < want {
+        n = render.BLOCK
+        inside = p.loop_on && pl.next >= a && pl.next < b
+        if inside && pl.next + n > b { n = (b - pl.next) as int }
+        l = make([]float, n)
+        r = make([]float, n)
+        render.render_block(pl.r, p, pl.next, n, l, r)
+        int took = call(push, l, r, n)
+        if took <= 0 { return }
+        pl.next = pl.next + took
+        if inside && pl.next >= b { pl.next = a }
+        held = held + took
+    }
+}
+
+// The frame being heard: what was rendered less what is still queued, which
+// may be on the other side of the loop's turn.
+position_frames(pl: *Player, p: *Project) -> long {
+    if !pl.playing { return pl.next }
+    q = pl.out.queued
+    int held = call(q)
+    long at = pl.next - held
+    a, b = _loop(pl, p)
+    if p.loop_on && pl.next >= a && pl.next < b && at < a && pl.origin >= a { at = b - (a - at) }
+    if at < 0 { at = 0 }
+    return at
+}
+
+position_ticks(pl: *Player, p: *Project) -> long {
+    return model.seconds_to_ticks(p, position_frames(pl, p) / (pl.r.rate * 1.0))
+}
+
+// The computer's own output, by std.audio. A machine with no sound card still
+// gets one that runs in time and is not heard.
+sound_card(rate: int) -> Output! {
+    if !audio.open() { return _nowhere(), audio.last_error() }
+    src, err = audio.stream_open(rate, 2, audio.FORMAT_S16, rate)
+    if err != "" { return _nowhere(), err }
+    audio.play(src)
+    return Output {
+        push: |l: float[], r: float[], n: int| {
+            b = bytes.new(n * 4)
+            for (i = 0; i < n; i++) {
+                bytes.set_le16(b, i * 4, _s16(l[i]) & 65535)
+                bytes.set_le16(b, i * 4 + 2, _s16(r[i]) & 65535)
+            }
+            took = audio.stream_push(src, bytes.finish(b, n * 4), n * 4) or 0
+            return took
+        },
+        queued: || { return audio.stream_queued(src) },
+        flush: || { return }
+    }
+}
+
+_s16(v: float) -> int {
+    if v >= 1.0 { return 32767 }
+    if v <= -1.0 { return -32768 }
+    return (v * 32767.0) as int
+}
+
+_nowhere() -> Output {
+    return Output { push: |_l: float[], _r: float[], n: int| { return n }, queued: || { return 0 }, flush: || { return } }
+}

@@ -1,0 +1,226 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// paint.ae: rounded boxes, text, arcs and icon paths on an aether-ui canvas.
+//
+// The one place that knows how a corner is rounded or a line of text centred,
+// so a component above it says only what it looks like.
+//
+// Colours are 0xRRGGBB with the opacity beside them. With no canvas (0) nothing
+// is drawn, which is how a component is built in a test.
+
+exports (
+    rgb, alpha8, darker, mix, hex_text,
+    fill_rect, rounded, rounded_line, line, disc, ring, arc_line, label, label_in, label_fit,
+    svg_path, LEFT, CENTER, RIGHT, BOLD, REGULAR
+)
+
+import ui
+import vg
+import vg.svg.normalizer
+import std.floatarr
+import std.list
+import std.string
+
+const LEFT: int = 0
+const CENTER: int = 1
+const RIGHT: int = 2
+const REGULAR: int = 0
+const BOLD: int = 2
+
+const PI: float = 3.14159265358979
+
+rgb(hex: int) -> (float, float, float) {
+    return ((hex >> 16) & 255) / 255.0, ((hex >> 8) & 255) / 255.0, (hex & 255) / 255.0
+}
+
+// The opacity of a two-digit hex alpha, the aa of #rrggbbaa.
+alpha8(a: int) -> float { return a / 255.0 }
+
+_pack(r: float, g: float, b: float) -> int {
+    return (((r * 255.0 + 0.5) as int) << 16) | (((g * 255.0 + 0.5) as int) << 8) | ((b * 255.0 + 0.5) as int)
+}
+
+// The colour with its brightness divided by 1 + f.
+darker(hex: int, f: float) -> int {
+    r, g, b = rgb(hex)
+    k = 1.0 / (1.0 + f)
+    return _pack(r * k, g * k, b * k)
+}
+
+// t of a, the rest b.
+mix(a: int, b: int, t: float) -> int {
+    ar, ag, ab = rgb(a)
+    br, bg, bb = rgb(b)
+    return _pack(ar * t + br * (1.0 - t), ag * t + bg * (1.0 - t), ab * t + bb * (1.0 - t))
+}
+
+const HEX_DIGITS: string = "0123456789abcdef"
+
+// "3373d1", as a hex field shows a colour.
+hex_text(hex: int) -> string {
+    out = ""
+    for (i = 5; i >= 0; i--) {
+        d = (hex >> (i * 4)) & 15
+        out = "${out}${string.substring(HEX_DIGITS, d, d + 1)}"
+    }
+    return out
+}
+
+fill_rect(c: int, x: float, y: float, w: float, h: float, hex: int, a: float) {
+    if c <= 0 { return }
+    if w <= 0.0 || h <= 0.0 { return }
+    r, g, b = rgb(hex)
+    ui.canvas_fill_rect(c, x, y, w, h, r, g, b, a)
+}
+
+_round_path(c: int, x: float, y: float, w: float, h: float, radius: float) {
+    r = radius
+    if r > w / 2.0 { r = w / 2.0 }
+    if r > h / 2.0 { r = h / 2.0 }
+    ui.canvas_begin_path(c)
+    ui.canvas_move_to(c, x + r, y)
+    ui.canvas_line_to(c, x + w - r, y)
+    ui.canvas_arc(c, x + w - r, y + r, r, -PI / 2.0, 0.0)
+    ui.canvas_line_to(c, x + w, y + h - r)
+    ui.canvas_arc(c, x + w - r, y + h - r, r, 0.0, PI / 2.0)
+    ui.canvas_line_to(c, x + r, y + h)
+    ui.canvas_arc(c, x + r, y + h - r, r, PI / 2.0, PI)
+    ui.canvas_line_to(c, x, y + r)
+    ui.canvas_arc(c, x + r, y + r, r, PI, PI * 1.5)
+    ui.canvas_close_path(c)
+}
+
+rounded(c: int, x: float, y: float, w: float, h: float, radius: float, hex: int, a: float) {
+    if c <= 0 || w <= 0.0 || h <= 0.0 { return }
+    if radius <= 0.0 { fill_rect(c, x, y, w, h, hex, a); return }
+    r, g, b = rgb(hex)
+    _round_path(c, x, y, w, h, radius)
+    ui.canvas_fill(c, r, g, b, a, 0)
+}
+
+// A border, drawn inside the box: the line is inset by half its width.
+rounded_line(c: int, x: float, y: float, w: float, h: float, radius: float, width: float, hex: int, a: float) {
+    if c <= 0 { return }
+    if w <= width || h <= width { return }
+    r, g, b = rgb(hex)
+    _round_path(c, x + width / 2.0, y + width / 2.0, w - width, h - width, radius)
+    ui.canvas_stroke(c, r, g, b, a, width)
+}
+
+line(c: int, x1: float, y1: float, x2: float, y2: float, width: float, hex: int, a: float) {
+    if c <= 0 { return }
+    r, g, b = rgb(hex)
+    ui.canvas_begin_path(c)
+    ui.canvas_move_to(c, x1, y1)
+    ui.canvas_line_to(c, x2, y2)
+    ui.canvas_stroke_cj(c, r, g, b, a, width, 1, 1)
+}
+
+disc(c: int, cx: float, cy: float, radius: float, hex: int, a: float) {
+    if c <= 0 { return }
+    r, g, b = rgb(hex)
+    ui.canvas_begin_path(c)
+    ui.canvas_move_to(c, cx + radius, cy)
+    ui.canvas_arc(c, cx, cy, radius, 0.0, PI * 2.0)
+    ui.canvas_fill(c, r, g, b, a, 0)
+}
+
+ring(c: int, cx: float, cy: float, radius: float, width: float, hex: int, a: float) {
+    arc_line(c, cx, cy, radius, 0.0, 360.0, width, hex, a)
+}
+
+// An open arc between two angles, in degrees clockwise from three o'clock.
+arc_line(c: int, cx: float, cy: float, radius: float, from: float, to: float, width: float, hex: int, a: float) {
+    if c <= 0 { return }
+    if to <= from { return }
+    r, g, b = rgb(hex)
+    start = from * PI / 180.0
+    ui.canvas_begin_path(c)
+    ui.canvas_move_to(c, cx + radius * _cos(start), cy + radius * _sin(start))
+    ui.canvas_arc(c, cx, cy, radius, start, to * PI / 180.0)
+    ui.canvas_stroke_cj(c, r, g, b, a, width, 1, 1)
+}
+
+extern cos(x: float) -> float
+extern sin(x: float) -> float
+_cos(x: float) -> float { return cos(x) }
+_sin(x: float) -> float { return sin(x) }
+
+// One line of text, its middle at `mid_y`.
+label(c: int, s: string, x: float, mid_y: float, size: float, weight: int, hex: int, a: float) {
+    if c <= 0 || s == "" { return }
+    r, g, b = rgb(hex)
+    baseline = mid_y + (vg.font_ascent(size) - vg.font_descent(size)) / 2.0
+    ui.canvas_fill_text(c, s, x, baseline, size, weight, "", r, g, b, a)
+}
+
+// The same, placed across a box `w` wide by `align`.
+label_in(c: int, s: string, x: float, w: float, mid_y: float, size: float, weight: int, align: int, hex: int, a: float) {
+    at = x
+    if align != LEFT {
+        tw = vg.text_width(size, s)
+        if align == CENTER { at = x + (w - tw) / 2.0 }
+        if align == RIGHT { at = x + w - tw }
+    }
+    label(c, s, at, mid_y, size, weight, hex, a)
+}
+
+// What fits in `w`, ending in "…" when that is not all.
+label_fit(c: int, s: string, x: float, w: float, mid_y: float, size: float, weight: int, hex: int, a: float) {
+    if w < size { return }
+    label(c, vg.ellipsize(size, s, w), x, mid_y, size, weight, hex, a)
+}
+
+// The SVG path `d`, drawn in a `box` x `box` square, scaled to a square
+// `size` at (x, y), filled when `width` is 0, else stroked that wide.
+svg_path(c: int, d: string, x: float, y: float, size: float, box: float, width: float, hex: int, a: float) {
+    if c <= 0 { return }
+    r, g, b = rgb(hex)
+    k = size / box
+    cmds = normalizer.normalize_path_to_list(d)
+    if cmds == null { return }
+    ui.canvas_begin_path(c)
+    px = 0.0
+    py = 0.0
+    n = list.size(cmds)
+    for (i = 0; i < n; i++) {
+        cmd = list.get_raw(cmds, i)
+        t = normalizer.cmd_type(cmd)
+        v = normalizer.cmd_args(cmd)
+        if t == normalizer.M_CHAR {
+            px = floatarr.get_unchecked(v, 0)
+            py = floatarr.get_unchecked(v, 1)
+            ui.canvas_move_to(c, x + px * k, y + py * k)
+        } else if t == normalizer.L_CHAR {
+            px = floatarr.get_unchecked(v, 0)
+            py = floatarr.get_unchecked(v, 1)
+            ui.canvas_line_to(c, x + px * k, y + py * k)
+        } else if t == normalizer.C_CHAR {
+            x1 = floatarr.get_unchecked(v, 0)
+            y1 = floatarr.get_unchecked(v, 1)
+            x2 = floatarr.get_unchecked(v, 2)
+            y2 = floatarr.get_unchecked(v, 3)
+            x3 = floatarr.get_unchecked(v, 4)
+            y3 = floatarr.get_unchecked(v, 5)
+            for (s = 1; s <= CURVE_STEPS; s++) {
+                u = s / (CURVE_STEPS * 1.0)
+                m = 1.0 - u
+                qx = m * m * m * px + 3.0 * m * m * u * x1 + 3.0 * m * u * u * x2 + u * u * u * x3
+                qy = m * m * m * py + 3.0 * m * m * u * y1 + 3.0 * m * u * u * y2 + u * u * u * y3
+                ui.canvas_line_to(c, x + qx * k, y + qy * k)
+            }
+            px = x3
+            py = y3
+        } else if t == normalizer.Z_CHAR {
+            ui.canvas_close_path(c)
+        }
+    }
+    if width <= 0.0 {
+        ui.canvas_fill(c, r, g, b, a, 1)
+    } else {
+        ui.canvas_stroke_cj(c, r, g, b, a, width, 1, 1)
+    }
+    normalizer.commands_free(cmds)
+}
+
+const CURVE_STEPS: int = 8

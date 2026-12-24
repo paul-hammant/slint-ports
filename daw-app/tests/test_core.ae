@@ -1,0 +1,294 @@
+// The document core: every command is undone exactly, refusals change nothing.
+import core.model
+import core.model (Project, Track, TrackKind, Clip, MidiClip, Note, Device, Param, Send, Section, Asset)
+import core.command
+import core.command (Command, AddTrack, RemoveTrack, RenameTrack, MoveTrack, SetTrackColor, SetTrackGain,
+    SetTrackPan, SetTrackFlag, SetMasterGain, SetMasterMute, AddSection, RemoveSection, SetSection, AddAsset,
+    RemoveAsset, AddClip, RemoveClip, MoveClip, TrimClip, SetClipEnabled, SetClipGain, AddMidiClip,
+    RemoveMidiClip, MoveMidiClip, ResizeMidiClip, SetMidiNotes, SetTempo, SetTimeSignature, SetLoop,
+    SetProjectKey, SetSynth, AddDevice, RemoveDevice, MoveDevice, SetDeviceEnabled, SetDeviceParam, SetSend,
+    ClearSend, Batch, Flag)
+import core.document
+import core.devices
+import core.persist
+import core.taper
+import std.spec
+import std.string
+
+const AUDIO: long = 1
+const INST: long = 2
+const RET: long = 3
+const FILE_ID: long = 10
+const CLIP: long = 11
+const MIDI: long = 12
+const DEV: long = 13
+const MARK: long = 14
+
+note(id: int, pitch: int, start: long, length: long) -> Note {
+    return Note { id: id, pitch: pitch, start: start, length: length, velocity: 100 }
+}
+
+// One of everything a command can act on. At 120 BPM two seconds are four beats.
+song() -> *Project {
+    p = model.default_project()
+    p.tracks.push(model.new_track(RET, TrackKind.Return, "Reverb", 8))
+    p.assets.push(Asset { id: FILE_ID, path: "/a/beat.wav", relative: "", rate: 48000.0, channels: 2, frames: 96000 })
+    p.tracks[0].clips.push(Clip { id: CLIP, asset: FILE_ID, name: "beat", start: 960, source_offset: 0, source_length: 96000, gain: 1.0, disabled: false })
+    Note[] notes = []
+    notes.push(note(1, 60, 0, 480))
+    notes.push(note(2, 64, 900, 960))
+    p.tracks[1].midi.push(MidiClip { id: MIDI, name: "part", start: 0, length: 3840, disabled: false, notes: notes })
+    p.tracks[0].devices.push(devices.new_device(DEV, devices.find("delay")))
+    p.tracks[0].sends.push(Send { target: RET, level: 0.5, pre: false })
+    p.sections.push(Section { id: MARK, name: "Intro", color: 0x72b5d7, length: 3840 })
+    p.next_id = 20
+    return p
+}
+
+shape(p: *Project) -> string { return persist.to_json(p) }
+
+// `c` changes the project, its inverse puts it back to the letter, and redoing
+// gives the same project again.
+round_trips(c: Command) {
+    p = song()
+    before = shape(p)
+    name = command.label(c)
+    back, err = command.apply(p, c)
+    spec.assert_str_eq(err, "", "${name} is accepted")
+    after = shape(p)
+    spec.assert_true(before != after, "${name} changes something")
+    again, err2 = command.apply(p, back)
+    spec.assert_str_eq(err2, "", "${name} is undone")
+    spec.assert_str_eq_diff(_ids(shape(p)), _ids(before), "${name} undone")
+    _b, err3 = command.apply(p, again)
+    spec.assert_str_eq(err3, "", "${name} is redone")
+    spec.assert_str_eq_diff(shape(p), after, "${name} redone")
+}
+
+// Ids are never given out twice, so an undone insert leaves the counter on.
+_ids(s: string) -> string { return string.replace_all(s, "\"next_id\": 31", "\"next_id\": 20") }
+
+refused(c: Command, why: string) {
+    p = song()
+    before = shape(p)
+    _b, err = command.apply(p, c)
+    spec.assert_contains(err, why, "refused, saying why")
+    spec.assert_str_eq_diff(shape(p), before, "and nothing changed")
+}
+
+near(a: float, b: float, what: string) {
+    d = a - b
+    spec.assert_true(d < 0.001 && d > -0.001, "${what}: ${a} is about ${b}")
+}
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "commands") {
+        spec.it("undo exactly: tracks and master") callback {
+            round_trips(AddTrack { index: -1, track: model.new_track(30, TrackKind.Audio, "New", 1) })
+            round_trips(RemoveTrack { track: INST })
+            round_trips(RenameTrack { track: AUDIO, name: "Drums" })
+            round_trips(MoveTrack { track: AUDIO, index: 1 })
+            round_trips(SetTrackColor { track: AUDIO, color: 3 })
+            round_trips(SetTrackGain { track: AUDIO, gain: 0.5 })
+            round_trips(SetTrackPan { track: AUDIO, pan: -0.3 })
+            round_trips(SetTrackFlag { track: AUDIO, flag: Flag.Mute, on: true })
+            round_trips(SetTrackFlag { track: AUDIO, flag: Flag.Solo, on: true })
+            round_trips(SetTrackFlag { track: AUDIO, flag: Flag.Arm, on: true })
+            round_trips(SetTrackFlag { track: AUDIO, flag: Flag.Monitor, on: true })
+            round_trips(SetMasterGain { gain: 0.7 })
+            round_trips(SetMasterMute { mute: true })
+        }
+        spec.it("undo exactly: clips") callback {
+            round_trips(RemoveClip { clip: CLIP })
+            round_trips(MoveClip { clip: CLIP, track: AUDIO, start: 1920 })
+            round_trips(TrimClip { clip: CLIP, start: 1000, source_offset: 100, source_length: 5000 })
+            round_trips(SetClipEnabled { clip: CLIP, enabled: false })
+            round_trips(SetClipEnabled { clip: MIDI, enabled: false })
+            round_trips(SetClipGain { clip: CLIP, gain: 2.0 })
+            round_trips(AddClip { track: AUDIO, clip: Clip { id: 30, asset: FILE_ID, name: "b", start: 0, source_offset: 0, source_length: 10, gain: 1.0, disabled: false } })
+            round_trips(AddAsset { asset: Asset { id: 30, path: "/b.wav", relative: "", rate: 44100.0, channels: 1, frames: 5 } })
+        }
+        spec.it("undo exactly: MIDI") callback {
+            Note[] none_ = []
+            round_trips(AddMidiClip { track: INST, clip: MidiClip { id: 30, name: "m", start: 0, length: 960, disabled: false, notes: none_ } })
+            round_trips(RemoveMidiClip { clip: MIDI })
+            round_trips(MoveMidiClip { clip: MIDI, track: INST, start: 960 })
+            round_trips(ResizeMidiClip { clip: MIDI, start: 0, length: 960 })
+            Note[] one = []
+            one.push(note(1, 72, 0, 120))
+            round_trips(SetMidiNotes { clip: MIDI, notes: one })
+        }
+        spec.it("undo exactly: song settings and markers") callback {
+            round_trips(SetTempo { bpm: 93.5 })
+            round_trips(SetTimeSignature { num: 7, den: 8 })
+            round_trips(SetLoop { on: true, start: 960, end: 1920 })
+            round_trips(SetProjectKey { root: 6, minor: true })
+            round_trips(AddSection { index: 0, section: Section { id: 30, name: "Pre", color: 1, length: 960 } })
+            round_trips(RemoveSection { section: MARK })
+            round_trips(SetSection { section: MARK, name: "Verse", color: 2, length: 1920 })
+        }
+        spec.it("undo exactly: devices, synth and sends") callback {
+            Param[] none_ = []
+            round_trips(AddDevice { track: AUDIO, index: 0, device: Device { id: 30, kind: "utility", name: "Utility", enabled: true, params: none_ } })
+            round_trips(RemoveDevice { device: DEV })
+            round_trips(SetDeviceEnabled { device: DEV, enabled: false })
+            round_trips(SetDeviceParam { device: DEV, param: "mix", value: 10.0 })
+            s = model.new_synth()
+            s.cutoff = 500.0
+            round_trips(SetSynth { track: INST, synth: s })
+            round_trips(SetSend { track: AUDIO, target: RET, level: 1.0 })
+            round_trips(SetSend { track: INST, target: RET, level: 1.0 })
+            round_trips(ClearSend { track: AUDIO, target: RET })
+        }
+        spec.it("take a return's sends with it and bring them back") callback {
+            p = song()
+            back, _e = command.apply(p, RemoveTrack { track: RET })
+            spec.assert_eq(p.tracks[0].sends.len, 0, "no send into nothing")
+            _, _ = command.apply(p, back)
+            spec.assert_eq(p.tracks[0].sends.len, 1, "the send is back")
+        }
+        spec.it("refuse what makes no sense, changing nothing") callback {
+            refused(RemoveTrack { track: 99 }, "no track")
+            refused(RenameTrack { track: AUDIO, name: "  " }, "name")
+            refused(MoveTrack { track: AUDIO, index: 2 }, "returns stay")
+            refused(SetTrackGain { track: AUDIO, gain: 3.0 }, "+6 dB")
+            refused(SetTrackFlag { track: RET, flag: Flag.Arm, on: true }, "records nothing")
+            refused(MoveClip { clip: CLIP, track: INST, start: 0 }, "audio track")
+            refused(MoveMidiClip { clip: MIDI, track: AUDIO, start: 0 }, "instrument track")
+            refused(TrimClip { clip: CLIP, start: 0, source_offset: 90000, source_length: 9000 }, "past the end")
+            refused(RemoveAsset { asset: FILE_ID }, "still plays")
+            refused(SetTempo { bpm: 5.0 }, "20 to 999")
+            refused(SetTimeSignature { num: 4, den: 3 }, "a beat is")
+            refused(SetLoop { on: true, start: 960, end: 960 }, "after it starts")
+            refused(SetSend { track: RET, target: RET, level: 1.0 }, "after it")
+            refused(SetSend { track: AUDIO, target: INST, level: 1.0 }, "return track")
+            refused(SetDeviceParam { device: DEV, param: "nope", value: 1.0 }, "no parameter")
+        }
+        spec.it("undo the parts of a batch when one is refused") callback {
+            Command[] parts = []
+            parts.push(SetTempo { bpm: 90.0 })
+            parts.push(RenameTrack { track: AUDIO, name: "X" })
+            parts.push(RemoveTrack { track: 99 })
+            refused(Batch { label: "All or nothing", commands: parts }, "no track")
+        }
+    }
+    spec.describe(fw, "splitting") {
+        spec.it("cuts an audio clip at the frame under the cut") callback {
+            p = song()
+            cut, err = command.split_clip(p, CLIP, 960 + 960)
+            spec.assert_ok(err, "inside the clip")
+            _, _ = command.apply(p, cut)
+            spec.assert_eq(p.tracks[0].clips.len, 2, "two clips")
+            left = p.tracks[0].clips[0]
+            right = p.tracks[0].clips[1]
+            spec.assert_eq_long(left.source_length, 24000, "a beat at 120 BPM is half a second")
+            spec.assert_eq_long(right.source_offset, 24000, "the right part goes on from there")
+            spec.assert_eq_long(left.source_length + right.source_length, 96000, "nothing lost")
+        }
+        spec.it("cuts a note the cut goes through") callback {
+            p = song()
+            cut, _e = command.split_clip(p, MIDI, 960)
+            _, _ = command.apply(p, cut)
+            l = p.tracks[1].midi[0].notes
+            r = p.tracks[1].midi[1].notes
+            spec.assert_eq(l.len, 2, "both start on the left")
+            spec.assert_eq_long(l[1].length, 60, "the second is cut short")
+            spec.assert_eq(r.len, 1, "and goes on on the right")
+            spec.assert_eq_long(r[0].length, 900, "for the rest of its length")
+        }
+        spec.it("refuses a cut at an edge") callback {
+            _c, err = command.split_clip(song(), MIDI, 0)
+            spec.assert_err_contains(err, "inside", "not a cut")
+        }
+    }
+    spec.describe(fw, "a document") {
+        spec.it("makes one undo step of a drag") callback {
+            d = document.new_document(song())
+            for (i = 1; i <= 20; i++) { document.execute(d, SetTrackGain { track: AUDIO, gain: i / 20.0 }, i * 16) }
+            spec.assert_str_eq(document.undo_label(d), "Volume Change", "named for what it did")
+            document.undo(d)
+            near(d.project.tracks[0].gain, 1.0, "back to before the drag")
+            spec.assert_false(document.can_undo(d), "in one step")
+            document.redo(d)
+            near(d.project.tracks[0].gain, 1.0, "redo goes to where the drag ended")
+        }
+        spec.it("keeps gestures apart once one is sealed, or late, or of another track") callback {
+            d = document.new_document(song())
+            document.execute(d, SetTrackGain { track: AUDIO, gain: 0.5 }, 0)
+            document.end_gesture(d)
+            document.execute(d, SetTrackGain { track: AUDIO, gain: 0.4 }, 10)
+            document.execute(d, SetTrackGain { track: INST, gain: 0.4 }, 20)
+            document.execute(d, SetTrackGain { track: INST, gain: 0.3 }, 20 + document.COALESCE_MS + 1)
+            spec.assert_eq(d.done.len, 4, "four steps")
+        }
+        spec.it("is dirty until saved, and clean again when undone back to the save") callback {
+            d = document.new_document(song())
+            spec.assert_false(document.is_dirty(d), "new")
+            document.execute(d, SetTempo { bpm: 100.0 }, 0)
+            document.mark_saved(d)
+            document.execute(d, SetMasterMute { mute: true }, 0)
+            spec.assert_true(document.is_dirty(d), "edited since")
+            document.undo(d)
+            spec.assert_false(document.is_dirty(d), "as it was saved")
+        }
+        spec.it("forgets what was undone once something else is done") callback {
+            d = document.new_document(song())
+            document.execute(d, SetTempo { bpm: 100.0 }, 0)
+            document.undo(d)
+            document.execute(d, SetMasterMute { mute: true }, 0)
+            spec.assert_false(document.can_redo(d), "no way back to the other branch")
+        }
+    }
+    spec.describe(fw, "a project file") {
+        spec.it("comes back as it was written") callback {
+            p = song()
+            q, err = persist.from_json(shape(p))
+            spec.assert_ok(err, "read")
+            spec.assert_str_eq_diff(shape(q), shape(p), "the same project")
+        }
+        spec.it("refuses what is not one, or is from a newer build") callback {
+            _a, e1 = persist.from_json("{}")
+            spec.assert_err_contains(e1, "not a Device project", "no format")
+            _b, e2 = persist.from_json("{\"format\":\"device-studio-project\",\"schema_version\":3,\"project\":{}}")
+            spec.assert_err_contains(e2, "newer", "schema 3")
+            _c, e3 = persist.from_json("{oops")
+            spec.assert_true(e3 != "", "not JSON")
+        }
+        spec.it("says what it leaves out rather than dropping it quietly") callback {
+            src = "{\"format\":\"device-studio-project\",\"schema_version\":1,\"project\":{\"name\":\"x\",\"transport\":{\"bpm\":100},\"tracks\":[{\"id\":1,\"kind\":\"audio\",\"name\":\"a\",\"color\":1,\"automation\":[{}]}]}}"
+            p, err = persist.from_json(src)
+            spec.assert_ok(err, "it opens")
+            spec.assert_eq(p.tracks.len, 1, "with its track")
+            spec.assert_contains(persist.left_out(src), "automation", "and the lane is named")
+            spec.assert_str_eq(persist.left_out(shape(song())), "", "a file of ours loses nothing")
+        }
+    }
+    spec.describe(fw, "tapers") {
+        spec.it("are the inverse of each other") callback {
+            for db in [-50.0, -30.0, -18.0, -6.0, 0.0, 3.0] {
+                near(taper.gain_to_db(taper.gain_from_slider(taper.slider_from_gain(taper.db_to_gain(db)))), db, "slider")
+                near(taper.db_from_fader(taper.fader_from_db(db)), db, "fader")
+            }
+        }
+        spec.it("put 0 dB where the marks are") callback {
+            near(taper.slider_from_gain(1.0), 0.8, "slider")
+            near(taper.fader_from_db(0.0), 0.2, "fader")
+            near(taper.gain_from_slider(0.0), 0.0, "silence at the end of the slider")
+        }
+        spec.it("read as the mixer writes them") callback {
+            spec.assert_str_eq(taper.db_short(0.0), "0.0", "unity")
+            spec.assert_str_eq(taper.db_short(-6.04), "−6.0", "one decimal")
+            spec.assert_str_eq(taper.db_short(-60.0), "−∞", "silent")
+            spec.assert_str_eq(taper.pan_text(-0.3), "30L", "left")
+            v, _e = taper.parse_pan(" 30l ")
+            near(v, -0.3, "and typed back")
+            _w, err = taper.parse_pan("loud")
+            spec.assert_err_contains(err, "not a pan", "nonsense")
+            spec.assert_str_eq(taper.clock_text(64.25), "1:04.25", "time")
+            spec.assert_str_eq(taper.bar_text(960 * 6, 960, 4), "2.3", "bar and beat")
+            spec.assert_str_eq(taper.key_text(6, true), "F#m", "key")
+        }
+    }
+    return spec.run_summary(fw)
+}

@@ -1,0 +1,311 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// model.ae: the project. It lives on the UI thread only; the audio engine is
+// given what to play and never reads it while it changes.
+//
+// Positions and lengths are ticks, 960 to a quarter note.
+
+exports (
+    PPQ, TrackKind, Send, Param, Device, Note, MidiClip, Clip, Synth, Track, Section, Asset, Project,
+    new_track, new_synth, new_project, default_project, copy_project, alloc_id,
+    copy_midi, copy_device, track_index, find_clip, find_midi, find_device, find_section, asset_of,
+    clip_length, ticks_to_seconds, seconds_to_ticks, ticks_per_bar, ticks_per_beat, project_end,
+    track_color, next_track_color, PALETTE_LEN, MAX_SEND, section_start, param_value, is_audible
+)
+
+const PPQ: long = 960
+const MAX_SEND: float = 1.9952623           // +6 dB
+const PALETTE_LEN: int = 43
+const TRACK_CYCLE: int = 13
+
+// The first 13 are the cycle new tracks take their colour from.
+const TRACK_PALETTE[] = [
+    0x72b5d7, 0x8092eb, 0x9b88f6, 0xc770f7, 0xec5c9f, 0xde7e36, 0x56b5ab, 0xec6e45, 0xe3aa4b, 0xc3cc47, 0xa9de4d, 0x78ea8e, 0x67c9c0,
+    0xead863, 0xf5f18f, 0xede3b9, 0xd7cdb9, 0xcab7ac, 0xdbab40, 0x8ef168, 0xc2f8a6, 0xddddc7, 0xbfc99e, 0x54a73e, 0x5cc146, 0x67d760,
+    0x98fcbe, 0xc0f6e1, 0xd1ecec, 0xc4d6cc, 0x97c3a4, 0x4b9e94, 0xc2a5f2, 0xd0bdde, 0xaeb8ce, 0x9653f6, 0xdf9df2, 0xe9c3e3, 0xd1b5d5,
+    0xef8f82, 0xf8d49f, 0xeedbd0, 0xd9bdc8
+]
+const FIRST_COLOR: int = 6
+const SECOND_COLOR: int = 5
+
+enum TrackKind { Audio, Instrument, Return }
+
+struct Send { target: long  level: float  pre: bool }
+
+struct Param { id: string  value: float }
+
+// One card in a track's chain. `kind` names a definition in core.devices, and
+// params holds a value for each parameter that definition has.
+struct Device { id: long  kind: string  name: string  enabled: bool  params: Param[] }
+
+struct Note { id: int  pitch: int  start: long  length: long  velocity: int }
+
+struct MidiClip { id: long  name: string  start: long  length: long  disabled: bool  notes: Note[] }
+
+// An audio clip: where it starts in ticks, and which frames of its file it plays.
+struct Clip {
+    id: long
+    asset: long
+    name: string
+    start: long
+    source_offset: long
+    source_length: long
+    gain: float
+    disabled: bool
+}
+
+struct Synth {
+    wave: int                // 0 saw, 1 square, 2 triangle, 3 sine
+    cutoff: float
+    resonance: float
+    attack: float
+    decay: float
+    sustain: float
+    release: float
+    output: float
+}
+
+struct Track {
+    id: long
+    kind: TrackKind
+    name: string
+    color: int
+    gain: float
+    pan: float
+    mute: bool
+    solo: bool
+    arm: bool
+    monitor: bool
+    clips: Clip[]
+    midi: MidiClip[]
+    synth: Synth
+    devices: Device[]
+    sends: Send[]
+}
+
+// A named stretch of the arrangement. Sections tile the song from bar 1, so
+// each starts where the one before it ends; editing one never moves a clip.
+struct Section { id: long  name: string  color: int  length: long }
+
+struct Asset { id: long  path: string  relative: string  rate: float  channels: int  frames: long }
+
+struct Project {
+    name: string
+    bpm: float
+    sig_num: int
+    sig_den: int
+    loop_on: bool
+    loop_start: long
+    loop_end: long
+    key_root: int            // 0 C … 11 B, -1 when the song has no key
+    key_minor: bool
+    master_gain: float
+    master_mute: bool
+    tracks: Track[]
+    assets: Asset[]
+    sections: Section[]
+    next_id: long
+}
+
+new_synth() -> Synth {
+    return Synth { wave: 0, cutoff: 2093.0, resonance: 0.1, attack: 0.005, decay: 0.2, sustain: 0.6, release: 0.25, output: 0.8 }
+}
+
+new_track(id: long, kind: TrackKind, name: string, color: int) -> Track {
+    Clip[] clips = []
+    MidiClip[] midi = []
+    Device[] devices = []
+    Send[] sends = []
+    return Track {
+        id: id, kind: kind, name: name, color: color, gain: 1.0, pan: 0.0,
+        mute: false, solo: false, arm: false, monitor: false,
+        clips: clips, midi: midi, synth: new_synth(), devices: devices, sends: sends
+    }
+}
+
+// An empty project: 120 BPM, 4/4, the loop over bars 1 to 9.
+new_project() -> *Project {
+    p = heap.new(Project)
+    p.name = "Untitled"
+    p.bpm = 120.0
+    p.sig_num = 4
+    p.sig_den = 4
+    p.loop_on = false
+    p.loop_start = 0
+    p.loop_end = 8 * 4 * PPQ
+    p.key_root = -1
+    p.key_minor = false
+    p.master_gain = 1.0
+    p.master_mute = false
+    p.next_id = 1
+    return p
+}
+
+// What File > New gives: an audio track and an instrument track.
+default_project() -> *Project {
+    p = new_project()
+    p.tracks.push(new_track(alloc_id(p), TrackKind.Audio, "Audio", FIRST_COLOR))
+    p.tracks.push(new_track(alloc_id(p), TrackKind.Instrument, "Instrument", SECOND_COLOR))
+    return p
+}
+
+alloc_id(p: *Project) -> long {
+    id = p.next_id
+    p.next_id = id + 1
+    return id
+}
+
+// A project that shares nothing with `p`, for a render that runs while the
+// person goes on editing.
+copy_project(p: *Project) -> *Project {
+    q = new_project()
+    q.name = p.name
+    q.bpm = p.bpm
+    q.sig_num = p.sig_num
+    q.sig_den = p.sig_den
+    q.loop_on = p.loop_on
+    q.loop_start = p.loop_start
+    q.loop_end = p.loop_end
+    q.key_root = p.key_root
+    q.key_minor = p.key_minor
+    q.master_gain = p.master_gain
+    q.master_mute = p.master_mute
+    q.next_id = p.next_id
+    for a in p.assets { q.assets.push(a) }
+    for s in p.sections { q.sections.push(s) }
+    for t in p.tracks {
+        c = new_track(t.id, t.kind, t.name, t.color)
+        c.gain = t.gain
+        c.pan = t.pan
+        c.mute = t.mute
+        c.solo = t.solo
+        c.arm = t.arm
+        c.monitor = t.monitor
+        c.synth = t.synth
+        for k in t.clips { c.clips.push(k) }
+        for m in t.midi { c.midi.push(copy_midi(m)) }
+        for d in t.devices { c.devices.push(copy_device(d)) }
+        for s in t.sends { c.sends.push(s) }
+        q.tracks.push(c)
+    }
+    return q
+}
+
+copy_midi(m: MidiClip) -> MidiClip {
+    Note[] notes = []
+    for n in m.notes { notes.push(n) }
+    return MidiClip { id: m.id, name: m.name, start: m.start, length: m.length, disabled: m.disabled, notes: notes }
+}
+
+copy_device(d: Device) -> Device {
+    Param[] params = []
+    for v in d.params { params.push(v) }
+    return Device { id: d.id, kind: d.kind, name: d.name, enabled: d.enabled, params: params }
+}
+
+// ── Finding things ─────────────────────────────────────────────────────────
+
+track_index(p: *Project, id: long) -> int {
+    for (i = 0; i < p.tracks.len; i++) { if p.tracks[i].id == id { return i } }
+    return -1
+}
+
+// (track, clip) indices, or (-1, -1).
+find_clip(p: *Project, id: long) -> (int, int) {
+    for (i = 0; i < p.tracks.len; i++) {
+        for (j = 0; j < p.tracks[i].clips.len; j++) { if p.tracks[i].clips[j].id == id { return i, j } }
+    }
+    return -1, -1
+}
+
+find_midi(p: *Project, id: long) -> (int, int) {
+    for (i = 0; i < p.tracks.len; i++) {
+        for (j = 0; j < p.tracks[i].midi.len; j++) { if p.tracks[i].midi[j].id == id { return i, j } }
+    }
+    return -1, -1
+}
+
+find_device(p: *Project, id: long) -> (int, int) {
+    for (i = 0; i < p.tracks.len; i++) {
+        for (j = 0; j < p.tracks[i].devices.len; j++) { if p.tracks[i].devices[j].id == id { return i, j } }
+    }
+    return -1, -1
+}
+
+find_section(p: *Project, id: long) -> int {
+    for (i = 0; i < p.sections.len; i++) { if p.sections[i].id == id { return i } }
+    return -1
+}
+
+section_start(p: *Project, index: int) -> long {
+    long at = 0
+    for (i = 0; i < index && i < p.sections.len; i++) { at = at + p.sections[i].length }
+    return at
+}
+
+asset_of(p: *Project, id: long) -> int {
+    for (i = 0; i < p.assets.len; i++) { if p.assets[i].id == id { return i } }
+    return -1
+}
+
+param_value(d: Device, id: string, fallback: float) -> float {
+    for v in d.params { if v.id == id { return v.value } }
+    return fallback
+}
+
+// ── Time ───────────────────────────────────────────────────────────────────
+
+ticks_to_seconds(p: *Project, t: long) -> float { return t * 60.0 / (p.bpm * PPQ) }
+
+seconds_to_ticks(p: *Project, s: float) -> long { return (s * p.bpm * PPQ / 60.0 + 0.5) as long }
+
+ticks_per_beat(p: *Project) -> long { return PPQ * 4 / p.sig_den }
+
+ticks_per_bar(p: *Project) -> long { return ticks_per_beat(p) * p.sig_num }
+
+// An audio clip plays its file at its own speed, so how many ticks it covers
+// follows the tempo.
+clip_length(p: *Project, c: Clip) -> long {
+    a = asset_of(p, c.asset)
+    rate = 48000.0
+    if a >= 0 { rate = p.assets[a].rate }
+    return seconds_to_ticks(p, c.source_length / rate)
+}
+
+// Where the last clip ends, or a section past it.
+project_end(p: *Project) -> long {
+    end = section_start(p, p.sections.len)
+    for t in p.tracks {
+        for c in t.clips { e = c.start + clip_length(p, c)  if e > end { end = e } }
+        for m in t.midi { e = m.start + m.length  if e > end { end = e } }
+    }
+    return end
+}
+
+// ── Tracks ─────────────────────────────────────────────────────────────────
+
+track_color(index: int) -> int { return TRACK_PALETTE[index % PALETTE_LEN] }
+
+// The first colour after the last track's that no track has yet.
+next_track_color(p: *Project) -> int {
+    if p.tracks.len == 0 { return FIRST_COLOR }
+    start = p.tracks[p.tracks.len - 1].color % TRACK_CYCLE
+    for (k = 1; k <= TRACK_CYCLE; k++) {
+        c = (start + k) % TRACK_CYCLE
+        used = false
+        for t in p.tracks { if t.color % TRACK_CYCLE == c { used = true } }
+        if !used { return c }
+    }
+    return (start + 1) % TRACK_CYCLE
+}
+
+// Heard now: not muted, and soloed if anything is. A return stays open to what
+// a soloed track sends it.
+is_audible(p: *Project, index: int) -> bool {
+    if p.tracks[index].mute { return false }
+    if p.tracks[index].solo || p.tracks[index].kind == TrackKind.Return { return true }
+    for t in p.tracks { if t.solo { return false } }
+    return true
+}

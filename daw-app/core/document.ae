@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// document.ae: a project with its history. Undo is the command each edit gave
+// back; the hundred positions of one drag are one step of it.
+
+exports (
+    Document, new_document, execute, undo, redo, can_undo, can_redo, undo_label, redo_label,
+    is_dirty, mark_saved, end_gesture, COALESCE_MS
+)
+
+import core.model (Project)
+import core.command
+import core.command (Command)
+
+const COALESCE_MS: long = 750
+const MAX_HISTORY: int = 1000
+
+struct Entry { label: string  redo: Command  undo: Command  key: string  at: long }
+
+struct Document {
+    project: *Project
+    done: Entry[]
+    undone: Entry[]
+    revision: int
+    saved: int
+}
+
+new_document(p: *Project) -> *Document {
+    d = heap.new(Document)
+    d.project = p
+    return d
+}
+
+// Apply `c` at `now` (milliseconds, any clock that does not go back). "" when
+// it was done, else why it was refused.
+execute(d: *Document, c: Command, now: long) -> string {
+    back, err = command.apply(d.project, c)
+    if err != "" { return err }
+    d.revision = d.revision + 1
+    Entry[] nothing = []
+    d.undone = nothing
+    key = command.coalesce_key(c)
+    n = d.done.len
+    if key != "" && n > 0 {
+        if d.done[n - 1].key == key && now - d.done[n - 1].at <= COALESCE_MS {
+            d.done[n - 1].redo = c
+            d.done[n - 1].at = now
+            return ""
+        }
+    }
+    d.done.push(Entry { label: command.label(c), redo: c, undo: back, key: key, at: now })
+    if d.done.len > MAX_HISTORY {
+        Entry[] kept = []
+        for (i = 1; i < d.done.len; i++) { kept.push(d.done[i]) }
+        d.done = kept
+    }
+    return ""
+}
+
+// The gesture is over: the next edit is a step of its own, however soon.
+end_gesture(d: *Document) {
+    n = d.done.len
+    if n > 0 { d.done[n - 1].key = "" }
+}
+
+_without_last(xs: Entry[]) -> Entry[] {
+    Entry[] out = []
+    for (i = 0; i < xs.len - 1; i++) { out.push(xs[i]) }
+    return out
+}
+
+undo(d: *Document) -> string {
+    n = d.done.len
+    if n == 0 { return "nothing to undo" }
+    e = d.done[n - 1]
+    _b, err = command.apply(d.project, e.undo)
+    if err != "" { return err }
+    d.done = _without_last(d.done)
+    e.key = ""
+    d.undone.push(e)
+    d.revision = d.revision - 1
+    return ""
+}
+
+redo(d: *Document) -> string {
+    n = d.undone.len
+    if n == 0 { return "nothing to redo" }
+    e = d.undone[n - 1]
+    back, err = command.apply(d.project, e.redo)
+    if err != "" { return err }
+    d.undone = _without_last(d.undone)
+    e.undo = back
+    d.done.push(e)
+    d.revision = d.revision + 1
+    return ""
+}
+
+can_undo(d: *Document) -> bool { return d.done.len > 0 }
+can_redo(d: *Document) -> bool { return d.undone.len > 0 }
+
+undo_label(d: *Document) -> string {
+    if d.done.len == 0 { return "" }
+    return d.done[d.done.len - 1].label
+}
+
+redo_label(d: *Document) -> string {
+    if d.undone.len == 0 { return "" }
+    return d.undone[d.undone.len - 1].label
+}
+
+is_dirty(d: *Document) -> bool { return d.revision != d.saved }
+mark_saved(d: *Document) { d.saved = d.revision }

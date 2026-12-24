@@ -1,0 +1,478 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// persist.ae: a project is a folder, Name.dsproj, with a project.json in it:
+// the same file the Rust app writes, schema 1.
+//
+// This port knows less than that app does. What it does not know is not kept,
+// so `left_out` names it, and the shell says so before a save would lose it.
+
+exports ( to_json, from_json, left_out, save, load, FORMAT, PROJECT_FILE, EXTENSION )
+
+import core.model
+import core.model (Project, Track, TrackKind, Clip, MidiClip, Note, Device, Param, Send, Section, Asset, Synth)
+import core.devices
+import std.fs
+import std.json
+import std.path
+import std.string
+
+const FORMAT: string = "device-studio-project"
+const SCHEMA_VERSION: int = 2
+const PROJECT_FILE: string = "project.json"
+const EXTENSION: string = ".dsproj"
+
+const WAVES[] = ["saw", "square", "triangle", "sine"]
+
+// ── Writing ────────────────────────────────────────────────────────────────
+
+_b(v: bool) -> ptr { if v { return json.boolean(1) } return json.boolean(0) }
+
+_adsr(a: float, d: float, s: float, r: float) -> ptr {
+    o = json.obj()
+    json.set(o, "attack", json.num(a))
+    json.set(o, "decay", json.num(d))
+    json.set(o, "sustain", json.num(s))
+    json.set(o, "release", json.num(r))
+    return o
+}
+
+_osc(wave: int, cents: float, level: float) -> ptr {
+    o = json.obj()
+    json.set(o, "wave", json.str(WAVES[wave]))
+    json.set(o, "shape", json.num(0.0))
+    json.set(o, "octave", json.from_int(0))
+    json.set(o, "semitones", json.from_int(0))
+    json.set(o, "fine_cents", json.num(cents))
+    json.set(o, "level", json.num(level))
+    return o
+}
+
+// The original's synth has more to it than ours: the rest is written as what
+// ours sounds like (its second oscillator, sub, noise and LFO at nothing).
+_synth(s: Synth) -> ptr {
+    o = json.obj()
+    oscs = json.arr()
+    json.push(oscs, _osc(s.wave, 0.0, 1.0))
+    json.push(oscs, _osc(s.wave, 0.0, 0.0))
+    json.set(o, "osc", oscs)
+    json.set(o, "cross_fm", json.num(0.0))
+    json.set(o, "sub_level", json.num(0.0))
+    json.set(o, "noise_level", json.num(0.0))
+    f = json.obj()
+    json.set(f, "mode", json.str("low_pass"))
+    json.set(f, "cutoff_hz", json.num(s.cutoff))
+    json.set(f, "resonance", json.num(s.resonance))
+    json.set(f, "key_track", json.num(0.0))
+    json.set(f, "env_amount", json.num(0.0))
+    json.set(o, "filter", f)
+    json.set(o, "amp_env", _adsr(s.attack, s.decay, s.sustain, s.release))
+    json.set(o, "filter_env", _adsr(0.005, 0.3, 0.0, 0.3))
+    l = json.obj()
+    json.set(l, "wave", json.str("sine"))
+    json.set(l, "rate_hz", json.num(5.0))
+    json.set(l, "to_pitch_cents", json.num(0.0))
+    json.set(l, "to_cutoff_oct", json.num(0.0))
+    json.set(l, "to_amp", json.num(0.0))
+    json.set(o, "lfo", l)
+    v = json.obj()
+    json.set(v, "polyphony", json.from_int(16))
+    json.set(v, "glide", json.num(0.0))
+    json.set(v, "unison", json.from_int(1))
+    json.set(v, "unison_detune_cents", json.num(0.0))
+    json.set(o, "voice", v)
+    json.set(o, "output", json.num(s.output))
+    json.set(o, "preset", json.str("Init"))
+    return o
+}
+
+_clip(c: Clip) -> ptr {
+    o = json.obj()
+    json.set(o, "id", json.from_int(c.id))
+    json.set(o, "asset", json.from_int(c.asset))
+    json.set(o, "name", json.str(c.name))
+    json.set(o, "start", json.from_int(c.start))
+    json.set(o, "source_offset", json.from_int(c.source_offset))
+    json.set(o, "source_length", json.from_int(c.source_length))
+    json.set(o, "gain", json.num(c.gain))
+    if c.disabled { json.set(o, "disabled", _b(true)) }
+    return o
+}
+
+_midi(m: MidiClip) -> ptr {
+    o = json.obj()
+    json.set(o, "id", json.from_int(m.id))
+    json.set(o, "name", json.str(m.name))
+    json.set(o, "start", json.from_int(m.start))
+    json.set(o, "length", json.from_int(m.length))
+    notes = json.arr()
+    for n in m.notes {
+        k = json.obj()
+        json.set(k, "id", json.from_int(n.id))
+        json.set(k, "pitch", json.from_int(n.pitch))
+        json.set(k, "start", json.from_int(n.start))
+        json.set(k, "length", json.from_int(n.length))
+        json.set(k, "velocity", json.from_int(n.velocity))
+        json.push(notes, k)
+    }
+    json.set(o, "notes", notes)
+    if m.disabled { json.set(o, "disabled", _b(true)) }
+    return o
+}
+
+_device(d: Device) -> ptr {
+    o = json.obj()
+    json.set(o, "id", json.from_int(d.id))
+    g = json.obj()
+    json.set(g, "format", json.str("builtin"))
+    json.set(g, "id", json.str(d.kind))
+    json.set(g, "name", json.str(d.name))
+    json.set(g, "vendor", json.str("Device"))
+    json.set(g, "kind", json.str("effect"))
+    json.set(o, "plugin", g)
+    json.set(o, "enabled", _b(d.enabled))
+    ps = json.obj()
+    for v in d.params { json.set(ps, v.id, json.num(v.value)) }
+    json.set(o, "params", ps)
+    return o
+}
+
+_track(t: Track) -> ptr {
+    o = json.obj()
+    json.set(o, "id", json.from_int(t.id))
+    kind = "audio"
+    if t.kind == TrackKind.Instrument { kind = "instrument" }
+    if t.kind == TrackKind.Return { kind = "return" }
+    json.set(o, "kind", json.str(kind))
+    json.set(o, "name", json.str(t.name))
+    json.set(o, "color", json.from_int(t.color))
+    json.set(o, "gain", json.num(t.gain))
+    json.set(o, "pan", json.num(t.pan))
+    json.set(o, "mute", _b(t.mute))
+    json.set(o, "solo", _b(t.solo))
+    json.set(o, "arm", _b(t.arm))
+    json.set(o, "monitor", _b(t.monitor))
+    clips = json.arr()
+    for c in t.clips { json.push(clips, _clip(c)) }
+    json.set(o, "clips", clips)
+    midi = json.arr()
+    for m in t.midi { json.push(midi, _midi(m)) }
+    json.set(o, "midi_clips", midi)
+    json.set(o, "synth", _synth(t.synth))
+    devs = json.arr()
+    for d in t.devices { json.push(devs, _device(d)) }
+    json.set(o, "devices", devs)
+    sends = json.arr()
+    for s in t.sends {
+        k = json.obj()
+        json.set(k, "target", json.from_int(s.target))
+        json.set(k, "level", json.num(s.level))
+        if s.pre { json.set(k, "pre_fader", _b(true)) }
+        json.push(sends, k)
+    }
+    json.set(o, "sends", sends)
+    return o
+}
+
+to_json(p: *Project) -> string {
+    env = json.obj()
+    json.set(env, "format", json.str(FORMAT))
+    json.set(env, "schema_version", json.from_int(1))
+    json.set(env, "saved_with", json.str("daw-app (Aether)"))
+    o = json.obj()
+    json.set(o, "name", json.str(p.name))
+    t = json.obj()
+    json.set(t, "bpm", json.num(p.bpm))
+    sig = json.obj()
+    json.set(sig, "numerator", json.from_int(p.sig_num))
+    json.set(sig, "denominator", json.from_int(p.sig_den))
+    json.set(t, "time_signature", sig)
+    json.set(t, "loop_enabled", _b(p.loop_on))
+    json.set(t, "loop_start", json.from_int(p.loop_start))
+    json.set(t, "loop_end", json.from_int(p.loop_end))
+    if p.key_root >= 0 {
+        k = json.obj()
+        json.set(k, "root", json.from_int(p.key_root))
+        json.set(k, "minor", _b(p.key_minor))
+        json.set(t, "key", k)
+    }
+    json.set(o, "transport", t)
+    json.set(o, "master_gain", json.num(p.master_gain))
+    if p.master_mute { json.set(o, "master_mute", _b(true)) }
+    tracks = json.arr()
+    for tr in p.tracks { json.push(tracks, _track(tr)) }
+    json.set(o, "tracks", tracks)
+    assets = json.arr()
+    for a in p.assets {
+        k = json.obj()
+        json.set(k, "id", json.from_int(a.id))
+        if a.relative == "" { json.set(k, "relative_path", json.null_value()) } else { json.set(k, "relative_path", json.str(a.relative)) }
+        json.set(k, "absolute_path", json.str(a.path))
+        json.set(k, "sample_rate", json.num(a.rate))
+        json.set(k, "channels", json.from_int(a.channels))
+        json.set(k, "frames", json.from_int(a.frames))
+        json.push(assets, k)
+    }
+    json.set(o, "assets", assets)
+    json.set(o, "next_id", json.from_int(p.next_id))
+    secs = json.arr()
+    for s in p.sections {
+        k = json.obj()
+        json.set(k, "id", json.from_int(s.id))
+        json.set(k, "name", json.str(s.name))
+        json.set(k, "color", json.from_int(s.color))
+        json.set(k, "length", json.from_int(s.length))
+        json.push(secs, k)
+    }
+    json.set(o, "sections", secs)
+    json.set(env, "project", o)
+    text = json.encode(env) or "{}"
+    json.free(env)
+    out, _err = json.pretty(text, 2)
+    return out
+}
+
+// ── Reading ────────────────────────────────────────────────────────────────
+
+_get(o: ptr, k: string) -> ptr { v, _e = json.object_get(o, k)  return v }
+_num(o: ptr, k: string, d: float) -> float { v = _get(o, k)  if v == null { return d } return json.get_number(v) }
+_long(o: ptr, k: string, d: long) -> long { v = _get(o, k)  if v == null { return d } return json.get_long(v) }
+_int(o: ptr, k: string, d: int) -> int { return _long(o, k, d) as int }
+_bool(o: ptr, k: string) -> bool { v = _get(o, k)  if v == null { return false } return json.get_bool(v) == 1 }
+_str(o: ptr, k: string) -> string { v = _get(o, k)  if v == null { return "" } return json.get_string(v) or "" }
+_len(a: ptr) -> int { if a == null { return 0 } return json.array_size(a) }
+_at(a: ptr, i: int) -> ptr { v, _e = json.array_get(a, i)  return v }
+
+_read_synth(o: ptr) -> Synth {
+    s = model.new_synth()
+    if o == null { return s }
+    oscs = _get(o, "osc")
+    if _len(oscs) > 0 {
+        w = _str(_at(oscs, 0), "wave")
+        for (i = 0; i < 4; i++) { if WAVES[i] == w { s.wave = i } }
+    }
+    f = _get(o, "filter")
+    if f != null { s.cutoff = _num(f, "cutoff_hz", s.cutoff)  s.resonance = _num(f, "resonance", s.resonance) }
+    e = _get(o, "amp_env")
+    if e != null {
+        s.attack = _num(e, "attack", s.attack)
+        s.decay = _num(e, "decay", s.decay)
+        s.sustain = _num(e, "sustain", s.sustain)
+        s.release = _num(e, "release", s.release)
+    }
+    s.output = _num(o, "output", s.output)
+    return s
+}
+
+_read_track(o: ptr) -> Track {
+    kind = TrackKind.Audio
+    k = _str(o, "kind")
+    if k == "instrument" { kind = TrackKind.Instrument }
+    if k == "return" { kind = TrackKind.Return }
+    t = model.new_track(_long(o, "id", 0), kind, _str(o, "name"), _int(o, "color", 0))
+    t.gain = _num(o, "gain", 1.0)
+    t.pan = _num(o, "pan", 0.0)
+    t.mute = _bool(o, "mute")
+    t.solo = _bool(o, "solo")
+    t.arm = _bool(o, "arm")
+    t.monitor = _bool(o, "monitor")
+    t.synth = _read_synth(_get(o, "synth"))
+    cs = _get(o, "clips")
+    for (i = 0; i < _len(cs); i++) {
+        c = _at(cs, i)
+        t.clips.push(Clip {
+            id: _long(c, "id", 0), asset: _long(c, "asset", 0), name: _str(c, "name"), start: _long(c, "start", 0),
+            source_offset: _long(c, "source_offset", 0), source_length: _long(c, "source_length", 0),
+            gain: _num(c, "gain", 1.0), disabled: _bool(c, "disabled")
+        })
+    }
+    ms = _get(o, "midi_clips")
+    for (i = 0; i < _len(ms); i++) {
+        m = _at(ms, i)
+        Note[] notes = []
+        ns = _get(m, "notes")
+        for (j = 0; j < _len(ns); j++) {
+            n = _at(ns, j)
+            notes.push(Note { id: _int(n, "id", 0), pitch: _int(n, "pitch", 60), start: _long(n, "start", 0), length: _long(n, "length", 1), velocity: _int(n, "velocity", 100) })
+        }
+        t.midi.push(MidiClip { id: _long(m, "id", 0), name: _str(m, "name"), start: _long(m, "start", 0), length: _long(m, "length", 1), disabled: _bool(m, "disabled"), notes: notes })
+    }
+    ds = _get(o, "devices")
+    for (i = 0; i < _len(ds); i++) {
+        d = _at(ds, i)
+        g = _get(d, "plugin")
+        def = devices.find(_str(g, "id"))
+        if def >= 0 {
+            Param[] params = []
+            vs = _get(d, "params")
+            for (j = 0; j < devices.param_count(def); j++) {
+                r = devices.param_at(def, j)
+                v = r.start
+                if vs != null { v = _num(vs, r.id, r.start) }
+                params.push(Param { id: r.id, value: v })
+            }
+            t.devices.push(Device { id: _long(d, "id", 0), kind: devices.kind_of(def), name: devices.name_of(def), enabled: _bool(d, "enabled"), params: params })
+        }
+    }
+    ss = _get(o, "sends")
+    for (i = 0; i < _len(ss); i++) {
+        s = _at(ss, i)
+        t.sends.push(Send { target: _long(s, "target", 0), level: _num(s, "level", 1.0), pre: _bool(s, "pre_fader") })
+    }
+    return t
+}
+
+from_json(text: string) -> *Project! {
+    env, err = json.parse(text)
+    if err != "" { return null, err }
+    defer json.free(env)
+    if _str(env, "format") != FORMAT { return null, "not a Device project" }
+    version = _int(env, "schema_version", 0)
+    if version > SCHEMA_VERSION { return null, "project schema ${version} is newer than ${SCHEMA_VERSION}, the newest this reads" }
+    o = _get(env, "project")
+    if o == null { return null, "the project file is damaged: it has no project" }
+    p = model.new_project()
+    p.name = _str(o, "name")
+    t = _get(o, "transport")
+    if t != null {
+        p.bpm = _num(t, "bpm", 120.0)
+        sig = _get(t, "time_signature")
+        if sig != null { p.sig_num = _int(sig, "numerator", 4)  p.sig_den = _int(sig, "denominator", 4) }
+        p.loop_on = _bool(t, "loop_enabled")
+        p.loop_start = _long(t, "loop_start", 0)
+        p.loop_end = _long(t, "loop_end", p.loop_end)
+        k = _get(t, "key")
+        if json.type(k) == json.JSON_OBJECT { p.key_root = _int(k, "root", 0)  p.key_minor = _bool(k, "minor") }
+    }
+    p.master_gain = _num(o, "master_gain", 1.0)
+    p.master_mute = _bool(o, "master_mute")
+    ts = _get(o, "tracks")
+    for (i = 0; i < _len(ts); i++) { p.tracks.push(_read_track(_at(ts, i))) }
+    fs_ = _get(o, "assets")
+    for (i = 0; i < _len(fs_); i++) {
+        a = _at(fs_, i)
+        p.assets.push(Asset { id: _long(a, "id", 0), path: _str(a, "absolute_path"), relative: _str(a, "relative_path"), rate: _num(a, "sample_rate", 48000.0), channels: _int(a, "channels", 2), frames: _long(a, "frames", 0) })
+    }
+    ss = _get(o, "sections")
+    for (i = 0; i < _len(ss); i++) {
+        s = _at(ss, i)
+        p.sections.push(Section { id: _long(s, "id", 0), name: _str(s, "name"), color: _int(s, "color", 0), length: _long(s, "length", 3840) })
+    }
+    p.next_id = _long(o, "next_id", 1)
+    _past_every_id(p)
+    if p.bpm <= 0.0 || p.sig_num <= 0 || p.sig_den <= 0 { return null, "the project file is damaged: no tempo or time signature" }
+    return p
+}
+
+// A file whose counter is behind its ids would hand one out twice.
+_past_every_id(p: *Project) {
+    long top = 0
+    for t in p.tracks {
+        if t.id > top { top = t.id }
+        for c in t.clips { if c.id > top { top = c.id } }
+        for m in t.midi { if m.id > top { top = m.id } }
+        for d in t.devices { if d.id > top { top = d.id } }
+    }
+    for a in p.assets { if a.id > top { top = a.id } }
+    for s in p.sections { if s.id > top { top = s.id } }
+    if p.next_id <= top { p.next_id = top + 1 }
+}
+
+// ── What is not kept ───────────────────────────────────────────────────────
+
+const KNOWN: string = " id kind name color gain pan mute solo arm monitor clips midi_clips synth devices sends automation asset start source_offset source_length disabled length notes plugin enabled params transport master_gain master_mute tracks assets next_id sections input output state instrument_plugin master_automation "
+
+_note(out: string, what: string) -> string {
+    if string.contains(out, what) == 1 { return out }
+    if out == "" { return what }
+    return "${out}, ${what}"
+}
+
+// A field that is there and says something: not null, false, or empty.
+_says(v: ptr) -> bool {
+    t = json.type(v)
+    if t == json.JSON_NULL { return false }
+    if t == json.JSON_ARRAY { return json.array_size(v) > 0 }
+    if t == json.JSON_OBJECT { return json.object_size(v) > 0 }
+    if t == json.JSON_BOOL { return json.get_bool(v) == 1 }
+    return true
+}
+
+_unknown(o: ptr, out: string) -> string {
+    found = out
+    n = json.object_size(o)
+    for (i = 0; i < n; i++) {
+        k, v, _e = json.object_entry(o, i)
+        lost = string.contains(KNOWN, " ${k} ") == 0
+        // Known to be there, and still not kept.
+        if k == "automation" || k == "instrument_plugin" || k == "master_automation" || k == "input" || k == "output" { lost = true }
+        if k == "output" && json.type(v) == json.JSON_NUMBER { lost = true }
+        if lost && _says(v) { found = _note(found, string.replace_all(k, "_", " ")) }
+    }
+    return found
+}
+
+// The names of what is in the file and will not be in the project, "" when it
+// all is.
+left_out(text: string) -> string {
+    env, err = json.parse(text)
+    if err != "" { return "" }
+    defer json.free(env)
+    o = _get(env, "project")
+    if o == null { return "" }
+    out = _unknown(o, "")
+    t = _get(o, "transport")
+    if t != null { tempo = _get(t, "tempo")  if _len(tempo) > 0 { out = _note(out, "tempo changes") } }
+    ts = _get(o, "tracks")
+    for (i = 0; i < _len(ts); i++) {
+        k = _at(ts, i)
+        if _str(k, "kind") == "group" { out = _note(out, "groups (kept as audio tracks)") }
+        out = _unknown(k, out)
+        cs = _get(k, "clips")
+        for (j = 0; j < _len(cs); j++) { out = _unknown(_at(cs, j), out) }
+        ms = _get(k, "midi_clips")
+        for (j = 0; j < _len(ms); j++) { out = _unknown(_at(ms, j), out) }
+        ds = _get(k, "devices")
+        for (j = 0; j < _len(ds); j++) {
+            g = _get(_at(ds, j), "plugin")
+            if devices.find(_str(g, "id")) < 0 { out = _note(out, "the device ${_str(g, "name")}") }
+        }
+    }
+    return out
+}
+
+// ── Files ──────────────────────────────────────────────────────────────────
+
+// Written beside the old file and renamed over it, so a crash leaves one or
+// the other whole.
+save(p: *Project, dir: string) -> string {
+    if fs.dir_exists(dir) == 0 {
+        err = fs.mkdir_p(dir)
+        if err != "" { return err }
+    }
+    base = "${path.dirname(dir)}/"
+    for (i = 0; i < p.assets.len; i++) {
+        p.assets[i].relative = ""
+        if string.starts_with(p.assets[i].path, base) == 1 {
+            p.assets[i].relative = "../${string.substring(p.assets[i].path, string.length(base), string.length(p.assets[i].path))}"
+        }
+    }
+    text = to_json(p)
+    return fs.write_atomic("${dir}/${PROJECT_FILE}", string.bytes(text))
+}
+
+// The project, and the names of what this port could not keep of it.
+load(dir: string) -> (*Project, string, string) {
+    text, err = fs.read("${dir}/${PROJECT_FILE}")
+    if err != "" { return null, "", err }
+    p, why = from_json(text)
+    if why != "" { return null, "", why }
+    for (i = 0; i < p.assets.len; i++) {
+        if p.assets[i].relative != "" {
+            near = "${dir}/${p.assets[i].relative}"
+            if fs.file_exists(near) == 1 { p.assets[i].path = near }
+        }
+    }
+    return p, left_out(text), ""
+}

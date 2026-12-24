@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// taper.ae: how a gain sits on a slider or a fader, and how a level reads.
+
+exports (
+    gain_to_db, db_to_gain, slider_from_gain, gain_from_slider, fader_from_db, db_from_fader,
+    header_meter, fixed, db_text, db_short, pan_text, parse_pan, bar_text, clock_text, key_text, NEG_INF_DB
+)
+
+import std.math
+import std.string
+
+const ZERO: int = 48
+const NEG_INF_DB: float = -200.0
+
+// (dB, fraction of travel), straight between the points.
+const SLIDER_DB[] = [-60.0, -48.0, -36.0, -24.0, -12.0, 6.0]
+const SLIDER_AT[] = [0.0, 0.045, 0.11, 0.22, 0.4, 1.0]
+const SLIDER_POINTS: int = 6
+const FADER_DB[] = [6.0, -12.0, -24.0, -36.0, -48.0, -60.0]
+const FADER_AT[] = [0.0, 0.6, 0.78, 0.89, 0.955, 1.0]
+const FADER_POINTS: int = 6
+
+gain_to_db(g: float) -> float {
+    if g <= 0.0 { return NEG_INF_DB }
+    return 20.0 * math.log10(g)
+}
+
+db_to_gain(db: float) -> float {
+    if db <= NEG_INF_DB { return 0.0 }
+    return math.pow(10.0, db / 20.0)
+}
+
+_clamp01(v: float) -> float {
+    if v < 0.0 { return 0.0 }
+    if v > 1.0 { return 1.0 }
+    return v
+}
+
+// Position of the volume sliders, 0 to 1; 0 dB is at 0.8.
+slider_from_gain(g: float) -> float {
+    db = gain_to_db(g)
+    if db <= SLIDER_DB[0] { return 0.0 }
+    for (i = 1; i < SLIDER_POINTS; i++) {
+        if db <= SLIDER_DB[i] {
+            return SLIDER_AT[i - 1] + (SLIDER_AT[i] - SLIDER_AT[i - 1]) * (db - SLIDER_DB[i - 1]) / (SLIDER_DB[i] - SLIDER_DB[i - 1])
+        }
+    }
+    return 1.0
+}
+
+gain_from_slider(pos: float) -> float {
+    at = _clamp01(pos)
+    if at <= 0.0 { return 0.0 }
+    for (i = 1; i < SLIDER_POINTS; i++) {
+        if at <= SLIDER_AT[i] {
+            return db_to_gain(SLIDER_DB[i - 1] + (SLIDER_DB[i] - SLIDER_DB[i - 1]) * (at - SLIDER_AT[i - 1]) / (SLIDER_AT[i] - SLIDER_AT[i - 1]))
+        }
+    }
+    return db_to_gain(SLIDER_DB[SLIDER_POINTS - 1])
+}
+
+// The mixer's fader: 0 at the top (+6 dB), 0.2 at 0 dB, 1 at the bottom (silent).
+fader_from_db(db: float) -> float {
+    if db <= -60.0 { return 1.0 }
+    if db >= 6.0 { return 0.0 }
+    for (i = 1; i < FADER_POINTS; i++) {
+        if db >= FADER_DB[i] {
+            return FADER_AT[i - 1] + (FADER_AT[i] - FADER_AT[i - 1]) * (FADER_DB[i - 1] - db) / (FADER_DB[i - 1] - FADER_DB[i])
+        }
+    }
+    return 1.0
+}
+
+db_from_fader(pos: float) -> float {
+    f = _clamp01(pos)
+    if f >= 0.999 { return NEG_INF_DB }
+    for (i = 1; i < FADER_POINTS; i++) {
+        if f <= FADER_AT[i] {
+            return FADER_DB[i - 1] + (FADER_DB[i] - FADER_DB[i - 1]) * (f - FADER_AT[i - 1]) / (FADER_AT[i] - FADER_AT[i - 1])
+        }
+    }
+    return NEG_INF_DB
+}
+
+// A meter's length: empty at -50 dB, full at 0.
+header_meter(g: float) -> float {
+    if g <= 0.0 { return 0.0 }
+    return _clamp01((gain_to_db(g) + 50.0) / 50.0)
+}
+
+fixed(v: float, places: int) -> string {
+    scale = 1
+    for (i = 0; i < places; i++) { scale = scale * 10 }
+    n = (math.abs_float(v) * scale + 0.5) as int
+    whole = n / scale
+    frac = n % scale
+    sign = ""
+    if v < 0.0 && n > 0 { sign = "−" }
+    if places == 0 { return "${sign}${whole}" }
+    return "${sign}${whole}.${string.pad_start("${frac}", places, ZERO)}"
+}
+
+db_text(db: float) -> string {
+    if db < -99.0 { return "−∞" }
+    return fixed(db, 2)
+}
+
+// The mixer's readout: one decimal, silent from where the fader's scale ends.
+db_short(db: float) -> string {
+    if db <= -60.0 { return "−∞" }
+    return fixed(db, 1)
+}
+
+pan_text(p: float) -> string {
+    v = (math.abs_float(p) * 100.0 + 0.5) as int
+    if v == 0 { return "C" }
+    if p < 0.0 { return "${v}L" }
+    return "${v}R"
+}
+
+// "C", "30L", "30R" or a number from -100 to 100.
+parse_pan(s: string) -> float! {
+    t = string.to_lower(string.trim(s))
+    if t == "c" { return 0.0 }
+    n = string.length(t)
+    sign = 1.0
+    body = t
+    if string.ends_with(t, "l") == 1 { sign = -1.0  body = string.trim(string.substring(t, 0, n - 1)) }
+    if string.ends_with(t, "r") == 1 { body = string.trim(string.substring(t, 0, n - 1)) }
+    v, err = string.to_float(body)
+    if err != "" { return 0.0, "not a pan position: ${s}" }
+    v = v * sign / 100.0
+    if v < -1.0 { v = -1.0 }
+    if v > 1.0 { v = 1.0 }
+    return v
+}
+
+// "5.3": bar and beat, both from 1.
+bar_text(tick: long, per_beat: long, beats: int) -> string {
+    beat = tick / per_beat
+    return "${beat / beats + 1}.${beat % beats + 1}"
+}
+
+// "1:04.25"
+clock_text(seconds: float) -> string {
+    c = (seconds * 100.0) as long
+    mins = c / 6000
+    secs = (c / 100) % 60
+    return "${mins}:${string.pad_start("${secs}", 2, ZERO)}.${string.pad_start("${c % 100}", 2, ZERO)}"
+}
+
+const KEY_NAMES[] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+
+key_text(root: int, minor: bool) -> string {
+    if root < 0 || root > 11 { return "" }
+    if minor { return "${KEY_NAMES[root]}m" }
+    return KEY_NAMES[root]
+}

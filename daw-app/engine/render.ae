@@ -1,0 +1,442 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// render.ae: the mix, a block at a time. What plays live is what is exported:
+// both ask this for the frames from a place in the song.
+//
+// A note is a function of the time since it began, so a block can start
+// anywhere and a loop needs nothing put back. Only what truly remembers (a
+// filter, a delay line, a compressor) has state, kept by device id.
+
+exports ( Renderer, new_renderer, load_sound, render_block, render_song, reset, level_of, BLOCK, note_hz, waveform )
+
+import core.model
+import core.model (Project, Track, TrackKind, Clip, MidiClip, Device, Synth)
+import engine.wav
+import engine.wav (Sound)
+import std.math
+
+const BLOCK: int = 512
+const TAU: float = 6.283185307179586
+
+// What one device, or a track's synth filter, remembers between blocks.
+struct Memory {
+    id: long
+    z: float[]           // filter and follower state
+    dl: float[]          // delay lines
+    dr: float[]
+    at: int
+}
+
+struct Loaded { asset: long  sound: Sound }
+struct Level { id: long  l: float  r: float }
+
+struct Renderer {
+    rate: int
+    memory: Memory[]
+    loaded: Loaded[]
+    levels: Level[]      // each track's loudest sample in the last block; id 0 is the master
+    click: bool          // the metronome
+}
+
+new_renderer(rate: int) -> *Renderer {
+    r = heap.new(Renderer)
+    r.rate = rate
+    return r
+}
+
+load_sound(r: *Renderer, asset: long, s: Sound) { r.loaded.push(Loaded { asset: asset, sound: s }) }
+
+// Forget every tail and echo: playback starts from silence.
+reset(r: *Renderer) {
+    Memory[] none_ = []
+    r.memory = none_
+    Level[] quiet = []
+    r.levels = quiet
+}
+
+level_of(r: *Renderer, id: long) -> (float, float) {
+    for v in r.levels { if v.id == id { return v.l, v.r } }
+    return 0.0, 0.0
+}
+
+_note_level(r: *Renderer, id: long, l: float[], b: float[], n: int) {
+    top_l = 0.0
+    top_r = 0.0
+    for (i = 0; i < n; i++) {
+        x = math.abs_float(l[i])
+        y = math.abs_float(b[i])
+        if x > top_l { top_l = x }
+        if y > top_r { top_r = y }
+    }
+    for (i = 0; i < r.levels.len; i++) {
+        if r.levels[i].id == id { r.levels[i].l = top_l  r.levels[i].r = top_r  return }
+    }
+    r.levels.push(Level { id: id, l: top_l, r: top_r })
+}
+
+_memory(r: *Renderer, id: long, line: int) -> int {
+    for (i = 0; i < r.memory.len; i++) { if r.memory[i].id == id { return i } }
+    r.memory.push(Memory { id: id, z: make([]float, 8), dl: make([]float, line), dr: make([]float, line), at: 0 })
+    return r.memory.len - 1
+}
+
+// ── The synth ──────────────────────────────────────────────────────────────
+
+note_hz(pitch: int) -> float { return 440.0 * math.pow(2.0, (pitch - 69) / 12.0) }
+
+// One period over phase 0 to 1. `dt` is the phase a sample covers: the jumps
+// of a saw or a square are rounded over it, or they would alias.
+waveform(wave: int, phase: float, dt: float) -> float {
+    if wave == 0 { return 2.0 * phase - 1.0 - _blep(phase, dt) }
+    if wave == 1 {
+        v = 1.0
+        if phase >= 0.5 { v = -1.0 }
+        half = phase + 0.5
+        if half >= 1.0 { half = half - 1.0 }
+        return v + _blep(phase, dt) - _blep(half, dt)
+    }
+    if wave == 2 { return 1.0 - 4.0 * math.abs_float(phase - 0.5) }
+    return math.sin(phase * TAU)
+}
+
+_blep(t: float, dt: float) -> float {
+    if t < dt { x = t / dt  return x + x - x * x - 1.0 }
+    if t > 1.0 - dt { x = (t - 1.0) / dt  return x * x + x + x + 1.0 }
+    return 0.0
+}
+
+// Loudness `t` seconds into a note held for `held`.
+_envelope(s: Synth, t: float, held: float) -> float {
+    at = t
+    if at > held { at = held }
+    level = s.sustain
+    if at < s.attack { level = at / s.attack }
+    else if at < s.attack + s.decay { level = 1.0 - (1.0 - s.sustain) * (at - s.attack) / s.decay }
+    if t <= held { return level }
+    if t >= held + s.release { return 0.0 }
+    return level * (1.0 - (t - held) / s.release)
+}
+
+_play_midi(p: *Project, r: *Renderer, ti: int, from: long, l: float[], b: float[], n: int) {
+    s = p.tracks[ti].synth
+    rate = r.rate * 1.0
+    sounded = false
+    t0 = from / rate
+    t1 = (from + n) / rate
+    clips = p.tracks[ti].midi
+    for (c = 0; c < clips.len; c++) {
+        m = clips[c]
+        if !m.disabled {
+            notes = m.notes
+            for (k = 0; k < notes.len; k++) {
+                o = notes[k]
+                long end = o.start + o.length
+                if end > m.length { end = m.length }
+                if o.start < m.length {
+                    on = model.ticks_to_seconds(p, m.start + o.start)
+                    held = model.ticks_to_seconds(p, end - o.start)
+                    if on < t1 && on + held + s.release > t0 {
+                        hz = note_hz(o.pitch)
+                        dt = hz / rate
+                        amp = 0.22 * s.output * o.velocity / 127.0
+                        sounded = true
+                        for (i = 0; i < n; i++) {
+                            t = (from + i) / rate - on
+                            if t >= 0.0 {
+                                ph = t * hz
+                                ph = ph - math.floor(ph)
+                                l[i] = l[i] + amp * _envelope(s, t, held) * waveform(s.wave, ph, dt)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // One filter for the track, run on while its last note rings out.
+    mi = _memory(r, -p.tracks[ti].id, 0)
+    z = r.memory[mi].z
+    if sounded || math.abs_float(z[0]) > 0.00001 { _svf(z, 0, l, n, s.cutoff, 0.7 + s.resonance * 6.0, 0, rate) }
+    for (i = 0; i < n; i++) { b[i] = l[i] }
+}
+
+// A state-variable filter over `x`: low-pass, high-pass or band-pass.
+_svf(z: float[], at: int, x: float[], n: int, cutoff: float, q: float, mode: int, rate: float) {
+    hz = cutoff
+    if hz > rate * 0.45 { hz = rate * 0.45 }
+    g = math.tan(3.14159265 * hz / rate)
+    k = 1.0 / q
+    a1 = 1.0 / (1.0 + g * (g + k))
+    a2 = g * a1
+    a3 = g * a2
+    s1 = z[at]
+    s2 = z[at + 1]
+    for (i = 0; i < n; i++) {
+        v3 = x[i] - s2
+        v1 = a1 * s1 + a2 * v3
+        v2 = s2 + a2 * s1 + a3 * v3
+        s1 = 2.0 * v1 - s1
+        s2 = 2.0 * v2 - s2
+        if mode == 0 { x[i] = v2 }
+        else if mode == 1 { x[i] = x[i] - k * v1 - v2 }
+        else { x[i] = k * v1 }
+    }
+    z[at] = s1
+    z[at + 1] = s2
+}
+
+// ── Audio clips ────────────────────────────────────────────────────────────
+
+_play_clips(p: *Project, r: *Renderer, ti: int, from: long, l: float[], b: float[], n: int) {
+    rate = r.rate * 1.0
+    clips = p.tracks[ti].clips
+    for (c = 0; c < clips.len; c++) {
+        k = clips[c]
+        found = -1
+        for (i = 0; i < r.loaded.len; i++) { if r.loaded[i].asset == k.asset { found = i } }
+        if !k.disabled && found >= 0 {
+            snd = r.loaded[found].sound
+            xs = snd.samples
+            ch = snd.channels
+            start = model.ticks_to_seconds(p, k.start)
+            for (i = 0; i < n; i++) {
+                at = ((from + i) / rate - start) * snd.rate
+                if at >= 0.0 && at < k.source_length {
+                    pos = at + k.source_offset
+                    f = pos as int
+                    w = pos - f
+                    if f + 1 < snd.frames {
+                        a0 = xs[f * ch]
+                        a1 = xs[(f + 1) * ch]
+                        l[i] = l[i] + (a0 + (a1 - a0) * w) * k.gain
+                        if ch > 1 { a0 = xs[f * ch + 1]  a1 = xs[(f + 1) * ch + 1] }
+                        b[i] = b[i] + (a0 + (a1 - a0) * w) * k.gain
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ── Devices ────────────────────────────────────────────────────────────────
+
+_val(d: Device, id: string) -> float { return model.param_value(d, id, 0.0) }
+
+_db(v: float) -> float { return math.pow(10.0, v / 20.0) }
+
+_blend(dry: float, wet: float, mix: float) -> float { return dry + (wet - dry) * mix }
+
+_utility(d: Device, l: float[], b: float[], n: int) {
+    g = _db(_val(d, "gain"))
+    bal = _val(d, "balance") / 50.0
+    gl = g
+    gr = g
+    if bal > 0.0 { gl = g * (1.0 - bal) } else { gr = g * (1.0 + bal) }
+    w = _val(d, "width") / 100.0
+    if _val(d, "mono") > 0.5 { w = 0.0 }
+    for (i = 0; i < n; i++) {
+        mid = (l[i] + b[i]) / 2.0
+        side = (l[i] - b[i]) / 2.0 * w
+        l[i] = (mid + side) * gl
+        b[i] = (mid - side) * gr
+    }
+}
+
+_auto_filter(r: *Renderer, d: Device, l: float[], b: float[], n: int) {
+    mix = _val(d, "mix") / 100.0
+    mi = _memory(r, d.id, 0)
+    z = r.memory[mi].z
+    mode = _val(d, "filter_type") as int
+    hz = _val(d, "frequency")
+    q = 0.707 + _val(d, "resonance") * 8.0
+    dry_l = make([]float, n)
+    dry_r = make([]float, n)
+    for (i = 0; i < n; i++) { dry_l[i] = l[i]  dry_r[i] = b[i] }
+    _svf(z, 0, l, n, hz, q, mode, r.rate * 1.0)
+    _svf(z, 2, b, n, hz, q, mode, r.rate * 1.0)
+    for (i = 0; i < n; i++) { l[i] = _blend(dry_l[i], l[i], mix)  b[i] = _blend(dry_r[i], b[i], mix) }
+}
+
+_distortion(r: *Renderer, d: Device, l: float[], b: float[], n: int) {
+    drive = 1.0 + _val(d, "drive") * 0.3
+    bias = _val(d, "bias") / 200.0
+    mix = _val(d, "mix") / 100.0
+    out = _db(_val(d, "output_gain"))
+    mi = _memory(r, d.id, 0)
+    z = r.memory[mi].z
+    // A one-pole tone control after the curve.
+    a = 1.0 - math.exp(-TAU * _val(d, "tone") / r.rate)
+    for (i = 0; i < n; i++) {
+        z[0] = z[0] + a * (_tanh((l[i] + bias) * drive) - _tanh(bias * drive) - z[0])
+        z[1] = z[1] + a * (_tanh((b[i] + bias) * drive) - _tanh(bias * drive) - z[1])
+        l[i] = _blend(l[i], z[0], mix) * out
+        b[i] = _blend(b[i], z[1], mix) * out
+    }
+}
+
+_tanh(x: float) -> float {
+    if x > 10.0 { return 1.0 }
+    if x < -10.0 { return -1.0 }
+    e = math.exp(2.0 * x)
+    return (e - 1.0) / (e + 1.0)
+}
+
+const DELAY_SECONDS: int = 12
+
+_delay(r: *Renderer, d: Device, l: float[], b: float[], n: int) {
+    line = r.rate * DELAY_SECONDS + 1
+    mi = _memory(r, d.id, line)
+    dl = r.memory[mi].dl
+    dr = r.memory[mi].dr
+    at = r.memory[mi].at
+    back = (_val(d, "timeMs") * r.rate / 1000.0) as int
+    if back < 1 { back = 1 }
+    if back >= line { back = line - 1 }
+    fb = _val(d, "feedback") / 100.0 * 0.98
+    mix = _val(d, "mix") / 100.0
+    w = _val(d, "stereoWidth") / 100.0
+    for (i = 0; i < n; i++) {
+        from = at - back
+        if from < 0 { from = from + line }
+        wl = dl[from]
+        wr = dr[from]
+        dl[at] = l[i] + wl * fb
+        dr[at] = b[i] + wr * fb
+        mid = (wl + wr) / 2.0
+        side = (wl - wr) / 2.0 * w
+        l[i] = _blend(l[i], mid + side, mix)
+        b[i] = _blend(b[i], mid - side, mix)
+        at = at + 1
+        if at == line { at = 0 }
+    }
+    r.memory[mi].at = at
+}
+
+_compressor(r: *Renderer, d: Device, l: float[], b: float[], n: int) {
+    mi = _memory(r, d.id, 0)
+    z = r.memory[mi].z
+    threshold = _val(d, "threshold")
+    slope = 1.0 - 1.0 / _val(d, "ratio")
+    up = math.exp(-1000.0 / (_val(d, "attack") * r.rate))
+    down = math.exp(-1000.0 / (_val(d, "release") * r.rate))
+    gain = _val(d, "makeup_gain")
+    mix = _val(d, "mix") / 100.0
+    for (i = 0; i < n; i++) {
+        x = math.abs_float(l[i])
+        y = math.abs_float(b[i])
+        if y > x { x = y }
+        over = 0.0
+        if x > 0.00001 { over = 20.0 * math.log10(x) - threshold }
+        want = 0.0
+        if over > 0.0 { want = over * slope }
+        k = down
+        if want > z[0] { k = up }
+        z[0] = want + (z[0] - want) * k
+        g = _db(gain - z[0])
+        l[i] = _blend(l[i], l[i] * g, mix)
+        b[i] = _blend(b[i], b[i] * g, mix)
+    }
+}
+
+_run_device(r: *Renderer, d: Device, l: float[], b: float[], n: int) {
+    if !d.enabled { return }
+    if d.kind == "utility" { _utility(d, l, b, n) }
+    if d.kind == "auto-filter" { _auto_filter(r, d, l, b, n) }
+    if d.kind == "distortion" { _distortion(r, d, l, b, n) }
+    if d.kind == "delay" { _delay(r, d, l, b, n) }
+    if d.kind == "compressor" { _compressor(r, d, l, b, n) }
+}
+
+// ── The mix ────────────────────────────────────────────────────────────────
+
+// The next `n` frames from `from`, over whatever `out_l` and `out_r` held.
+render_block(r: *Renderer, p: *Project, from: long, n: int, out_l: float[], out_r: float[]) {
+    count = p.tracks.len
+    // What each track hears before its own devices: nothing, or for a return
+    // what the tracks above it sent.
+    ls = make([]float[], count)
+    rs = make([]float[], count)
+    for (i = 0; i < count; i++) { ls[i] = make([]float, n)  rs[i] = make([]float, n) }
+    for (i = 0; i < n; i++) { out_l[i] = 0.0  out_r[i] = 0.0 }
+
+    for (ti = 0; ti < count; ti++) {
+        l = ls[ti]
+        b = rs[ti]
+        kind = p.tracks[ti].kind
+        if kind == TrackKind.Audio { _play_clips(p, r, ti, from, l, b, n) }
+        if kind == TrackKind.Instrument { _play_midi(p, r, ti, from, l, b, n) }
+        ds = p.tracks[ti].devices
+        for (k = 0; k < ds.len; k++) { _run_device(r, ds[k], l, b, n) }
+
+        heard = model.is_audible(p, ti)
+        if heard { _send(p, ti, true, l, b, ls, rs, n) }
+        // Equal power, unity in the middle.
+        a = (p.tracks[ti].pan + 1.0) * 0.7853981633974483
+        gl = p.tracks[ti].gain * math.cos(a) * 1.4142135623730951
+        gr = p.tracks[ti].gain * math.sin(a) * 1.4142135623730951
+        if !heard { gl = 0.0  gr = 0.0 }
+        for (i = 0; i < n; i++) { l[i] = l[i] * gl  b[i] = b[i] * gr }
+        if heard { _send(p, ti, false, l, b, ls, rs, n) }
+        for (i = 0; i < n; i++) { out_l[i] = out_l[i] + l[i]  out_r[i] = out_r[i] + b[i] }
+        _note_level(r, p.tracks[ti].id, l, b, n)
+    }
+    if r.click { _metronome(r, p, from, out_l, out_r, n) }
+    g = p.master_gain
+    if p.master_mute { g = 0.0 }
+    for (i = 0; i < n; i++) { out_l[i] = out_l[i] * g  out_r[i] = out_r[i] * g }
+    _note_level(r, 0, out_l, out_r, n)
+}
+
+_send(p: *Project, ti: int, pre: bool, l: float[], b: float[], ls: float[][], rs: float[][], n: int) {
+    ss = p.tracks[ti].sends
+    for (k = 0; k < ss.len; k++) {
+        if ss[k].pre == pre {
+            to = model.track_index(p, ss[k].target)
+            if to > ti {
+                il = ls[to]
+                ir = rs[to]
+                for (i = 0; i < n; i++) { il[i] = il[i] + l[i] * ss[k].level  ir[i] = ir[i] + b[i] * ss[k].level }
+            }
+        }
+    }
+}
+
+// A short tick on each beat, higher on the first of the bar.
+_metronome(r: *Renderer, p: *Project, from: long, l: float[], b: float[], n: int) {
+    beat = model.ticks_to_seconds(p, model.ticks_per_beat(p))
+    for (i = 0; i < n; i++) {
+        t = (from + i) / (r.rate * 1.0)
+        k = math.floor(t / beat)
+        since = t - k * beat
+        if since < 0.03 {
+            hz = 1000.0
+            if (k as long) % p.sig_num == 0 { hz = 1500.0 }
+            v = 0.3 * math.sin(TAU * hz * since) * (1.0 - since / 0.03)
+            l[i] = l[i] + v
+            b[i] = b[i] + v
+        }
+    }
+}
+
+// The song from one place to another, for a file: everything it says, no
+// metronome, starting from silence.
+render_song(r: *Renderer, p: *Project, from: long, to: long) -> (float[], float[]) {
+    reset(r)
+    was = r.click
+    r.click = false
+    long start = (model.ticks_to_seconds(p, from) * r.rate + 0.5) as long
+    total = ((model.ticks_to_seconds(p, to) * r.rate + 0.5) as long - start) as int
+    l = make([]float, total)
+    b = make([]float, total)
+    done = 0
+    while done < total {
+        n = BLOCK
+        if total - done < n { n = total - done }
+        render_block(r, p, start + done, n, l[done..done + n], b[done..done + n])
+        done = done + n
+    }
+    r.click = was
+    return l, b
+}

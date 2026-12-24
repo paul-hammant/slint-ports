@@ -1,0 +1,521 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// scene.ae: a drawn element tree, as an Aether builder DSL.
+//
+// Both ports draw most of their window themselves: a mixer strip, a timeline, a
+// device card. Their elements nest, each placed from its parent's corner:
+//
+//     rectangle(8.0, 4.0, 60.0, 18.0, 9.0, 0x2752f5) {
+//         text_in("Master", 9.0, BOLD, CENTER, 0xffffff)
+//         touch_area("Toggle master") { clicked() callback { toggle_master(st) } }
+//     }
+//
+// A surface is one canvas with a function that builds its elements. Nothing is
+// bound: a surface is built again when the state behind it changes (`refresh`),
+// and the elements hold no state of their own.
+//
+// A touch area's label is its accessible name, and is how a test finds it:
+// `press(surface, "Toggle master")` does what a click there does, with no
+// window, and a driver build publishes the same names (touch_map).
+
+exports (
+    Surface, El, Touch,
+    surface, refresh, resize, surface_widget, surface_of, headless,
+    within, element, rectangle, bordered, faded, clipped,
+    text_at, text_in, text_elided, path_icon, circle,
+    touch_area, clicked, double_clicked, right_clicked, dragged, scrolled,
+    width_of, height_of, canvas_of, hovering, hovering_here,
+    press, press_right, press_double, drag_to, wheel, touch_count, has_touch, touch_box, touch_map,
+    pointer_down, pointer_move, pointer_up, pointer_at,
+    DRAG_START, DRAG_MOVE, DRAG_END
+)
+
+import ui
+import scenekit.paint
+import std.list
+import std.string
+import std.strbuilder
+import std.os (os_getenv)
+
+extern malloc(size: int) -> ptr
+extern free(p: ptr)
+
+const DRAG_START: int = 0
+const DRAG_MOVE: int = 1
+const DRAG_END: int = 2
+
+const HEARS_CLICK: int = 1
+const HEARS_DOUBLE: int = 2
+const HEARS_RIGHT: int = 4
+const HEARS_DRAG: int = 8
+const HEARS_SCROLL: int = 16
+
+struct Touch {
+    label: string
+    x: float
+    y: float
+    w: float
+    h: float
+    hears: int           // which of the handlers below were given
+    on_click: fn         // || { }
+    on_double: fn        // || { }
+    on_right: fn         // |x, y| { }, surface coordinates
+    on_drag: fn          // |phase, x, y| { }, element coordinates
+    on_scroll: fn        // |dx, dy| { }
+}
+
+struct Surface {
+    canvas: int
+    w: float
+    h: float
+    build: fn            // |root: ptr| { }
+    touches: ptr         // std.list of *Touch, back to front
+    els: ptr             // std.list of *El
+    hover: string        // the label under the pointer
+    held: string         // the label a press began on
+    held_x: float
+    held_y: float
+    at_x: float          // where the pointer last was: a wheel turn does not say
+    at_y: float
+    busy: int            // a handler is running
+    stale: int           // refresh was asked for while it ran
+}
+
+struct El {
+    s: *Surface
+    x: float
+    y: float
+    w: float
+    h: float
+    alpha: float
+    touch: *Touch        // set on a touch_area's element
+}
+
+_new_surface(canvas: int, w: float, h: float, build: @keep fn) -> *Surface {
+    s = heap.new(Surface)
+    s.canvas = canvas
+    s.w = w
+    s.h = h
+    s.build = build
+    s.touches = list.new()
+    s.els = list.new()
+    s.hover = ""
+    s.held = ""
+    return s
+}
+
+// surface(w, h) callback |root: ptr| { … }: a canvas in the enclosing layout.
+surface(_ctx: ptr, w: int, h: int, build: @keep fn) -> *Surface {
+    c = ui.canvas_create(_ctx, w, h)
+    s = _new_surface(c, w * 1.0, h * 1.0, build)
+    ui.canvas_on_resize(c) callback |nw: float, nh: float| {
+        if nw != s.w || nh != s.h {
+            s.w = nw
+            s.h = nh
+            _build(s)           // inside the draw: what it records is what is drawn
+        }
+    }
+    ui.canvas_on_click(c) callback |x: float, y: float| { pointer_down(s, x, y) }
+    ui.canvas_on_move(c) callback |x: float, y: float| { pointer_move(s, x, y) }
+    ui.canvas_on_release(c) callback |x: float, y: float| { pointer_up(s, x, y) }
+    ui.canvas_on_double_click(c) callback |x: float, y: float| {
+        _fire(s, _at(s, x, y), HEARS_DOUBLE)
+    }
+    ui.canvas_on_right_click(c) callback |x: float, y: float| {
+        _fire_right(s, _at(s, x, y), x, y)
+    }
+    ui.canvas_on_scroll(c) callback |dx: float, dy: float| { _scroll_at(s, dx, dy, s.at_x, s.at_y) }
+    _build(s)
+    return s
+}
+
+// The same with no canvas behind it, for a test of a component by itself.
+headless(w: int, h: int, build: @keep fn) -> *Surface {
+    s = _new_surface(0, w * 1.0, h * 1.0, build)
+    _build(s)
+    return s
+}
+
+surface_widget(s: *Surface) -> Widget { return ui.canvas_widget(s.canvas) }
+
+surface_of(_ctx: ptr) -> *Surface { e = _ctx as *El  return e.s }
+
+resize(s: *Surface, w: int, h: int) {
+    s.w = w * 1.0
+    s.h = h * 1.0
+    if s.canvas > 0 { ui.canvas_size(s.canvas, w, h) }
+    refresh(s)
+}
+
+// Build the elements again from the state they show. Asked for from one of the
+// surface's own handlers, it waits for that handler to return: the closure
+// that is running belongs to the elements being replaced.
+refresh(s: *Surface) {
+    if s == null { return }
+    if s.busy > 0 { s.stale = 1; return }
+    _build(s)
+    if s.canvas > 0 { ui.canvas_redraw(s.canvas) }
+}
+
+_let_go(s: *Surface) {
+    n = list.size(s.touches)
+    for (i = 0; i < n; i++) {
+        heap.free(list.get_raw(s.touches, i) as *Touch)
+    }
+    list.clear(s.touches)
+    m = list.size(s.els)
+    for (i = 0; i < m; i++) { free(list.get_raw(s.els, i)) }
+    list.clear(s.els)
+}
+
+_build(s: *Surface) {
+    _let_go(s)
+    if s.canvas > 0 { ui.canvas_clear(s.canvas) }
+    root = _el(s, 0.0, 0.0, s.w, s.h, 1.0)
+    b = s.build
+    call(b, root as ptr)
+    if s.canvas > 0 && os_getenv("AETHER_UI_TEST_PORT") != null {
+        ui.a11y_description(ui.canvas_widget(s.canvas), touch_map(s))
+    }
+}
+
+_el(s: *Surface, x: float, y: float, w: float, h: float, alpha: float) -> *El {
+    e = malloc(sizeof(El)) as *El
+    e.s = s
+    e.x = x
+    e.y = y
+    e.w = w
+    e.h = h
+    e.alpha = alpha
+    e.touch = null
+    list.add_raw(s.els, e as ptr)
+    return e
+}
+
+_in(_ctx: ptr, x: float, y: float, w: float, h: float) -> *El {
+    p = _ctx as *El
+    return _el(p.s, p.x + x, p.y + y, w, h, p.alpha)
+}
+
+// ── Elements ───────────────────────────────────────────────────────────────
+
+// within(root) { … }: the builders in the block go in `root`, which a surface
+// or a clip handed over as a closure's argument.
+within(root: @into ptr) -> ptr { return root }
+
+// An invisible box to place things in.
+element(_ctx: ptr, x: float, y: float, w: float, h: float) -> ptr { return _in(_ctx, x, y, w, h) as ptr }
+
+rectangle(_ctx: ptr, x: float, y: float, w: float, h: float, radius: float, hex: int) -> ptr {
+    e = _in(_ctx, x, y, w, h)
+    paint.rounded(e.s.canvas, e.x, e.y, w, h, radius, hex, e.alpha)
+    return e as ptr
+}
+
+// An outline, over whatever the element is on.
+bordered(_ctx: ptr, x: float, y: float, w: float, h: float, radius: float, width: float, hex: int, a: float) -> ptr {
+    e = _in(_ctx, x, y, w, h)
+    paint.rounded_line(e.s.canvas, e.x, e.y, w, h, radius, width, hex, a * e.alpha)
+    return e as ptr
+}
+
+// Everything in the block is drawn this strongly.
+faded(_ctx: ptr, alpha: float) -> ptr {
+    p = _ctx as *El
+    return _el(p.s, p.x, p.y, p.w, p.h, p.alpha * alpha) as ptr
+}
+
+// A box whose contents scroll. The block is run by `inside`,
+// so the clip ends where it does.
+clipped(_ctx: ptr, x: float, y: float, w: float, h: float, inside: fn) {
+    e = _in(_ctx, x, y, w, h)
+    c = e.s.canvas
+    if c > 0 { ui.canvas_clip_rect(c, e.x, e.y, w, h) }
+    first = list.size(e.s.touches)
+    call(inside, e as ptr)
+    if c > 0 { ui.canvas_reset_clip(c) }
+    for (i = first; i < list.size(e.s.touches); i++) { _trim(list.get_raw(e.s.touches, i) as *Touch, e) }
+}
+
+// A touch area takes no presses where its element is clipped away.
+_trim(t: *Touch, e: *El) {
+    x2 = _min(t.x + t.w, e.x + e.w)
+    y2 = _min(t.y + t.h, e.y + e.h)
+    t.x = _max(t.x, e.x)
+    t.y = _max(t.y, e.y)
+    t.w = _max(x2 - t.x, 0.0)
+    t.h = _max(y2 - t.y, 0.0)
+}
+
+_min(a: float, b: float) -> float { if a < b { return a } return b }
+_max(a: float, b: float) -> float { if a > b { return a } return b }
+
+// Text at a place in the element, its middle at `mid_y`.
+text_at(_ctx: ptr, x: float, mid_y: float, s: string, size: float, weight: int, hex: int) {
+    e = _ctx as *El
+    if e.s.canvas <= 0 { return }
+    paint.label(e.s.canvas, s, e.x + x, e.y + mid_y, size, weight, hex, e.alpha)
+}
+
+// Text across the element by `align`, centred up and down.
+text_in(_ctx: ptr, s: string, size: float, weight: int, align: int, hex: int) {
+    e = _ctx as *El
+    if e.s.canvas <= 0 { return }
+    paint.label_in(e.s.canvas, s, e.x, e.w, e.y + e.h / 2.0, size, weight, align, hex, e.alpha)
+}
+
+text_elided(_ctx: ptr, x: float, mid_y: float, w: float, s: string, size: float, weight: int, hex: int) {
+    e = _ctx as *El
+    if e.s.canvas <= 0 { return }
+    paint.label_fit(e.s.canvas, s, e.x + x, w, e.y + mid_y, size, weight, hex, e.alpha)
+}
+
+// A path drawn in a 16 x 16 box, scaled to `size`: filled when `stroke` is 0.
+path_icon(_ctx: ptr, d: string, x: float, y: float, size: float, stroke: float, hex: int) {
+    e = _ctx as *El
+    if e.s.canvas <= 0 { return }
+    paint.svg_path(e.s.canvas, d, e.x + x, e.y + y, size, 16.0, stroke, hex, e.alpha)
+}
+
+circle(_ctx: ptr, cx: float, cy: float, r: float, hex: int) {
+    e = _ctx as *El
+    if e.s.canvas <= 0 { return }
+    paint.disc(e.s.canvas, e.x + cx, e.y + cy, r, hex, e.alpha)
+}
+
+width_of(_ctx: ptr) -> float { e = _ctx as *El  return e.w }
+height_of(_ctx: ptr) -> float { e = _ctx as *El  return e.h }
+
+// The canvas and the element's corner on it, for drawing with paint directly.
+canvas_of(_ctx: ptr) -> (int, float, float) { e = _ctx as *El  return e.s.canvas, e.x, e.y }
+
+// ── Touch areas ──────────────────────────────────────────────────────────────
+
+// touch_area("Mute track") { clicked() callback { … } } covers its element.
+touch_area(_ctx: ptr, label: string) -> ptr {
+    p = _ctx as *El
+    t = heap.new(Touch)
+    t.label = label
+    t.x = p.x
+    t.y = p.y
+    t.w = p.w
+    t.h = p.h
+    list.add_raw(p.s.touches, t as ptr)
+    e = _el(p.s, p.x, p.y, p.w, p.h, p.alpha)
+    e.touch = t
+    return e as ptr
+}
+
+_touch(_ctx: ptr) -> *Touch { e = _ctx as *El  return e.touch }
+
+clicked(_ctx: ptr, cb: @keep fn) { t = _touch(_ctx)  t.hears = t.hears | HEARS_CLICK  t.on_click = cb }
+double_clicked(_ctx: ptr, cb: @keep fn) { t = _touch(_ctx)  t.hears = t.hears | HEARS_DOUBLE  t.on_double = cb }
+right_clicked(_ctx: ptr, cb: @keep fn) { t = _touch(_ctx)  t.hears = t.hears | HEARS_RIGHT  t.on_right = cb }
+
+// dragged() callback |phase: int, x: float, y: float| { … }: the press, every
+// move and the release in one handler, with the pointer measured from the element's corner.
+dragged(_ctx: ptr, cb: @keep fn) { t = _touch(_ctx)  t.hears = t.hears | HEARS_DRAG  t.on_drag = cb }
+scrolled(_ctx: ptr, cb: @keep fn) { t = _touch(_ctx)  t.hears = t.hears | HEARS_SCROLL  t.on_scroll = cb }
+
+// Whether the pointer is over the touch area named `label`.
+hovering(_ctx: ptr, label: string) -> bool {
+    e = _ctx as *El
+    return string.equals(e.s.hover, label) == 1
+}
+
+hovering_here(_ctx: ptr) -> string { e = _ctx as *El  return e.s.hover }
+
+// ── Pointer ────────────────────────────────────────────────────────────────
+
+_at(s: *Surface, x: float, y: float) -> *Touch {
+    for (i = list.size(s.touches) - 1; i >= 0; i--) {
+        t = list.get_raw(s.touches, i) as *Touch
+        if x >= t.x && x < t.x + t.w && y >= t.y && y < t.y + t.h { return t }
+    }
+    return null
+}
+
+// The topmost area under the pointer that listens for the wheel.
+_scroll_at(s: *Surface, dx: float, dy: float, x: float, y: float) {
+    for (i = list.size(s.touches) - 1; i >= 0; i--) {
+        t = list.get_raw(s.touches, i) as *Touch
+        if x >= t.x && x < t.x + t.w && y >= t.y && y < t.y + t.h && (t.hears & HEARS_SCROLL) != 0 {
+            f = t.on_scroll
+            _enter(s)
+            call(f, dx, dy)
+            _leave(s)
+            return
+        }
+    }
+}
+
+_named(s: *Surface, label: string) -> *Touch {
+    for (i = list.size(s.touches) - 1; i >= 0; i--) {
+        t = list.get_raw(s.touches, i) as *Touch
+        if string.equals(t.label, label) == 1 { return t }
+    }
+    return null
+}
+
+_enter(s: *Surface) { s.busy = s.busy + 1 }
+_leave(s: *Surface) {
+    s.busy = s.busy - 1
+    if s.busy == 0 && s.stale == 1 {
+        s.stale = 0
+        refresh(s)
+    }
+}
+
+_fire(s: *Surface, t: *Touch, what: int) {
+    if t == null { return }
+    if (t.hears & what) == 0 { return }
+    f = t.on_click
+    if what == HEARS_DOUBLE { f = t.on_double }
+    _enter(s)
+    call(f)
+    _leave(s)
+}
+
+_fire_right(s: *Surface, t: *Touch, x: float, y: float) {
+    if t == null { return }
+    if (t.hears & HEARS_RIGHT) == 0 { return }
+    f = t.on_right
+    _enter(s)
+    call(f, x, y)
+    _leave(s)
+}
+
+_fire_drag(s: *Surface, t: *Touch, phase: int, x: float, y: float) {
+    if t == null { return }
+    if (t.hears & HEARS_DRAG) == 0 { return }
+    f = t.on_drag
+    _enter(s)
+    call(f, phase, x - t.x, y - t.y)
+    _leave(s)
+}
+
+pointer_at(s: *Surface, x: float, y: float) -> string {
+    t = _at(s, x, y)
+    if t == null { return "" }
+    return t.label
+}
+
+pointer_down(s: *Surface, x: float, y: float) {
+    t = _at(s, x, y)
+    if t == null { return }
+    s.held = t.label
+    s.held_x = x
+    s.held_y = y
+    if (t.hears & HEARS_DRAG) != 0 {
+        _fire_drag(s, t, DRAG_START, x, y)
+    } else {
+        // A press with nothing to drag acts at once, as the original's track
+        // buttons do, and needs no release to arrive.
+        s.held = ""
+        _fire(s, t, HEARS_CLICK)
+    }
+}
+
+pointer_move(s: *Surface, x: float, y: float) {
+    s.at_x = x
+    s.at_y = y
+    if s.held != "" {
+        _fire_drag(s, _named(s, s.held), DRAG_MOVE, x, y)
+        return
+    }
+    now = pointer_at(s, x, y)
+    if string.equals(now, s.hover) == 0 {
+        s.hover = now
+        refresh(s)
+    }
+}
+
+pointer_up(s: *Surface, x: float, y: float) {
+    if s.held == "" { return }
+    label = s.held
+    s.held = ""
+    moved = _abs(x - s.held_x) + _abs(y - s.held_y)
+    _fire_drag(s, _named(s, label), DRAG_END, x, y)
+    // The areas may be new by now: the click goes to the one of that name.
+    if moved < CLICK_SLOP {
+        _fire(s, _named(s, label), HEARS_CLICK)
+    }
+}
+
+const CLICK_SLOP: float = 3.0
+_abs(v: float) -> float { if v < 0.0 { return -v } return v }
+
+// ── For tests, and for the driver ──────────────────────────────────────────
+
+touch_count(s: *Surface) -> int { return list.size(s.touches) }
+has_touch(s: *Surface, label: string) -> bool { return _named(s, label) != null }
+
+// Where the area is on its surface: x, y, w, h; all 0 when there is none.
+touch_box(s: *Surface, label: string) -> (float, float, float, float) {
+    t = _named(s, label)
+    if t == null { return 0.0, 0.0, 0.0, 0.0 }
+    return t.x, t.y, t.w, t.h
+}
+
+// A click in the middle of the area named `label`. False when there is none,
+// or something above it takes the press: what a person could not click, a test
+// cannot either.
+press(s: *Surface, label: string) -> bool {
+    x, y, ok = _centre(s, label)
+    if !ok { return false }
+    pointer_down(s, x, y)
+    pointer_up(s, x, y)
+    return true
+}
+
+_centre(s: *Surface, label: string) -> (float, float, bool) {
+    t = _named(s, label)
+    if t == null { return 0.0, 0.0, false }
+    x = t.x + t.w / 2.0
+    y = t.y + t.h / 2.0
+    top = _at(s, x, y)
+    if top == null { return x, y, false }
+    return x, y, string.equals(top.label, label) == 1
+}
+
+press_right(s: *Surface, label: string) -> bool {
+    x, y, ok = _centre(s, label)
+    if !ok { return false }
+    _fire_right(s, _named(s, label), x, y)
+    return true
+}
+
+press_double(s: *Surface, label: string) -> bool {
+    _x, _y, ok = _centre(s, label)
+    if !ok { return false }
+    _fire(s, _named(s, label), HEARS_DOUBLE)
+    return true
+}
+
+// Press in the middle of the area, move by (dx, dy), let go.
+drag_to(s: *Surface, label: string, dx: float, dy: float) -> bool {
+    x, y, ok = _centre(s, label)
+    if !ok { return false }
+    pointer_down(s, x, y)
+    pointer_move(s, x + dx, y + dy)
+    pointer_up(s, x + dx, y + dy)
+    return true
+}
+
+wheel(s: *Surface, label: string, dx: float, dy: float) -> bool {
+    x, y, ok = _centre(s, label)
+    if ok { _scroll_at(s, dx, dy, x, y) }
+    return ok
+}
+
+// "label@x,y,w,h;…", whole pixels: the canvas's description in a driver build.
+touch_map(s: *Surface) -> string {
+    sb = strbuilder.new(256)
+    for (i = 0; i < list.size(s.touches); i++) {
+        t = list.get_raw(s.touches, i) as *Touch
+        if t.w >= 1.0 && t.h >= 1.0 {
+            strbuilder.append(sb, "${t.label}@${t.x as int},${t.y as int},${t.w as int},${t.h as int};")
+        }
+    }
+    return strbuilder.finish(sb)
+}

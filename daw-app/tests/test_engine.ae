@@ -1,0 +1,286 @@
+// The engine, by what comes out of it, and the player against a mock Output.
+import core.model
+import core.model (Project, Track, TrackKind, Clip, MidiClip, Note, Asset, Send, Param)
+import core.devices
+import engine.wav
+import engine.wav (Sound)
+import engine.render
+import engine.render (Renderer)
+import engine.player
+import engine.player (Output, Player)
+import std.bytes
+import std.math
+import std.spec
+import std.string
+
+const RATE: int = 48000
+
+near(a: float, b: float, by: float, what: string) {
+    spec.assert_true(math.abs_float(a - b) <= by, "${what}: ${a} within ${by} of ${b}")
+}
+
+peak(xs: float[]) -> float {
+    top = 0.0
+    for v in xs { if math.abs_float(v) > top { top = math.abs_float(v) } }
+    return top
+}
+
+// A second of one steady value, on track 1 from the start.
+steady(value: float) -> (*Project, *Renderer) {
+    p = model.default_project()
+    p.assets.push(Asset { id: 9, path: "x", relative: "", rate: 48000.0, channels: 1, frames: 48000 })
+    p.tracks[0].clips.push(Clip { id: 8, asset: 9, name: "x", start: 0, source_offset: 0, source_length: 48000, gain: 1.0, disabled: false })
+    r = render.new_renderer(RATE)
+    xs = make([]float, 48000)
+    for (i = 0; i < 48000; i++) { xs[i] = value }
+    render.load_sound(r, 9, Sound { rate: 48000, channels: 1, frames: 48000, samples: xs })
+    return p, r
+}
+
+a_note(pitch: int) -> *Project {
+    p = model.default_project()
+    Note[] ns = []
+    ns.push(Note { id: 1, pitch: pitch, start: 0, length: 960, velocity: 127 })
+    p.tracks[1].midi.push(MidiClip { id: 9, name: "", start: 0, length: 960, disabled: false, notes: ns })
+    p.tracks[1].synth.wave = 3
+    p.tracks[1].synth.cutoff = 18000.0
+    return p
+}
+
+// The sample halfway through the first beat, left and right.
+heard(p: *Project, r: *Renderer) -> (float, float) {
+    l, b = render.render_song(r, p, 0, 960)
+    return l[12000], b[12000]
+}
+
+with_device(kind: string, param: string, value: float) -> (*Project, *Renderer) {
+    p, r = steady(0.5)
+    d = devices.new_device(20, devices.find(kind))
+    for (i = 0; i < d.params.len; i++) { if d.params[i].id == param { d.params[i].value = value } }
+    p.tracks[0].devices.push(d)
+    return p, r
+}
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "a WAV file") {
+        spec.it("comes back as it was written") callback {
+            for bits in [16, 24] {
+                l = make([]float, 3)
+                r = make([]float, 3)
+                l[0] = 0.5
+                l[1] = -1.0
+                r[2] = 0.25
+                b = wav.encode(l, r, 3, 44100, bits)
+                s, err = wav.decode(bytes.view(b))
+                spec.assert_ok(err, "read")
+                spec.assert_eq(s.rate + s.channels + s.frames, 44105, "44.1 kHz, stereo, 3 frames")
+                near(s.samples[0], 0.5, 0.0001, "left")
+                near(s.samples[2], -1.0, 0.0001, "full scale")
+                near(s.samples[5], 0.25, 0.0001, "right")
+            }
+        }
+        spec.it("says what is wrong with one it cannot read") callback {
+            _a, e1 = wav.decode(string.bytes("hello, not a wav"))
+            spec.assert_err_contains(e1, "not a WAV", "text")
+            l = make([]float, 1)
+            b = wav.encode(l, l, 1, 44100, 16)
+            bytes.set_le16(b, 34, 12)
+            _c, e2 = wav.decode(bytes.view(b))
+            spec.assert_err_contains(e2, "12 bits", "twelve bits")
+        }
+        spec.it("is summed up by its peaks") callback {
+            xs = make([]float, 100)
+            xs[10] = -0.9
+            xs[80] = 0.4
+            pk = wav.peaks(Sound { rate: 1, channels: 1, frames: 100, samples: xs }, 0, 100, 2)
+            near(pk[0], 0.9, 0.0001, "first half")
+            near(pk[1], 0.4, 0.0001, "second half")
+        }
+    }
+    spec.describe(fw, "the mix") {
+        spec.it("plays a clip where it is, at the level of its track and the master") callback {
+            p, r = steady(0.5)
+            l, _b = heard(p, r)
+            near(l, 0.5, 0.0001, "unity all the way")
+            p.tracks[0].gain = 0.5
+            p.master_gain = 0.5
+            l, _b = heard(p, r)
+            near(l, 0.125, 0.0001, "half of half")
+            p.tracks[0].clips[0].start = 960
+            l, _b = heard(p, r)
+            near(l, 0.0, 0.0001, "not there yet")
+        }
+        spec.it("pans, and keeps the middle at unity") callback {
+            p, r = steady(0.5)
+            p.tracks[0].pan = 1.0
+            l, b = heard(p, r)
+            near(l, 0.0, 0.0001, "nothing on the left")
+            near(b, 0.7071, 0.001, "all of it on the right, 3 dB up")
+        }
+        spec.it("mutes, solos and disables") callback {
+            p, r = steady(0.5)
+            p.tracks[1].solo = true
+            l, _b = heard(p, r)
+            near(l, 0.0, 0.0001, "another track is soloed")
+            p.tracks[0].solo = true
+            l, _b = heard(p, r)
+            near(l, 0.5, 0.0001, "both are")
+            p.tracks[0].mute = true
+            l, _b = heard(p, r)
+            near(l, 0.0, 0.0001, "mute beats solo")
+            p.tracks[0].mute = false
+            p.tracks[0].clips[0].disabled = true
+            l, _b = heard(p, r)
+            near(l, 0.0, 0.0001, "a disabled clip")
+        }
+        spec.it("feeds a return by its sends") callback {
+            p, r = steady(0.5)
+            p.tracks.push(model.new_track(3, TrackKind.Return, "R", 0))
+            p.tracks[0].sends.push(Send { target: 3, level: 0.5, pre: false })
+            l, _b = heard(p, r)
+            near(l, 0.75, 0.0001, "the track and half again")
+            p.tracks[0].gain = 0.0
+            l, _b = heard(p, r)
+            near(l, 0.0, 0.0001, "a post-fader send follows the fader")
+            p.tracks[0].sends[0].pre = true
+            l, _b = heard(p, r)
+            near(l, 0.25, 0.0001, "a pre-fader send does not")
+        }
+        spec.it("measures each track and the master") callback {
+            p, r = steady(0.5)
+            p.master_gain = 0.5
+            _l, _b = heard(p, r)
+            tl, _x = render.level_of(r, 1)
+            ml, _y = render.level_of(r, 0)
+            near(tl, 0.5, 0.001, "track")
+            near(ml, 0.25, 0.001, "master")
+        }
+    }
+    spec.describe(fw, "the synth") {
+        spec.it("plays the pitch it is given") callback {
+            near(render.note_hz(69), 440.0, 0.001, "A4")
+            r = render.new_renderer(RATE)
+            l, _b = render.render_song(r, a_note(69), 0, 960)
+            ups = 0
+            for (i = 4801; i < 14400; i++) { if l[i - 1] < 0.0 && l[i] >= 0.0 { ups = ups + 1 } }
+            spec.assert_true(ups == 88, "0.2 s of 440 Hz is 88 periods, counted ${ups}")
+        }
+        spec.it("falls silent after its release, and stays in range") callback {
+            r = render.new_renderer(RATE)
+            l, _b = render.render_song(r, a_note(60), 0, 3840)
+            spec.assert_true(peak(l[0..24000]) > 0.05, "sounding")
+            spec.assert_true(peak(l) < 1.0, "not clipping")
+            near(peak(l[60000..96000]), 0.0, 0.0005, "and gone")
+        }
+        spec.it("makes every wave within its range, whatever the pitch") callback {
+            for wave in [0, 1, 2, 3] {
+                for (i = 0; i < 100; i++) {
+                    v = render.waveform(wave, i / 100.0, 0.02)
+                    spec.assert_true(v <= 1.001 && v >= -1.001, "wave ${wave} at ${i}: ${v}")
+                }
+            }
+        }
+        spec.it("renders the same whatever blocks it is asked in") callback {
+            p = a_note(64)
+            r = render.new_renderer(RATE)
+            l, _b = render.render_song(r, p, 0, 960)
+            render.reset(r)
+            a = make([]float, 700)
+            b = make([]float, 700)
+            render.render_block(r, p, 0, 100, a[0..100], b[0..100])
+            render.render_block(r, p, 100, 600, a[100..700], b[100..700])
+            near(a[650], l[650], 0.000001, "the same sample")
+        }
+    }
+    spec.describe(fw, "devices") {
+        spec.it("do what their knobs say") callback {
+            p, r = with_device("utility", "gain", -6.0206)
+            l, _b = heard(p, r)
+            near(l, 0.25, 0.001, "6 dB down is half")
+            p, r = with_device("auto-filter", "filter_type", 1.0)
+            l, _b = heard(p, r)
+            near(l, 0.0, 0.001, "a high-pass lets nothing steady through")
+            p, r = with_device("compressor", "ratio", 20.0)
+            l, _b = heard(p, r)
+            near(l, 0.0700, 0.0005, "-6 dB in is 18 over; 17.1 of it goes")
+            p, r = with_device("distortion", "drive", 100.0)
+            l, _b = heard(p, r)
+            near(l, 1.0, 0.01, "driven flat")
+        }
+        spec.it("echo after the delay's time, quieter by its feedback") callback {
+            p, r = with_device("delay", "mix", 100.0)
+            p.tracks[0].clips[0].source_length = 480
+            l, _b = render.render_song(r, p, 0, 3840)
+            near(l[240], 0.0, 0.0001, "all wet: nothing yet")
+            near(l[24240], 0.5, 0.0001, "500 ms later")
+            near(l[48240], 0.245, 0.0001, "and again, at half")
+        }
+        spec.it("are passed over when switched off") callback {
+            p, r = with_device("utility", "gain", -60.0)
+            p.tracks[0].devices[0].enabled = false
+            l, _b = heard(p, r)
+            near(l, 0.5, 0.0001, "as if it were not there")
+        }
+    }
+    spec.describe(fw, "the player") {
+        spec.it("keeps the output a little ahead, and no more") callback {
+            p, r = steady(0.5)
+            held = 0
+            pushes = 0
+            out = Output {
+                push: |_l: float[], _r: float[], n: int| { held = held + n  pushes = pushes + 1  return n },
+                queued: || { return held },
+                flush: || { held = 0 }
+            }
+            pl = player.new_player(r, out)
+            player.pump(pl, p)
+            spec.assert_eq(pushes, 0, "stopped: nothing is rendered")
+            player.play(pl)
+            player.pump(pl, p)
+            want = RATE * player.AHEAD_MS / 1000
+            spec.assert_true(held >= want && held < want + render.BLOCK, "80 ms ahead: ${held}")
+            was = pushes
+            player.pump(pl, p)
+            spec.assert_eq(pushes, was, "full: nothing more")
+            spec.assert_eq_long(player.position_ticks(pl, p), 0, "nothing has been heard yet")
+            held = held - 2400
+            spec.assert_eq_long(player.position_ticks(pl, p), 96, "50 ms at 120 BPM")
+        }
+        spec.it("stops where it was heard to, and drops the rest") callback {
+            p, r = steady(0.5)
+            held = 0
+            flushed = 0
+            out = Output {
+                push: |_l: float[], _r: float[], n: int| { held = held + n  return n },
+                queued: || { return held },
+                flush: || { held = 0  flushed = flushed + 1 }
+            }
+            pl = player.new_player(r, out)
+            player.play(pl)
+            player.pump(pl, p)
+            held = held - 2400
+            player.stop(pl, p)
+            spec.assert_eq(flushed, 1, "the queue is dropped")
+            spec.assert_eq_long(player.position_ticks(pl, p), 96, "and play goes on from here")
+        }
+        spec.it("goes round the loop without a gap") callback {
+            p, r = steady(0.5)
+            p.loop_on = true
+            p.loop_start = 0
+            p.loop_end = 192            // 100 ms, 4800 frames
+            total = 0
+            out = Output {
+                push: |l: float[], _r: float[], n: int| { total = total + n  near(l[n - 1], 0.5, 0.0001, "always sounding")  return n },
+                queued: || { return 0 },
+                flush: || { return }
+            }
+            pl = player.new_player(r, out)
+            player.play(pl)
+            for (i = 0; i < 1; i++) { player.pump(pl, p) }
+            spec.assert_true(total >= 3840, "it plays")
+            spec.assert_true(pl.next < 4800, "and never past the loop's end")
+        }
+    }
+    return spec.run_summary(fw)
+}

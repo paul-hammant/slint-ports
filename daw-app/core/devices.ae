@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// devices.ae: the built-in effects this port has, one declaration each. The
+// panel, the file and the engine all read these; nothing about a device's
+// parameters is written anywhere else.
+
+exports (
+    ParamDef, Taper, Format, DEVICE_COUNT, find, kind_of, name_of, group_of, param_count, param_at, param_index,
+    new_device, norm_of, value_at, value_text, choice_text
+)
+
+import core.model (Device, Param)
+import core.taper
+import std.math
+import std.string
+
+enum Taper { Linear, Log }
+enum Format { Percent, Db, Hertz, Millis, Plain, Ratio, Choice }
+
+// A choice's `names` are its values, " | " between them; its value is the index.
+struct ParamDef { id: string  label: string  lo: float  hi: float  start: float  taper: Taper  format: Format  names: string }
+
+const DEVICE_COUNT: int = 5
+const KINDS[] = ["utility", "auto-filter", "distortion", "delay", "compressor"]
+const NAMES[] = ["Utility", "Auto Filter", "Distortion", "Delay", "Compressor"]
+const GROUPS[] = ["Dynamics and utility", "EQ and filter", "Saturation", "Time and space", "Dynamics and utility"]
+const FIRST[] = [0, 4, 8, 13, 17, 23]
+
+const PARAMS[] = [
+    ParamDef { id: "gain", label: "Gain", lo: -70.0, hi: 35.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "" },
+    ParamDef { id: "balance", label: "Balance", lo: -50.0, hi: 50.0, start: 0.0, taper: Taper.Linear, format: Format.Plain, names: "" },
+    ParamDef { id: "width", label: "Width", lo: 0.0, hi: 400.0, start: 100.0, taper: Taper.Linear, format: Format.Percent, names: "" },
+    ParamDef { id: "mono", label: "Mono", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On" },
+
+    ParamDef { id: "filter_type", label: "Filter", lo: 0.0, hi: 2.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "LP | HP | BP" },
+    ParamDef { id: "frequency", label: "Frequency", lo: 20.0, hi: 20000.0, start: 20000.0, taper: Taper.Log, format: Format.Hertz, names: "" },
+    ParamDef { id: "resonance", label: "Resonance", lo: 0.0, hi: 1.25, start: 0.0, taper: Taper.Linear, format: Format.Plain, names: "" },
+    ParamDef { id: "mix", label: "Mix", lo: 0.0, hi: 100.0, start: 100.0, taper: Taper.Linear, format: Format.Percent, names: "" },
+
+    ParamDef { id: "drive", label: "Drive", lo: 0.0, hi: 100.0, start: 30.0, taper: Taper.Linear, format: Format.Percent, names: "" },
+    ParamDef { id: "tone", label: "Tone", lo: 20.0, hi: 20000.0, start: 4000.0, taper: Taper.Log, format: Format.Hertz, names: "" },
+    ParamDef { id: "bias", label: "Bias", lo: 0.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "" },
+    ParamDef { id: "mix", label: "Mix", lo: 0.0, hi: 100.0, start: 100.0, taper: Taper.Linear, format: Format.Percent, names: "" },
+    ParamDef { id: "output_gain", label: "Output", lo: -12.0, hi: 12.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "" },
+
+    ParamDef { id: "timeMs", label: "Time", lo: 1.0, hi: 12000.0, start: 500.0, taper: Taper.Log, format: Format.Millis, names: "" },
+    ParamDef { id: "feedback", label: "Feedback", lo: 0.0, hi: 100.0, start: 50.0, taper: Taper.Linear, format: Format.Percent, names: "" },
+    ParamDef { id: "stereoWidth", label: "Stereo Width", lo: 0.0, hi: 200.0, start: 100.0, taper: Taper.Linear, format: Format.Percent, names: "" },
+    ParamDef { id: "mix", label: "Mix", lo: 0.0, hi: 100.0, start: 50.0, taper: Taper.Linear, format: Format.Percent, names: "" },
+
+    ParamDef { id: "threshold", label: "Threshold", lo: -60.0, hi: 0.0, start: -24.0, taper: Taper.Linear, format: Format.Db, names: "" },
+    ParamDef { id: "ratio", label: "Ratio", lo: 1.0, hi: 20.0, start: 4.0, taper: Taper.Log, format: Format.Ratio, names: "" },
+    ParamDef { id: "attack", label: "Attack", lo: 1.0, hi: 1000.0, start: 10.0, taper: Taper.Log, format: Format.Millis, names: "" },
+    ParamDef { id: "release", label: "Release", lo: 10.0, hi: 3000.0, start: 100.0, taper: Taper.Log, format: Format.Millis, names: "" },
+    ParamDef { id: "makeup_gain", label: "Gain", lo: -12.0, hi: 24.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "" },
+    ParamDef { id: "mix", label: "Mix", lo: 0.0, hi: 100.0, start: 100.0, taper: Taper.Linear, format: Format.Percent, names: "" }
+]
+
+find(kind: string) -> int {
+    for (i = 0; i < DEVICE_COUNT; i++) { if KINDS[i] == kind { return i } }
+    return -1
+}
+
+kind_of(def: int) -> string { return KINDS[def] }
+name_of(def: int) -> string { return NAMES[def] }
+group_of(def: int) -> string { return GROUPS[def] }
+param_count(def: int) -> int { return FIRST[def + 1] - FIRST[def] }
+param_at(def: int, i: int) -> ParamDef { return PARAMS[FIRST[def] + i] }
+
+param_index(def: int, id: string) -> int {
+    for (i = 0; i < param_count(def); i++) { r = param_at(def, i)  if r.id == id { return i } }
+    return -1
+}
+
+// A new device of a kind, every parameter where its definition starts it.
+new_device(id: long, def: int) -> Device {
+    Param[] params = []
+    for (i = 0; i < param_count(def); i++) { r = param_at(def, i)  params.push(Param { id: r.id, value: r.start }) }
+    return Device { id: id, kind: KINDS[def], name: NAMES[def], enabled: true, params: params }
+}
+
+// Where a value is on its knob, 0 to 1, and back.
+norm_of(r: ParamDef, v: float) -> float {
+    if r.taper == Taper.Log { return math.log(v / r.lo) / math.log(r.hi / r.lo) }
+    return (v - r.lo) / (r.hi - r.lo)
+}
+
+value_at(r: ParamDef, norm: float) -> float {
+    n = norm
+    if n < 0.0 { n = 0.0 }
+    if n > 1.0 { n = 1.0 }
+    v = r.lo + (r.hi - r.lo) * n
+    if r.taper == Taper.Log { v = r.lo * math.pow(r.hi / r.lo, n) }
+    if r.format == Format.Choice { return math.floor(v + 0.5) }
+    return v
+}
+
+choice_text(r: ParamDef, i: int) -> string {
+    rest = r.names
+    for (k = 0; k < i; k++) {
+        cut = string.index_of(rest, " | ")
+        if cut < 0 { return "" }
+        rest = string.substring(rest, cut + 3, string.length(rest))
+    }
+    cut = string.index_of(rest, " | ")
+    if cut < 0 { return rest }
+    return string.substring(rest, 0, cut)
+}
+
+value_text(r: ParamDef, v: float) -> string {
+    if r.format == Format.Choice { return choice_text(r, (v + 0.5) as int) }
+    if r.format == Format.Percent { return "${(v + 0.5) as int}%" }
+    if r.format == Format.Db { return "${taper.fixed(v, 1)} dB" }
+    if r.format == Format.Hertz {
+        if v >= 1000.0 { return "${taper.fixed(v / 1000.0, 1)} kHz" }
+        return "${(v + 0.5) as int} Hz"
+    }
+    if r.format == Format.Millis {
+        if v >= 1000.0 { return "${taper.fixed(v / 1000.0, 2)} s" }
+        return "${(v + 0.5) as int} ms"
+    }
+    if r.format == Format.Ratio { return "${taper.fixed(v, 1)}:1" }
+    return taper.fixed(v, 2)
+}

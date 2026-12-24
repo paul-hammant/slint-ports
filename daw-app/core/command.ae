@@ -1,0 +1,814 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// command.ae: every edit there is. A command checks itself, changes the
+// project, and gives back the command that undoes it; nothing else writes to a
+// project. One that is refused has changed nothing.
+
+exports (
+    Command, AddTrack, RemoveTrack, RenameTrack, MoveTrack, SetTrackColor,
+    SetTrackGain, SetTrackPan, SetTrackFlag, SetMasterGain, SetMasterMute,
+    AddSection, RemoveSection, SetSection, AddAsset, RemoveAsset,
+    AddClip, RemoveClip, MoveClip, TrimClip, SetClipEnabled, SetClipGain,
+    AddMidiClip, RemoveMidiClip, MoveMidiClip, ResizeMidiClip, SetMidiNotes,
+    SetTempo, SetTimeSignature, SetLoop, SetProjectKey, SetSynth,
+    AddDevice, RemoveDevice, MoveDevice, SetDeviceEnabled, SetDeviceParam, SetSend, ClearSend, Batch,
+    Flag, apply, label, coalesce_key, split_clip, duplicate_track, delete_clip, move_clip, MIN_CLIP
+)
+
+import core.model
+import core.model (Project, Track, TrackKind, Clip, MidiClip, Note, Device, Param, Send, Section, Asset, Synth)
+import std.string
+
+const MIN_CLIP: long = 60           // a sixty-fourth note
+const MAX_NAME: int = 128
+
+enum Flag { Mute, Solo, Arm, Monitor }
+
+struct AddTrack { index: int  track: Track }            // index -1: at the end of its kind
+struct RemoveTrack { track: long }
+struct RenameTrack { track: long  name: string }
+struct MoveTrack { track: long  index: int }
+struct SetTrackColor { track: long  color: int }
+struct SetTrackGain { track: long  gain: float }
+struct SetTrackPan { track: long  pan: float }
+struct SetTrackFlag { track: long  flag: Flag  on: bool }
+struct SetMasterGain { gain: float }
+struct SetMasterMute { mute: bool }
+struct AddSection { index: int  section: Section }
+struct RemoveSection { section: long }
+struct SetSection { section: long  name: string  color: int  length: long }
+struct AddAsset { asset: Asset }
+struct RemoveAsset { asset: long }
+struct AddClip { track: long  clip: Clip }
+struct RemoveClip { clip: long }
+struct MoveClip { clip: long  track: long  start: long }
+struct TrimClip { clip: long  start: long  source_offset: long  source_length: long }
+struct SetClipEnabled { clip: long  enabled: bool }
+struct SetClipGain { clip: long  gain: float }
+struct AddMidiClip { track: long  clip: MidiClip }
+struct RemoveMidiClip { clip: long }
+struct MoveMidiClip { clip: long  track: long  start: long }
+struct ResizeMidiClip { clip: long  start: long  length: long }
+struct SetMidiNotes { clip: long  notes: Note[] }
+struct SetTempo { bpm: float }
+struct SetTimeSignature { num: int  den: int }
+struct SetLoop { on: bool  start: long  end: long }
+struct SetProjectKey { root: int  minor: bool }
+struct SetSynth { track: long  synth: Synth }
+struct AddDevice { track: long  index: int  device: Device }
+struct RemoveDevice { device: long }
+struct MoveDevice { device: long  index: int }
+struct SetDeviceEnabled { device: long  enabled: bool }
+struct SetDeviceParam { device: long  param: string  value: float }
+struct SetSend { track: long  target: long  level: float }
+struct ClearSend { track: long  target: long }
+struct Batch { label: string  commands: Command[] }
+
+type Command = AddTrack | RemoveTrack | RenameTrack | MoveTrack | SetTrackColor
+    | SetTrackGain | SetTrackPan | SetTrackFlag | SetMasterGain | SetMasterMute
+    | AddSection | RemoveSection | SetSection | AddAsset | RemoveAsset
+    | AddClip | RemoveClip | MoveClip | TrimClip | SetClipEnabled | SetClipGain
+    | AddMidiClip | RemoveMidiClip | MoveMidiClip | ResizeMidiClip | SetMidiNotes
+    | SetTempo | SetTimeSignature | SetLoop | SetProjectKey | SetSynth
+    | AddDevice | RemoveDevice | MoveDevice | SetDeviceEnabled | SetDeviceParam
+    | SetSend | ClearSend | Batch
+
+// What Edit > Undo calls it.
+label(c: Command) -> string {
+    return match c {
+        AddTrack -> "Add Track"
+        RemoveTrack -> "Delete Track"
+        RenameTrack -> "Rename Track"
+        MoveTrack -> "Move Track"
+        SetTrackColor -> "Track Color Change"
+        SetTrackGain -> "Volume Change"
+        SetTrackPan -> "Pan Change"
+        SetTrackFlag -> _flag_label(c.flag, c.on)
+        SetMasterGain -> "Master Volume Change"
+        SetMasterMute -> "Mute Master"
+        AddSection -> "Add Marker"
+        RemoveSection -> "Delete Marker"
+        SetSection -> "Edit Marker"
+        AddAsset -> "Import Audio"
+        RemoveAsset -> "Remove Audio"
+        AddClip -> "Insert Clip"
+        RemoveClip -> "Delete Clip"
+        MoveClip -> "Move Clip"
+        TrimClip -> "Trim Clip"
+        SetClipEnabled -> _enable_label(c.enabled, "Clip")
+        SetClipGain -> "Clip Gain Change"
+        AddMidiClip -> "Insert MIDI Clip"
+        RemoveMidiClip -> "Delete Clip"
+        MoveMidiClip -> "Move Clip"
+        ResizeMidiClip -> "Resize Clip"
+        SetMidiNotes -> "Edit Notes"
+        SetTempo -> "Tempo Change"
+        SetTimeSignature -> "Time Signature Change"
+        SetLoop -> "Loop Change"
+        SetProjectKey -> "Key Change"
+        SetSynth -> "Synth Parameter Change"
+        AddDevice -> "Add ${c.device.name}"
+        RemoveDevice -> "Remove Device"
+        MoveDevice -> "Move Device"
+        SetDeviceEnabled -> _enable_label(c.enabled, "Device")
+        SetDeviceParam -> "Device Parameter Change"
+        SetSend -> "Send Level Change"
+        ClearSend -> "Remove Send"
+        Batch -> c.label
+    }
+}
+
+_flag_label(f: Flag, on: bool) -> string {
+    if f == Flag.Mute { if on { return "Mute Track" } return "Unmute Track" }
+    if f == Flag.Solo { if on { return "Solo Track" } return "Unsolo Track" }
+    if f == Flag.Arm { if on { return "Arm Track" } return "Disarm Track" }
+    return "Input Monitoring Change"
+}
+
+_enable_label(on: bool, what: string) -> string {
+    if on { return "Enable ${what}" }
+    return "Disable ${what}"
+}
+
+// Edits of the same key, close together, are one step of undo: the hundred
+// positions of one drag. "" for an edit that always stands alone.
+coalesce_key(c: Command) -> string {
+    return match c {
+        SetTrackGain -> "gain:${c.track}"
+        SetTrackPan -> "pan:${c.track}"
+        SetMasterGain -> "master-gain"
+        SetTempo -> "tempo"
+        SetLoop -> "loop"
+        SetSynth -> "synth:${c.track}"
+        SetDeviceParam -> "param:${c.device}:${c.param}"
+        SetSend -> "send:${c.track}:${c.target}"
+        SetClipGain -> "clip-gain:${c.clip}"
+        MoveClip -> "move:${c.clip}"
+        TrimClip -> "trim:${c.clip}"
+        MoveMidiClip -> "move:${c.clip}"
+        ResizeMidiClip -> "resize:${c.clip}"
+        SetSection -> "section:${c.section}"
+        _ -> ""
+    }
+}
+
+_done(undo: Command) -> Command! { return undo }
+_refused(why: string) -> Command! { return SetMasterMute { mute: false }, why }
+
+apply(p: *Project, c: Command) -> Command! {
+    match c {
+        AddTrack -> { return _add_track(p, c) }
+        RemoveTrack -> { return _remove_track(p, c) }
+        RenameTrack -> { return _rename_track(p, c) }
+        MoveTrack -> { return _move_track(p, c) }
+        SetTrackColor -> { return _set_track_color(p, c) }
+        SetTrackGain -> { return _set_track_gain(p, c) }
+        SetTrackPan -> { return _set_track_pan(p, c) }
+        SetTrackFlag -> { return _set_track_flag(p, c) }
+        SetMasterGain -> { return _set_master_gain(p, c) }
+        SetMasterMute -> { return _set_master_mute(p, c) }
+        AddSection -> { return _add_section(p, c) }
+        RemoveSection -> { return _remove_section(p, c) }
+        SetSection -> { return _set_section(p, c) }
+        AddAsset -> { return _add_asset(p, c) }
+        RemoveAsset -> { return _remove_asset(p, c) }
+        AddClip -> { return _add_clip(p, c) }
+        RemoveClip -> { return _remove_clip(p, c) }
+        MoveClip -> { return _move_clip(p, c) }
+        TrimClip -> { return _trim_clip(p, c) }
+        SetClipEnabled -> { return _set_clip_enabled(p, c) }
+        SetClipGain -> { return _set_clip_gain(p, c) }
+        AddMidiClip -> { return _add_midi_clip(p, c) }
+        RemoveMidiClip -> { return _remove_midi_clip(p, c) }
+        MoveMidiClip -> { return _move_midi_clip(p, c) }
+        ResizeMidiClip -> { return _resize_midi_clip(p, c) }
+        SetMidiNotes -> { return _set_midi_notes(p, c) }
+        SetTempo -> { return _set_tempo(p, c) }
+        SetTimeSignature -> { return _set_time_signature(p, c) }
+        SetLoop -> { return _set_loop(p, c) }
+        SetProjectKey -> { return _set_project_key(p, c) }
+        SetSynth -> { return _set_synth(p, c) }
+        AddDevice -> { return _add_device(p, c) }
+        RemoveDevice -> { return _remove_device(p, c) }
+        MoveDevice -> { return _move_device(p, c) }
+        SetDeviceEnabled -> { return _set_device_enabled(p, c) }
+        SetDeviceParam -> { return _set_device_param(p, c) }
+        SetSend -> { return _set_send(p, c) }
+        ClearSend -> { return _clear_send(p, c) }
+        Batch -> { return _batch(p, c) }
+    }
+}
+
+// ── One edit each ──────────────────────────────────────────────────────────
+
+_add_track(p: *Project, c: AddTrack) -> Command! {
+    t = c.track
+    if model.track_index(p, t.id) >= 0 { return _refused("there is already a track ${t.id}") }
+    at = c.index
+    if at < 0 || at > p.tracks.len { at = _end_of_kind(p, t.kind) }
+    _insert_track(p, at, t)
+    _saw(p, t.id)
+    return _done(RemoveTrack { track: t.id })
+}
+
+_remove_track(p: *Project, c: RemoveTrack) -> Command! {
+    i = model.track_index(p, c.track)
+    if i < 0 { return _refused("no track ${c.track}") }
+    // Sends into a return go with it, and come back with it.
+    Command[] back = []
+    t = p.tracks[i]
+    back.push(AddTrack { index: i, track: t })
+    for (k = 0; k < p.tracks.len; k++) {
+        for s in p.tracks[k].sends {
+            if s.target == c.track { back.push(SetSend { track: p.tracks[k].id, target: s.target, level: s.level }) }
+        }
+        _drop_send(p, k, c.track)
+    }
+    _take_track(p, i)
+    return _done(Batch { label: "Delete Track", commands: back })
+}
+
+_rename_track(p: *Project, c: RenameTrack) -> Command! {
+    i = model.track_index(p, c.track)
+    if i < 0 { return _refused("no track ${c.track}") }
+    name = string.trim(c.name)
+    if name == "" || string.length(name) > MAX_NAME { return _refused("a track name is 1 to ${MAX_NAME} characters") }
+    was = p.tracks[i].name
+    p.tracks[i].name = name
+    return _done(RenameTrack { track: c.track, name: was })
+}
+
+_move_track(p: *Project, c: MoveTrack) -> Command! {
+    i = model.track_index(p, c.track)
+    if i < 0 { return _refused("no track ${c.track}") }
+    t = p.tracks[i]
+    lo = 0
+    hi = _count_before_returns(p) - 1
+    if t.kind == TrackKind.Return { lo = hi + 1  hi = p.tracks.len - 1 }
+    if c.index < lo || c.index > hi { return _refused("returns stay after the other tracks") }
+    _take_track(p, i)
+    _insert_track(p, c.index, t)
+    return _done(MoveTrack { track: c.track, index: i })
+}
+
+_set_track_color(p: *Project, c: SetTrackColor) -> Command! {
+    i = model.track_index(p, c.track)
+    if i < 0 { return _refused("no track ${c.track}") }
+    if c.color < 0 || c.color >= model.PALETTE_LEN { return _refused("no colour ${c.color}") }
+    was = p.tracks[i].color
+    p.tracks[i].color = c.color
+    return _done(SetTrackColor { track: c.track, color: was })
+}
+
+_set_track_gain(p: *Project, c: SetTrackGain) -> Command! {
+    i = model.track_index(p, c.track)
+    if i < 0 { return _refused("no track ${c.track}") }
+    if !_within(c.gain, 0.0, model.MAX_SEND) { return _refused("a gain is 0 to +6 dB") }
+    was = p.tracks[i].gain
+    p.tracks[i].gain = c.gain
+    return _done(SetTrackGain { track: c.track, gain: was })
+}
+
+_set_track_pan(p: *Project, c: SetTrackPan) -> Command! {
+    i = model.track_index(p, c.track)
+    if i < 0 { return _refused("no track ${c.track}") }
+    if !_within(c.pan, -1.0, 1.0) { return _refused("a pan is -1 to 1") }
+    was = p.tracks[i].pan
+    p.tracks[i].pan = c.pan
+    return _done(SetTrackPan { track: c.track, pan: was })
+}
+
+_set_track_flag(p: *Project, c: SetTrackFlag) -> Command! {
+    i = model.track_index(p, c.track)
+    if i < 0 { return _refused("no track ${c.track}") }
+    if p.tracks[i].kind == TrackKind.Return && (c.flag == Flag.Arm || c.flag == Flag.Monitor) {
+        return _refused("a return track records nothing")
+    }
+    was = false
+    if c.flag == Flag.Mute { was = p.tracks[i].mute  p.tracks[i].mute = c.on }
+    if c.flag == Flag.Solo { was = p.tracks[i].solo  p.tracks[i].solo = c.on }
+    if c.flag == Flag.Arm { was = p.tracks[i].arm  p.tracks[i].arm = c.on }
+    if c.flag == Flag.Monitor { was = p.tracks[i].monitor  p.tracks[i].monitor = c.on }
+    return _done(SetTrackFlag { track: c.track, flag: c.flag, on: was })
+}
+
+_set_master_gain(p: *Project, c: SetMasterGain) -> Command! {
+    if !_within(c.gain, 0.0, model.MAX_SEND) { return _refused("a gain is 0 to +6 dB") }
+    was = p.master_gain
+    p.master_gain = c.gain
+    return _done(SetMasterGain { gain: was })
+}
+
+_set_master_mute(p: *Project, c: SetMasterMute) -> Command! {
+    was = p.master_mute
+    p.master_mute = c.mute
+    return _done(SetMasterMute { mute: was })
+}
+
+_add_section(p: *Project, c: AddSection) -> Command! {
+    s = c.section
+    if s.length < model.PPQ { return _refused("a marker is at least a beat long") }
+    if model.find_section(p, s.id) >= 0 { return _refused("there is already a marker ${s.id}") }
+    at = c.index
+    if at < 0 || at > p.sections.len { at = p.sections.len }
+    Section[] out = []
+    for (i = 0; i <= p.sections.len; i++) {
+        if i == at { out.push(s) }
+        if i < p.sections.len { out.push(p.sections[i]) }
+    }
+    p.sections = out
+    _saw(p, s.id)
+    return _done(RemoveSection { section: s.id })
+}
+
+_remove_section(p: *Project, c: RemoveSection) -> Command! {
+    i = model.find_section(p, c.section)
+    if i < 0 { return _refused("no marker ${c.section}") }
+    s = p.sections[i]
+    Section[] out = []
+    for (k = 0; k < p.sections.len; k++) { if k != i { out.push(p.sections[k]) } }
+    p.sections = out
+    return _done(AddSection { index: i, section: s })
+}
+
+_set_section(p: *Project, c: SetSection) -> Command! {
+    i = model.find_section(p, c.section)
+    if i < 0 { return _refused("no marker ${c.section}") }
+    if c.length < model.PPQ { return _refused("a marker is at least a beat long") }
+    s = p.sections[i]
+    p.sections[i] = Section { id: s.id, name: c.name, color: c.color, length: c.length }
+    return _done(SetSection { section: s.id, name: s.name, color: s.color, length: s.length })
+}
+
+_add_asset(p: *Project, c: AddAsset) -> Command! {
+    if model.asset_of(p, c.asset.id) >= 0 { return _refused("there is already a file ${c.asset.id}") }
+    if c.asset.rate <= 0.0 || c.asset.frames <= 0 { return _refused("${c.asset.path} has no sound in it") }
+    p.assets.push(c.asset)
+    _saw(p, c.asset.id)
+    return _done(RemoveAsset { asset: c.asset.id })
+}
+
+_remove_asset(p: *Project, c: RemoveAsset) -> Command! {
+    i = model.asset_of(p, c.asset)
+    if i < 0 { return _refused("no file ${c.asset}") }
+    for t in p.tracks { for k in t.clips { if k.asset == c.asset { return _refused("a clip still plays this file") } } }
+    a = p.assets[i]
+    Asset[] out = []
+    for (k = 0; k < p.assets.len; k++) { if k != i { out.push(p.assets[k]) } }
+    p.assets = out
+    return _done(AddAsset { asset: a })
+}
+
+_add_clip(p: *Project, c: AddClip) -> Command! {
+    i = model.track_index(p, c.track)
+    if i < 0 { return _refused("no track ${c.track}") }
+    if p.tracks[i].kind != TrackKind.Audio { return _refused("an audio clip goes on an audio track") }
+    why = _clip_fault(p, c.clip)
+    if why != "" { return _refused(why) }
+    if _clip_id_used(p, c.clip.id) { return _refused("there is already a clip ${c.clip.id}") }
+    p.tracks[i].clips.push(c.clip)
+    _saw(p, c.clip.id)
+    return _done(RemoveClip { clip: c.clip.id })
+}
+
+_remove_clip(p: *Project, c: RemoveClip) -> Command! {
+    i, j = model.find_clip(p, c.clip)
+    if i < 0 { return _refused("no clip ${c.clip}") }
+    k = p.tracks[i].clips[j]
+    _take_clip(p, i, j)
+    return _done(AddClip { track: p.tracks[i].id, clip: k })
+}
+
+_move_clip(p: *Project, c: MoveClip) -> Command! {
+    i, j = model.find_clip(p, c.clip)
+    to = model.track_index(p, c.track)
+    if i < 0 || to < 0 { return _refused("no such clip or track") }
+    if p.tracks[to].kind != TrackKind.Audio { return _refused("an audio clip goes on an audio track") }
+    if c.start < 0 { return _refused("a clip starts at bar 1 or later") }
+    k = p.tracks[i].clips[j]
+    back = MoveClip { clip: c.clip, track: p.tracks[i].id, start: k.start }
+    k.start = c.start
+    if i == to {
+        p.tracks[i].clips[j] = k
+    } else {
+        _take_clip(p, i, j)
+        p.tracks[to].clips.push(k)
+    }
+    return _done(back)
+}
+
+_trim_clip(p: *Project, c: TrimClip) -> Command! {
+    i, j = model.find_clip(p, c.clip)
+    if i < 0 { return _refused("no clip ${c.clip}") }
+    k = p.tracks[i].clips[j]
+    back = TrimClip { clip: k.id, start: k.start, source_offset: k.source_offset, source_length: k.source_length }
+    k.start = c.start
+    k.source_offset = c.source_offset
+    k.source_length = c.source_length
+    why = _clip_fault(p, k)
+    if why != "" { return _refused(why) }
+    p.tracks[i].clips[j] = k
+    return _done(back)
+}
+
+_set_clip_enabled(p: *Project, c: SetClipEnabled) -> Command! {
+    i, j = model.find_clip(p, c.clip)
+    if i >= 0 {
+        was = !p.tracks[i].clips[j].disabled
+        p.tracks[i].clips[j].disabled = !c.enabled
+        return _done(SetClipEnabled { clip: c.clip, enabled: was })
+    }
+    i, j = model.find_midi(p, c.clip)
+    if i < 0 { return _refused("no clip ${c.clip}") }
+    on = !p.tracks[i].midi[j].disabled
+    p.tracks[i].midi[j].disabled = !c.enabled
+    return _done(SetClipEnabled { clip: c.clip, enabled: on })
+}
+
+_set_clip_gain(p: *Project, c: SetClipGain) -> Command! {
+    i, j = model.find_clip(p, c.clip)
+    if i < 0 { return _refused("no clip ${c.clip}") }
+    if !_within(c.gain, 0.0, 16.0) { return _refused("a clip's gain is 0 to +24 dB") }
+    was = p.tracks[i].clips[j].gain
+    p.tracks[i].clips[j].gain = c.gain
+    return _done(SetClipGain { clip: c.clip, gain: was })
+}
+
+_add_midi_clip(p: *Project, c: AddMidiClip) -> Command! {
+    i = model.track_index(p, c.track)
+    if i < 0 { return _refused("no track ${c.track}") }
+    if p.tracks[i].kind != TrackKind.Instrument { return _refused("a MIDI clip goes on an instrument track") }
+    if c.clip.start < 0 || c.clip.length < MIN_CLIP { return _refused("a MIDI clip is at least a sixty-fourth long") }
+    if _clip_id_used(p, c.clip.id) { return _refused("there is already a clip ${c.clip.id}") }
+    why = _notes_fault(c.clip.notes)
+    if why != "" { return _refused(why) }
+    p.tracks[i].midi.push(c.clip)
+    _saw(p, c.clip.id)
+    return _done(RemoveMidiClip { clip: c.clip.id })
+}
+
+_remove_midi_clip(p: *Project, c: RemoveMidiClip) -> Command! {
+    i, j = model.find_midi(p, c.clip)
+    if i < 0 { return _refused("no clip ${c.clip}") }
+    k = p.tracks[i].midi[j]
+    _take_midi(p, i, j)
+    return _done(AddMidiClip { track: p.tracks[i].id, clip: k })
+}
+
+_move_midi_clip(p: *Project, c: MoveMidiClip) -> Command! {
+    i, j = model.find_midi(p, c.clip)
+    to = model.track_index(p, c.track)
+    if i < 0 || to < 0 { return _refused("no such clip or track") }
+    if p.tracks[to].kind != TrackKind.Instrument { return _refused("a MIDI clip goes on an instrument track") }
+    if c.start < 0 { return _refused("a clip starts at bar 1 or later") }
+    k = p.tracks[i].midi[j]
+    back = MoveMidiClip { clip: c.clip, track: p.tracks[i].id, start: k.start }
+    k.start = c.start
+    if i == to {
+        p.tracks[i].midi[j] = k
+    } else {
+        _take_midi(p, i, j)
+        p.tracks[to].midi.push(k)
+    }
+    return _done(back)
+}
+
+_resize_midi_clip(p: *Project, c: ResizeMidiClip) -> Command! {
+    i, j = model.find_midi(p, c.clip)
+    if i < 0 { return _refused("no clip ${c.clip}") }
+    if c.start < 0 || c.length < MIN_CLIP { return _refused("a MIDI clip is at least a sixty-fourth long") }
+    back = ResizeMidiClip { clip: c.clip, start: p.tracks[i].midi[j].start, length: p.tracks[i].midi[j].length }
+    p.tracks[i].midi[j].start = c.start
+    p.tracks[i].midi[j].length = c.length
+    return _done(back)
+}
+
+_set_midi_notes(p: *Project, c: SetMidiNotes) -> Command! {
+    i, j = model.find_midi(p, c.clip)
+    if i < 0 { return _refused("no clip ${c.clip}") }
+    why = _notes_fault(c.notes)
+    if why != "" { return _refused(why) }
+    was = p.tracks[i].midi[j].notes
+    p.tracks[i].midi[j].notes = c.notes
+    return _done(SetMidiNotes { clip: c.clip, notes: was })
+}
+
+_set_tempo(p: *Project, c: SetTempo) -> Command! {
+    if !_within(c.bpm, 20.0, 999.0) { return _refused("a tempo is 20 to 999 BPM") }
+    was = p.bpm
+    p.bpm = c.bpm
+    return _done(SetTempo { bpm: was })
+}
+
+_set_time_signature(p: *Project, c: SetTimeSignature) -> Command! {
+    if c.num < 1 || c.num > 32 { return _refused("1 to 32 beats in a bar") }
+    if c.den != 1 && c.den != 2 && c.den != 4 && c.den != 8 && c.den != 16 { return _refused("a beat is a 1, 2, 4, 8 or 16") }
+    back = SetTimeSignature { num: p.sig_num, den: p.sig_den }
+    p.sig_num = c.num
+    p.sig_den = c.den
+    return _done(back)
+}
+
+_set_loop(p: *Project, c: SetLoop) -> Command! {
+    if c.start < 0 || c.end <= c.start { return _refused("a loop ends after it starts") }
+    back = SetLoop { on: p.loop_on, start: p.loop_start, end: p.loop_end }
+    p.loop_on = c.on
+    p.loop_start = c.start
+    p.loop_end = c.end
+    return _done(back)
+}
+
+_set_project_key(p: *Project, c: SetProjectKey) -> Command! {
+    if c.root < -1 || c.root > 11 { return _refused("no such key") }
+    back = SetProjectKey { root: p.key_root, minor: p.key_minor }
+    p.key_root = c.root
+    p.key_minor = c.minor
+    return _done(back)
+}
+
+_set_synth(p: *Project, c: SetSynth) -> Command! {
+    i = model.track_index(p, c.track)
+    if i < 0 { return _refused("no track ${c.track}") }
+    if p.tracks[i].kind != TrackKind.Instrument { return _refused("only an instrument track has a synth") }
+    was = p.tracks[i].synth
+    p.tracks[i].synth = c.synth
+    return _done(SetSynth { track: c.track, synth: was })
+}
+
+_add_device(p: *Project, c: AddDevice) -> Command! {
+    i = model.track_index(p, c.track)
+    if i < 0 { return _refused("no track ${c.track}") }
+    di, _dj = model.find_device(p, c.device.id)
+    if di >= 0 { return _refused("there is already a device ${c.device.id}") }
+    _insert_device(p, i, c.index, c.device)
+    _saw(p, c.device.id)
+    return _done(RemoveDevice { device: c.device.id })
+}
+
+_remove_device(p: *Project, c: RemoveDevice) -> Command! {
+    i, j = model.find_device(p, c.device)
+    if i < 0 { return _refused("no device ${c.device}") }
+    d = p.tracks[i].devices[j]
+    _take_device(p, i, j)
+    return _done(AddDevice { track: p.tracks[i].id, index: j, device: d })
+}
+
+_move_device(p: *Project, c: MoveDevice) -> Command! {
+    i, j = model.find_device(p, c.device)
+    if i < 0 { return _refused("no device ${c.device}") }
+    if c.index < 0 || c.index >= p.tracks[i].devices.len { return _refused("no such place in the chain") }
+    d = p.tracks[i].devices[j]
+    _take_device(p, i, j)
+    _insert_device(p, i, c.index, d)
+    return _done(MoveDevice { device: c.device, index: j })
+}
+
+_set_device_enabled(p: *Project, c: SetDeviceEnabled) -> Command! {
+    i, j = model.find_device(p, c.device)
+    if i < 0 { return _refused("no device ${c.device}") }
+    was = p.tracks[i].devices[j].enabled
+    p.tracks[i].devices[j].enabled = c.enabled
+    return _done(SetDeviceEnabled { device: c.device, enabled: was })
+}
+
+_set_device_param(p: *Project, c: SetDeviceParam) -> Command! {
+    i, j = model.find_device(p, c.device)
+    if i < 0 { return _refused("no device ${c.device}") }
+    d = p.tracks[i].devices[j]
+    Param[] out = []
+    found = false
+    was = 0.0
+    for v in d.params {
+        if v.id == c.param {
+            was = v.value
+            found = true
+            out.push(Param { id: v.id, value: c.value })
+        } else { out.push(v) }
+    }
+    if !found { return _refused("${d.kind} has no parameter ${c.param}") }
+    p.tracks[i].devices[j].params = out
+    return _done(SetDeviceParam { device: c.device, param: c.param, value: was })
+}
+
+_set_send(p: *Project, c: SetSend) -> Command! {
+    i = model.track_index(p, c.track)
+    r = model.track_index(p, c.target)
+    if i < 0 || r < 0 { return _refused("no such track") }
+    if p.tracks[r].kind != TrackKind.Return { return _refused("a send goes to a return track") }
+    if p.tracks[i].kind == TrackKind.Return && r <= i { return _refused("a return sends only into the returns after it") }
+    if !_within(c.level, 0.0, model.MAX_SEND) { return _refused("a send is 0 to +6 dB") }
+    for (k = 0; k < p.tracks[i].sends.len; k++) {
+        if p.tracks[i].sends[k].target == c.target {
+            was = p.tracks[i].sends[k].level
+            p.tracks[i].sends[k].level = c.level
+            return _done(SetSend { track: c.track, target: c.target, level: was })
+        }
+    }
+    p.tracks[i].sends.push(Send { target: c.target, level: c.level, pre: false })
+    return _done(ClearSend { track: c.track, target: c.target })
+}
+
+_clear_send(p: *Project, c: ClearSend) -> Command! {
+    i = model.track_index(p, c.track)
+    if i < 0 { return _refused("no track ${c.track}") }
+    for s in p.tracks[i].sends {
+        if s.target == c.target {
+            _drop_send(p, i, c.target)
+            return _done(SetSend { track: c.track, target: c.target, level: s.level })
+        }
+    }
+    return _refused("no such send")
+}
+
+_batch(p: *Project, c: Batch) -> Command! {
+    // Undone back to front. One refused part undoes those before it.
+    Command[] undone = []
+    for part in c.commands {
+        back, err = apply(p, part)
+        if err != "" {
+            for (k = undone.len - 1; k >= 0; k--) { _u, _e = apply(p, undone[k]) }
+            return _refused(err)
+        }
+        undone.push(back)
+    }
+    Command[] order = []
+    for (k = undone.len - 1; k >= 0; k--) { order.push(undone[k]) }
+    return _done(Batch { label: c.label, commands: order })
+}
+
+// ── The places commands change ─────────────────────────────────────────────
+
+_within(v: float, lo: float, hi: float) -> bool { return v >= lo && v <= hi + 0.000001 }
+
+// An id from outside (a file, a redo) is never given out again.
+_saw(p: *Project, id: long) { if id >= p.next_id { p.next_id = id + 1 } }
+
+_count_before_returns(p: *Project) -> int {
+    n = 0
+    for t in p.tracks { if t.kind != TrackKind.Return { n = n + 1 } }
+    return n
+}
+
+_end_of_kind(p: *Project, k: TrackKind) -> int {
+    if k == TrackKind.Return { return p.tracks.len }
+    return _count_before_returns(p)
+}
+
+_insert_track(p: *Project, at: int, t: Track) {
+    Track[] out = []
+    for (i = 0; i <= p.tracks.len; i++) {
+        if i == at { out.push(t) }
+        if i < p.tracks.len { out.push(p.tracks[i]) }
+    }
+    p.tracks = out
+}
+
+_take_track(p: *Project, at: int) {
+    Track[] out = []
+    for (i = 0; i < p.tracks.len; i++) { if i != at { out.push(p.tracks[i]) } }
+    p.tracks = out
+}
+
+_take_clip(p: *Project, ti: int, at: int) {
+    Clip[] out = []
+    for (i = 0; i < p.tracks[ti].clips.len; i++) { if i != at { out.push(p.tracks[ti].clips[i]) } }
+    p.tracks[ti].clips = out
+}
+
+_take_midi(p: *Project, ti: int, at: int) {
+    MidiClip[] out = []
+    for (i = 0; i < p.tracks[ti].midi.len; i++) { if i != at { out.push(p.tracks[ti].midi[i]) } }
+    p.tracks[ti].midi = out
+}
+
+_take_device(p: *Project, ti: int, at: int) {
+    Device[] out = []
+    for (i = 0; i < p.tracks[ti].devices.len; i++) { if i != at { out.push(p.tracks[ti].devices[i]) } }
+    p.tracks[ti].devices = out
+}
+
+_insert_device(p: *Project, ti: int, index: int, d: Device) {
+    n = p.tracks[ti].devices.len
+    at = index
+    if at < 0 || at > n { at = n }
+    Device[] out = []
+    for (i = 0; i <= n; i++) {
+        if i == at { out.push(d) }
+        if i < n { out.push(p.tracks[ti].devices[i]) }
+    }
+    p.tracks[ti].devices = out
+}
+
+_drop_send(p: *Project, ti: int, target: long) {
+    Send[] out = []
+    for s in p.tracks[ti].sends { if s.target != target { out.push(s) } }
+    p.tracks[ti].sends = out
+}
+
+_clip_id_used(p: *Project, id: long) -> bool {
+    a, _b = model.find_clip(p, id)
+    m, _n = model.find_midi(p, id)
+    return a >= 0 || m >= 0
+}
+
+_clip_fault(p: *Project, c: Clip) -> string {
+    a = model.asset_of(p, c.asset)
+    if a < 0 { return "the clip's file is not in the project" }
+    if c.start < 0 { return "a clip starts at bar 1 or later" }
+    if c.source_offset < 0 || c.source_length <= 0 { return "a clip plays some of its file" }
+    if c.source_offset + c.source_length > p.assets[a].frames { return "the clip runs past the end of its file" }
+    return ""
+}
+
+_notes_fault(notes: Note[]) -> string {
+    for n in notes {
+        if n.pitch < 0 || n.pitch > 127 { return "a pitch is 0 to 127" }
+        if n.velocity < 1 || n.velocity > 127 { return "a velocity is 1 to 127" }
+        if n.start < 0 || n.length <= 0 { return "a note has a length and starts in its clip" }
+    }
+    return ""
+}
+
+// ── Edits made of others ───────────────────────────────────────────────────
+
+delete_clip(p: *Project, clip: long) -> Command {
+    i, _j = model.find_clip(p, clip)
+    if i >= 0 { return RemoveClip { clip: clip } }
+    return RemoveMidiClip { clip: clip }
+}
+
+move_clip(p: *Project, clip: long, track: long, start: long) -> Command {
+    i, _j = model.find_clip(p, clip)
+    if i >= 0 { return MoveClip { clip: clip, track: track, start: start } }
+    return MoveMidiClip { clip: clip, track: track, start: start }
+}
+
+// Cut a clip in two at a place on the timeline. The left part keeps its id; a
+// note the cut goes through is cut too.
+split_clip(p: *Project, clip: long, at: long) -> Command! {
+    Command[] parts = []
+    i, j = model.find_clip(p, clip)
+    if i >= 0 {
+        k = p.tracks[i].clips[j]
+        length = model.clip_length(p, k)
+        if at <= k.start || at >= k.start + length { return _refused("split inside the clip") }
+        frames = k.source_length * (at - k.start) / length
+        if frames <= 0 || frames >= k.source_length { return _refused("the clip is too short to split there") }
+        parts.push(TrimClip { clip: k.id, start: k.start, source_offset: k.source_offset, source_length: frames })
+        right = Clip {
+            id: p.next_id, asset: k.asset, name: k.name, start: at,
+            source_offset: k.source_offset + frames, source_length: k.source_length - frames,
+            gain: k.gain, disabled: k.disabled
+        }
+        parts.push(AddClip { track: p.tracks[i].id, clip: right })
+        return _done(Batch { label: "Split Clip", commands: parts })
+    }
+    i, j = model.find_midi(p, clip)
+    if i < 0 { return _refused("no clip ${clip}") }
+    m = p.tracks[i].midi[j]
+    if at <= m.start || at >= m.start + m.length { return _refused("split inside the clip") }
+    cut = at - m.start
+    Note[] left = []
+    Note[] rest = []
+    for n in m.notes {
+        end = n.start + n.length
+        if end > m.length { end = m.length }
+        if n.start >= m.length {
+            // outside the clip, and not heard: it goes
+        } else if end <= cut {
+            left.push(n)
+        } else if n.start >= cut {
+            rest.push(Note { id: n.id, pitch: n.pitch, start: n.start - cut, length: end - n.start, velocity: n.velocity })
+        } else {
+            left.push(Note { id: n.id, pitch: n.pitch, start: n.start, length: cut - n.start, velocity: n.velocity })
+            rest.push(Note { id: n.id, pitch: n.pitch, start: 0, length: end - cut, velocity: n.velocity })
+        }
+    }
+    parts.push(SetMidiNotes { clip: m.id, notes: left })
+    parts.push(ResizeMidiClip { clip: m.id, start: m.start, length: cut })
+    tail = MidiClip { id: p.next_id, name: m.name, start: at, length: m.length - cut, disabled: m.disabled, notes: rest }
+    parts.push(AddMidiClip { track: p.tracks[i].id, clip: tail })
+    return _done(Batch { label: "Split Clip", commands: parts })
+}
+
+// The track again right below itself, clips and devices with ids of their own.
+duplicate_track(p: *Project, track: long) -> Command! {
+    i = model.track_index(p, track)
+    if i < 0 { return _refused("no track ${track}") }
+    t = p.tracks[i]
+    next = p.next_id
+    d = model.new_track(next, t.kind, "${t.name} copy", t.color)
+    next = next + 1
+    d.gain = t.gain
+    d.pan = t.pan
+    d.synth = t.synth
+    for c in t.clips { k = c  k.id = next  next = next + 1  d.clips.push(k) }
+    for m in t.midi { k = m  k.id = next  next = next + 1  d.midi.push(k) }
+    for v in t.devices { k = v  k.id = next  next = next + 1  d.devices.push(k) }
+    for s in t.sends { d.sends.push(s) }
+    Command[] parts = []
+    parts.push(AddTrack { index: i + 1, track: d })
+    return _done(Batch { label: "Duplicate Track", commands: parts })
+}
