@@ -7,7 +7,7 @@
 
 exports (
     compressor, limiter, limiter_late, limiter_line, LIMITER_Z, gate, gate_late, gate_line, GATE_Z, glue, GLUE_Z, GLUE_LATE, GLUE_LINE,
-    transient, TRANSIENT_Z, glue_target, soft_clip
+    transient, TRANSIENT_Z, glue_target, soft_clip, multiband, MULTI_Z, band_gain
 )
 
 import core.model (Device)
@@ -334,4 +334,111 @@ _clipped(z: float[], ch: int, x: float, clip: bool) -> float {
     lo, hi = dsp.twice(z, 16, ch, x)
     if clip { lo = soft_clip(lo, 0.85, 1.0)  hi = soft_clip(hi, 0.85, 1.0) }
     return dsp.once(z, 16, ch, lo, hi)
+}
+
+// ── Multiband compressor ───────────────────────────────────────────────────
+// Split in three at two crossovers; each band is turned down above its threshold
+// and up below its floor. The bands let be add up to the sound with its phase
+// turned, and that is the dry sound here, so that Mix never hollows it.
+
+const MULTI_Z: int = 84
+const BANDS[] = ["low", "mid", "high"]
+// In z: input, output and mix; then for each band its loudness and its four gliding
+// amounts; the five filters; and each side's state of nine of them.
+const PART: int = 4
+const SPLIT: int = 20
+const PAST: int = 48
+
+_knee(x: float) -> float {
+    if x <= -0.25 { return 0.0 }
+    if x >= 0.25 { return x }
+    return (x + 0.25) * (x + 0.25)
+}
+
+// What a band at a level is turned by, in dB: `down` and `up` are how much of what
+// is over the threshold and under the floor. Near silence there is nothing to lift.
+band_gain(level: float, threshold: float, floor: float, down: float, up: float, depth: float) -> float {
+    g = dsp.clamp(up * _knee(floor - level) - down * _knee(level - threshold), -40.0 * depth, 36.0 * depth)
+    if g > 0.0 { g = g * dsp.clamp((level + 100.0) * 0.05, 0.0, 1.0) }
+    return g
+}
+
+multiband(d: Device, z: float[], l: float[], b: float[], n: int, now: Now) {
+    rate = now.rate
+    f1 = val(d, "low_crossover")
+    f2 = val(d, "high_crossover")
+    dsp.biquad_pass(z, SPLIT, f1, false, rate)
+    dsp.biquad_pass(z, SPLIT + 5, f1, true, rate)
+    dsp.biquad_pass(z, SPLIT + 10, f2, false, rate)
+    dsp.biquad_pass(z, SPLIT + 15, f2, true, rate)
+    dsp.biquad_turn(z, SPLIT + 20, f2, rate)
+    time = val(d, "time") / 100.0
+    depth = val(d, "depth") / 100.0
+    input = gain_of(val(d, "input_gain"))
+    out = gain_of(val(d, "output_gain"))
+    mix = val(d, "mix") / 100.0
+    // For each band: threshold, floor, down, up, attack, release, gain in, gain out.
+    how = make([]float, 24)
+    for (k = 0; k < 3; k++) {
+        name = BANDS[k]
+        h = k * 8
+        how[h] = val(d, "${name}_threshold")
+        how[h + 1] = val(d, "${name}_up_threshold")
+        how[h + 2] = math.min_float(1.0, (1.0 - 1.0 / val(d, "${name}_ratio")) * val(d, "downward") / 100.0) * depth
+        how[h + 3] = (1.0 - 1.0 / val(d, "${name}_up_ratio")) * val(d, "upward") / 100.0 * depth
+        how[h + 4] = pole(val(d, "${name}_attack") * time, rate)
+        how[h + 5] = pole(val(d, "${name}_release") * time, rate)
+        how[h + 6] = gain_of(val(d, "${name}_input"))
+        how[h + 7] = gain_of(val(d, "${name}_makeup"))
+    }
+    first = fresh(z)
+    set(z, 1, input, first)
+    set(z, 2, out, first)
+    set(z, 3, mix, first)
+    set(z, 19, depth, first)
+    for (k = 0; k < 3; k++) {
+        set(z, PART + k * 5 + 1, how[k * 8 + 2], first)
+        set(z, PART + k * 5 + 2, how[k * 8 + 3], first)
+        set(z, PART + k * 5 + 3, how[k * 8 + 6], first)
+        set(z, PART + k * 5 + 4, how[k * 8 + 7], first)
+    }
+    a = pole(20.0, rate)
+    left = make([]float, 3)
+    right = make([]float, 3)
+    for (i = 0; i < n; i++) {
+        gi = glide(z, 1, input, a)
+        deep = glide(z, 19, depth, a)
+        _split(z, PAST, l[i], left)
+        _split(z, PAST + 18, b[i], right)
+        wl = 0.0
+        wr = 0.0
+        for (k = 0; k < 3; k++) {
+            h = k * 8
+            s = PART + k * 5
+            in_ = glide(z, s + 3, how[h + 6], a) * gi
+            x = _loudest(left[k] * in_, right[k] * in_)
+            r = how[h + 5]
+            if x > z[s] { r = how[h + 4] }
+            level = dsp.db_of(glide(z, s, x, r) + 0.00001)
+            down = glide(z, s + 1, how[h + 2], a)
+            up = glide(z, s + 2, how[h + 3], a)
+            g = in_ * gain_of(band_gain(level, how[h], how[h + 1], down, up, deep)) * glide(z, s + 4, how[h + 7], a)
+            wl = wl + left[k] * g
+            wr = wr + right[k] * g
+        }
+        m = glide(z, 3, mix, a)
+        o = glide(z, 2, out, a)
+        l[i] = blend(left[0] + left[1] + left[2], wl, m) * o
+        b[i] = blend(right[0] + right[1] + right[2], wr, m) * o
+    }
+}
+
+// A frame in three bands: 24 dB an octave at each crossover, the low band's phase
+// turned as the other two's are at the upper one.
+_split(z: float[], s: int, x: float, out: float[]) {
+    low = dsp.biquad(z, SPLIT, s + 2, dsp.biquad(z, SPLIT, s, x))
+    rest = dsp.biquad(z, SPLIT + 5, s + 6, dsp.biquad(z, SPLIT + 5, s + 4, x))
+    out[0] = dsp.biquad(z, SPLIT + 20, s + 8, low)
+    out[1] = dsp.biquad(z, SPLIT + 10, s + 12, dsp.biquad(z, SPLIT + 10, s + 10, rest))
+    out[2] = dsp.biquad(z, SPLIT + 15, s + 16, dsp.biquad(z, SPLIT + 15, s + 14, rest))
 }

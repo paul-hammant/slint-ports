@@ -7,7 +7,7 @@
 
 exports (
     tremolo, tremolo_shape, autopanner, pan_shape, chorus, chorus_line, flanger, flanger_line, phaser, phaser_hz, PHASER_Z, bent,
-    ring_mod, carrier, RING_Z, RING_LATE, RING_LINE, STAGES
+    ring_mod, carrier, RING_Z, RING_LATE, RING_LINE, STAGES, trance_gate, step_on, pattern_steps
 )
 
 import core.model (Device)
@@ -427,4 +427,61 @@ _noise(z: float[], k: int, lp: int, dt: float) -> float {
     }
     z[k + 9] = f
     return v
+}
+
+// ── Trance gate ────────────────────────────────────────────────────────────
+// A row of up to 32 steps, each on or off, that goes round with the song. A step's
+// bits are in two numbers of sixteen, as a file keeps them.
+
+const STEP_LONG[] = [1.5, 1.0, 0.6666666666666666, 0.75, 0.5, 0.3333333333333333, 0.375, 0.25, 0.16666666666666666, 0.125, 0.0625]
+const RISING: int = 1
+const FALLING: int = 2
+const HOLDING: int = 3
+const CLOSING: int = 4
+
+pattern_steps(d: Device) -> int { return choice(d, "p${choice(d, "pattern") + 1}_steps") }
+
+step_on(d: Device, step: int) -> bool {
+    p = choice(d, "pattern") + 1
+    if step < 16 { return ((choice(d, "p${p}_lo") >> step) & 1) == 1 }
+    return ((choice(d, "p${p}_hi") >> (step - 16)) & 1) == 1
+}
+
+trance_gate(d: Device, z: float[], l: float[], b: float[], n: int, now: Now) {
+    long_ = STEP_LONG[choice(d, "rate")]
+    frame_ms = 1000.0 / now.rate
+    sustain = val(d, "sustain") / 100.0
+    rise = frame_ms / val(d, "attack")
+    fall = (1.0 - sustain) * frame_ms / val(d, "decay")
+    swing = val(d, "swing") / 200.0      // of a step
+    mix = val(d, "mix") / 100.0
+    count = pattern_steps(d)
+    first = fresh(z)
+    set(z, 1, mix, first)
+    set(z, 2, -1000000000.0, first)      // the step it is in
+    a = pole(20.0, now.rate)
+    // Standing still it goes round by itself, from where the song left it.
+    if now.playing { z[6] = now.beat }
+    by = now.bpm / 60.0 / now.rate
+    from = z[6]
+    for (i = 0; i < n; i++) {
+        u = (from + i * by) / long_ + 0.000000001
+        step = math.floor(u)
+        odd = step - 2.0 * math.floor(step / 2.0) == 1.0
+        if odd && u - step < swing { step = step - 1.0 }         // a swung step comes late
+        if step != z[2] {
+            z[2] = step
+            if step_on(d, (step - count * math.floor(step / count)) as int) { z[4] = RISING * 1.0 }
+            else if z[4] != 0.0 && z[4] as int != CLOSING { z[4] = CLOSING * 1.0  z[5] = z[3] * frame_ms / val(d, "release") }
+        }
+        way = z[4] as int
+        if way == RISING { z[3] = z[3] + rise  if z[3] >= 1.0 { z[3] = 1.0  z[4] = FALLING * 1.0 } }
+        if way == FALLING { z[3] = z[3] - fall  if z[3] <= sustain { z[3] = sustain  z[4] = HOLDING * 1.0 } }
+        if way == HOLDING { z[3] = sustain }
+        if way == CLOSING { z[3] = z[3] - z[5]  if z[3] <= 0.0 { z[3] = 0.0  z[4] = 0.0 } }
+        g = 1.0 + glide(z, 1, mix, a) * (z[3] - 1.0)
+        l[i] = l[i] * g
+        b[i] = b[i] * g
+    }
+    z[6] = from + n * by
 }

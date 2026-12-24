@@ -8,12 +8,15 @@
 
 exports (
     utility, widener, auto_filter, distortion, soft_clipper, clip_curve, CLIP_Z, CLIP_LATE, CLIP_LINE, bitcrusher,
-    dehummer, HUM_Z, deesser, sibilance
+    dehummer, HUM_Z, deesser, sibilance,
+    tape, TAPE_Z, tape_curve
 )
 
 import core.model (Device)
 import engine.dsp
 import engine.dsp (Now, TAU, val, on, choice, fresh, set, glide, pole, gain_of, db_of, blend, put)
+import engine.eq
+import engine.eq (Shape, SECTION)
 import std.math
 
 utility(d: Device, l: float[], b: float[], n: int) {
@@ -172,6 +175,119 @@ _clip(z: float[], ch: int, four: float[], x: float, pre: float, shape: int, soft
         four[k] = y - glide(z, 8 + ch, even, slow)
     }
     return dsp.once_of_four(z, 24, ch, four)
+}
+
+// ── Tape saturation ────────────────────────────────────────────────────────
+// The highs are raised before the tape and lowered after it, so that they give way
+// first. Then the machine: a bump in the bass and softer highs by Warmth, and as
+// much of the top as its tape holds.
+
+const TAPE_LATE: int = 40
+const TAPE_Z: int = 624
+struct Machine { drive: float  even: float  lift: float  lift_hz: float  bump_hz: float  bump: float  soft_hz: float  soft: float  top: float  hiss: float }
+const MACHINES[] = [
+    Machine { drive: 5.0, even: 0.05, lift: 4.0, lift_hz: 6000.0, bump_hz: 90.0, bump: 4.5, soft_hz: 9000.0, soft: -6.0, top: 20000.0, hiss: 300.0 },
+    Machine { drive: 8.0, even: 0.05, lift: 6.0, lift_hz: 4000.0, bump_hz: 70.0, bump: 5.0, soft_hz: 6000.0, soft: -8.0, top: 14000.0, hiss: 600.0 },
+    Machine { drive: 6.0, even: 0.03, lift: 5.0, lift_hz: 3000.0, bump_hz: 110.0, bump: 3.5, soft_hz: 4000.0, soft: -9.0, top: 9000.0, hiss: 900.0 }
+]
+
+// What the tape of a machine makes of a level, driven, and never past `most`.
+tape_curve(mode: int, x: float, drive: float, most: float) -> float {
+    m = MACHINES[mode]
+    t = x * (1.0 + m.drive * drive)
+    s = dsp.tanh_(t)
+    if mode == 1 { s = 0.9 * s + 0.0636619772 * math.atan(2.0 * t) }
+    if mode == 2 { s = t / (1.0 + math.abs_float(t)) }
+    s = s + m.even * s * s
+    a = math.abs_float(s)
+    w = 0.15 * most
+    if a <= most - w { return s }
+    y = most
+    if a < most + w { over = a - most + w  y = a - over * over / (4.0 * w) }
+    if s < 0.0 { return -y }
+    return y
+}
+
+// In z: 1 to 6 glide, 7 the ring's place, 8 a countdown, 9 the loudness, 10 its
+// turning down, 11 the mode, 12 and on the DC blocks and chance; then the seven
+// filters, each side's states of them, and the oversampler.
+tape(d: Device, z: float[], dl: float[], dr: float[], l: float[], b: float[], n: int, now: Now) {
+    drive = val(d, "drive") / 100.0
+    warmth = val(d, "warmth") / 100.0
+    comp = val(d, "compression") / 100.0
+    noise = 0.0
+    if val(d, "noise") > -59.999 { noise = gain_of(val(d, "noise")) }
+    mix = val(d, "mix") / 100.0
+    out = gain_of(val(d, "output_gain"))
+    mode = choice(d, "mode")
+    first = fresh(z)
+    set(z, 1, drive, first)
+    set(z, 2, warmth, first)
+    set(z, 3, comp, first)
+    set(z, 4, noise, first)
+    set(z, 5, mix, first)
+    set(z, 6, out, first)
+    set(z, 10, 1.0, first)
+    if first { z[16] = 19088743.0  dsp.over_design(z, 114) }
+    if first || z[11] as int != mode { z[11] = mode * 1.0  z[8] = 0.0 }
+    a = pole(20.0, now.rate)
+    slow = pole(30.0, now.rate)
+    back = pole(300.0, now.rate)
+    dc = math.exp(-TAU * 10.0 / now.rate)
+    four = make([]float, 4)
+    w = z[7] as int
+    for (i = 0; i < n; i++) {
+        k = glide(z, 1, drive, a)
+        warm = glide(z, 2, warmth, a)
+        c = glide(z, 3, comp, a)
+        if z[8] == 0.0 { z[8] = EVERY * 1.0  _machine(z, 18, MACHINES[mode], warm, now.rate) }
+        z[8] = z[8] - 1.0
+        nz = glide(z, 4, noise, a)
+        m = glide(z, 5, mix, a)
+        o = glide(z, 6, out, a)
+        put(dl, 0, CLIP_LINE, w, l[i])
+        w = put(dr, 0, CLIP_LINE, w, b[i])
+        xl = eq.hear(z, 18, z, 74, l[i])
+        xr = eq.hear(z, 18, z, 76, b[i])
+        // A slow hand on the level before the tape, up to four to one from -20 dB.
+        loud = glide(z, 9, 0.5 * (xl * xl + xr * xr), slow)
+        turn = gain_of(-0.75 * c * math.max_float(0.0, db_of(math.sqrt(loud)) + 20.0))
+        r = back
+        if turn < z[10] { r = slow }
+        g = glide(z, 10, turn, r)
+        from = (w - TAPE_LATE + CLIP_LINE) % CLIP_LINE
+        l[i] = blend(dl[from], _taped(z, 0, four, xl * g, mode, k, 1.0 - 0.5 * c, dc, nz), m) * o
+        b[i] = blend(dr[from], _taped(z, 1, four, xr * g, mode, k, 1.0 - 0.5 * c, dc, nz), m) * o
+    }
+    z[7] = w * 1.0
+}
+
+// The seven filters of a machine: lift, its undoing, bump, soft, top, and the hiss's two.
+_machine(z: float[], at: int, m: Machine, warm: float, rate: float) {
+    half = 0.7071067811865476
+    eq.section(z, at, Shape.HighShelf, m.lift_hz, m.lift, half, rate)
+    eq.section(z, at + SECTION, Shape.HighShelf, m.lift_hz, -m.lift, half, rate)
+    eq.section(z, at + 2 * SECTION, Shape.Bell, m.bump_hz, m.bump * warm, 0.9, rate)
+    eq.section(z, at + 3 * SECTION, Shape.HighShelf, m.soft_hz, m.soft * warm, 0.6, rate)
+    eq.section(z, at + 4 * SECTION, Shape.LowPass, m.top, 0.0, half, rate)
+    eq.section(z, at + 5 * SECTION, Shape.HighPass, m.hiss, 0.0, half, rate)
+    eq.section(z, at + 6 * SECTION, Shape.LowPass, m.top * 0.8, 0.0, half, rate)
+}
+
+_taped(z: float[], ch: int, four: float[], x: float, mode: int, drive: float, most: float, dc: float, noise: float) -> float {
+    dsp.four_times(z, 114, ch, x, four)
+    for (k = 0; k < 4; k++) { four[k] = tape_curve(mode, four[k], drive, most) }
+    y = eq.hear(z, 18 + SECTION, z, 78 + ch * 2, dsp.once_of_four(z, 114, ch, four))
+    s = 12 + ch * 2
+    v = dc * (z[s + 1] + y - z[s])
+    z[s] = y
+    z[s + 1] = v
+    for (k = 2; k < 5; k++) { v = eq.hear(z, 18 + k * SECTION, z, 74 + k * 4 + ch * 2, v) }
+    if noise > 0.0 {
+        h = eq.hear(z, 18 + 5 * SECTION, z, 94 + ch * 2, dsp.random(z, 16) * 1.7320508)
+        v = v + noise * eq.hear(z, 18 + 6 * SECTION, z, 98 + ch * 2, h)
+    }
+    return v
 }
 
 // ── Bit crusher ────────────────────────────────────────────────────────────

@@ -1,0 +1,158 @@
+// The devices that give a sound somewhere to be, and the one that moves its pitch.
+import core.model (Device)
+import engine.echo
+import std.math
+import std.spec
+import tests.bench (RATE, TAU, SECOND, near, still, fresh, with, tone, flat, click, hiss, pieces, through, loud, at_hz, peak, db)
+
+// The first head of a tape loop with none of its faults, and no dry sound.
+plain_echo() -> Device {
+    d = with(with(with(fresh("echo"), "mode_loop", 0.0), "mix", 100.0), "tail_on", 0.0)
+    d = with(with(with(d, "art_hiss", 0.0), "art_wf", 0.0), "art_splice", 0.0)
+    return with(d, "art_scrape", 0.0)
+}
+loudest(xs: float[], from: int, to: int) -> int {
+    at = from
+    for (i = from; i < to; i++) { if math.abs_float(xs[i]) > math.abs_float(xs[at]) { at = i } }
+    return at
+}
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "the reverb") {
+        spec.it("dies away 60 dB in its decay, in every mode but the one that feeds itself") callback {
+            for mode in [0.0, 1.0, 2.0, 5.0] {
+                d = with(with(with(with(fresh("reverb"), "mode2", mode), "damping", 0.0), "mix", 100.0), "decay", 1.0)
+                xs = make([]float, SECOND + 24000)
+                noise = hiss(4800)
+                for (i = 0; i < 4800; i++) { xs[i] = noise[i] }
+                ys = through(d, xs)
+                fell = db(loud(ys, 48000, 52800) / loud(ys, 24000, 28800))
+                near(fell, -30.0, 5.0, "in half a second, mode ${mode}")
+            }
+        }
+        spec.it("Damping takes the highs first") callback {
+            ratio = make([]float, 2)
+            for (k = 0; k < 2; k++) {
+                d = with(with(fresh("reverb"), "mix", 100.0), "damping", k * 100.0)
+                xs = make([]float, SECOND)
+                noise = hiss(4800)
+                for (i = 0; i < 4800; i++) { xs[i] = noise[i] }
+                ys = through(d, xs)
+                rough = 0.0
+                for (i = 30000; i < 40000; i++) { rough = rough + (ys[i] - ys[i - 1]) * (ys[i] - ys[i - 1]) }
+                ratio[k] = math.sqrt(rough / 10000.0) / loud(ys, 30000, 40000)
+            }
+            spec.assert_true(ratio[1] < ratio[0] * 0.6, "smoother: ${ratio[0]} to ${ratio[1]}")
+        }
+        spec.it("comes after its pre-delay; Width 0 is mono; Dry Off leaves the dry out") callback {
+            d = with(with(with(fresh("reverb"), "predelay", 100.0), "mix", 100.0), "width", 0.0)
+            l, r = pieces(d, click(0, SECOND), make([]float, SECOND), 128, still())
+            spec.assert_true(peak(l, 1, 4790) < 0.000001, "nothing for 100 ms")
+            spec.assert_true(peak(l, 4800, SECOND) > 0.001, "then the room")
+            for (i = 5000; i < SECOND; i = i + 1111) { near(l[i], r[i], 0.0000001, "in the middle") }
+            ys = through(with(with(fresh("reverb"), "dry", 0.0), "predelay", 100.0), flat(0.5, 4000))
+            spec.assert_true(peak(ys, 0, 4000) < 0.000001, "no dry sound")
+        }
+        spec.it("Shimmer is an octave up from what went in") callback {
+            d = with(with(with(with(fresh("reverb"), "mode2", 4.0), "mix", 100.0), "moddepth", 0.0), "shift2", 0.0)
+            xs = tone(440.0, 0.3, 2 * SECOND)
+            up = at_hz(through(d, xs), 880.0, SECOND, 2 * SECOND)
+            plain = through(with(d, "shimmer", 0.0), xs)
+            spec.assert_true(up > at_hz(plain, 440.0, SECOND, 2 * SECOND) * 0.02, "880 Hz: ${up}")
+            spec.assert_true(at_hz(plain, 880.0, SECOND, 2 * SECOND) < 0.00001, "and none without")
+        }
+        spec.it("rests in silence and wakes to the same sound") callback {
+            d = with(with(fresh("reverb"), "decay", 0.1), "moddepth", 0.0)
+            xs = make([]float, 2 * SECOND + 6000)
+            noise = hiss(2000)
+            for (i = 0; i < 2000; i++) { xs[i] = noise[i]  xs[2 * SECOND + i] = noise[i] }
+            ys = through(d, xs)
+            spec.assert_true(peak(ys, SECOND + 12000, 2 * SECOND) == 0.0, "asleep")
+            far = 0.0
+            for (i = 0; i < 6000; i++) { far = math.max_float(far, math.abs_float(ys[i] - ys[2 * SECOND + i])) }
+            spec.assert_true(far < 0.00001, "again: ${far}")
+        }
+    }
+    spec.describe(fw, "the echo") {
+        spec.it("comes when its head's distance over the tape's speed says") callback {
+            // The first head alone, 27.6 mm on, at 260 mm/s: 106 ms.
+            ys = through(plain_echo(), click(0, SECOND))
+            near(loudest(ys, 0, 8000) / 48.0, 27.6 / 260.0 * 1000.0, 0.5, "by the tape loop")
+            near(loudest(ys, 8000, 13000) / 48.0, 2.0 * 27.6 / 260.0 * 1000.0, 1.0, "and round again")
+            _hs, ts, _again = echo.picture(plain_echo(), 120.0)
+            near(ts[0], 0.10615, 0.0001, "as the picture has it")
+        }
+        spec.it("lands on the notes it is told, each side its own") callback {
+            d = with(with(with(plain_echo(), "mode_loop", 7.0), "sync", 1.0), "spring_on", 0.0)
+            d = with(with(with(d, "spring", 0.0), "note_l", 13.0), "note_r", 10.0)
+            l, r = pieces(d, click(0, SECOND), click(0, SECOND), 128, still())
+            near(loudest(l, 0, 20000) * 1.0, 12000.0, 60.0, "left, an eighth")
+            near(loudest(r, 13000, 30000) * 1.0, 24000.0, 60.0, "right, a quarter")
+        }
+        spec.it("dies away under its onset, and past it holds itself up") callback {
+            xs = make([]float, 4 * SECOND)
+            burst = tone(500.0, 0.3, 3000)
+            for (i = 0; i < 3000; i++) { xs[i] = burst[i] }
+            calm = through(with(plain_echo(), "intensity", 4.0), xs)
+            wild = through(with(plain_echo(), "intensity", 10.0), xs)
+            spec.assert_true(loud(calm, 3 * SECOND, 4 * SECOND) < 0.0001, "gone")
+            spec.assert_true(loud(wild, 3 * SECOND, 4 * SECOND) > 0.1 && peak(wild, 0, 4 * SECOND) < 2.0, "still there, and bounded")
+        }
+        spec.it("ducks under what is played, and all of it or only its repeats") callback {
+            d = with(with(with(plain_echo(), "duck_on", 1.0), "duck_amount", 100.0), "duck_release", 1000.0)
+            xs = tone(500.0, 0.3, SECOND)
+            open = loud(through(with(d, "duck_on", 0.0), xs), 24000, SECOND)
+            spec.assert_true(loud(through(d, xs), 24000, SECOND) < open * 0.05, "under it")
+            kept = loud(through(with(d, "duck_fb_only", 1.0), xs), 24000, SECOND)
+            spec.assert_true(kept > open * 0.3, "the first echo stays: ${kept} of ${open}")
+        }
+        spec.it("is a spring alone, or a loop that keeps what is laid on it") callback {
+            spring = through(with(with(plain_echo(), "mode_loop", 11.0), "spring", 100.0), click(0, SECOND))
+            spec.assert_true(peak(spring, 2200, 8000) > 0.01, "it rings")
+            d = with(with(with(plain_echo(), "machine", 2.0), "intensity", 0.0), "generations", 0.2)
+            xs = make([]float, 13 * SECOND)
+            burst = tone(500.0, 0.3, 3000)
+            for (i = 0; i < 3000; i++) { xs[i] = burst[i] }
+            // Once round the cartridge is 2400 mm at 203.2 mm/s, and then to the head.
+            again = 584000
+            built = through(with(d, "mode_cartridge", 1.0), xs)
+            spec.assert_true(peak(built, again, again + 20000) > 0.05, "round it came")
+            spec.assert_true(peak(through(d, xs), again, again + 20000) < 0.001, "and not without")
+        }
+    }
+    spec.describe(fw, "the pitch shifter") {
+        spec.it("moves a note by what it says, as loud as it was") callback {
+            for by in [12.0, -12.0, 7.0] {
+                d = with(fresh("pitch-shifter"), "semitones", by)
+                hz = 440.0 * math.pow(2.0, by / 12.0)
+                ys = through(d, tone(440.0, 0.5, SECOND))
+                near(db(loud(ys, 24000, SECOND) / 0.5), 0.0, 1.0, "as loud, ${by}")
+                at = at_hz(ys, hz, 24000, 28800)
+                spec.assert_true(at > 0.4, "${hz} Hz: ${at}")
+                spec.assert_true(at_hz(ys, 440.0, 24000, SECOND) < 0.02, "and not 440")
+            }
+        }
+        spec.it("moved by nothing gives back what it was given") callback {
+            xs = hiss(9000)
+            ys = through(fresh("pitch-shifter"), xs)
+            for (i = 2048; i < 9000; i = i + 97) { near(ys[i], xs[i - 2048], 0.0000001, "frame ${i}") }
+        }
+        spec.it("Formant keeps a voice's outline where it is") callback {
+            // A 150 Hz voice whose harmonics are loudest about 900 Hz, an octave up:
+            // moved whole, they are loudest about 1800.
+            xs = make([]float, SECOND)
+            for (h = 1; h <= 40; h++) {
+                hz = 150.0 * h
+                level = 0.1 * math.exp(0.0 - (hz - 900.0) * (hz - 900.0) / 180000.0) + 0.0005
+                for (i = 0; i < SECOND; i++) { xs[i] = xs[i] + level * math.sin(TAU * hz * i / RATE) }
+            }
+            d = with(fresh("pitch-shifter"), "semitones", 12.0)
+            moved = through(d, xs)
+            kept = through(with(d, "formant_preserve", 1.0), xs)
+            spec.assert_true(at_hz(moved, 1800.0, 24000, 28800) > 2.0 * at_hz(moved, 900.0, 24000, 28800), "moved whole")
+            spec.assert_true(at_hz(kept, 900.0, 24000, 28800) > 2.0 * at_hz(kept, 1800.0, 24000, 28800), "kept")
+        }
+    }
+    return spec.run_summary(fw)
+}

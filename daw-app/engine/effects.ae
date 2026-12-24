@@ -11,6 +11,8 @@ exports ( Room, room_for, latency, run )
 import core.model (Device)
 import engine.dsp (Now)
 import engine.dynamics
+import engine.echo
+import engine.eq
 import engine.modulation
 import engine.pitch
 import engine.space
@@ -30,6 +32,10 @@ room_for(kind: string, rate: float) -> Room {
     if kind == "ring-mod" { return Room { state: modulation.RING_Z, line: modulation.RING_LINE } }
     if kind == "soft-clipper" { return Room { state: tone.CLIP_Z, line: tone.CLIP_LINE } }
     if kind == "dehummer" { return Room { state: tone.HUM_Z, line: 0 } }
+    if kind == "tapesaturation" { return Room { state: tone.TAPE_Z, line: tone.CLIP_LINE } }
+    if kind == "multiband-compressor" { return Room { state: dynamics.MULTI_Z, line: 0 } }
+    if kind == "channeleq" { return Room { state: eq.EQ_Z, line: 0 } }
+    if kind == "echo" { return Room { state: echo.ECHO_Z, line: echo.echo_line(rate) } }
     if kind == "delay" { return Room { state: 1, line: space.delay_line(rate) } }
     if kind == "reverb" { return Room { state: space.REVERB_Z, line: space.reverb_line(rate) } }
     if kind == "pitch-shifter" { return Room { state: 4, line: pitch.shifter_line(rate) } }
@@ -42,7 +48,7 @@ latency(kind: string, rate: float) -> int {
     if kind == "gate" { return dynamics.gate_late(rate) }
     if kind == "glue-compressor" || kind == "transient-shaper" { return dynamics.GLUE_LATE }
     if kind == "ring-mod" { return modulation.RING_LATE }
-    if kind == "soft-clipper" { return tone.CLIP_LATE }
+    if kind == "soft-clipper" || kind == "tapesaturation" { return tone.CLIP_LATE }
     if kind == "pitch-shifter" { return pitch.shifter_late(rate) }
     return 0
 }
@@ -71,4 +77,9 @@ run(d: Device, z: float[], dl: float[], dr: float[], l: float[], b: float[], n: 
     if d.kind == "deesser" { tone.deesser(d, z, l, b, n, now) }
     if d.kind == "reverb" { space.reverb(d, z, dl, dr, l, b, n, now) }
     if d.kind == "pitch-shifter" { pitch.pitch_shifter(d, z, dl, dr, l, b, n, now) }
+    if d.kind == "tapesaturation" { tone.tape(d, z, dl, dr, l, b, n, now) }
+    if d.kind == "multiband-compressor" { dynamics.multiband(d, z, l, b, n, now) }
+    if d.kind == "trance-gate" { modulation.trance_gate(d, z, l, b, n, now) }
+    if d.kind == "channeleq" { eq.channel_eq(d, z, l, b, n, now) }
+    if d.kind == "echo" { echo.echo(d, z, dl, dr, l, b, n, now) }
 }

@@ -13,7 +13,7 @@ exports (
     run, undo, redo, end_gesture, say,
     select_track, select_clip, selected_track, set_gain, set_flag, toggle_flag, add_track, delete_selected,
     place_clip, split_at, split_at_playhead, duplicate_selected, add_midi_clip, set_send_level, add_return, add_device,
-    set_param, set_param_norm, toggle_play, rewind, seek, playhead, tap_tempo, tempo_drag, toggle_loop,
+    set_param, set_param_norm, set_two_params, page_of, turn_page, toggle_play, rewind, seek, playhead, tap_tempo, tempo_drag, toggle_loop,
     open_menu, close_menu, ask, answer, cancel_ask, rename_track, edit_tempo,
     new_song, open_song, open_from, save_song, save_as, import_audio, import_at, export_mix, adopt, title,
     track_now, master_now, bpm_now,  is_automated, put_lane, automate, power_lane, toggle_arm_lanes, toggle_lanes, keep_writing, master_h, open_extras, EXTRA_H,
@@ -79,6 +79,7 @@ struct Reeled { tape: ptr  path: string  error: string }
 
 struct Held { asset: long  sound: Sound }
 
+struct Page { device: long  at: int }
 struct Studio {
     doc: *Document
     desk: *Desk          // the engine, on its own thread: it has a copy of the song
@@ -120,6 +121,8 @@ struct Studio {
     chain_x: float
     files_y: float
     effects_y: float
+    pages: Page[]        // the page each device's card is at, if not its first
+    eq_held: int         // the band of an equaliser that is being dragged
     quantize: float
     // A menu, and a question, over the window
     menu: *Menu
@@ -578,6 +581,23 @@ set_param(st: *Studio, device: long, id: string, v: float) {
     run(st, SetDeviceParam { device: device, param: id, value: v })
 }
 
+// Two at once, as one edit: a point dragged on a picture.
+set_two_params(st: *Studio, device: long, a: string, va: float, b: string, vb: float) {
+    if st.auto.armed && desk.is_playing(st.desk) { set_param(st, device, a, va)  set_param(st, device, b, vb)  return }
+    Command[] parts = []
+    parts.push(SetDeviceParam { device: device, param: a, value: va })
+    parts.push(SetDeviceParam { device: device, param: b, value: vb })
+    run(st, Batch { label: "Device Parameters", commands: parts })
+}
+page_of(st: *Studio, device: long) -> int {
+    for p in st.pages { if p.device == device { return p.at } }
+    return 0
+}
+turn_page(st: *Studio, device: long, at: int) {
+    for (i = 0; i < st.pages.len; i++) { if st.pages[i].device == device { st.pages[i].at = at  changed(st)  return } }
+    st.pages.push(Page { device: device, at: at })
+    changed(st)
+}
 set_param_norm(st: *Studio, device: long, id: string, norm: float) {
     i, j = model.find_device(st.doc.project, device)
     if i < 0 { return }

@@ -25,6 +25,7 @@ import scenekit.menu (MenuItem)
 import std.math
 import std.string
 import ui.device_face (face)
+import ui.device_touch (eq_picture, step_picture)
 import ui.icons
 import ui.lanes (offer)
 import ui.studio
@@ -95,7 +96,7 @@ _knob_cell(_ctx: ptr, st: *Studio, track: long, x: float, y: float, d: Device, r
 // and a menu of them all.
 _choice(_ctx: ptr, st: *Studio, track: long, x: float, y: float, d: Device, r: ParamDef, v: float, hex: int) {
     n = (r.hi - r.lo) as int + 1
-    if string.length(r.names) - 3 * (n - 1) > 8 { _chooser(_ctx, st, track, x, y, d, r, n, (v + 0.5) as int)  return }
+    if n > 4 || string.length(r.names) - 3 * (n - 1) > 8 { _chooser(_ctx, st, track, x, y, d, r, n, (v + 0.5) as int)  return }
     w = (CELL - 4.0) / n
     id = d.id
     param = r.id
@@ -135,14 +136,31 @@ _chooser(_ctx: ptr, st: *Studio, track: long, x: float, y: float, d: Device, r: 
     }
 }
 
+// The parameters on a page that do anything as the device is set.
+_shown(d: Device, def: int, page: string) -> int[] {
+    int[] out = []
+    for (k = 0; k < devices.param_count(def); k++) {
+        r = devices.param_at(def, k)
+        if r.page == page && devices.applies(d, r) { out.push(k) }
+    }
+    return out
+}
+
 _card(_ctx: ptr, st: *Studio, track: long, d: Device, at: int, count: int, x: float, hex: int) -> float {
     def = devices.find(d.kind)
-    int[] shown = []                     // the parameters that do anything as it is set
-    for (k = 0; k < devices.param_count(def); k++) { if devices.applies(d, devices.param_at(def, k)) { shown.push(k) } }
+    pages = devices.pages_of(def)
+    page = ""
+    turned = studio.page_of(st, d.id)
+    if turned < pages.len { page = pages[turned] }
+    shown = _shown(d, def, page)
+    // As wide as its widest page, so that turning one moves nothing.
     n = shown.len
-    cols = (n + 1) / 2
-    w = cols * CELL + 24.0
-    if w < 190.0 { w = 190.0 }
+    for p in pages { more = _shown(d, def, p)  n = math.max_int(n, more.len) }
+    rows = 2
+    if d.kind == "channeleq" { rows = 1 }
+    cols = (n + rows - 1) / rows
+    w = math.max_float(190.0, cols * CELL + 24.0)
+    if d.kind == "channeleq" { w = 500.0 }
     id = d.id
     box = _frame(_ctx, x, w)
     power = switch_(box, 8.0, 7.5, d.enabled, hex, "${d.name} on") callback { studio.run(st, SetDeviceEnabled { device: id, enabled: !d.enabled }) }
@@ -153,9 +171,21 @@ _card(_ctx: ptr, st: *Studio, track: long, d: Device, at: int, count: int, x: fl
     icon_button(box, w - 24.0, 4.0, 18.0, icons.CLOSE, 10.0, 1.4, 0x8e8f93, false, "Remove ${d.name}") callback { studio.run(st, RemoveDevice { device: id }) }
     inner = box
     if !d.enabled { inner = faded(box, 0.5) }
-    face(inner, d, 10.0, 34.0, w - 20.0, 70.0, hex)
-    for (k = 0; k < n; k++) {
-        _knob_cell(inner, st, track, 12.0 + (k % cols) * CELL, 114.0 + (k / cols) * 74.0, d, devices.param_at(def, shown[k]), hex)
+    // The picture, the pages' names under it, and the dials.
+    top = 188.0 - (rows - 1) * 74.0
+    tall = top - 44.0
+    if pages.len > 0 {
+        tall = tall - 14.0
+        wide = (w - 20.0) / pages.len
+        for (k = 0; k < pages.len; k++) {
+            text_button(inner, 10.0 + k * wide, top - 21.0, wide - 3.0, 14.0, pages[k], 9.0, pages[k] == page, "${d.name} page ${pages[k]}") callback { studio.turn_page(st, id, k) }
+        }
+    }
+    if d.kind == "channeleq" { eq_picture(inner, st, d, 10.0, 34.0, w - 20.0, tall, hex) }
+    else if d.kind == "trance-gate" { step_picture(inner, st, d, 10.0, 34.0, w - 20.0, tall, hex) }
+    else { face(inner, d, 10.0, 34.0, w - 20.0, tall, hex) }
+    for (k = 0; k < shown.len; k++) {
+        _knob_cell(inner, st, track, 12.0 + (k % cols) * CELL, top + (k / cols) * 74.0, d, devices.param_at(def, shown[k]), hex)
     }
     return w
 }

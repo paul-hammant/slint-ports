@@ -31,13 +31,21 @@ AGPL-3.0-or-later, see [LICENSE](LICENSE). The Inter typeface is under the
 - Tempo changes along the song: in the master's row choose Song › Tempo. A point holds its
   tempo, or by its right click ramps to the next. They are marked on the ruler, and the
   transport shows and sets the one at the playhead. Bars stay put and time stretches.
-- Devices: a simple synth and 22 of the effects, each with its panel and a drawing of what
-  it does. Compressor, limiter, gate, glue compressor, transient shaper, utility, stereo
-  widener; auto filter; distortion, soft clipper, bit crusher; tremolo, auto-panner,
-  chorus, flanger, phaser, ring mod; delay, reverb (room, hall, plate, spring, shimmer,
-  haze); pitch shifter; de-hummer, de-esser. The first five ported (utility, auto filter,
-  distortion, delay, compressor) have the main few of their parameters; the others have
-  all of theirs but a sidechain input. Rates can follow the song's tempo.
+- Devices: a simple synth and 27 of the effects, each with its panel and a drawing of what
+  it does.
+  - Dynamics and utility: compressor, limiter, gate, glue compressor, multiband
+    compressor, transient shaper, utility, stereo widener.
+  - Tone: Channel EQ, whose bands are dragged by their points; auto filter; distortion,
+    soft clipper, tape saturation, bit crusher.
+  - Movement: tremolo, auto-panner, chorus, flanger, phaser, ring mod; trance gate, whose
+    steps are clicked on and off. Rates can follow the song's tempo.
+  - Space and pitch: delay, echo (tape loop, drum, cartridge), reverb (room, hall, plate,
+    spring, shimmer, haze), pitch shifter.
+  - Restoration: de-hummer, de-esser.
+
+  The first five ported (utility, auto filter, distortion, delay, compressor) have the main
+  few of their parameters. The others have all of theirs, but for sidechain inputs and the
+  echo's own-placed heads.
 - Delay compensation: a device that sees ahead lets its sound out late, and the rest of the
   song waits for it, so that every track stays together, live and in a file.
 - Undo and redo, and the original's `.dsproj` project format. Opening a project
@@ -47,7 +55,7 @@ AGPL-3.0-or-later, see [LICENSE](LICENSE). The Inter typeface is under the
 ## Not ported
 
 The bends and other controllers of a keyboard; choosing a keyboard or channel for a
-track; MIDI on other than Linux; AU, VST3 and CLAP plugins; the other 20 or so devices,
+track; MIDI on other than Linux; AU, VST3 and CLAP plugins; the other 15 or so devices,
 sidechain inputs and the presets; a search in the choice of a lane, and the value of a point under the
 pointer; groups and warping; Smart Fill, the assistant and MCP; stems, MP3,
 MIDI and Ableton export; the settings panel and the light theme.

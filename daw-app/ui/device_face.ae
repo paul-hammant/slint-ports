@@ -12,6 +12,8 @@ import core.model (Device)
 import engine.dynamics
 import engine.dsp
 import engine.dsp (val, on, choice, clamp)
+import engine.echo
+import engine.eq
 import engine.modulation
 import engine.tone
 import scenekit.scene (wash, line_at, tint)
@@ -25,6 +27,7 @@ face(_ctx: ptr, d: Device, x: float, y: float, w: float, h: float, hex: int) {
     wash(_ctx, x, y, w, h, 4.0, 0x17181b, 1.0)
     line_at(_ctx, x + 4.0, y + h / 2.0, x + w - 4.0, y + h / 2.0, 0.5, tokens.WHITE, 0.08)
     if d.kind == "delay" { _echoes(_ctx, val(d, "timeMs"), val(d, "feedback") / 100.0, x, y, w, h, hex)  return }
+    if d.kind == "echo" { _heads(_ctx, d, x, y, w, h, hex)  return }
     if d.kind == "reverb" { _tail(_ctx, d, x, y, w, h, hex)  return }
     px = x
     py = y
@@ -46,6 +49,29 @@ _echoes(_ctx: ptr, ms: float, fb: float, x: float, y: float, w: float, h: float,
         tint(_ctx, x + 6.0 + (w - 12.0) * t / 4000.0, y + h - 6.0 - bar, 2.0, bar, hex, 0.95)
         level = level * fb
         if level < 0.02 || ms < 20.0 { return }
+    }
+}
+
+// Two seconds of them: each head's echo on its own side of the middle, and what
+// comes round after it.
+_heads(_ctx: ptr, d: Device, x: float, y: float, w: float, h: float, hex: int) {
+    hs, ts, again = echo.picture(d, 120.0)
+    round = 0.0
+    for (i = 0; i < hs.len; i++) { if hs[i].back && round == 0.0 { round = ts[i] } }
+    for (i = 0; i < hs.len; i++) {
+        level = 1.0
+        t = ts[i]
+        for (k = 0; k < 40; k++) {
+            if hs[i].on && level > 0.03 && t < 2.0 {
+                bar = (h / 2.0 - 6.0) * level
+                foot = y + h / 2.0 - bar
+                if hs[i].pan > 0.0 { foot = y + h / 2.0 }
+                tint(_ctx, x + 6.0 + (w - 12.0) * t / 2.0, foot, 2.0, bar, hex, 0.95)
+            }
+            level = math.min_float(1.0, level * again)
+            if round < 0.02 { level = 0.0 }
+            t = t + round
+        }
     }
 }
 
@@ -86,6 +112,26 @@ _curve(d: Device, u: float) -> float {
         return _response(1.0 / den)
     }
     if d.kind == "distortion" { return 0.5 + 0.5 * dsp.tanh_((u * 2.0 - 1.0) * (1.0 + val(d, "drive") * 0.3)) }
+    if d.kind == "channeleq" {
+        db = 0.0
+        for (k = 0; k < eq.EQ_BANDS; k++) { db = db + eq.band_db(d, k, hz, 48000.0) }
+        return 0.5 + db / 48.0
+    }
+    if d.kind == "tapesaturation" {
+        return 0.5 + 0.5 * tone.tape_curve(choice(d, "mode"), u * 2.0 - 1.0, val(d, "drive") / 100.0, 1.0 - val(d, "compression") / 200.0)
+    }
+    if d.kind == "multiband-compressor" {
+        // Low, mid and high in turn, each from -80 dB to 0.
+        k = math.min_int(2, math.floor(u * 3.0) as int)
+        name = "low"
+        if k == 1 { name = "mid" }
+        if k == 2 { name = "high" }
+        db = -80.0 + 80.0 * (u * 3.0 - k)
+        deep = val(d, "depth") / 100.0
+        down = math.min_float(1.0, (1.0 - 1.0 / val(d, "${name}_ratio")) * val(d, "downward") / 100.0) * deep
+        up = (1.0 - 1.0 / val(d, "${name}_up_ratio")) * val(d, "upward") / 100.0 * deep
+        return _level(-80.0, db + dynamics.band_gain(db, val(d, "${name}_threshold"), val(d, "${name}_up_threshold"), down, up, deep) + val(d, "${name}_makeup"))
+    }
     if d.kind == "soft-clipper" {
         g = dsp.gain_of(val(d, "input"))
         c = dsp.gain_of(val(d, "ceiling"))

@@ -1,0 +1,99 @@
+// What the tests of the devices share: sounds to put through one, and ways to
+// measure what comes out.
+
+exports ( RATE, TAU, SECOND, near, still, fresh, with, tone, flat, click, hiss, pieces, through, loud, at_hz, peak, db, gain_at )
+
+import core.devices
+import core.model (Device, Param)
+import engine.dsp (Now)
+import engine.effects
+import std.math
+import std.spec
+
+const RATE: float = 48000.0
+const TAU: float = 6.283185307179586
+const SECOND: int = 48000
+
+near(a: float, b: float, by: float, what: string) {
+    spec.assert_true(math.abs_float(a - b) <= by, "${what}: ${a} within ${by} of ${b}")
+}
+
+still() -> Now { return Now { rate: RATE, bpm: 120.0, beat: 0.0, playing: false } }
+
+fresh(kind: string) -> Device { return devices.new_device(1, devices.find(kind)) }
+
+// One like `d` but for a parameter at a value.
+with(d: Device, id: string, v: float) -> Device {
+    at = devices.param_index(devices.find(d.kind), id)
+    spec.assert_true(at >= 0, "${d.kind} has a ${id}")
+    Param[] params = []
+    for p in d.params { params.push(p) }
+    params[at].value = v
+    d.params = params
+    return d
+}
+
+tone(hz: float, level: float, n: int) -> float[] {
+    xs = make([]float, n)
+    for (i = 0; i < n; i++) { xs[i] = level * math.sin(TAU * hz * i / RATE) }
+    return xs
+}
+flat(level: float, n: int) -> float[] {
+    xs = make([]float, n)
+    for (i = 0; i < n; i++) { xs[i] = level }
+    return xs
+}
+click(at: int, n: int) -> float[] { xs = make([]float, n)  xs[at] = 0.5  return xs }
+hiss(n: int) -> float[] {
+    xs = make([]float, n)
+    long s = 7
+    for (i = 0; i < n; i++) { s = (s * 1664525 + 1013904223) & 4294967295  xs[i] = (s / 4294967296.0 - 0.5) }
+    return xs
+}
+
+// Both sides through the device, `piece` frames at a time, the song going by.
+pieces(d: Device, left: float[], right: float[], piece: int, now: Now) -> (float[], float[]) {
+    n = left.len
+    l = make([]float, n)
+    b = make([]float, n)
+    for (i = 0; i < n; i++) { l[i] = left[i]  b[i] = right[i] }
+    room = effects.room_for(d.kind, now.rate)
+    z = make([]float, room.state)
+    dl = make([]float, room.line)
+    dr = make([]float, room.line)
+    done = 0
+    while done < n {
+        k = piece
+        if n - done < k { k = n - done }
+        t = now
+        t.beat = now.beat + done / now.rate * now.bpm / 60.0
+        effects.run(d, z, dl, dr, l[done..done + k], b[done..done + k], k, t)
+        done = done + k
+    }
+    return l, b
+}
+through(d: Device, xs: float[]) -> float[] { l, _r = pieces(d, xs, xs, 128, still())  return l }
+
+// How loud, as a sine's height: all of it from `from` on, and only what is at `hz`.
+loud(xs: float[], from: int, to: int) -> float {
+    sum = 0.0
+    for (i = from; i < to; i++) { sum = sum + xs[i] * xs[i] }
+    return math.sqrt(2.0 * sum / (to - from))
+}
+at_hz(xs: float[], hz: float, from: int, to: int) -> float {
+    c = 0.0
+    s = 0.0
+    for (i = from; i < to; i++) {
+        c = c + xs[i] * math.cos(TAU * hz * i / RATE)
+        s = s + xs[i] * math.sin(TAU * hz * i / RATE)
+    }
+    return 2.0 * math.sqrt(c * c + s * s) / (to - from)
+}
+peak(xs: float[], from: int, to: int) -> float {
+    top = 0.0
+    for (i = from; i < to; i++) { top = math.max_float(top, math.abs_float(xs[i])) }
+    return top
+}
+db(g: float) -> float { return 20.0 * math.log10(math.max_float(g, 0.0000001)) }
+// How much louder or softer a steady tone comes out, in dB, once it has settled.
+gain_at(d: Device, hz: float) -> float { return db(at_hz(through(d, tone(hz, 0.1, SECOND)), hz, SECOND / 2, SECOND) / 0.1) }

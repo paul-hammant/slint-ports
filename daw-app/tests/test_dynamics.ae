@@ -1,0 +1,122 @@
+// The devices that go by how loud a sound is.
+import engine.dynamics
+import engine.effects
+import std.math
+import std.spec
+import tests.bench (RATE, TAU, SECOND, near, fresh, with, tone, flat, through, loud, at_hz, peak, db, gain_at)
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "the dynamics") {
+        spec.it("limiter: nothing passes the ceiling, and what is under it is left alone") callback {
+            d = with(with(fresh("limiter"), "ceiling", -6.0), "input_gain", 12.0)
+            ys = through(d, tone(220.0, 0.8, SECOND))
+            spec.assert_true(peak(ys, 0, SECOND) <= 0.50119, "under -6 dB: ${peak(ys, 0, SECOND)}")
+            spec.assert_true(peak(ys, 24000, SECOND) > 0.45, "and close to it")
+            near(gain_at(with(fresh("limiter"), "ceiling", -6.0), 220.0), 0.0, 0.001, "a quiet tone")
+        }
+        spec.it("limiter: is already down when the peak comes, by its lookahead") callback {
+            xs = flat(0.1, 9600)
+            for (i = 4800; i < 9600; i++) { xs[i] = 1.0 }
+            late = effects.latency("limiter", RATE)
+            ys = through(with(with(with(fresh("limiter"), "ceiling", -12.0), "lookahead", 10.0), "true_peak", 0.0), xs)
+            near(ys[4800 + late - 490], 0.1, 0.001, "not yet")
+            spec.assert_true(ys[4800 + late - 100] < 0.06, "on its way")
+            near(ys[4800 + late], 0.2512, 0.0001, "there on the first loud frame")
+        }
+        spec.it("limiter: True Peak finds what is between the samples") callback {
+            // A tone at a quarter of the rate, sampled clear of its tops: they are 3 dB over.
+            xs = make([]float, SECOND)
+            for (i = 0; i < SECOND; i++) { xs[i] = 0.9 * math.sin(TAU * (i / 4.0 + 0.125)) }
+            d = with(fresh("limiter"), "ceiling", -3.0)
+            near(peak(through(d, xs), 24000, SECOND), 0.5, 0.015, "held to 3 dB less")
+            near(peak(through(with(d, "true_peak", 0.0), xs), 24000, SECOND), 0.6364, 0.0001, "and on the samples only, not touched")
+        }
+        spec.it("gate: shuts on what is quiet and lets the loud by") callback {
+            d = fresh("gate")
+            spec.assert_true(db(loud(through(d, tone(440.0, 0.003, SECOND)), 24000, SECOND) / 0.003) < -60.0, "at -50 dB, shut")
+            near(gain_at(d, 440.0), 0.0, 0.01, "at -20 dB, open")
+        }
+        spec.it("gate: opens before the hit by its lookahead, and holds before it closes") callback {
+            xs = make([]float, SECOND)
+            for (i = 9600; i < 14400; i++) { xs[i] = 0.5 * math.sin(TAU * 1000.0 * i / RATE) }
+            for (i = 0; i < SECOND; i++) { xs[i] = xs[i] + 0.0005 * math.sin(TAU * 3000.0 * i / RATE) }
+            d = with(with(with(fresh("gate"), "hold", 200.0), "release", 5.0), "lookahead", 10.0)
+            ys = through(d, xs)
+            late = effects.latency("gate", RATE)
+            near(ys[9612 + late] / xs[9612], 1.0, 0.01, "all of the first quarter of a wave")
+            near(loud(ys, 20000 + late, 21000 + late), 0.0005, 0.00005, "held after it")
+            spec.assert_true(loud(ys, 40000, 41000) < 0.000005, "and closed")
+        }
+        spec.it("glue: takes what its curve says, and never more than its range") callback {
+            d = with(with(with(with(fresh("glue-compressor"), "threshold", -30.0), "color", 0.0), "release", 0.0), "attack", 0.0)
+            // The threshold is 2.25 dB lower at 4 to 1; the detector sees the tops of the wave.
+            taken = gain_at(d, 1000.0)
+            spec.assert_true(taken < -7.0 && taken > -9.2, "at -20 dB, 12.25 over: ${taken}")
+            near(gain_at(with(d, "range", 3.0), 1000.0), -3.0, 0.1, "3 dB at most")
+            near(gain_at(with(fresh("glue-compressor"), "threshold", 0.0), 1000.0), 0.0, 0.05, "and nothing under the threshold")
+        }
+        spec.it("glue: Color adds harmonics, even ones too") callback {
+            hard = with(with(fresh("glue-compressor"), "threshold", 0.0), "color", 100.0)
+            ys = through(hard, tone(500.0, 0.7, SECOND))
+            spec.assert_true(at_hz(ys, 1000.0, 24000, SECOND) > 0.003, "the octave")
+            spec.assert_true(at_hz(ys, 1500.0, 24000, SECOND) > 0.003, "and the twelfth")
+            ys = through(with(hard, "color", 0.0), tone(500.0, 0.7, SECOND))
+            spec.assert_true(at_hz(ys, 1500.0, 24000, SECOND) < 0.0001, "none without")
+        }
+        spec.it("transient shaper: the start louder, or the tail shorter, and not by level") callback {
+            for level in [0.8, 0.05] {
+                xs = tone(1000.0, level, SECOND)
+                for (i = 0; i < SECOND; i++) { if i < 9600 { xs[i] = 0.0 } else { xs[i] = xs[i] * math.exp((9600 - i) / 6000.0) } }
+                plain = through(fresh("transient-shaper"), xs)
+                hit = through(with(fresh("transient-shaper"), "attack", 80.0), xs)
+                dry = through(with(fresh("transient-shaper"), "sustain", -80.0), xs)
+                spec.assert_true(db(peak(hit, 9600, 10600) / peak(plain, 9600, 10600)) > 3.0, "the hit, at ${level}")
+                spec.assert_true(db(loud(dry, 20000, 22000) / loud(plain, 20000, 22000)) < -6.0, "the tail, at ${level}")
+                near(db(loud(hit, 24000, 26000) / loud(plain, 24000, 26000)), 0.0, 0.5, "the tail with Attack only")
+            }
+        }
+    }
+    spec.describe(fw, "the multiband compressor") {
+        spec.it("splits a sound so that it adds up again, at every pitch") callback {
+            for m in [0.0, 100.0] {
+                d = with(with(fresh("multiband-compressor"), "depth", 0.0), "mix", m)
+                for hz in [50.0, 120.0, 500.0, 2500.0, 9000.0] { near(gain_at(d, hz), 0.0, 0.05, "${hz} Hz, Mix ${m}") }
+            }
+        }
+        spec.it("turns down only the band that is over") callback {
+            d = with(with(fresh("multiband-compressor"), "low_threshold", -40.0), "low_ratio", 4.0)
+            d = with(with(d, "low_attack", 0.1), "high_threshold", 0.0)
+            // At -20 dB the low band is 20 over: three quarters of that goes.
+            near(gain_at(d, 30.0), -15.0, 1.0, "the bass")
+            near(gain_at(d, 6000.0), 0.0, 0.2, "the top")
+            near(gain_at(with(d, "downward", 0.0), 30.0), 0.0, 0.1, "none by Downward 0")
+        }
+        spec.it("lifts what is under its floor, and not silence") callback {
+            d = with(with(fresh("multiband-compressor"), "mid_up_threshold", -20.0), "mid_up_ratio", 2.0)
+            d = with(d, "mid_attack", 0.1)
+            quiet = through(d, tone(600.0, 0.01, SECOND))
+            near(db(at_hz(quiet, 600.0, 24000, SECOND) / 0.01), 10.0, 0.6, "-40 dB, half-way up to -20")
+            near(dynamics.band_gain(-100.0, 0.0, -20.0, 0.0, 0.5, 1.0), 0.0, 0.0001, "nothing there to lift")
+        }
+    }
+    spec.describe(fw, "the restorations") {
+        spec.it("de-hummer: cuts the hum and as many harmonics as it is told, by its depth") callback {
+            d = fresh("dehummer")
+            for hz in [60.0, 120.0, 180.0, 240.0] { near(gain_at(d, hz), -30.0, 1.5, "${hz} Hz") }
+            spec.assert_true(gain_at(d, 300.0) > -1.5, "not the fifth: ${gain_at(d, 300.0)}")
+            near(gain_at(d, 1000.0), 0.0, 0.1, "nor what is above")
+            near(gain_at(with(d, "depth", -12.0), 60.0), -12.0, 0.3, "less deep")
+        }
+        spec.it("de-esser: turns the band down only while it is loud") callback {
+            d = fresh("deesser")
+            cut = gain_at(d, 7000.0)
+            spec.assert_true(cut < -5.0 && cut > -8.0, "an s at -20 dB: ${cut}")
+            near(gain_at(d, 400.0), 0.0, 0.05, "a vowel")
+            quiet = through(d, tone(7000.0, 0.005, SECOND))
+            near(db(at_hz(quiet, 7000.0, 24000, SECOND) / 0.005), 0.0, 0.05, "a soft s")
+            near(gain_at(with(d, "listen", 1.0), 400.0), -24.8, 1.0, "Listen is the band alone")
+        }
+    }
+    return spec.run_summary(fw)
+}

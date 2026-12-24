@@ -1,0 +1,325 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// echo.ae: an echo of the kind that was a machine: a tape loop, a drum or a
+// cartridge, written by one head and read by others further along. A head's echo
+// comes after its distance over the speed of the tape, so the motor bends them all
+// together; and what goes round is worn a little more each time.
+
+exports ( echo, echo_line, ECHO_Z, Head, heads, picture )
+
+import core.model (Device)
+import engine.dsp
+import engine.dsp (Now, TAU, val, on, choice, fresh, set, glide, pole, gain_of, db_of, put, tap, tap_between, clamp)
+import std.math
+
+// Distances in mm and speeds in mm a second: how long the loop is, the gap at its
+// eraser; where on Intensity it begins to feed itself, where on Generations its wear
+// is its own, how far its heads stand off, and its usual speed.
+struct Machine { loop: float  gap: float  count: int  onset: float  detent: float  off: float  speed: float }
+const MACHINES[] = [
+    Machine { loop: 1600.0, gap: 18.0, count: 3, onset: 7.4, detent: 0.45, off: 3.0, speed: 260.0 },
+    Machine { loop: 388.28, gap: 40.0, count: 4, onset: 8.1, detent: 0.30, off: 1.5, speed: 459.46 },
+    Machine { loop: 2400.0, gap: 24.0, count: 1, onset: 7.8, detent: 0.55, off: 5.0, speed: 203.2 }
+]
+const PLACES[] = [27.6, 52.4, 75.6, 0.0, 34.0, 68.0, 102.0, 136.0, 162.56, 0.0, 0.0, 0.0]
+// Which heads each mode plays, a bit to a head.
+const LOOP_HEADS[] = [1, 2, 4, 6, 1, 2, 4, 3, 6, 5, 7, 0]
+const DRUM_HEADS[] = [1, 2, 4, 8, 3, 6, 12, 5, 10, 7, 14, 15]
+const NOTES[] = [8.0, 4.0, 2.0, 1.0, 0.5, 0.25, 0.125]
+const TAPE: int = 0
+const DRUM: int = 1
+const CARTRIDGE: int = 2
+const SPRING_ONLY: int = 11
+const SECONDS: float = 14.0              // the longest echo there is tape for
+
+echo_line(rate: float) -> int { return (SECONDS * rate) as int + 64 }
+
+// One playing head: how far along it is, whether it is heard and whether it feeds
+// back, and its side, -1 to 1.
+struct Head { mm: float  on: bool  back: bool  pan: float }
+
+// The heads as the machine is set.
+heads(d: Device) -> Head[] {
+    machine = choice(d, "machine")
+    m = MACHINES[machine]
+    heard = 1
+    fed = 1
+    if machine == TAPE { heard = LOOP_HEADS[choice(d, "mode_loop")]  fed = heard }
+    if machine == DRUM {
+        heard = DRUM_HEADS[choice(d, "combo_drum")]
+        fed = 15                         // Swell: every head
+        if choice(d, "mode_drum") == 0 { fed = 0 }
+        if choice(d, "mode_drum") == 1 { fed = heard }
+    }
+    sides = _sides(val(d, "width_humanize") / 100.0)
+    spacing = choice(d, "spacing")
+    Head[] out = []
+    for (i = 0; i < m.count; i++) {
+        mm = PLACES[machine * 4 + i]
+        if machine == CARTRIDGE { mm = mm - val(d, "motor") * 146.3 }      // here it is the head that moves
+        if spacing > 0 && i > 0 {
+            by = 1.0                     // Even, Triplet, Golden, Silver
+            if spacing == 2 { by = 0.6666666666666666 }
+            if spacing == 3 { by = 1.618 }
+            if spacing == 4 { by = 2.414 }
+            mm = mm + val(d, "spacing_morph") * (PLACES[machine * 4] * (1.0 + by * i) - mm)
+        }
+        pan = 0.0
+        if m.count > 1 { pan = sides[i] }
+        out.push(Head { mm: clamp(mm, 0.1, m.loop - m.gap - 1.0), on: ((heard >> i) & 1) == 1, back: ((fed >> i) & 1) == 1, pan: pan })
+    }
+    return out
+}
+
+// Left and right in turn, made uneven: the same way every time.
+_sides(uneven: float) -> float[] {
+    long s = 3988480095
+    out = make([]float, 6)
+    for (i = 0; i < 6; i++) {
+        s = (s ^ (s << 13)) & 4294967295
+        s = s ^ (s >> 17)
+        s = (s ^ (s << 5)) & 4294967295
+        side = -1.0
+        if i % 2 == 1 { side = 1.0 }
+        v = clamp(side * (1.0 - uneven) + ((s >> 8) / 8388608.0 - 1.0) * uneven, -1.0, 1.0)
+        if i > 0 && math.abs_float(v - out[i - 1]) < 0.15 {
+            if v >= out[i - 1] { v = clamp(v + 0.15, -1.0, 1.0) } else { v = clamp(v - 0.15, -1.0, 1.0) }
+        }
+        out[i] = v
+    }
+    return out
+}
+
+_note_seconds(i: int, bpm: float) -> float {
+    v = NOTES[i / 3]
+    if i % 3 == 0 { v = v * 1.5 }
+    if i % 3 == 2 { v = v * 2.0 / 3.0 }
+    return math.min_float(v * 60.0 / bpm, SECONDS - 0.1)
+}
+
+_first(hs: Head[], right: bool) -> int {
+    at = -1
+    for (i = 0; i < hs.len; i++) { if hs[i].on && (hs[i].pan > 0.0) == right { if at < 0 || hs[i].mm < hs[at].mm { at = i } } }
+    return at
+}
+
+// The tape's speed, and how much later than it says the heads of each side are:
+// both 1 but for when they are made to land on notes.
+_timing(d: Device, hs: Head[], bpm: float) -> (float, float, float) {
+    machine = choice(d, "machine")
+    motor = val(d, "motor")
+    speed = 203.2
+    if machine == TAPE { speed = 120.0 + motor * 280.0 }
+    if machine == DRUM { speed = 459.46 * (0.5 + motor) }
+    if !on(d, "sync") { return speed, 1.0, 1.0 }
+    i = _first(hs, false)
+    k = _first(hs, true)
+    if i < 0 { i = k }
+    if k < 0 { k = i }
+    if i < 0 { return speed, 1.0, 1.0 }
+    tl = _note_seconds(choice(d, "note_l"), bpm)
+    if machine != CARTRIDGE { speed = clamp(hs[i].mm / tl, 5.0, 5000.0) }
+    return speed, tl * speed / hs[i].mm, _note_seconds(choice(d, "note_r"), bpm) * speed / hs[k].mm
+}
+
+// What of an echo comes back round each time: past the machine's onset, more than
+// went in.
+loop_gain(d: Device, hs: Head[], speed: float) -> float {
+    machine = choice(d, "machine")
+    m = MACHINES[machine]
+    wire = 1.0
+    if machine == DRUM { wire = 0.5 + 0.5 * math.exp(-2.2 * math.abs_float(math.log(speed / m.speed))) }
+    feeding = 0
+    for h in hs { if h.back { feeding = feeding + 1 } }
+    return gain_of((val(d, "intensity") - m.onset) * 3.0) * wire / math.max_int(1, feeding)
+}
+
+// What the picture needs to know: when each head's echo comes, and how much of
+// it comes round again.
+picture(d: Device, bpm: float) -> (Head[], float[], float) {
+    hs = heads(d)
+    speed, sl, sr = _timing(d, hs, bpm)
+    ts = make([]float, hs.len)
+    for (i = 0; i < hs.len; i++) {
+        ts[i] = hs[i].mm / speed * sl
+        if hs[i].pan > 0.0 { ts[i] = hs[i].mm / speed * sr }
+    }
+    return hs, ts, loop_gain(d, hs, speed)
+}
+
+_squash(x: float) -> float { c = clamp(x, -3.0, 3.0)  return c * (27.0 + c * c) / (27.0 + 9.0 * c * c) }
+_smear(xs: float[], base: int, size: int, w: int, x: float, d: float, g: float) -> float {
+    old = tap_between(xs, base, size, w, d - 1.0)
+    v = x + g * old
+    put(xs, base, size, w, v)
+    return old - g * v
+}
+
+// In z, after what glides: the loop's two shelves and the four filters of the tail,
+// their states, and the spring's sixteen stages.
+const SHAPES: int = 24
+const STATES: int = 54
+const COIL: int = 66
+const ECHO_Z: int = 98
+// The second line's three short rings: smear, smear, spring.
+_smears(rate: float) -> int { return (0.03 * rate) as int }
+_spring(rate: float) -> int { return (0.1 * rate) as int }
+
+echo(d: Device, z: float[], tape: float[], rings: float[], l: float[], b: float[], n: int, now: Now) {
+    rate = now.rate
+    size = tape.len
+    machine = choice(d, "machine")
+    m = MACHINES[machine]
+    hs = heads(d)
+    speed, late_l, late_r = _timing(d, hs, now.bpm)
+    coil = on(d, "spring_on") || machine == TAPE && choice(d, "mode_loop") >= 4
+    alone = machine == TAPE && choice(d, "mode_loop") == SPRING_ONLY
+    building = machine == CARTRIDGE && choice(d, "mode_cartridge") == 1
+
+    round = loop_gain(d, hs, speed)
+    gen = val(d, "generations")
+    worn = 0.35 + 0.65 * gen / m.detent
+    if gen > m.detent { worn = 1.0 + 5.0 * (gen - m.detent) / (1.0 - m.detent) }
+    bias = val(d, "art_bias") / 100.0
+    top = clamp(9000.0 / worn * math.sqrt(math.max_float(speed / m.speed, 0.05)) * (1.0 - 0.35 * bias) * 2.25 / (m.off + 0.5), 600.0, 20000.0)
+    dull = math.exp(-TAU * math.min_float(top, 0.49 * rate) / rate)
+    dsp.shelf(z, SHAPES, 120.0, val(d, "tone_bass"), false, rate)
+    dsp.shelf(z, SHAPES + 5, 3500.0, val(d, "tone_treble"), true, rate)
+    dsp.biquad_pass(z, SHAPES + 10, val(d, "tail_hp_l"), true, rate)
+    dsp.biquad_pass(z, SHAPES + 15, val(d, "tail_lp_l"), false, rate)
+    dsp.biquad_pass(z, SHAPES + 20, val(d, "tail_hp_r"), true, rate)
+    dsp.biquad_pass(z, SHAPES + 25, val(d, "tail_lp_r"), false, rate)
+    drive = gain_of((val(d, "input_drive") - 5.0) * 2.4)
+    hot = (1.0 + 0.6 * math.max_float(0.0, -bias)) * gain_of((val(d, "rec_level") - 5.0) * 2.0) * (0.7 + 0.3 * worn)
+    trim = gain_of(val(d, "trim"))
+    mix = val(d, "mix") / 100.0
+    dry = !on(d, "kill_dry")
+    hiss = val(d, "art_hiss") / 100.0 * 0.0004 * (0.6 + 0.4 * worn)
+    wobble = val(d, "art_wf") / 100.0 * (0.4 + 0.3 * math.min_float(worn, 2.0))
+    scrape = val(d, "art_scrape") / 100.0 * 0.002
+    splice = val(d, "art_splice") / 100.0 * 0.45
+    smear = val(d, "swell") / 100.0 * 0.6
+    boing = 0.0
+    if coil { boing = val(d, "spring") / 100.0 }
+    tail = on(d, "tail_on")
+    ducking = on(d, "duck_on")
+    first_too = ducking && !on(d, "duck_fb_only")
+    duck = val(d, "duck_amount") / 100.0
+    duck_from = val(d, "duck_thresh")
+    duck_in = pole(val(d, "duck_attack"), rate)
+    duck_out = pole(val(d, "duck_release"), rate)
+    thrown = 1.0
+    if on(d, "throw") { thrown = gain_of(val(d, "throw_level")) }
+    inertia = pole(15.0, rate)
+    if on(d, "motor_glide") { inertia = pole(450.0, rate) }
+
+    left = make([]float, hs.len)
+    right = make([]float, hs.len)
+    for (i = 0; i < hs.len; i++) {
+        at = (clamp(hs[i].pan * val(d, "width") / 100.0, -1.0, 1.0) + 1.0) * TAU / 8.0
+        left[i] = math.cos(at)
+        right[i] = math.sin(at)
+    }
+    first = fresh(z)
+    set(z, 1, speed, first)
+    set(z, 2, mix, first)
+    set(z, 3, 1.0, first)                // the throw
+    set(z, 4, 1.0, first)                // the ducking, and the loudness it goes by
+    set(z, 5, -120.0, first)
+    set(z, 6, 38177486.0, first)         // chance
+    a = pole(20.0, rate)
+    soft = math.exp(-TAU * 5000.0 / rate)
+    one = _smears(rate)
+    s_size = _spring(rate)
+    w = z[7] as int
+    w1 = z[8] as int
+    w2 = z[9] as int
+    for (i = 0; i < n; i++) {
+        xl = l[i]
+        xr = b[i]
+        going = glide(z, 1, speed, inertia)
+        m_now = glide(z, 2, mix, a)
+        sent = glide(z, 3, thrown, a)
+        // The transport's faults: slow wow, quicker flutter, a scrape that is chance's own,
+        // and once a turn the splice goes by.
+        z[10] = dsp.wrap(z[10] + 0.6 / rate)
+        z[11] = dsp.wrap(z[11] + 7.3 / rate)
+        z[12] = 0.995 * z[12] + 0.005 * dsp.random(z, 6)
+        spd = going * (1.0 + wobble * (0.0025 * math.sin(TAU * z[10]) + 0.0007 * math.sin(TAU * z[11])) + scrape * z[12])
+        z[13] = z[13] + 1.0 / (math.max_float(m.loop / math.max_float(going, 1.0), 0.05) * rate)
+        if z[13] >= 1.0 { z[13] = z[13] - 1.0  z[14] = 1.0 }
+        z[14] = z[14] * 0.9985
+        whole = 1.0 - splice * z[14]
+
+        key = db_of(math.max_float(math.abs_float(xl), math.abs_float(xr)))
+        r = duck_out
+        if key > z[5] { r = duck_in }
+        level = glide(z, 5, key, r)
+        want = 1.0
+        if ducking { want = 1.0 - duck * clamp((level - duck_from) / 6.0, 0.0, 1.0) }
+        r = duck_out
+        if want < z[4] { r = duck_in }
+        low = glide(z, 4, want, r)
+
+        ol = 0.0
+        or_ = 0.0
+        back = 0.0
+        for (h = 0; h < hs.len; h++) {
+            if hs[h].on || hs[h].back {
+                by = late_l
+                if hs[h].pan > 0.0 { by = late_r }
+                v = tap(tape, 0, size, w, hs[h].mm / spd * by * rate + 1.0) * whole
+                if hs[h].on { ol = ol + v * left[h]  or_ = or_ + v * right[h] }
+                if hs[h].back { back = back + v }
+            }
+        }
+        if hiss > 0.0 { ol = ol + hiss * dsp.random(z, 6)  or_ = or_ + hiss * dsp.random(z, 6) }
+
+        loop = back * round
+        if ducking && !first_too { loop = loop * low }
+        loop = dsp.biquad(z, SHAPES + 5, STATES + 2, dsp.biquad(z, SHAPES, STATES, loop))
+        loop = glide(z, 15, loop, dull)
+        if smear > 0.0 {
+            loop = _smear(rings, 0, one, w1, loop, 7.3 * rate / 1000.0, smear)
+            loop = _smear(rings, one, one, w1, loop, 12.9 * rate / 1000.0, smear)
+        }
+        w1 = w1 + 1
+        if w1 == one { w1 = 0 }
+        in_ = _squash(0.5 * (xl + xr) * drive) * sent
+        wr = in_ + loop
+        if building { wr = wr + tap(tape, 0, size, w, m.loop / spd * rate - 1.0) * 0.82 / worn }
+        wr = _squash(wr * hot) / hot
+        if alone { wr = 0.0 }
+        w = put(tape, 0, size, w, wr)
+
+        if boing > 0.0 {
+            y = glide(z, 16, tap_between(rings, 2 * one, s_size, w2, 0.047 * rate - 1.0), soft)
+            x = 0.5 * (ol + or_) + 0.3 * in_ + y * 0.72
+            if alone { x = in_ + y * 0.72 }
+            for (k = COIL; k < COIL + 32; k = k + 2) {
+                v = -0.6 * x + z[k] + 0.6 * z[k + 1]
+                z[k] = x
+                z[k + 1] = v
+                x = v
+            }
+            w2 = put(rings, 2 * one, s_size, w2, x)
+            ol = ol + y * boing * 1.2
+            or_ = or_ + y * boing * 1.15
+        }
+        if tail {
+            ol = dsp.biquad(z, SHAPES + 15, STATES + 6, dsp.biquad(z, SHAPES + 10, STATES + 4, ol))
+            or_ = dsp.biquad(z, SHAPES + 25, STATES + 10, dsp.biquad(z, SHAPES + 20, STATES + 8, or_))
+        }
+        g = trim
+        if first_too { g = g * low }
+        kept = 0.0
+        if dry { kept = 1.0 - m_now }
+        l[i] = xl * kept + ol * g * m_now
+        b[i] = xr * kept + or_ * g * m_now
+    }
+    z[7] = w * 1.0
+    z[8] = w1 * 1.0
+    z[9] = w2 * 1.0
+}
