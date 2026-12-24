@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// document.ae: a project and its history. An edit is a function handed a draft:
+// a copy it may do anything to. If the draft then keeps every rule it is the
+// project and the one before it is a step of undo; if not, nothing happened.
+
+exports ( Document, new_document, edit, undo, redo, can_undo, can_redo, undo_label, redo_label, is_dirty, mark_saved, end_gesture, COALESCE_MS )
+
+import core.model
+import core.model (Project)
+
+const COALESCE_MS: long = 750
+const MAX_STEPS: int = 200
+
+// `mark` names the state `before` is: no two states a document has been in share one.
+struct Step { label: string  key: string  at: long  before: *Project  mark: int }
+
+struct Document {
+    project: *Project
+    past: Step[]
+    future: Step[]       // `before` is then what redo goes to
+    mark: int            // the state it is in
+    marks: int           // how many have been given out
+    saved: int           // the state that was saved
+}
+
+new_document(p: @keep *Project) -> *Document {
+    d = heap.new(Document)
+    d.project = p
+    return d
+}
+
+// `change` is |draft: *Project| -> string, "" or why it cannot be done. Edits of
+// one `key` close together are one step: the positions of a drag. "" stands alone.
+edit(d: *Document, label: string, key: string, now: long, change: fn) -> string {
+    draft = model.copy_project(d.project)
+    string why = call(change, draft)
+    if why == "" { why = model.check(draft) }
+    if why != "" { heap.free(draft)  return why }
+    n = d.past.len
+    joined = false
+    if key != "" && n > 0 { joined = d.past[n - 1].key == key && now - d.past[n - 1].at <= COALESCE_MS }
+    if joined {
+        d.past[n - 1].at = now
+        heap.free(d.project)         // a position passed on the way
+    } else {
+        d.past.push(Step { label: label, key: key, at: now, before: d.project, mark: d.mark })
+        if d.past.len > MAX_STEPS { _forget_first(d) }
+    }
+    for f in d.future { heap.free(f.before) }
+    Step[] none_ = []
+    d.future = none_
+    d.project = draft
+    d.marks = d.marks + 1
+    d.mark = d.marks
+    return ""
+}
+
+_forget_first(d: *Document) {
+    heap.free(d.past[0].before)
+    Step[] kept = []
+    for (i = 1; i < d.past.len; i++) { kept.push(d.past[i]) }
+    d.past = kept
+}
+
+_without_last(xs: Step[]) -> Step[] {
+    Step[] out = []
+    for (i = 0; i < xs.len - 1; i++) { out.push(xs[i]) }
+    return out
+}
+
+// The gesture is over: the next edit is a step of its own.
+end_gesture(d: *Document) { n = d.past.len  if n > 0 { d.past[n - 1].key = "" } }
+
+undo(d: *Document) -> bool {
+    n = d.past.len
+    if n == 0 { return false }
+    s = d.past[n - 1]
+    d.past = _without_last(d.past)
+    d.future.push(Step { label: s.label, key: "", at: 0, before: d.project, mark: d.mark })
+    d.project = s.before
+    d.mark = s.mark
+    return true
+}
+
+redo(d: *Document) -> bool {
+    n = d.future.len
+    if n == 0 { return false }
+    s = d.future[n - 1]
+    d.future = _without_last(d.future)
+    d.past.push(Step { label: s.label, key: "", at: 0, before: d.project, mark: d.mark })
+    d.project = s.before
+    d.mark = s.mark
+    return true
+}
+
+can_undo(d: *Document) -> bool { return d.past.len > 0 }
+can_redo(d: *Document) -> bool { return d.future.len > 0 }
+undo_label(d: *Document) -> string { if d.past.len == 0 { return "" } return d.past[d.past.len - 1].label }
+redo_label(d: *Document) -> string { if d.future.len == 0 { return "" } return d.future[d.future.len - 1].label }
+is_dirty(d: *Document) -> bool { return d.mark != d.saved }
+mark_saved(d: *Document) { d.saved = d.mark }

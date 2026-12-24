@@ -1,0 +1,536 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// project_file.ae: a project as one JSON text, edition 1 of the original's
+// format: flat tables keyed by id, a record to a line, a field at its default
+// left out, times in whole ticks.
+//
+// This port knows less than the original. What a file holds and this does not
+// know is not kept, so `left_out` names it before a save could lose it.
+
+exports ( to_text, from_text, left_out, save, EXTENSION )
+
+import core.model
+import core.model (Project, Media, MediaKind, Content, ShapeKind, Align, Clip, Lane, Timeline, Title, Shape, Effect, Param)
+import core.effects
+import scenekit.paint
+import std.fs
+import std.json
+import std.string
+import std.strbuilder
+
+const EXTENSION: string = ".concat"
+const EDITION: int = 1
+
+const SHAPES[] = ["square", "circle", "triangle", "parallelogram", "trapezoid", "line", "arrow", "polygon", "star", "heart"]
+const ALIGNS[] = ["left", "center", "right"]
+const DIGITS: string = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+// ── Writing ────────────────────────────────────────────────────────────────
+
+_flag(v: bool) -> ptr { if v { return json.boolean(1) } return json.boolean(0) }
+_num(o: ptr, k: string, v: float, base: float) { if v != base { json.set(o, k, json.num(v)) } }
+_whole(o: ptr, k: string, v: long, base: long) { if v != base { json.set(o, k, json.from_int(v)) } }
+_bool(o: ptr, k: string, v: bool, base: bool) { if v != base { json.set(o, k, _flag(v)) } }
+_color(hex: int) -> ptr { return json.str("#${paint.hex_text(hex)}") }
+
+_rate(num: int, den: int) -> ptr {
+    r = json.obj()
+    json.set(r, "num", json.from_int(num))
+    json.set(r, "den", json.from_int(den))
+    return r
+}
+
+// One key to an object: how the format writes a choice.
+_choice(name: string, value: ptr) -> ptr { o = json.obj()  json.set(o, name, value)  return o }
+
+// A speed as a fraction of whole numbers, to a ten-thousandth.
+_speed(v: float) -> ptr {
+    num = (v * 10000.0 + 0.5) as int
+    den = 10000
+    a = num
+    b = den
+    while b != 0 { r = a % b  a = b  b = r }
+    return _rate(num / a, den / a)
+}
+
+_media(m: Media) -> ptr {
+    o = json.obj()
+    json.set(o, "path", json.str(m.path))
+    json.set(o, "name", json.str(m.name))
+    if m.kind == MediaKind.Audio { json.set(o, "kind", json.str("audio")) }
+    if m.kind == MediaKind.Image { json.set(o, "kind", json.str("image")) }
+    if m.length > 0 { json.set(o, "length", json.from_int(m.length)) }
+    if m.kind == MediaKind.Video { json.set(o, "rate", _rate(m.rate_num, m.rate_den)) }
+    if m.width > 0 {
+        s = json.obj()
+        json.set(s, "width", json.from_int(m.width))
+        json.set(s, "height", json.from_int(m.height))
+        json.set(o, "size", s)
+    }
+    if m.sound { json.set(o, "has_sound", _flag(true)) }
+    return o
+}
+
+_title(t: Title) -> ptr {
+    d = model.new_title()
+    o = json.obj()
+    if t.text != d.text { json.set(o, "content", json.str(t.text)) }
+    if t.family != d.family { json.set(o, "font_family", json.str(t.family)) }
+    _num(o, "font_size", t.size, d.size)
+    if !t.bold { json.set(o, "font_weight", json.num(400.0)) }
+    _bool(o, "italic", t.italic, false)
+    if t.color != d.color { json.set(o, "color", _color(t.color)) }
+    _num(o, "opacity", t.opacity, 1.0)
+    if t.align != d.align { json.set(o, "align", json.str(ALIGNS[t.align as int])) }
+    _num(o, "line_height", t.line_height, d.line_height)
+    if t.stroke != d.stroke { json.set(o, "stroke_color", _color(t.stroke)) }
+    _num(o, "stroke_width", t.stroke_width, 0.0)
+    _bool(o, "shadow", t.shadow, false)
+    if t.plate >= 0 { json.set(o, "plate", _color(t.plate)) }
+    _num(o, "plate_padding_x", t.plate_x, d.plate_x)
+    _num(o, "plate_padding_y", t.plate_y, d.plate_y)
+    _num(o, "plate_radius", t.plate_radius, d.plate_radius)
+    return o
+}
+
+_shape(s: Shape) -> ptr {
+    d = model.new_shape(s.kind)
+    o = json.obj()
+    json.set(o, "kind", json.str(SHAPES[s.kind as int]))
+    _num(o, "width", s.width, d.width)
+    _num(o, "height", s.height, d.height)
+    _num(o, "corner_radius", s.radius, d.radius)
+    _whole(o, "sides", s.sides, d.sides)
+    _whole(o, "points", s.points, d.points)
+    _num(o, "inner_radius", s.inner, d.inner)
+    if s.fill < 0 { json.set(o, "fill", json.null_value()) } else if s.fill != d.fill { json.set(o, "fill", _color(s.fill)) }
+    if s.stroke >= 0 { json.set(o, "stroke", _color(s.stroke)) }
+    _num(o, "stroke_width", s.stroke_width, d.stroke_width)
+    return o
+}
+
+_effect(e: Effect) -> ptr {
+    o = json.obj()
+    json.set(o, "id", json.str("e${e.id}"))
+    json.set(o, "package", json.str(e.package))
+    _bool(o, "enabled", e.on, true)
+    ps = json.obj()
+    for v in e.params { json.set(ps, v.key, json.num(v.value)) }
+    json.set(o, "params", ps)
+    return o
+}
+
+_clip(lane: int, c: Clip) -> ptr {
+    o = json.obj()
+    json.set(o, "lane", json.str("t${lane}"))
+    json.set(o, "start", json.from_int(c.start))
+    json.set(o, "len", json.from_int(c.len))
+    _whole(o, "offset", c.offset, 0)
+    if c.name != "" { json.set(o, "name", json.str(c.name)) }
+    if c.content == Content.Media {
+        m = json.obj()
+        json.set(m, "media", json.str("m${c.media}"))
+        if c.sound_only { json.set(m, "take", json.str("sound")) }
+        if c.speed != 1.0 {
+            line = json.obj()
+            json.set(line, "speed", _speed(c.speed))
+            json.set(m, "time", _choice("linear", line))
+        }
+        json.set(o, "content", _choice("media", m))
+    }
+    if c.content == Content.Title { json.set(o, "content", _choice("title", _title(c.title))) }
+    if c.content == Content.Shape { json.set(o, "content", _choice("shape", _shape(c.shape))) }
+    if c.content == Content.Layer { json.set(o, "content", json.str("layer")) }
+    pic = json.obj()
+    _num(pic, "offset_x", c.x, 0.0)
+    _num(pic, "offset_y", c.y, 0.0)
+    _num(pic, "scale", c.scale, 1.0)
+    _num(pic, "rotation", c.rotation, 0.0)
+    _num(pic, "opacity", c.opacity, 1.0)
+    _bool(pic, "flip_h", c.flip_h, false)
+    _bool(pic, "flip_v", c.flip_v, false)
+    if json.object_size(pic) > 0 { json.set(o, "picture", pic) } else { json.free(pic) }
+    snd = json.obj()
+    _num(snd, "volume", c.volume, 1.0)
+    _whole(snd, "fade_in", c.fade_in, 0)
+    _whole(snd, "fade_out", c.fade_out, 0)
+    _bool(snd, "muted", c.muted, false)
+    if json.object_size(snd) > 0 { json.set(o, "sound", snd) } else { json.free(snd) }
+    if c.effects.len > 0 {
+        es = json.arr()
+        for e in c.effects { json.push(es, _effect(e)) }
+        json.set(o, "effects", es)
+    }
+    if c.dissolve > 0 {
+        cut = json.obj()
+        fx = json.obj()
+        json.set(fx, "id", json.str("e${DISSOLVE_IDS + c.id}"))
+        json.set(fx, "package", json.str("concat.dissolve"))
+        json.set(cut, "effect", fx)
+        json.set(cut, "len", json.from_int(c.dissolve))
+        json.set(o, "cut_in", cut)
+    }
+    return o
+}
+
+// A transition's effect has an id in the file and none here: the clip's own,
+// from a range the count never reaches in a sitting.
+const DISSOLVE_IDS: int = 1000000000
+
+_line(sb: ptr, id: string, o: ptr, more: bool) {
+    text = json.encode(o) or "{}"
+    json.free(o)
+    comma = ""
+    if more { comma = "," }
+    strbuilder.append(sb, "  \"${id}\":${text}${comma}\n")
+}
+
+// Keys in order for up to 34 lanes with one digit each, more with two.
+_order(i: int) -> string {
+    if i < 34 { return string.substring(DIGITS, i + 1, i + 2) }
+    return "z${_order(i - 34)}"
+}
+
+to_text(p: *Project) -> string {
+    sb = strbuilder.new(4096)
+    strbuilder.append(sb, "{\"concat-project\":${EDITION},\n\"mint\":{\"0\":${DISSOLVE_IDS + p.next}},\n")
+    strbuilder.append(sb, "\"view\":{\"showing\":\"tl${p.showing}\",\"tabs\":[")
+    for (i = 0; i < p.timelines.len; i++) {
+        if i > 0 { strbuilder.append(sb, ",") }
+        strbuilder.append(sb, "\"tl${p.timelines[i].id}\"")
+    }
+    strbuilder.append(sb, "]},\n\"media\":{\n")
+    for (i = 0; i < p.media.len; i++) { _line(sb, "m${p.media[i].id}", _media(p.media[i]), i < p.media.len - 1) }
+    strbuilder.append(sb, "},\n\"sequences\":{\n")
+    lanes = 0
+    clips = 0
+    for (i = 0; i < p.timelines.len; i++) {
+        t = p.timelines[i]
+        o = json.obj()
+        json.set(o, "name", json.str(t.name))
+        f = json.obj()
+        json.set(f, "width", json.from_int(t.width))
+        json.set(f, "height", json.from_int(t.height))
+        json.set(f, "rate", _rate(t.rate_num, t.rate_den))
+        if t.ground != 0 { json.set(f, "canvas", _color(t.ground)) }
+        json.set(o, "frame", f)
+        _line(sb, "tl${t.id}", o, i < p.timelines.len - 1)
+        lanes = lanes + t.lanes.len
+        for l in t.lanes { clips = clips + l.clips.len }
+    }
+    strbuilder.append(sb, "},\n\"lanes\":{\n")
+    for t in p.timelines {
+        for (i = 0; i < t.lanes.len; i++) {
+            o = json.obj()
+            json.set(o, "sequence", json.str("tl${t.id}"))
+            json.set(o, "order", json.str(_order(i)))
+            _bool(o, "visible", t.lanes[i].visible, true)
+            _bool(o, "muted", t.lanes[i].muted, false)
+            lanes = lanes - 1
+            _line(sb, "t${t.lanes[i].id}", o, lanes > 0)
+        }
+    }
+    strbuilder.append(sb, "},\n\"items\":{\n")
+    for t in p.timelines {
+        for l in t.lanes {
+            for c in l.clips { clips = clips - 1  _line(sb, "c${c.id}", _clip(l.id, c), clips > 0) }
+        }
+    }
+    strbuilder.append(sb, "}\n}\n")
+    return strbuilder.finish(sb)
+}
+
+// ── Reading ────────────────────────────────────────────────────────────────
+
+_get(o: ptr, k: string) -> ptr { v, _e = json.object_get(o, k)  return v }
+_str(o: ptr, k: string, d: string) -> string { v = _get(o, k)  if v == null { return d } return json.get_string(v) or d }
+_long(o: ptr, k: string, d: long) -> long { v = _get(o, k)  if v == null { return d } return json.get_long(v) }
+_true(o: ptr, k: string, d: bool) -> bool { v = _get(o, k)  if v == null { return d } return json.get_bool(v) == 1 }
+
+// A number, or the first value of one with keys.
+_float(o: ptr, k: string, d: float) -> float {
+    v = _get(o, k)
+    if v == null { return d }
+    if json.type(v) == json.JSON_OBJECT { return _float(v, "value", d) }
+    return json.get_number(v)
+}
+
+_hex(s: string, d: int) -> int {
+    if string.length(s) < 7 { return d }
+    out = 0
+    low = string.to_lower(s)
+    for (i = 1; i < 7; i++) {
+        k = string.index_of(DIGITS, string.substring(low, i, i + 1))
+        if k < 0 || k > 15 { return d }
+        out = out * 16 + k
+    }
+    return out
+}
+
+// The number in an id: "tl12" is 12.
+_id(s: string) -> int {
+    n = 0
+    for (i = 0; i < string.length(s); i++) {
+        c = string.char_at(s, i) as int
+        if c >= 48 && c <= 57 { n = n * 10 + c - 48 }
+    }
+    return n
+}
+
+_index(names: string[], s: string, d: int) -> int { for (i = 0; i < names.len; i++) { if names[i] == s { return i } } return d }
+
+_read_title(o: ptr) -> Title {
+    t = model.new_title()
+    t.text = _str(o, "content", t.text)
+    t.family = _str(o, "font_family", t.family)
+    t.size = _float(o, "font_size", t.size)
+    t.bold = _float(o, "font_weight", 700.0) >= 600.0
+    t.italic = _true(o, "italic", false)
+    t.color = _hex(_str(o, "color", ""), t.color)
+    t.opacity = _float(o, "opacity", 1.0)
+    t.align = _index(ALIGNS, _str(o, "align", "center"), 1) as Align
+    t.line_height = _float(o, "line_height", t.line_height)
+    t.stroke = _hex(_str(o, "stroke_color", ""), t.stroke)
+    t.stroke_width = _float(o, "stroke_width", 0.0)
+    t.shadow = _true(o, "shadow", false)
+    t.plate = _hex(_str(o, "plate", ""), -1)
+    t.plate_x = _float(o, "plate_padding_x", t.plate_x)
+    t.plate_y = _float(o, "plate_padding_y", t.plate_y)
+    t.plate_radius = _float(o, "plate_radius", t.plate_radius)
+    return t
+}
+
+_read_shape(o: ptr) -> Shape {
+    s = model.new_shape(_index(SHAPES, _str(o, "kind", "square"), 0) as ShapeKind)
+    s.width = _float(o, "width", s.width)
+    s.height = _float(o, "height", s.height)
+    s.radius = _float(o, "corner_radius", s.radius)
+    s.sides = _long(o, "sides", s.sides) as int
+    s.points = _long(o, "points", s.points) as int
+    s.inner = _float(o, "inner_radius", s.inner)
+    f = _get(o, "fill")
+    if f != null { if json.type(f) == json.JSON_NULL { s.fill = -1 } else { s.fill = _hex(_str(o, "fill", ""), s.fill) } }
+    s.stroke = _hex(_str(o, "stroke", ""), -1)
+    s.stroke_width = _float(o, "stroke_width", s.stroke_width)
+    return s
+}
+
+// The clip, and "" or why there is none.
+_read_clip(id: int, o: ptr) -> Clip! {
+    body = _get(o, "content")
+    c = model.new_clip(id, Content.Layer, _long(o, "start", 0), _long(o, "len", 0))
+    c.offset = _long(o, "offset", 0)
+    c.name = _str(o, "name", "")
+    known = json.type(body) == json.JSON_STRING
+    m = _get(body, "media")
+    if m != null {
+        known = true
+        c.content = Content.Media
+        c.media = _id(_str(m, "media", ""))
+        c.sound_only = _str(m, "take", "whole") == "sound"
+        line = _get(_get(m, "time"), "linear")
+        if line != null {
+            sp = _get(line, "speed")
+            if sp != null { c.speed = _long(sp, "num", 1) / (_long(sp, "den", 1) * 1.0) }
+            c.offset = c.offset + (_long(line, "src_in", 0) / c.speed) as long
+        }
+    }
+    v = _get(body, "title")
+    if v != null { known = true  c.content = Content.Title  c.title = _read_title(v) }
+    v = _get(body, "shape")
+    if v != null { known = true  c.content = Content.Shape  c.shape = _read_shape(v) }
+    if !known { return c, "a kind of clip this does not know" }
+    p = _get(o, "picture")
+    if p != null {
+        c.x = _float(p, "offset_x", 0.0)
+        c.y = _float(p, "offset_y", 0.0)
+        c.scale = _float(p, "scale", 1.0)
+        c.rotation = _float(p, "rotation", 0.0)
+        c.opacity = _float(p, "opacity", 1.0)
+        c.flip_h = _true(p, "flip_h", false)
+        c.flip_v = _true(p, "flip_v", false)
+    }
+    s = _get(o, "sound")
+    if s != null {
+        c.volume = _float(s, "volume", 1.0)
+        c.fade_in = _long(s, "fade_in", 0)
+        c.fade_out = _long(s, "fade_out", 0)
+        c.muted = _true(s, "muted", false)
+    }
+    es = _get(o, "effects")
+    if es != null {
+        for (i = 0; i < json.array_size(es); i++) {
+            e, _e = json.array_get(es, i)
+            d = effects.find(_str(e, "package", ""))
+            if d >= 0 {
+                k = effects.new_effect(_id(_str(e, "id", "")), d)
+                k.on = _true(e, "enabled", true)
+                ps = _get(e, "params")
+                if ps != null { for (n = 0; n < k.params.len; n++) { k.params[n].value = _float(ps, k.params[n].key, k.params[n].value) } }
+                c.effects.push(k)
+            }
+        }
+    }
+    cut = _get(o, "cut_in")
+    if cut != null { c.dissolve = _long(cut, "len", 0) }
+    return c
+}
+
+from_text(text: string) -> *Project! {
+    env, err = json.parse(text)
+    if err != "" { return null, err }
+    defer json.free(env)
+    edition = _long(env, "concat-project", 0)
+    if edition == 0 { return null, "not a Concat project" }
+    if edition > EDITION { return null, "this project is of a later edition of the format, ${edition}" }
+    p = heap.new(Project)
+    top = 0
+    ms = _get(env, "media")
+    for (i = 0; i < json.object_size(ms); i++) {
+        k, o, _e = json.object_entry(ms, i)
+        kind = MediaKind.Video
+        if _str(o, "kind", "video") == "audio" { kind = MediaKind.Audio }
+        if _str(o, "kind", "video") == "image" { kind = MediaKind.Image }
+        r = _get(o, "rate")
+        s = _get(o, "size")
+        num = 30
+        den = 1
+        w = 0
+        h = 0
+        if r != null { num = _long(r, "num", 30) as int  den = _long(r, "den", 1) as int }
+        if s != null { w = _long(s, "width", 0) as int  h = _long(s, "height", 0) as int }
+        p.media.push(Media { id: _id(k), path: _str(o, "path", ""), name: _str(o, "name", ""), kind: kind, length: _long(o, "length", 0), rate_num: num, rate_den: den, width: w, height: h, sound: _true(o, "has_sound", false) })
+        if _id(k) > top { top = _id(k) }
+    }
+    qs = _get(env, "sequences")
+    for (i = 0; i < json.object_size(qs); i++) {
+        k, o, _e = json.object_entry(qs, i)
+        f = _get(o, "frame")
+        r = _get(f, "rate")
+        num = 30
+        den = 1
+        if r != null { num = _long(r, "num", 30) as int  den = _long(r, "den", 1) as int }
+        t = model.new_timeline(_id(k), _str(o, "name", "Timeline"), _long(f, "width", 1920) as int, _long(f, "height", 1080) as int, num, den)
+        t.ground = _hex(_str(f, "canvas", ""), 0)
+        t.lanes = _read_lanes(env, k)
+        if t.lanes.len == 0 { t.lanes.push(model.new_lane(1000000 + i)) }
+        p.timelines.push(t)
+        if t.id > top { top = t.id }
+        for l in t.lanes { if l.id > top { top = l.id }  for c in l.clips { if c.id > top { top = c.id }  for e in c.effects { if e.id > top { top = e.id } } } }
+    }
+    view = _get(env, "view")
+    if view != null { p.showing = _id(_str(view, "showing", "")) }
+    if p.timelines.len > 0 && model.timeline_index(p, p.showing) < 0 { p.showing = p.timelines[0].id }
+    p.next = top + 1
+    why = model.check(p)
+    if why != "" { return null, "the project file is damaged: ${why}" }
+    return p
+}
+
+// The lanes of one sequence, lowest key first, each with its clips in order.
+_read_lanes(env: ptr, seq: string) -> Lane[] {
+    Lane[] out = []
+    ls = _get(env, "lanes")
+    cs = _get(env, "items")
+    string[] keys = []
+    string[] names = []
+    for (i = 0; i < json.object_size(ls); i++) {
+        k, o, _e = json.object_entry(ls, i)
+        if _str(o, "sequence", "") == seq { keys.push(_str(o, "order", "i"))  names.push(k) }
+    }
+    last = ""
+    for (n = 0; n < keys.len; n++) {
+        pick = -1
+        for (i = 0; i < keys.len; i++) { if keys[i] > last && (pick < 0 || keys[i] < keys[pick]) { pick = i } }
+        if pick < 0 { return out }
+        last = keys[pick]
+        o = _get(ls, names[pick])
+        l = model.new_lane(_id(names[pick]))
+        l.visible = _true(o, "visible", true)
+        l.muted = _true(o, "muted", false)
+        for (i = 0; i < json.object_size(cs); i++) {
+            k, c, _e = json.object_entry(cs, i)
+            if _str(c, "lane", "") == names[pick] {
+                clip, why = _read_clip(_id(k), c)
+                if why == "" { l.clips.push(clip) }
+            }
+        }
+        _sort(l.clips)
+        out.push(l)
+    }
+    return out
+}
+
+_sort(cs: Clip[]) {
+    for (i = 1; i < cs.len; i++) {
+        for (j = i; j > 0; j--) {
+            if cs[j - 1].start > cs[j].start { held = cs[j]  cs[j] = cs[j - 1]  cs[j - 1] = held }
+        }
+    }
+}
+
+// ── What is not kept ───────────────────────────────────────────────────────
+
+const TOP: string = " concat-project mint view media sequences lanes items "
+const MEDIA: string = " path name kind length rate size has_sound streams video_codec audio_codec color range origin "
+const SEQUENCE: string = " name frame linkage "
+const LANE: string = " sequence order visible muted "
+const ITEM: string = " lane start len offset name content picture sound effects cut_in link "
+const PICTURE: string = " offset_x offset_y scale rotation opacity flip_h flip_v "
+const SOUND: string = " volume fade_in fade_out muted keep_pitch "
+
+_note(out: string, what: string) -> string {
+    if string.contains(out, what) == 1 { return out }
+    if out == "" { return what }
+    return "${out}, ${what}"
+}
+
+_strangers(o: ptr, known: string, out: string) -> string {
+    found = out
+    if o == null { return found }
+    for (i = 0; i < json.object_size(o); i++) {
+        k, v, _e = json.object_entry(o, i)
+        if string.contains(known, " ${k} ") == 0 { found = _note(found, string.replace_all(k, "_", " ")) }
+        if json.type(v) == json.JSON_OBJECT { if _get(v, "keys") != null { found = _note(found, "keyframes") } }
+    }
+    return found
+}
+
+// The names of what is in the file and will not be in the project, "" for a
+// file this keeps whole.
+left_out(text: string) -> string {
+    env, err = json.parse(text)
+    if err != "" { return "" }
+    defer json.free(env)
+    out = _strangers(env, TOP, "")
+    ms = _get(env, "media")
+    for (i = 0; i < json.object_size(ms); i++) { _k, o, _e = json.object_entry(ms, i)  out = _strangers(o, MEDIA, out) }
+    qs = _get(env, "sequences")
+    for (i = 0; i < json.object_size(qs); i++) { _k, o, _e = json.object_entry(qs, i)  out = _strangers(o, SEQUENCE, out) }
+    ls = _get(env, "lanes")
+    for (i = 0; i < json.object_size(ls); i++) { _k, o, _e = json.object_entry(ls, i)  out = _strangers(o, LANE, out) }
+    cs = _get(env, "items")
+    for (i = 0; i < json.object_size(cs); i++) {
+        k, o, _e = json.object_entry(cs, i)
+        out = _strangers(o, ITEM, out)
+        out = _strangers(_get(o, "picture"), PICTURE, out)
+        out = _strangers(_get(o, "sound"), SOUND, out)
+        _c, why = _read_clip(_id(k), o)
+        if why != "" { b, _x, _y = json.object_entry(_get(o, "content"), 0)  out = _note(out, "a ${b} clip") }
+        if _get(_get(_get(_get(o, "content"), "media"), "time"), "keyed") != null { out = _note(out, "speed curves") }
+        es = _get(o, "effects")
+        if es != null {
+            for (n = 0; n < json.array_size(es); n++) {
+                e, _q = json.array_get(es, n)
+                if effects.find(_str(e, "package", "")) < 0 { out = _note(out, "the effect ${_str(e, "package", "")}") }
+            }
+        }
+        cut = _get(o, "cut_in")
+        if cut != null { pk = _str(_get(cut, "effect"), "package", "")  if pk != "concat.dissolve" { out = _note(out, "the transition ${pk} (kept as a dissolve)") } }
+    }
+    return out
+}
+
+save(p: *Project, path: string) -> string { text = to_text(p)  return fs.write_atomic(path, string.bytes(text)) }

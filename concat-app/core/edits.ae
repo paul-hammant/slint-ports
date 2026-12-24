@@ -1,0 +1,443 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// edits.ae: what can be done to a timeline. Each works on a draft of the
+// project, on the timeline showing, and gives back "" or why it cannot.
+
+exports (
+    add_media, remove_media, place_media, place_title, place_shape, place_layer, remove_clips, move_clips, trim_start, trim_end,
+    split_clips, duplicate_clips, set_speed, detach_sound, ripple_close, add_lane, remove_lane, move_lane, add_timeline, remove_timeline,
+    rename_timeline, add_effect, remove_effect, set_param, toggle_effect, change_clips, set_dissolve, STILL_LEN, holds
+)
+
+import core.model
+import core.model (Project, Media, MediaKind, Content, ShapeKind, Clip, Lane, Timeline, Effect, Param)
+import core.effects
+
+const STILL_LEN: long = 3528000000      // 5 s
+const LAYER_LEN: long = 2116800000      // 3 s: long enough to read
+
+holds(ids: int[], id: int) -> bool { for k in ids { if k == id { return true } } return false }
+
+_locked(p: *Project, lane: int) -> bool { t = model.current(p)  return p.timelines[t].lanes[lane].locked }
+
+_take(p: *Project, lane: int, at: int) {
+    t = model.current(p)
+    Clip[] out = []
+    for (i = 0; i < p.timelines[t].lanes[lane].clips.len; i++) { if i != at { out.push(p.timelines[t].lanes[lane].clips[i]) } }
+    p.timelines[t].lanes[lane].clips = out
+}
+
+// In order of their starts, which is how a lane is read.
+_put(p: *Project, lane: int, c: Clip) {
+    t = model.current(p)
+    Clip[] out = []
+    placed = false
+    for k in p.timelines[t].lanes[lane].clips {
+        if !placed && c.start < k.start { out.push(c)  placed = true }
+        out.push(k)
+    }
+    if !placed { out.push(c) }
+    p.timelines[t].lanes[lane].clips = out
+}
+
+// ── The bin ────────────────────────────────────────────────────────────────
+
+// A file already in the bin is not added twice: its id either way.
+add_media(p: *Project, m: Media) -> int {
+    for k in p.media { if k.path == m.path { return k.id } }
+    k = m
+    k.id = model.mint(p)
+    p.media.push(k)
+    return k.id
+}
+
+// Out of the bin, and every clip of it off every timeline.
+remove_media(p: *Project, id: int) -> string {
+    i = model.media_index(p, id)
+    if i < 0 { return "that file is not in the bin" }
+    for (t = 0; t < p.timelines.len; t++) {
+        for (l = 0; l < p.timelines[t].lanes.len; l++) {
+            Clip[] kept = []
+            for c in p.timelines[t].lanes[l].clips { if c.content != Content.Media || c.media != id { kept.push(c) } }
+            p.timelines[t].lanes[l].clips = kept
+        }
+    }
+    Media[] out = []
+    for (k = 0; k < p.media.len; k++) { if k != i { out.push(p.media[k]) } }
+    p.media = out
+    return ""
+}
+
+// ── Placing ────────────────────────────────────────────────────────────────
+
+// Lane `lane`, or the next one up with room, or a new one on top.
+_lane_for(p: *Project, lane: int, start: long, len: long) -> int {
+    t = model.current(p)
+    for (i = lane; i < p.timelines[t].lanes.len; i++) {
+        if !p.timelines[t].lanes[i].locked && !model.overlaps(p.timelines[t].lanes[i], start, len, -1) { return i }
+    }
+    add_lane(p)
+    return model.lanes_of(p) - 1
+}
+
+place_media(p: *Project, media: int, lane: int, at: long) -> int {
+    i = model.media_index(p, media)
+    if i < 0 { return 0 }
+    m = p.media[i]
+    long len = m.length
+    if m.kind == MediaKind.Image || len <= 0 { len = STILL_LEN }
+    t = model.current(p)
+    len = model.to_frame(p.timelines[t], len)
+    if len > m.length && m.length > 0 { len = len - model.frame_len(p.timelines[t]) }
+    c = model.new_clip(model.mint(p), Content.Media, at, len)
+    c.media = media
+    c.name = m.name
+    _put(p, _lane_for(p, lane, at, len), c)
+    return c.id
+}
+
+place_title(p: *Project, lane: int, at: long, text: string) -> int {
+    c = model.new_clip(model.mint(p), Content.Title, at, LAYER_LEN)
+    if text != "" { c.title.text = text }
+    _put(p, _lane_for(p, lane, at, LAYER_LEN), c)
+    return c.id
+}
+
+place_shape(p: *Project, lane: int, at: long, kind: ShapeKind) -> int {
+    c = model.new_clip(model.mint(p), Content.Shape, at, LAYER_LEN)
+    c.shape = model.new_shape(kind)
+    if kind == ShapeKind.Line || kind == ShapeKind.Arrow { c.shape.stroke = 0xffffff  c.shape.fill = -1 }
+    _put(p, _lane_for(p, lane, at, LAYER_LEN), c)
+    return c.id
+}
+
+// An adjustment: its effects work on everything under it.
+place_layer(p: *Project, lane: int, at: long, package: string) -> int {
+    c = model.new_clip(model.mint(p), Content.Layer, at, LAYER_LEN)
+    def = effects.find(package)
+    if def >= 0 { c.name = effects.name_of(def)  c.effects.push(effects.new_effect(model.mint(p), def)) }
+    _put(p, _lane_for(p, lane, at, LAYER_LEN), c)
+    return c.id
+}
+
+// ── Clips ──────────────────────────────────────────────────────────────────
+
+remove_clips(p: *Project, ids: int[]) -> string {
+    for id in ids {
+        i, j = model.find_clip(p, id)
+        if i >= 0 {
+            if _locked(p, i) { return "the lane is locked" }
+            _take(p, i, j)
+        }
+    }
+    return ""
+}
+
+// All of them by `by` ticks and `up` lanes, or none: they keep their places
+// among themselves. Going up past the top makes the lanes needed.
+move_clips(p: *Project, ids: int[], by: long, up: int) -> string {
+    t = model.current(p)
+    Clip[] held = []
+    int[] lanes = []
+    for id in ids {
+        i, j = model.find_clip(p, id)
+        if i >= 0 {
+            if _locked(p, i) { return "the lane is locked" }
+            held.push(p.timelines[t].lanes[i].clips[j])
+            lanes.push(i + up)
+        }
+    }
+    for id in ids { i, j = model.find_clip(p, id)  if i >= 0 { _take(p, i, j) } }
+    for (k = 0; k < held.len; k++) {
+        if lanes[k] < 0 { return "there is no lane below" }
+        while lanes[k] >= p.timelines[t].lanes.len { add_lane(p) }
+        if _locked(p, lanes[k]) { return "the lane is locked" }
+        c = held[k]
+        c.start = c.start + by
+        if c.start < 0 { return "a clip starts at zero or later" }
+        if model.overlaps(p.timelines[t].lanes[lanes[k]], c.start, c.len, c.id) { return "there is a clip there" }
+        _put(p, lanes[k], c)
+    }
+    return ""
+}
+
+// The head taken to `at`, the tail where it is.
+trim_start(p: *Project, id: int, at: long) -> string {
+    i, j = model.find_clip(p, id)
+    if i < 0 { return "no such clip" }
+    if _locked(p, i) { return "the lane is locked" }
+    t = model.current(p)
+    c = p.timelines[t].lanes[i].clips[j]
+    long to = at
+    if to < 0 { to = 0 }
+    if to > model.clip_end(c) - model.MIN_LEN { to = model.clip_end(c) - model.MIN_LEN }
+    for k in p.timelines[t].lanes[i].clips { if k.id != id && k.start < c.start && model.clip_end(k) > to { to = model.clip_end(k) } }
+    if c.content == Content.Media && _timed(p, c) && c.offset + to - c.start < 0 { to = c.start - c.offset }
+    long by = to - c.start
+    p.timelines[t].lanes[i].clips[j].start = to
+    p.timelines[t].lanes[i].clips[j].len = c.len - by
+    if c.content == Content.Media && _timed(p, c) { p.timelines[t].lanes[i].clips[j].offset = c.offset + by }
+    return ""
+}
+
+trim_end(p: *Project, id: int, at: long) -> string {
+    i, j = model.find_clip(p, id)
+    if i < 0 { return "no such clip" }
+    if _locked(p, i) { return "the lane is locked" }
+    t = model.current(p)
+    c = p.timelines[t].lanes[i].clips[j]
+    long to = at
+    if to < c.start + model.MIN_LEN { to = c.start + model.MIN_LEN }
+    for k in p.timelines[t].lanes[i].clips { if k.id != id && k.start > c.start && k.start < to { to = k.start } }
+    if _timed(p, c) {
+        m = p.media[model.media_index(p, c.media)]
+        long most = c.start + (m.length / c.speed) as long - c.offset
+        if to > most { to = most }
+    }
+    p.timelines[t].lanes[i].clips[j].len = to - c.start
+    return ""
+}
+
+// Its content has a length of its own that a trim cannot pass.
+_timed(p: *Project, c: Clip) -> bool {
+    if c.content != Content.Media { return false }
+    i = model.media_index(p, c.media)
+    return i >= 0 && p.media[i].kind != MediaKind.Image
+}
+
+// Cut each of these that `at` goes through. "" even when it goes through none
+// is a lie, so that is refused.
+split_clips(p: *Project, ids: int[], at: long) -> string {
+    t = model.current(p)
+    cut = 0
+    for id in ids {
+        i, j = model.find_clip(p, id)
+        if i >= 0 {
+            c = p.timelines[t].lanes[i].clips[j]
+            if at - c.start >= model.MIN_LEN && model.clip_end(c) - at >= model.MIN_LEN {
+                if _locked(p, i) { return "the lane is locked" }
+                right = model.copy_clip(c)
+                right.id = model.mint(p)
+                for (e = 0; e < right.effects.len; e++) { right.effects[e].id = model.mint(p) }
+                right.start = at
+                right.len = model.clip_end(c) - at
+                right.offset = c.offset + at - c.start
+                right.fade_in = 0
+                right.dissolve = 0
+                p.timelines[t].lanes[i].clips[j].len = at - c.start
+                p.timelines[t].lanes[i].clips[j].fade_out = 0
+                _put(p, i, right)
+                cut = cut + 1
+            }
+        }
+    }
+    if cut == 0 { return "the playhead is not over a clip" }
+    return ""
+}
+
+// Each again after itself, at the first place with room.
+duplicate_clips(p: *Project, ids: int[]) -> string {
+    t = model.current(p)
+    for id in ids {
+        i, j = model.find_clip(p, id)
+        if i >= 0 {
+            c = model.copy_clip(p.timelines[t].lanes[i].clips[j])
+            c.id = model.mint(p)
+            for (e = 0; e < c.effects.len; e++) { c.effects[e].id = model.mint(p) }
+            c.start = model.first_free(p.timelines[t].lanes[i], model.clip_end(c), c.len)
+            _put(p, i, c)
+        }
+    }
+    return ""
+}
+
+// The same stretch of the file in more or less time; what follows on the lane
+// makes room if it must.
+set_speed(p: *Project, id: int, speed: float) -> string {
+    i, j = model.find_clip(p, id)
+    if i < 0 { return "no such clip" }
+    if speed < model.MIN_SPEED || speed > model.MAX_SPEED { return "a speed is a sixteenth to sixteen times" }
+    t = model.current(p)
+    c = p.timelines[t].lanes[i].clips[j]
+    if !_timed(p, c) { return "a still has no speed" }
+    long was = model.clip_end(c)
+    long shove = 0
+    long len = (c.len * c.speed / speed) as long
+    if len < model.MIN_LEN { len = model.MIN_LEN }
+    p.timelines[t].lanes[i].clips[j].speed = speed
+    p.timelines[t].lanes[i].clips[j].len = len
+    p.timelines[t].lanes[i].clips[j].offset = (c.offset * c.speed / speed) as long
+    for k in p.timelines[t].lanes[i].clips { if k.start >= was && c.start + len > k.start && c.start + len - k.start > shove { shove = c.start + len - k.start } }
+    if shove > 0 { for (k = 0; k < p.timelines[t].lanes[i].clips.len; k++) { if p.timelines[t].lanes[i].clips[k].start >= was { p.timelines[t].lanes[i].clips[k].start = p.timelines[t].lanes[i].clips[k].start + shove } } }
+    return ""
+}
+
+// A video's sound as a clip of its own on a lane below, the video silent.
+detach_sound(p: *Project, id: int) -> string {
+    i, j = model.find_clip(p, id)
+    if i < 0 { return "no such clip" }
+    t = model.current(p)
+    c = p.timelines[t].lanes[i].clips[j]
+    if !model.has_sound(p, c) || !model.has_picture(p, c) { return "there is no sound to take out of it" }
+    s = model.copy_clip(c)
+    s.id = model.mint(p)
+    s.sound_only = true
+    Effect[] none_ = []
+    s.effects = none_
+    p.timelines[t].lanes[i].clips[j].muted = true
+    for (k = i - 1; k >= 0; k--) {
+        if !p.timelines[t].lanes[k].locked && !model.overlaps(p.timelines[t].lanes[k], s.start, s.len, -1) { _put(p, k, s)  return "" }
+    }
+    // None has room: a new lane at the bottom.
+    l = model.new_lane(model.mint(p))
+    l.clips.push(s)
+    Lane[] out = []
+    out.push(l)
+    for k in p.timelines[t].lanes { out.push(k) }
+    p.timelines[t].lanes = out
+    return ""
+}
+
+// The clips after `from` on each lane brought back by `by`: how a magnetic
+// timeline closes what a delete opened.
+ripple_close(p: *Project, lane: int, from: long, by: long) {
+    t = model.current(p)
+    for (k = 0; k < p.timelines[t].lanes[lane].clips.len; k++) {
+        if p.timelines[t].lanes[lane].clips[k].start >= from { p.timelines[t].lanes[lane].clips[k].start = p.timelines[t].lanes[lane].clips[k].start - by }
+    }
+}
+
+// `change` is |clip: Clip| -> Clip, for each of these.
+change_clips(p: *Project, ids: int[], change: fn) -> string {
+    t = model.current(p)
+    for (l = 0; l < p.timelines[t].lanes.len; l++) {
+        for (k = 0; k < p.timelines[t].lanes[l].clips.len; k++) {
+            if holds(ids, p.timelines[t].lanes[l].clips[k].id) {
+                if p.timelines[t].lanes[l].locked { return "the lane is locked" }
+                Clip c = call(change, p.timelines[t].lanes[l].clips[k])
+                p.timelines[t].lanes[l].clips[k] = c
+            }
+        }
+    }
+    return ""
+}
+
+// Melt into this clip from the one that ends where it starts. 0 takes it away.
+set_dissolve(p: *Project, id: int, len: long) -> string {
+    i, j = model.find_clip(p, id)
+    if i < 0 { return "no such clip" }
+    t = model.current(p)
+    c = p.timelines[t].lanes[i].clips[j]
+    before = false
+    for k in p.timelines[t].lanes[i].clips { if model.clip_end(k) == c.start { before = true } }
+    if len > 0 && !before { return "a transition goes where one clip meets the next" }
+    long most = c.len
+    if len < most { most = len }
+    p.timelines[t].lanes[i].clips[j].dissolve = most
+    return ""
+}
+
+// ── Effects ────────────────────────────────────────────────────────────────
+
+_effect(p: *Project, clip: int, effect: int) -> (int, int, int) {
+    i, j = model.find_clip(p, clip)
+    if i < 0 { return -1, -1, -1 }
+    t = model.current(p)
+    es = p.timelines[t].lanes[i].clips[j].effects
+    for (k = 0; k < es.len; k++) { if es[k].id == effect { return i, j, k } }
+    return i, j, -1
+}
+
+add_effect(p: *Project, clip: int, package: string) -> string {
+    i, j = model.find_clip(p, clip)
+    def = effects.find(package)
+    if i < 0 || def < 0 { return "no such clip or effect" }
+    if !model.has_picture(p, p.timelines[model.current(p)].lanes[i].clips[j]) { return "there is no picture to put it on" }
+    p.timelines[model.current(p)].lanes[i].clips[j].effects.push(effects.new_effect(model.mint(p), def))
+    return ""
+}
+
+remove_effect(p: *Project, clip: int, effect: int) -> string {
+    i, j, k = _effect(p, clip, effect)
+    if k < 0 { return "no such effect" }
+    t = model.current(p)
+    Effect[] out = []
+    es = p.timelines[t].lanes[i].clips[j].effects
+    for (n = 0; n < es.len; n++) { if n != k { out.push(es[n]) } }
+    p.timelines[t].lanes[i].clips[j].effects = out
+    return ""
+}
+
+toggle_effect(p: *Project, clip: int, effect: int) -> string {
+    i, j, k = _effect(p, clip, effect)
+    if k < 0 { return "no such effect" }
+    t = model.current(p)
+    p.timelines[t].lanes[i].clips[j].effects[k].on = !p.timelines[t].lanes[i].clips[j].effects[k].on
+    return ""
+}
+
+set_param(p: *Project, clip: int, effect: int, key: string, value: float) -> string {
+    i, j, k = _effect(p, clip, effect)
+    if k < 0 { return "no such effect" }
+    t = model.current(p)
+    ps = p.timelines[t].lanes[i].clips[j].effects[k].params
+    for (n = 0; n < ps.len; n++) {
+        if ps[n].key == key { p.timelines[t].lanes[i].clips[j].effects[k].params[n].value = value  return "" }
+    }
+    return "no such setting"
+}
+
+// ── Lanes and timelines ────────────────────────────────────────────────────
+
+add_lane(p: *Project) { t = model.current(p)  p.timelines[t].lanes.push(model.new_lane(model.mint(p))) }
+
+remove_lane(p: *Project, lane: int) -> string {
+    t = model.current(p)
+    if p.timelines[t].lanes.len < 2 { return "a timeline has a lane" }
+    Lane[] out = []
+    for (i = 0; i < p.timelines[t].lanes.len; i++) { if i != lane { out.push(p.timelines[t].lanes[i]) } }
+    p.timelines[t].lanes = out
+    return ""
+}
+
+move_lane(p: *Project, lane: int, to: int) -> string {
+    t = model.current(p)
+    if to < 0 || to >= p.timelines[t].lanes.len { return "no such place" }
+    held = p.timelines[t].lanes[lane]
+    Lane[] rest = []
+    for (i = 0; i < p.timelines[t].lanes.len; i++) { if i != lane { rest.push(p.timelines[t].lanes[i]) } }
+    Lane[] out = []
+    for (i = 0; i <= rest.len; i++) {
+        if i == to { out.push(held) }
+        if i < rest.len { out.push(rest[i]) }
+    }
+    p.timelines[t].lanes = out
+    return ""
+}
+
+add_timeline(p: *Project) -> string {
+    like = p.timelines[model.current(p)]
+    t = model.new_timeline(model.mint(p), "Timeline ${p.timelines.len + 1}", like.width, like.height, like.rate_num, like.rate_den)
+    for (i = 0; i < 3; i++) { t.lanes.push(model.new_lane(model.mint(p))) }
+    p.timelines.push(t)
+    p.showing = t.id
+    return ""
+}
+
+remove_timeline(p: *Project, id: int) -> string {
+    if p.timelines.len < 2 { return "a project has a timeline" }
+    Timeline[] out = []
+    for t in p.timelines { if t.id != id { out.push(t) } }
+    p.timelines = out
+    if model.timeline_index(p, p.showing) < 0 { p.showing = p.timelines[0].id }
+    return ""
+}
+
+rename_timeline(p: *Project, id: int, name: string) -> string {
+    i = model.timeline_index(p, id)
+    if i < 0 { return "no such timeline" }
+    p.timelines[i].name = name
+    return ""
+}

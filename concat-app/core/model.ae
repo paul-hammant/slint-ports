@@ -1,0 +1,342 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// model.ae: what a project is made of. Files in the bin, timelines, their
+// lanes from the bottom of the stack up, and the clips on each.
+//
+// Time is whole ticks, 705,600,000 to a second: every common frame rate and
+// sample rate divides it, so a cut on a frame is exactly on it.
+
+exports (
+    SECOND, MediaKind, Content, ShapeKind, Align, LaneSize, Media, Title, Shape, Effect, Param, Clip, Lane, Timeline, Project,
+    new_project, new_clip, new_title, new_shape, new_lane, new_timeline, mint, copy_project, copy_lane, copy_clip, current,
+    media_index, timeline_index, find_clip, clip_end, lane_end, timeline_end, overlaps, source_at, first_free,
+    seconds, ticks, frame_len, to_frame, timecode, has_picture, has_sound, clip_name, check, lanes_of, MIN_LEN, MAX_SPEED, MIN_SPEED
+)
+
+import std.string
+
+const SECOND: long = 705600000
+const MIN_LEN: long = 11760000          // a sixtieth of a second
+const MIN_SPEED: float = 0.0625
+const MAX_SPEED: float = 16.0
+
+enum MediaKind { Video, Audio, Image }
+enum Content { Media, Title, Shape, Layer }
+enum ShapeKind { Square, Circle, Triangle, Parallelogram, Trapezoid, Line, Arrow, Polygon, Star, Heart }
+enum Align { Left, Center, Right }
+enum LaneSize { Auto, Small, Medium, Large }
+
+struct Media {
+    id: int
+    path: string
+    name: string
+    kind: MediaKind
+    length: long             // 0 for a still
+    rate_num: int
+    rate_den: int
+    width: int
+    height: int
+    sound: bool
+}
+
+struct Title {
+    text: string
+    family: string
+    size: float              // cap height, a share of the frame's height
+    bold: bool
+    italic: bool
+    color: int
+    opacity: float
+    align: Align
+    line_height: float
+    stroke: int
+    stroke_width: float
+    shadow: bool
+    plate: int               // the colour behind the words, -1 for none
+    plate_x: float
+    plate_y: float
+    plate_radius: float
+}
+
+struct Shape {
+    kind: ShapeKind
+    width: float             // shares of the frame's height
+    height: float            // 0: the figure's own proportion
+    radius: float
+    sides: int
+    points: int
+    inner: float
+    fill: int                // -1 for none
+    stroke: int
+    stroke_width: float
+}
+
+struct Param { key: string  value: float }
+struct Effect { id: int  package: string  on: bool  params: Param[] }
+
+struct Clip {
+    id: int
+    name: string
+    start: long
+    len: long
+    offset: long             // into its content, at the clip's own speed
+    content: Content
+    media: int
+    sound_only: bool
+    speed: float
+    title: Title
+    shape: Shape
+    x: float                 // from centred, shares of the frame
+    y: float
+    scale: float
+    rotation: float
+    opacity: float
+    flip_h: bool
+    flip_v: bool
+    volume: float
+    fade_in: long
+    fade_out: long
+    muted: bool
+    effects: Effect[]
+    dissolve: long           // how long it melts in from the clip before it
+}
+
+struct Lane { id: int  visible: bool  muted: bool  locked: bool  size: LaneSize  clips: Clip[] }
+
+struct Timeline { id: int  name: string  width: int  height: int  rate_num: int  rate_den: int  ground: int  lanes: Lane[] }
+
+struct Project { media: Media[]  timelines: Timeline[]  showing: int  next: int }
+
+new_title() -> Title {
+    return Title {
+        text: "Your text", family: "Hanken Grotesk", size: 0.09, bold: true, italic: false, color: 0xffffff, opacity: 1.0,
+        align: Align.Center, line_height: 1.2, stroke: 0x000000, stroke_width: 0.0, shadow: false,
+        plate: -1, plate_x: 0.02, plate_y: 0.012, plate_radius: 0.0
+    }
+}
+
+new_shape(kind: ShapeKind) -> Shape {
+    return Shape { kind: kind, width: 0.35, height: 0.0, radius: 0.0, sides: 6, points: 5, inner: 0.45, fill: 0xffffff, stroke: -1, stroke_width: 0.012 }
+}
+
+new_clip(id: int, content: Content, start: long, len: long) -> Clip {
+    Effect[] none_ = []
+    return Clip {
+        id: id, name: "", start: start, len: len, offset: 0, content: content, media: 0, sound_only: false, speed: 1.0,
+        title: new_title(), shape: new_shape(ShapeKind.Square), x: 0.0, y: 0.0, scale: 1.0, rotation: 0.0, opacity: 1.0,
+        flip_h: false, flip_v: false, volume: 1.0, fade_in: 0, fade_out: 0, muted: false, effects: none_, dissolve: 0
+    }
+}
+
+new_lane(id: int) -> Lane {
+    Clip[] none_ = []
+    return Lane { id: id, visible: true, muted: false, locked: false, size: LaneSize.Auto, clips: none_ }
+}
+
+new_timeline(id: int, name: string, width: int, height: int, num: int, den: int) -> Timeline {
+    Lane[] none_ = []
+    return Timeline { id: id, name: name, width: width, height: height, rate_num: num, rate_den: den, ground: 0x000000, lanes: none_ }
+}
+
+mint(p: *Project) -> int { id = p.next  p.next = id + 1  return id }
+
+// One timeline with three empty lanes.
+new_project(width: int, height: int, num: int, den: int) -> *Project {
+    p = heap.new(Project)
+    p.next = 1
+    t = new_timeline(mint(p), "Timeline 1", width, height, num, den)
+    for (i = 0; i < 3; i++) { t.lanes.push(new_lane(mint(p))) }
+    p.showing = t.id
+    p.timelines.push(t)
+    return p
+}
+
+// ── Copies that share nothing that can change ──────────────────────────────
+
+copy_clip(c: Clip) -> Clip {
+    k = c
+    Effect[] es = []
+    for e in c.effects {
+        Param[] ps = []
+        for v in e.params { ps.push(v) }
+        es.push(Effect { id: e.id, package: e.package, on: e.on, params: ps })
+    }
+    k.effects = es
+    return k
+}
+
+copy_lane(l: Lane) -> Lane {
+    Clip[] cs = []
+    for c in l.clips { cs.push(copy_clip(c)) }
+    return Lane { id: l.id, visible: l.visible, muted: l.muted, locked: l.locked, size: l.size, clips: cs }
+}
+
+copy_project(p: *Project) -> *Project {
+    q = heap.new(Project)
+    q.showing = p.showing
+    q.next = p.next
+    for m in p.media { q.media.push(m) }
+    for t in p.timelines {
+        k = new_timeline(t.id, t.name, t.width, t.height, t.rate_num, t.rate_den)
+        k.ground = t.ground
+        for l in t.lanes { k.lanes.push(copy_lane(l)) }
+        q.timelines.push(k)
+    }
+    return q
+}
+
+// ── Finding ────────────────────────────────────────────────────────────────
+
+media_index(p: *Project, id: int) -> int {
+    for (i = 0; i < p.media.len; i++) { if p.media[i].id == id { return i } }
+    return -1
+}
+
+timeline_index(p: *Project, id: int) -> int {
+    for (i = 0; i < p.timelines.len; i++) { if p.timelines[i].id == id { return i } }
+    return -1
+}
+
+// The timeline showing, by index.
+current(p: *Project) -> int {
+    i = timeline_index(p, p.showing)
+    if i < 0 { return 0 }
+    return i
+}
+
+lanes_of(p: *Project) -> int { return p.timelines[current(p)].lanes.len }
+
+// (lane, clip) on the timeline showing, or (-1, -1).
+find_clip(p: *Project, id: int) -> (int, int) {
+    t = current(p)
+    for (i = 0; i < p.timelines[t].lanes.len; i++) {
+        for (j = 0; j < p.timelines[t].lanes[i].clips.len; j++) { if p.timelines[t].lanes[i].clips[j].id == id { return i, j } }
+    }
+    return -1, -1
+}
+
+clip_end(c: Clip) -> long { return c.start + c.len }
+
+lane_end(l: Lane) -> long {
+    long end = 0
+    for c in l.clips { if clip_end(c) > end { end = clip_end(c) } }
+    return end
+}
+
+timeline_end(t: Timeline) -> long {
+    long end = 0
+    for l in t.lanes { e = lane_end(l)  if e > end { end = e } }
+    return end
+}
+
+// Whether anything on the lane but clip `but` is in [start, start + len).
+// Touching is not overlapping.
+overlaps(l: Lane, start: long, len: long, but: int) -> bool {
+    for c in l.clips { if c.id != but && c.start < start + len && start < clip_end(c) { return true } }
+    return false
+}
+
+// The first place at or after `from` with room for `len`.
+first_free(l: Lane, from: long, len: long) -> long {
+    long at = from
+    moved = true
+    while moved {
+        moved = false
+        for c in l.clips { if c.start < at + len && at < clip_end(c) { at = clip_end(c)  moved = true } }
+    }
+    return at
+}
+
+// Where in its file a clip is, `t` ticks along the timeline.
+source_at(c: Clip, t: long) -> long { return ((c.offset + t - c.start) * c.speed) as long }
+
+has_picture(p: *Project, c: Clip) -> bool {
+    if c.content != Content.Media { return true }
+    if c.sound_only { return false }
+    i = media_index(p, c.media)
+    return i >= 0 && p.media[i].kind != MediaKind.Audio
+}
+
+has_sound(p: *Project, c: Clip) -> bool {
+    if c.content != Content.Media { return false }
+    i = media_index(p, c.media)
+    return i >= 0 && p.media[i].sound
+}
+
+clip_name(p: *Project, c: Clip) -> string {
+    if c.name != "" { return c.name }
+    if c.content == Content.Title { return c.title.text }
+    if c.content == Content.Shape { return "Shape" }
+    if c.content == Content.Layer { return "Adjustment" }
+    i = media_index(p, c.media)
+    if i < 0 { return "Missing" }
+    return p.media[i].name
+}
+
+// ── Time ───────────────────────────────────────────────────────────────────
+
+seconds(t: long) -> float { return t / (SECOND * 1.0) }
+ticks(s: float) -> long { if s < 0.0 { return -ticks(-s) } return (s * SECOND + 0.5) as long }
+
+frame_len(t: Timeline) -> long { return SECOND * t.rate_den / t.rate_num }
+
+// The nearest frame.
+to_frame(t: Timeline, at: long) -> long {
+    long f = frame_len(t)
+    return (at + f / 2) / f * f
+}
+
+// "00:00:10:03": hours, minutes, seconds, frames.
+timecode(t: Timeline, at: long) -> string {
+    long f = at / frame_len(t)
+    long fps = (t.rate_num + t.rate_den / 2) / t.rate_den
+    long s = f / fps
+    return "${_two(s / 3600)}:${_two(s / 60 % 60)}:${_two(s % 60)}:${_two(f % fps)}"
+}
+
+_two(v: long) -> string { if v < 10 { return "0${v}" } return "${v}" }
+
+// ── The rules ──────────────────────────────────────────────────────────────
+
+// "" when the project keeps every rule, else the first it breaks. An edit that
+// breaks one is refused whole, so nothing after an edit need ask.
+check(p: *Project) -> string {
+    if p.timelines.len == 0 { return "a project has a timeline" }
+    if timeline_index(p, p.showing) < 0 { return "the timeline showing is one of the project's" }
+    for t in p.timelines {
+        if string.trim(t.name) == "" { return "a timeline has a name" }
+        if t.lanes.len == 0 { return "a timeline has a lane" }
+        for l in t.lanes {
+            for (i = 0; i < l.clips.len; i++) {
+                why = _check_clip(p, l.clips[i])
+                if why != "" { return why }
+                if overlaps(l, l.clips[i].start, l.clips[i].len, l.clips[i].id) { return "two clips on a lane do not overlap" }
+            }
+        }
+    }
+    return ""
+}
+
+_check_clip(p: *Project, c: Clip) -> string {
+    if c.start < 0 { return "a clip starts at zero or later" }
+    if c.len < MIN_LEN { return "a clip is at least a sixtieth of a second" }
+    if c.speed < MIN_SPEED || c.speed > MAX_SPEED { return "a speed is a sixteenth to sixteen times" }
+    if c.scale <= 0.0 { return "a scale is more than nothing" }
+    if c.opacity < 0.0 || c.opacity > 1.0 { return "an opacity is 0 to 1" }
+    if c.volume < 0.0 { return "a volume is not below zero" }
+    if c.fade_in < 0 || c.fade_out < 0 { return "a fade is not below zero" }
+    if c.content == Content.Media {
+        i = media_index(p, c.media)
+        if i < 0 { return "a clip's file is in the bin" }
+        m = p.media[i]
+        if c.offset < 0 { return "a clip shows nothing before its file starts" }
+        if m.kind != MediaKind.Image && source_at(c, clip_end(c)) > m.length + SLACK { return "a clip shows nothing past the end of its file" }
+        if c.sound_only && !m.sound { return "a file with no sound has none to cut" }
+    }
+    return ""
+}
+
+// A speed's rounding, never a frame.
+const SLACK: long = 16

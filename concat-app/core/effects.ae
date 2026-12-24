@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// effects.ae: the effects this port has: seven of the original's packages, by
+// their own names, with their own knobs. The inspector, the file and the
+// compositor read these; what each does to a pixel is in engine/grade.ae.
+
+exports ( ParamDef, EFFECT_COUNT, find, package_of, name_of, group_of, note_of, param_count, param_at, new_effect, value_of, value_text )
+
+import core.model (Effect, Param)
+
+struct ParamDef { key: string  label: string  lo: float  hi: float  start: float  step: float  unit: string }
+
+const EFFECT_COUNT: int = 7
+const PACKAGES[] = ["concat.exposure", "concat.contrast", "concat.saturation", "concat.mono", "concat.gaussian-blur", "concat.pixelate", "concat.vignette"]
+const NAMES[] = ["Exposure", "Contrast", "Saturation", "Mono", "Gaussian Blur", "Pixelate", "Vignette"]
+const GROUPS[] = ["Color", "Color", "Color", "Retro", "Blur", "Stylize", "Stylize"]
+const NOTES[] = [
+    "Brighter or darker by stops of light", "More or less contrast about middle grey", "Greyer or richer",
+    "Black and white through a coloured filter", "A soft, even blur", "Blocks of colour", "Darkened corners"
+]
+const FIRST[] = [0, 1, 2, 3, 5, 6, 7, 8]
+const PARAMS[] = [
+    ParamDef { key: "stops", label: "Exposure", lo: -4.0, hi: 4.0, start: 0.0, step: 0.05, unit: "EV" },
+    ParamDef { key: "amount", label: "Contrast", lo: -100.0, hi: 100.0, start: 0.0, step: 1.0, unit: "%" },
+    ParamDef { key: "amount", label: "Saturation", lo: -100.0, hi: 100.0, start: 0.0, step: 1.0, unit: "%" },
+    ParamDef { key: "colour", label: "Colour filter", lo: -100.0, hi: 100.0, start: 40.0, step: 1.0, unit: "%" },
+    ParamDef { key: "contrast", label: "Contrast", lo: 0.0, hi: 100.0, start: 40.0, step: 1.0, unit: "%" },
+    ParamDef { key: "radius", label: "Radius", lo: 1.0, hi: 50.0, start: 10.0, step: 1.0, unit: "px" },
+    ParamDef { key: "size", label: "Size", lo: 2.0, hi: 64.0, start: 16.0, step: 1.0, unit: "px" },
+    ParamDef { key: "strength", label: "Strength", lo: 10.0, hi: 100.0, start: 50.0, step: 1.0, unit: "%" }
+]
+
+find(package: string) -> int {
+    for (i = 0; i < EFFECT_COUNT; i++) { if PACKAGES[i] == package { return i } }
+    return -1
+}
+package_of(d: int) -> string { return PACKAGES[d] }
+name_of(d: int) -> string { return NAMES[d] }
+group_of(d: int) -> string { return GROUPS[d] }
+note_of(d: int) -> string { return NOTES[d] }
+param_count(d: int) -> int { return FIRST[d + 1] - FIRST[d] }
+param_at(d: int, i: int) -> ParamDef { return PARAMS[FIRST[d] + i] }
+
+new_effect(id: int, d: int) -> Effect {
+    Param[] ps = []
+    for (i = 0; i < param_count(d); i++) { r = param_at(d, i)  ps.push(Param { key: r.key, value: r.start }) }
+    return Effect { id: id, package: PACKAGES[d], on: true, params: ps }
+}
+
+value_of(e: Effect, key: string) -> float {
+    for v in e.params { if v.key == key { return v.value } }
+    return 0.0
+}
+
+value_text(r: ParamDef, v: float) -> string {
+    if r.step < 1.0 {
+        n = (v * 100.0 + 1000.5) as int - 1000
+        sign = ""
+        if n < 0 { sign = "−"  n = -n }
+        two = "${n % 100}"
+        if n % 100 < 10 { two = "0${two}" }
+        return "${sign}${n / 100}.${two}"
+    }
+    return "${(v + 1000.5) as int - 1000}"
+}

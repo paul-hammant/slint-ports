@@ -1,0 +1,248 @@
+// The document core: the rules, the edits, the history and the file.
+import core.document
+import core.edits
+import core.effects
+import core.model
+import core.model (Project, Media, MediaKind, Content, ShapeKind, Align, Clip)
+import core.project_file
+import std.spec
+import std.string
+
+const S: long = 705600000
+
+video(p: *Project, name: string, secs: int) -> int {
+    return edits.add_media(p, Media { id: 0, path: "/f/${name}", name: name, kind: MediaKind.Video, length: S * secs, rate_num: 30, rate_den: 1, width: 1920, height: 1080, sound: true })
+}
+
+// Ten seconds of video on the bottom lane from zero, a title over it from 2 to 5.
+cut() -> (*Project, int, int) {
+    p = model.new_project(1920, 1080, 30, 1)
+    m = video(p, "a.mp4", 10)
+    v = edits.place_media(p, m, 0, 0)
+    t = edits.place_title(p, 1, S * 2, "Hello")
+    return p, v, t
+}
+
+one(id: int) -> int[] { int[] out = []  out.push(id)  return out }
+
+clip(p: *Project, id: int) -> Clip {
+    i, j = model.find_clip(p, id)
+    return p.timelines[model.current(p)].lanes[i].clips[j]
+}
+
+count(p: *Project) -> int { n = 0  for l in p.timelines[model.current(p)].lanes { n = n + l.clips.len }  return n }
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "time") {
+        spec.it("reads as a timecode, and lands on frames") callback {
+            p = model.new_project(1920, 1080, 30, 1)
+            t = p.timelines[0]
+            spec.assert_str_eq(model.timecode(t, S * 3661 + S / 10), "01:01:01:03", "a tenth is three frames")
+            spec.assert_eq_long(model.to_frame(t, S / 30 + 5), S / 30, "the nearest frame")
+            ntsc = model.new_project(1920, 1080, 30000, 1001).timelines[0]
+            spec.assert_eq_long(model.frame_len(ntsc) * 30000 % (S * 1001), 0, "29.97 has a whole number of ticks to a frame")
+        }
+    }
+    spec.describe(fw, "placing") {
+        spec.it("goes up a lane when there is something there, and makes one when all are full") callback {
+            p, _v, _t = cut()
+            m = p.media[0].id
+            for (i = 0; i < 3; i++) { edits.place_media(p, m, 0, 0) }
+            spec.assert_eq(model.lanes_of(p), 5, "two lanes more")
+            spec.assert_str_eq(model.check(p), "", "nothing overlaps")
+        }
+        spec.it("takes a file once, a still for five seconds") callback {
+            p, _v, _t = cut()
+            spec.assert_eq(video(p, "a.mp4", 10), p.media[0].id, "the same file, the same id")
+            s = edits.add_media(p, Media { id: 0, path: "/f/s.png", name: "s.png", kind: MediaKind.Image, length: 0, rate_num: 1, rate_den: 1, width: 10, height: 10, sound: false })
+            id = edits.place_media(p, s, 0, S * 20)
+            spec.assert_eq_long(clip(p, id).len, edits.STILL_LEN, "five seconds")
+        }
+    }
+    spec.describe(fw, "trimming") {
+        spec.it("stops at the file's ends and at the next clip") callback {
+            p, v, _t = cut()
+            spec.assert_str_eq(edits.trim_end(p, v, S * 30), "", "asked for more than there is")
+            spec.assert_eq_long(clip(p, v).len, S * 10, "ten seconds is all")
+            edits.trim_start(p, v, S * 4)
+            c = clip(p, v)
+            spec.assert_true(c.start == S * 4 && c.offset == S * 4 && c.len == S * 6, "the picture stays put")
+            edits.trim_start(p, v, 0)
+            spec.assert_eq_long(clip(p, v).offset, 0, "let back out")
+            w = edits.place_media(p, p.media[0].id, 0, S * 10)
+            edits.trim_end(p, v, S * 5)
+            edits.trim_start(p, w, S * 2)
+            spec.assert_eq_long(clip(p, w).start, S * 10, "its file starts there")
+            edits.trim_end(p, v, S * 12)
+            spec.assert_eq_long(model.clip_end(clip(p, v)), S * 10, "up to the next clip")
+        }
+        spec.it("lets a title be any length, but not none") callback {
+            p, _v, t = cut()
+            edits.trim_end(p, t, S * 100)
+            spec.assert_eq_long(clip(p, t).len, S * 98, "as long as asked")
+            edits.trim_end(p, t, 0)
+            spec.assert_eq_long(clip(p, t).len, model.MIN_LEN, "a sixtieth at least")
+        }
+    }
+    spec.describe(fw, "cutting") {
+        spec.it("makes two that together show what one did") callback {
+            p, v, _t = cut()
+            spec.assert_str_eq(edits.split_clips(p, one(v), S * 4), "", "in the middle")
+            i, j = model.find_clip(p, v)
+            r = p.timelines[0].lanes[i].clips[j + 1]
+            spec.assert_eq_long(clip(p, v).len, S * 4, "four seconds")
+            spec.assert_true(r.start == S * 4 && r.offset == S * 4 && r.len == S * 6, "and the rest from there")
+            spec.assert_eq_long(model.source_at(r, S * 5), S * 5, "the same frame at five seconds")
+            spec.assert_contains(edits.split_clips(p, one(v), S * 4), "playhead", "an edge is not in it")
+        }
+        spec.it("refuses on a locked lane") callback {
+            p, v, _t = cut()
+            p.timelines[0].lanes[0].locked = true
+            spec.assert_contains(edits.split_clips(p, one(v), S), "locked", "split")
+            spec.assert_contains(edits.remove_clips(p, one(v)), "locked", "delete")
+            spec.assert_contains(edits.move_clips(p, one(v), S, 0), "locked", "move")
+        }
+    }
+    spec.describe(fw, "moving") {
+        spec.it("keeps the clips' places among themselves, across lanes") callback {
+            p, v, t = cut()
+            int[] both = []
+            both.push(v)
+            both.push(t)
+            spec.assert_str_eq(edits.move_clips(p, both, S, 1), "", "up one and on one")
+            i, _j = model.find_clip(p, v)
+            k, _l = model.find_clip(p, t)
+            spec.assert_true(i == 1 && k == 2, "both up")
+            spec.assert_eq_long(clip(p, t).start - clip(p, v).start, S * 2, "as far apart")
+        }
+        spec.it("refuses to land on another clip, before zero or under the bottom") callback {
+            p, v, _t = cut()
+            w = edits.place_media(p, p.media[0].id, 0, S * 10)
+            spec.assert_contains(edits.move_clips(p, one(w), -S, 0), "a clip there", "on another")
+            p2, v2, _t2 = cut()
+            spec.assert_contains(edits.move_clips(p2, one(v2), -S, 0), "zero", "before the start")
+            p3, v3, _t3 = cut()
+            spec.assert_contains(edits.move_clips(p3, one(v3), 0, -1), "no lane", "below")
+            spec.assert_true(v > 0, "")
+        }
+    }
+    spec.describe(fw, "speed, sound and copies") {
+        spec.it("twice as fast is half as long, over the same stretch of file") callback {
+            p, v, _t = cut()
+            edits.trim_start(p, v, S * 2)
+            spec.assert_str_eq(edits.set_speed(p, v, 2.0), "", "twice")
+            c = clip(p, v)
+            spec.assert_eq_long(c.len, S * 4, "half")
+            spec.assert_eq_long(model.source_at(c, c.start), S * 2, "from the same place")
+            spec.assert_eq_long(model.source_at(c, model.clip_end(c)), S * 10, "to the same place")
+            spec.assert_str_eq(model.check(p), "", "in the file")
+        }
+        spec.it("slower pushes along what is after it") callback {
+            p, v, _t = cut()
+            w = edits.place_media(p, p.media[0].id, 0, S * 10)
+            edits.set_speed(p, v, 0.5)
+            spec.assert_eq_long(clip(p, w).start, S * 20, "ten seconds on")
+            spec.assert_str_eq(model.check(p), "", "nothing overlaps")
+        }
+        spec.it("takes the sound out to a lane of its own") callback {
+            p, v, _t = cut()
+            spec.assert_str_eq(edits.detach_sound(p, v), "", "a video with sound")
+            l = p.timelines[0].lanes[0].clips
+            spec.assert_true(l.len == 1 && l[0].sound_only, "on a lane under it")
+            spec.assert_true(clip(p, v).muted, "and the video is silent")
+        }
+        spec.it("duplicates into the first room after") callback {
+            p, v, _t = cut()
+            edits.duplicate_clips(p, one(v))
+            edits.duplicate_clips(p, one(v))
+            spec.assert_eq_long(model.timeline_end(p.timelines[0]), S * 30, "one after another")
+        }
+        spec.it("dissolves only where two clips meet") callback {
+            p, v, _t = cut()
+            spec.assert_contains(edits.set_dissolve(p, v, S), "where one clip meets", "nothing before it")
+            w = edits.place_media(p, p.media[0].id, 0, S * 10)
+            spec.assert_str_eq(edits.set_dissolve(p, w, S), "", "a cut")
+        }
+    }
+    spec.describe(fw, "a document") {
+        spec.it("takes an edit that keeps the rules, and nothing of one that does not") callback {
+            p, v, _t = cut()
+            d = document.new_document(p)
+            before = project_file.to_text(d.project)
+            why = document.edit(d, "Break", "", 0, |q: *Project| {
+                q.timelines[0].name = "changed"
+                i, j = model.find_clip(q, v)
+                q.timelines[0].lanes[i].clips[j].start = -1
+                return ""
+            })
+            spec.assert_contains(why, "zero", "refused by a rule")
+            spec.assert_str_eq_diff(project_file.to_text(d.project), before, "and as it was")
+            spec.assert_false(document.can_undo(d), "with nothing to undo")
+        }
+        spec.it("undoes and redoes to the letter, a drag in one step") callback {
+            p, _v, t = cut()
+            d = document.new_document(p)
+            a = project_file.to_text(d.project)
+            for (i = 1; i <= 10; i++) { document.edit(d, "Move", "move", i * 16, |q: *Project| { return edits.move_clips(q, one(t), S / 10, 0) }) }
+            b = project_file.to_text(d.project)
+            spec.assert_eq_long(clip(d.project, t).start, S * 3, "a second along")
+            document.undo(d)
+            spec.assert_str_eq_diff(project_file.to_text(d.project), a, "undone at once")
+            document.redo(d)
+            spec.assert_str_eq_diff(project_file.to_text(d.project), b, "and done again")
+            spec.assert_true(document.is_dirty(d), "not saved")
+            document.undo(d)
+            spec.assert_false(document.is_dirty(d), "as it was opened")
+        }
+    }
+    spec.describe(fw, "a project file") {
+        spec.it("comes back whole") callback {
+            p, v, t = cut()
+            edits.place_shape(p, 1, S * 6, ShapeKind.Star)
+            edits.place_layer(p, 2, 0, "concat.exposure")
+            edits.add_effect(p, v, "concat.vignette")
+            edits.set_speed(p, v, 1.5)
+            w = edits.place_media(p, p.media[0].id, 0, model.clip_end(clip(p, v)))
+            edits.set_dissolve(p, w, S / 2)
+            edits.change_clips(p, one(t), |c: Clip| {
+                k = c
+                k.title.text = "Two \"lines\"\nof it"
+                k.title.plate = 0x102030
+                k.title.align = Align.Left
+                k.rotation = -12.5
+                k.fade_in = S / 4
+                return k
+            })
+            edits.add_timeline(p)
+            text = project_file.to_text(p)
+            q, err = project_file.from_text(text)
+            spec.assert_ok(err, "read")
+            spec.assert_str_eq_diff(project_file.to_text(q), text, "the same")
+            spec.assert_str_eq(project_file.left_out(text), "", "with nothing left out")
+        }
+        spec.it("reads the example in the original's own documentation") callback {
+            src = "{\"concat-project\":1,\"mint\":{\"0\":4},\"view\":{\"showing\":\"tl1\",\"tabs\":[\"tl1\"]},\"media\":{\"m3\":{\"path\":\"/footage/a.mp4\",\"name\":\"a.mp4\",\"length\":7056000000,\"rate\":{\"num\":30,\"den\":1},\"size\":{\"width\":1920,\"height\":1080},\"has_sound\":true}},\"sequences\":{\"tl1\":{\"name\":\"Timeline 1\",\"frame\":{\"width\":1920,\"height\":1080,\"rate\":{\"num\":30,\"den\":1}}}},\"lanes\":{\"t2\":{\"sequence\":\"tl1\",\"order\":\"i\"}},\"items\":{\"c4\":{\"lane\":\"t2\",\"start\":0,\"len\":1411200000,\"content\":{\"media\":{\"media\":\"m3\"}},\"sound\":{\"volume\":0.5}}}}"
+            p, err = project_file.from_text(src)
+            spec.assert_ok(err, "opened")
+            c = clip(p, 4)
+            spec.assert_true(c.len == S * 2 && c.volume == 0.5 && c.media == 3, "a two second clip at half volume")
+            spec.assert_eq(model.mint(p), 5, "and the next id is past them all")
+        }
+        spec.it("refuses what is not one, is later, or breaks a rule") callback {
+            _a, e1 = project_file.from_text("{}")
+            spec.assert_err_contains(e1, "not a Concat", "no edition")
+            _b, e2 = project_file.from_text("{\"concat-project\":2}")
+            spec.assert_err_contains(e2, "later edition", "edition 2")
+            _c, e3 = project_file.from_text("{\"concat-project\":1}")
+            spec.assert_err_contains(e3, "damaged", "no timeline")
+        }
+        spec.it("names what it does not keep") callback {
+            p, _v, _t = cut()
+            text = string.replace_all(project_file.to_text(p), "\"items\":{\n", "\"fonts\":[1],\n\"items\":{\n\"c900\":{\"lane\":\"t2\",\"start\":0,\"len\":1,\"content\":{\"nest\":{}},\"masks\":[],\"picture\":{\"scale\":{\"value\":1,\"keys\":[]}},\"effects\":[{\"package\":\"concat.vhs\"}]},\n")
+            lost = project_file.left_out(text)
+            for w in ["fonts", "masks", "keyframes", "a nest clip", "concat.vhs"] { spec.assert_contains(lost, w, w) }
+        }
+    }
+    return spec.run_summary(fw)
+}

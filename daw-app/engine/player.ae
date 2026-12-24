@@ -2,104 +2,61 @@
 // SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
 // Ported to Aether from github.com/devicedaw/device at 2988be7.
 //
-// player.ae: play, stop, loop, and where the song is. It keeps the sound
-// card's queue a little ahead of what is heard.
+// player.ae: the song on the transport. It knows ticks and the project's loop;
+// the transport under it knows frames and the sound card.
 
-exports ( Player, new_player, play, stop, toggle, locate, pump, position_ticks, AHEAD_MS )
+exports ( Player, new_player, play, stop, toggle, locate, pump, position_ticks, is_playing )
 
 import core.model
 import core.model (Project)
 import engine.render
 import engine.render (Renderer)
 import soundkit.speaker (Output)
+import soundkit.transport
+import soundkit.transport (Transport)
 
-const AHEAD_MS: int = 80
-
-struct Player {
-    out: Output
-    r: *Renderer
-    playing: bool
-    next: long           // the next frame of the song to render
-    origin: long         // where the song was when play was pressed
-}
+struct Player { at: *Transport  r: *Renderer  song: *Project }
 
 new_player(r: @keep *Renderer, out: @keep Output) -> *Player {
-    p = heap.new(Player)
-    p.r = r
-    p.out = out
-    return p
+    pl = heap.new(Player)
+    pl.r = r
+    pl.at = transport.new_transport(r.rate, out) callback |from: long, n: int, l: float[], b: float[]| {
+        render.render_block(r, pl.song, from, n, l, b)
+    }
+    return pl
 }
 
-play(pl: *Player) {
-    if pl.playing { return }
-    render.reset(pl.r)
-    pl.playing = true
-    pl.origin = pl.next
-}
+is_playing(pl: *Player) -> bool { return pl.at.playing }
 
-stop(pl: *Player, p: *Project) {
-    if !pl.playing { return }
-    // The song is where it was heard to stop, not where rendering had got to.
-    heard = position_frames(pl, p)
-    pl.playing = false
-    f = pl.out.flush
-    call(f)
-    pl.next = heard
+_frames(pl: *Player, p: *Project, tick: long) -> long { return (model.ticks_to_seconds(p, tick) * pl.r.rate + 0.5) as long }
+
+// From silence: no tail of the last time is heard.
+play(pl: *Player) { if !pl.at.playing { render.reset(pl.r)  transport.play(pl.at) } }
+
+stop(pl: *Player) {
+    if !pl.at.playing { return }
+    transport.stop(pl.at)
     render.reset(pl.r)          // and the meters fall
 }
 
-toggle(pl: *Player, p: *Project) { if pl.playing { stop(pl, p) } else { play(pl) } }
+toggle(pl: *Player) { if pl.at.playing { stop(pl) } else { play(pl) } }
 
 locate(pl: *Player, p: *Project, tick: long) {
-    f = pl.out.flush
-    if pl.playing { call(f)  render.reset(pl.r) }
-    long t = tick
-    if t < 0 { t = 0 }
-    pl.next = (model.ticks_to_seconds(p, t) * pl.r.rate + 0.5) as long
+    if pl.at.playing { render.reset(pl.r) }
+    transport.locate(pl.at, _frames(pl, p, tick))
 }
 
-_loop(pl: *Player, p: *Project) -> (long, long) {
-    long a = (model.ticks_to_seconds(p, p.loop_start) * pl.r.rate + 0.5) as long
-    long b = (model.ticks_to_seconds(p, p.loop_end) * pl.r.rate + 0.5) as long
-    return a, b
+// The loop and the tempo are the project's as it is now: both can change while
+// it plays.
+pump(pl: *Player, p: @keep *Project) {
+    pl.song = p
+    _loop(pl, p)
+    transport.pump(pl.at)
 }
 
-// Top the queue up. Called from a timer while the song plays.
-pump(pl: *Player, p: *Project) {
-    if !pl.playing { return }
-    want = pl.r.rate * AHEAD_MS / 1000
-    q = pl.out.queued
-    push = pl.out.push
-    int held = call(q)
-    a, b = _loop(pl, p)
-    while held < want {
-        n = render.BLOCK
-        inside = p.loop_on && pl.next >= a && pl.next < b
-        if inside && pl.next + n > b { n = (b - pl.next) as int }
-        l = make([]float, n)
-        r = make([]float, n)
-        render.render_block(pl.r, p, pl.next, n, l, r)
-        int took = call(push, l, r, n)
-        if took <= 0 { return }
-        pl.next = pl.next + took
-        if inside && pl.next >= b { pl.next = a }
-        held = held + took
-    }
-}
-
-// The frame being heard: what was rendered less what is still queued, which
-// may be on the other side of the loop's turn.
-position_frames(pl: *Player, p: *Project) -> long {
-    if !pl.playing { return pl.next }
-    q = pl.out.queued
-    int held = call(q)
-    long at = pl.next - held
-    a, b = _loop(pl, p)
-    if p.loop_on && pl.next >= a && pl.next < b && at < a && pl.origin >= a { at = b - (a - at) }
-    if at < 0 { at = 0 }
-    return at
-}
+_loop(pl: *Player, p: *Project) { transport.set_loop(pl.at, p.loop_on, _frames(pl, p, p.loop_start), _frames(pl, p, p.loop_end)) }
 
 position_ticks(pl: *Player, p: *Project) -> long {
-    return model.seconds_to_ticks(p, position_frames(pl, p) / (pl.r.rate * 1.0))
+    _loop(pl, p)
+    return model.seconds_to_ticks(p, transport.position(pl.at) / (pl.r.rate * 1.0))
 }

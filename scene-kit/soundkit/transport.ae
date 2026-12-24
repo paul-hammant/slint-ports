@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// transport.ae: play, stop, loop, and where the sound is, in frames. It keeps an
+// Output's queue a little ahead of what is heard, so where the song is comes
+// from the sound card's own clock.
+
+exports ( Transport, new_transport, play, stop, locate, set_loop, pump, position, AHEAD_MS, BLOCK )
+
+import soundkit.speaker (Output)
+
+const AHEAD_MS: int = 80
+const BLOCK: int = 512
+
+struct Transport {
+    out: Output
+    rate: int
+    fill: fn             // |from: long, n: int, l: float[], r: float[]| { }
+    playing: bool
+    next: long           // the next frame to make
+    origin: long         // where play was pressed
+    looping: bool
+    a: long              // the loop, [a, b)
+    b: long
+}
+
+new_transport(rate: int, out: @keep Output, fill: @keep fn) -> *Transport {
+    t = heap.new(Transport)
+    t.rate = rate
+    t.out = out
+    t.fill = fill
+    return t
+}
+
+play(t: *Transport) {
+    if t.playing { return }
+    t.playing = true
+    t.origin = t.next
+}
+
+_flush(t: *Transport) { f = t.out.flush  call(f) }
+
+// It stops where it was heard to, not where the making had got to.
+stop(t: *Transport) {
+    if !t.playing { return }
+    heard = position(t)
+    t.playing = false
+    _flush(t)
+    t.next = heard
+}
+
+locate(t: *Transport, frame: long) {
+    if t.playing { _flush(t) }
+    t.next = frame
+    if frame < 0 { t.next = 0 }
+    t.origin = t.next
+}
+
+set_loop(t: *Transport, on: bool, a: long, b: long) { t.looping = on && b > a  t.a = a  t.b = b }
+
+// Top the queue up. Called from a timer while it plays.
+pump(t: *Transport) {
+    if !t.playing { return }
+    want = t.rate * AHEAD_MS / 1000
+    q = t.out.queued
+    push = t.out.push
+    fill = t.fill
+    int held = call(q)
+    while held < want {
+        n = BLOCK
+        inside = t.looping && t.next >= t.a && t.next < t.b
+        if inside && t.next + n > t.b { n = (t.b - t.next) as int }
+        l = make([]float, n)
+        r = make([]float, n)
+        call(fill, t.next, n, l, r)
+        int took = call(push, l, r, n)
+        if took <= 0 { return }
+        t.next = t.next + took
+        if inside && t.next >= t.b { t.next = t.a }
+        held = held + took
+    }
+}
+
+// The frame being heard: what was made less what is still queued, which may be
+// on the other side of the loop's turn.
+position(t: *Transport) -> long {
+    if !t.playing { return t.next }
+    q = t.out.queued
+    int held = call(q)
+    long at = t.next - held
+    if t.looping && t.next >= t.a && t.next < t.b && at < t.a && t.origin >= t.a { at = t.b - (t.a - at) }
+    if at < 0 { at = 0 }
+    return at
+}

@@ -17,14 +17,17 @@ import core.command (Command)
 const COALESCE_MS: long = 750
 const MAX_HISTORY: int = 1000
 
-struct Entry { label: string  redo: Command  undo: Command  key: string  at: long }
+// `before` and `after` name the states it goes between: no two states a document
+// has been in share a number.
+struct Entry { label: string  redo: Command  undo: Command  key: string  at: long  before: int  after: int }
 
 struct Document {
     project: *Project
     done: Entry[]
     undone: Entry[]
-    revision: int
-    saved: int
+    mark: int            // the state it is in
+    marks: int           // how many have been given out
+    saved: int           // the state that was saved
 }
 
 new_document(p: *Project) -> *Document {
@@ -38,7 +41,9 @@ new_document(p: *Project) -> *Document {
 execute(d: *Document, c: Command, now: long) -> string {
     back, err = command.apply(d.project, c)
     if err != "" { return err }
-    d.revision = d.revision + 1
+    was = d.mark
+    d.marks = d.marks + 1
+    d.mark = d.marks
     Entry[] nothing = []
     d.undone = nothing
     key = command.coalesce_key(c)
@@ -47,10 +52,11 @@ execute(d: *Document, c: Command, now: long) -> string {
         if d.done[n - 1].key == key && now - d.done[n - 1].at <= COALESCE_MS {
             d.done[n - 1].redo = c
             d.done[n - 1].at = now
+            d.done[n - 1].after = d.mark
             return ""
         }
     }
-    d.done.push(Entry { label: command.label(c), redo: c, undo: back, key: key, at: now })
+    d.done.push(Entry { label: command.label(c), redo: c, undo: back, key: key, at: now, before: was, after: d.mark })
     if d.done.len > MAX_HISTORY {
         Entry[] kept = []
         for (i = 1; i < d.done.len; i++) { kept.push(d.done[i]) }
@@ -80,7 +86,7 @@ undo(d: *Document) -> string {
     d.done = _without_last(d.done)
     e.key = ""
     d.undone.push(e)
-    d.revision = d.revision - 1
+    d.mark = e.before
     return ""
 }
 
@@ -93,7 +99,7 @@ redo(d: *Document) -> string {
     d.undone = _without_last(d.undone)
     e.undo = back
     d.done.push(e)
-    d.revision = d.revision + 1
+    d.mark = e.after
     return ""
 }
 
@@ -110,5 +116,5 @@ redo_label(d: *Document) -> string {
     return d.undone[d.undone.len - 1].label
 }
 
-is_dirty(d: *Document) -> bool { return d.revision != d.saved }
-mark_saved(d: *Document) { d.saved = d.revision }
+is_dirty(d: *Document) -> bool { return d.mark != d.saved }
+mark_saved(d: *Document) { d.saved = d.mark }
