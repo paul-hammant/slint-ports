@@ -7,9 +7,12 @@
 
 exports ( preview_pane, stage_of )
 
+import core.animate
 import core.model
-import core.model (Clip, Content, Timeline)
+import core.model (Clip, Content, Timeline, Mask, MaskShape)
 import engine.compose
+import engine.mask_frame
+import engine.mask_frame (Grip)
 import engine.picture (Picture)
 import scenekit.menu
 import scenekit.menu (MenuItem)
@@ -20,6 +23,7 @@ import std.math
 import ui.editor
 import ui.editor (Editor)
 import ui.icons
+import ui.keying
 import ui.tokens
 import ui.widgets (icon_button, choice, icon)
 
@@ -78,7 +82,7 @@ _stage(_ctx: ptr, ed: *Editor, tl: Timeline, w: float, h: float) {
                 for (i = 0; i < l.clips.len; i++) {
                     c = l.clips[i]
                     if t >= c.start && t < model.clip_end(c) && c.content != Content.Layer && model.has_picture(p, c) && !editor.is_selected(ed, c.id) {
-                        cx, cy, bw, bh = compose.clip_box(p, c, fw, fh, ed.fonts)
+                        cx, cy, bw, bh = compose.clip_box(p, animate.posed(c, t), fw, fh, ed.fonts)
                         element(cx - bw / 2.0, cy - bh / 2.0, bw, bh) {
                             id = c.id
                             sf = scene.surface_of()
@@ -89,10 +93,14 @@ _stage(_ctx: ptr, ed: *Editor, tl: Timeline, w: float, h: float) {
             }
         }
     }
-    c, one = editor.one_selected(ed)
+    c, one = keying.posed(ed)
     long at = editor.playhead(ed)
     if one && at >= c.start && at < model.clip_end(c) && c.content != Content.Layer && model.has_picture(editor.project(ed), c) {
-        element(_ctx, x, y, fw, fh) { _box(ed, c, fw, fh) }
+        element(_ctx, x, y, fw, fh) {
+            _box(ed, c, fw, fh)
+            m, any = keying.current_mask(ed, c)
+            if any { _mask(ed, c, m, fw, fh) }
+        }
     }
 }
 
@@ -119,7 +127,8 @@ _box(_ctx: ptr, ed: *Editor, c: Clip, fw: float, fh: float) {
                 if phase == scene.DRAG_END { editor.end_drag(ed)  return }
                 nx = _catch(c.x + (mx - from_x) / fw, fw)
                 ny = _catch(c.y + (my - from_y) / fh, fh)
-                _shape(ed, "Position", c.id, |k: Clip| { v = k  v.x = nx  v.y = ny  return v })
+                keying.drag_number(ed, "Position", animate.of_clip("offset_x"), nx)
+                keying.drag_number(ed, "Position", animate.of_clip("offset_y"), ny)
             }
             double_clicked() callback {
                 if c.content == Content.Title { editor.ask(ed, "Text", c.title.text) callback |s: string| { editor.change(ed, "Text", |k: Clip| { v = k  v.title.text = s  return v }) } }
@@ -143,7 +152,7 @@ _box(_ctx: ptr, ed: *Editor, c: Clip, fw: float, fh: float) {
                     s = c.scale * math.sqrt(dx * dx + dy * dy) / math.sqrt(hw * hw + hh * hh)
                     if s < 0.02 { s = 0.02 }
                     if s > 20.0 { s = 20.0 }
-                    _shape(ed, "Scale", c.id, |k: Clip| { v = k  v.scale = s  return v })
+                    keying.drag_number(ed, "Scale", animate.of_clip("scale"), s)
                 }
             }
         }
@@ -160,7 +169,7 @@ _box(_ctx: ptr, ed: *Editor, c: Clip, fw: float, fh: float) {
                 a = math.atan2(sx - 9.0 + mx - cx, cy - (sy - 9.0 + my)) / RAD
                 a = math.floor(a + 0.5)
                 for q in [-180.0, -90.0, 0.0, 90.0, 180.0] { if math.abs_float(a - q) < 3.0 { a = q } }
-                _shape(ed, "Turn", c.id, |k: Clip| { v = k  v.rotation = a  return v })
+                keying.drag_number(ed, "Turn", animate.of_clip("rotation"), a)
             }
         }
     }
@@ -174,9 +183,42 @@ const CORNERS[] = ["top left", "top right", "bottom right", "bottom left"]
 // Middle, when that near it.
 _catch(v: float, across: float) -> float { if math.abs_float(v) * across < 6.0 { return 0.0 } return v }
 
-_shape(ed: *Editor, label: string, id: int, f: fn) {
-    if !editor.is_selected(ed, id) { return }
-    editor.drag_change(ed, label, f)
+const GRIPS[] = ["Move mask", "Mask width", "Mask height", "Mask size", "Turn mask", "Feather mask"]
+const GRIP_OF[] = [Grip.Move, Grip.Width, Grip.Height, Grip.Corner, Grip.Turn, Grip.Feather]
+
+// The mask being worked on: its outline and what it is held by.
+_mask(_ctx: ptr, ed: *Editor, c: Clip, m: Mask, fw: float, fh: float) {
+    cx, cy, bw, bh = compose.clip_box(editor.project(ed), c, fw, fh, ed.fonts)
+    f = mask_frame.place(m, cx, cy, bw, bh, c.rotation)
+    ls = mask_frame.outline(f)
+    for (i = 0; i < ls.len; i = i + 4) { line_at(_ctx, ls[i], ls[i + 1], ls[i + 2], ls[i + 3], 3.0, 0x000000, 0.8) }
+    for (i = 0; i < ls.len; i = i + 4) { line_at(_ctx, ls[i], ls[i + 1], ls[i + 2], ls[i + 3], 1.25, tokens.WHITE, 1.0) }
+    for (i = 0; i < GRIPS.len; i++) {
+        g = GRIP_OF[i]
+        has = true
+        if m.shape == MaskShape.Linear && (g == Grip.Width || g == Grip.Height || g == Grip.Corner) { has = false }
+        if m.shape == MaskShape.Mirror && (g == Grip.Width || g == Grip.Corner) { has = false }
+        if has {
+            gx, gy = mask_frame.grip_at(f, g)
+            name = GRIPS[i]
+            element(_ctx, gx - 9.0, gy - 9.0, 18.0, 18.0) {
+                round = g == Grip.Move || g == Grip.Turn || g == Grip.Feather
+                if round { circle(9.0, 9.0, 6.0, 0x000000)  circle(9.0, 9.0, 4.8, tokens.ACCENT) } else { wash(4.0, 4.0, 10.0, 10.0, 2.0, 0x000000, 1.0)  wash(5.0, 5.0, 8.0, 8.0, 1.5, tokens.ACCENT, 1.0) }
+                if g == Grip.Feather { circle(9.0, 9.0, 2.8, 0x000000) }
+                touch_area(name) {
+                    ax = 0.0
+                    ay = 0.0
+                    dragged() callback |phase: int, mx: float, my: float| {
+                        x = gx - 9.0 + mx
+                        y = gy - 9.0 + my
+                        if phase == scene.DRAG_START { ax = x  ay = y  editor.begin_drag(ed)  return }
+                        if phase == scene.DRAG_END { editor.end_drag(ed)  return }
+                        keying.drag_mask(ed, m, mask_frame.dragged(f, g, ax, ay, x, y))
+                    }
+                }
+            }
+        }
+    }
 }
 
 // ── Transport ──────────────────────────────────────────────────────────────

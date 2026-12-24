@@ -9,6 +9,8 @@
 
 exports ( Picture, Path, new_picture, fill, clear, pixel, over, blend_all, new_path, move_to, line_to, end_path, fill_path, box_blur )
 
+import engine.mask
+import engine.mask (Stack)
 import std.math
 
 struct Picture { w: int  h: int  px: byte[] }
@@ -64,8 +66,8 @@ _blend(px: byte[], i: int, r: int, g: int, b: int, a: int) {
 
 // `src` onto `dst`: its middle at (cx, cy), `w` by `h` there, turned `degrees`
 // clockwise. Each pixel under it is looked up in the source between its four
-// nearest.
-over(dst: Picture, src: Picture, cx: float, cy: float, w: float, h: float, degrees: float, opacity: float, flip_h: bool, flip_v: bool) {
+// nearest, and is as strong as the masks in `cut` leave it.
+over(dst: Picture, src: Picture, cx: float, cy: float, w: float, h: float, degrees: float, opacity: float, flip_h: bool, flip_v: bool, cut: Stack) {
     if w < 0.5 || h < 0.5 || src.w < 1 || src.h < 1 { return }
     a = degrees * 0.017453292519943295
     co = math.cos(a)
@@ -81,6 +83,7 @@ over(dst: Picture, src: Picture, cx: float, cy: float, w: float, h: float, degre
     if flip_h { sx = -sx }
     if flip_v { sy = -sy }
     strength = (opacity * 256.0 + 0.5) as int
+    masked = mask.cuts(cut)
     from = src.px
     to = dst.px
     lim_x = src.w - 1
@@ -121,7 +124,16 @@ over(dst: Picture, src: Picture, cx: float, cy: float, w: float, h: float, degre
                     r = ((from[p00] as int) * w00 + (from[p01] as int) * w01 + (from[p10] as int) * w10 + (from[p11] as int) * w11) >> 16
                     g = ((from[p00 + 1] as int) * w00 + (from[p01 + 1] as int) * w01 + (from[p10 + 1] as int) * w10 + (from[p11 + 1] as int) * w11) >> 16
                     b = ((from[p00 + 2] as int) * w00 + (from[p01 + 2] as int) * w01 + (from[p10 + 2] as int) * w10 + (from[p11 + 2] as int) * w11) >> 16
-                    _blend(to, at, r, g, b, ((al >> 16) * strength) >> 8)
+                    a_ = ((al >> 16) * strength) >> 8
+                    if masked {
+                        // As it is seen: across the picture once it is flipped.
+                        mu = (u / 256.0 + 0.5) / src.w
+                        mv = (v / 256.0 + 0.5) / src.h
+                        if flip_h { mu = 1.0 - mu }
+                        if flip_v { mv = 1.0 - mv }
+                        a_ = (a_ * mask.coverage(cut, mu, mv) + 0.5) as int
+                    }
+                    _blend(to, at, r, g, b, a_)
                 }
             }
             u = u + du

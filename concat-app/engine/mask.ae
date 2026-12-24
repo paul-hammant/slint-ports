@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// mask.ae: how much of a picture its masks keep, as a signed distance from each
+// shape's edge: no texture, and sharp at any size. Lengths are shares of the
+// picture's shorter side, which is what makes a circle round on any picture and
+// a feather as soft in a small preview as in the film. Below zero is inside.
+
+exports ( Stack, Cut, new_stack, whole, cuts, coverage, distance, smoothstep, MOST )
+
+import core.model
+import core.model (Mask, MaskShape, MaskMode)
+import std.math
+
+// The most that cut one picture; the rest are left out, as the original does.
+const MOST: int = 8
+
+// One mask with all that is the same for every pixel worked out.
+struct Cut {
+    shape: MaskShape
+    mode: MaskMode
+    invert: bool
+    band: float              // across which it falls from all to nothing
+    radius: float
+    x: float
+    y: float
+    hw: float
+    hh: float
+    co: float
+    si: float
+    aw: float                // the picture's sides over its shorter one
+    ah: float
+    opacity: float
+    grow: float
+}
+
+struct Stack { cuts: Cut[] }
+
+_held(v: float, lo: float, hi: float) -> float {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    return v
+}
+
+_low(a: float, b: float) -> float { if a < b { return a } return b }
+_high(a: float, b: float) -> float { if a > b { return a } return b }
+
+// The masks over a picture drawn `w` by `h` pixels. A hard edge is still a pixel
+// wide, so that it is smooth and not a stair.
+new_stack(ms: Mask[], w: float, h: float) -> Stack {
+    Cut[] out = []
+    short = _high(_low(w, h), 1.0)
+    for m in ms {
+        if m.mode != MaskMode.Off && out.len < MOST {
+            k = _high(m.scale, 0.001)
+            hw = _high(_high(m.width, 0.001) * k / 2.0, 0.0001)
+            hh = _high(_high(m.height, 0.001) * k / 2.0, 0.0001)
+            a = m.rotation * 0.017453292519943295
+            out.push(Cut {
+                shape: m.shape, mode: m.mode, invert: m.invert,
+                band: _high(_held(m.feather, 0.0, 1.0) * 0.5, 1.0 / short), radius: _held(m.roundness, 0.0, 1.0) * _low(hw, hh),
+                x: m.x, y: m.y, hw: hw, hh: hh, co: math.cos(a), si: math.sin(a), aw: w / short, ah: h / short,
+                opacity: _held(m.opacity, 0.0, 1.0), grow: _held(m.expand, -0.5, 0.5)
+            })
+        }
+    }
+    return Stack { cuts: out }
+}
+
+whole() -> Stack { Cut[] none_ = []  return Stack { cuts: none_ } }
+cuts(s: Stack) -> bool { return s.cuts.len > 0 }
+
+smoothstep(a: float, b: float, x: float) -> float {
+    t = _held((x - a) / (b - a), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+}
+
+_covered(c: Cut, u: float, v: float) -> float {
+    dx = (u - 0.5 - c.x) * c.aw
+    dy = (v - 0.5 - c.y) * c.ah
+    d = distance(c.shape, dx * c.co + dy * c.si, -dx * c.si + dy * c.co, c.hw, c.hh, c.radius) - c.grow
+    kept = 1.0 - smoothstep(-c.band * 0.5, c.band * 0.5, d)
+    if c.invert { return 1.0 - kept }
+    return kept
+}
+
+// How much is kept at (u, v), 0 to 1 across the picture as it is seen. The first
+// that cuts starts from nothing when it adds and from everything otherwise.
+coverage(s: Stack, u: float, v: float) -> float {
+    n = s.cuts.len
+    if n == 0 { return 1.0 }
+    kept = 1.0
+    if s.cuts[0].mode == MaskMode.Add { kept = 0.0 }
+    for (i = 0; i < n; i++) {
+        c = s.cuts[i]
+        some = _covered(c, u, v) * c.opacity
+        if c.mode == MaskMode.Add { kept = kept + some - kept * some }
+        if c.mode == MaskMode.Subtract { kept = kept * (1.0 - some) }
+        if c.mode == MaskMode.Intersect { kept = kept * (1.0 - c.opacity + some) }
+    }
+    return kept
+}
+
+// ── The shapes ─────────────────────────────────────────────────────────────
+
+_length(x: float, y: float) -> float { return math.sqrt(x * x + y * y) }
+
+// From the edge of a shape in a box of half sides `hw` and `hh`, at a point from
+// its middle, y down.
+distance(shape: MaskShape, x: float, y: float, hw: float, hh: float, radius: float) -> float {
+    if shape == MaskShape.Linear { return y }
+    if shape == MaskShape.Mirror { return math.abs_float(y) - hh }
+    if shape == MaskShape.Circle { return _ellipse(x, y, hw, hh) }
+    if shape == MaskShape.Rectangle {
+        qx = math.abs_float(x) - hw + radius
+        qy = math.abs_float(y) - hh + radius
+        return _length(_high(qx, 0.0), _high(qy, 0.0)) + _low(_high(qx, qy), 0.0) - radius
+    }
+    if shape == MaskShape.Heart {
+        // Its own frame: y up, its point at the origin, fitted to the box.
+        side = 0.6035534
+        mid = 0.5517767
+        return _heart(x / hw * side, mid - y / hh * mid) * _low(hw / side, hh / mid)
+    }
+    return _star(x / hw, -y / hh) * _low(hw, hh)
+}
+
+// Exact on a circle, and at the edge of any; elsewhere near enough for a feather.
+_ellipse(x: float, y: float, rx: float, ry: float) -> float {
+    k0 = _length(x / rx, y / ry)
+    k1 = _length(x / (rx * rx), y / (ry * ry))
+    if k1 <= 0.000000001 { return -_low(rx, ry) }
+    return k0 * (k0 - 1.0) / k1
+}
+
+// Inigo Quilez's heart and star, as the original has them.
+_heart(px: float, y: float) -> float {
+    x = math.abs_float(px)
+    if y + x > 1.0 { return _length(x - 0.25, y - 0.75) - 0.35355339059327373 }
+    m = _high(x + y, 0.0) * 0.5
+    a = x * x + (y - 1.0) * (y - 1.0)
+    b = (x - m) * (x - m) + (y - m) * (y - m)
+    d = math.sqrt(_low(a, b))
+    if x < y { return -d }
+    return d
+}
+
+const KX: float = 0.809017
+const KY: float = -0.58778524
+const INNER: float = 0.45
+
+_star(sx: float, sy: float) -> float {
+    x = math.abs_float(sx)
+    y = sy
+    d = _high(KX * x + KY * y, 0.0) * 2.0
+    x = x - d * KX
+    y = y - d * KY
+    d = _high(-KX * x + KY * y, 0.0) * 2.0
+    x = math.abs_float(x + d * KX)
+    y = y - d * KY - 1.0
+    bx = -INNER * KY
+    by = INNER * KX - 1.0
+    h = _held((x * bx + y * by) / (bx * bx + by * by), 0.0, 1.0)
+    far = _length(x - bx * h, y - by * h)
+    if y * bx - x * by < 0.0 { return -far }
+    return far
+}

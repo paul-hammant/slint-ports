@@ -9,8 +9,8 @@
 // sample rate divides it, so a cut on a frame is exactly on it.
 
 exports (
-    SECOND, MediaKind, Content, ShapeKind, Align, LaneSize, Media, Title, Shape, Effect, Param, Clip, Lane, Timeline, Project,
-    new_project, new_clip, new_title, new_shape, new_lane, new_timeline, mint, copy_project, copy_lane, copy_clip, current,
+    SECOND, MediaKind, Content, ShapeKind, Align, LaneSize, Media, Title, Shape, Effect, Param, Key, Track, Mask, MaskShape, MaskMode, Clip, Lane, Timeline, Project,
+    new_project, new_clip, new_title, new_shape, new_mask, new_lane, new_timeline, mint, copy_project, copy_lane, copy_clip, copy_tracks, current,
     media_index, timeline_index, find_clip, clip_end, lane_end, timeline_end, overlaps, source_at, first_free,
     seconds, ticks, frame_len, to_frame, timecode, from_timecode, has_picture, has_sound, clip_name, check, lanes_of, MIN_LEN, MAX_SPEED, MIN_SPEED
 )
@@ -74,7 +74,42 @@ struct Shape {
 }
 
 struct Param { key: string  value: float }
-struct Effect { id: int  package: string  on: bool  params: Param[] }
+struct Effect { id: int  package: string  on: bool  params: Param[]  tracks: Track[] }
+
+// A number that changes over its clip: its keys in order, no two at an instant.
+// `at` is on the clip's content axis (`offset` is where that starts to show), so
+// trimming, splitting and moving a clip leave its keys where they are in its
+// picture. (x1, y1) and (x2, y2) are how it is come to from the key before: the
+// two middle points of a cubic from (0, 0) to (1, 1), as CSS's timings are.
+struct Key { at: long  value: float  x1: float  y1: float  x2: float  y2: float }
+
+// The keys of the number of that name; one with none has no track. Without them
+// the number is its field's, and is again when they are taken off.
+struct Track { name: string  keys: Key[] }
+
+enum MaskShape { Linear, Mirror, Circle, Rectangle, Heart, Star }
+enum MaskMode { Add, Subtract, Intersect, Off }
+
+// A shape that keeps part of a clip's picture, or takes part away. It is on the
+// picture as it is seen, flips and all, and goes where the clip goes.
+struct Mask {
+    id: int
+    name: string
+    shape: MaskShape
+    mode: MaskMode           // how it joins those above it
+    invert: bool
+    x: float                 // from the picture's middle, shares of its sides
+    y: float
+    width: float             // shares of the picture's shorter side
+    height: float            // a band's thickness
+    scale: float
+    rotation: float
+    roundness: float
+    feather: float
+    expand: float
+    opacity: float
+    tracks: Track[]
+}
 
 struct Clip {
     id: int
@@ -100,6 +135,8 @@ struct Clip {
     fade_out: long
     muted: bool
     effects: Effect[]
+    masks: Mask[]            // the top one first
+    tracks: Track[]
     dissolve: long           // how long it melts in from the clip before it
 }
 
@@ -123,10 +160,25 @@ new_shape(kind: ShapeKind) -> Shape {
 
 new_clip(id: int, content: Content, start: long, len: long) -> Clip {
     Effect[] none_ = []
+    Mask[] no_masks = []
+    Track[] no_keys = []
     return Clip {
         id: id, name: "", start: start, len: len, offset: 0, content: content, media: 0, sound_only: false, speed: 1.0,
         title: new_title(), shape: new_shape(ShapeKind.Square), x: 0.0, y: 0.0, scale: 1.0, rotation: 0.0, opacity: 1.0,
-        flip_h: false, flip_v: false, volume: 1.0, fade_in: 0, fade_out: 0, muted: false, effects: none_, dissolve: 0
+        flip_h: false, flip_v: false, volume: 1.0, fade_in: 0, fade_out: 0, muted: false, effects: none_, masks: no_masks, tracks: no_keys, dissolve: 0
+    }
+}
+
+// Adding, at full strength, with a hard edge, in the middle.
+new_mask(id: int, shape: MaskShape) -> Mask {
+    h = 0.66
+    if shape == MaskShape.Linear { h = 0.0 }
+    if shape == MaskShape.Mirror { h = 0.25 }
+    if shape == MaskShape.Rectangle { h = 0.44 }
+    Track[] none_ = []
+    return Mask {
+        id: id, name: "", shape: shape, mode: MaskMode.Add, invert: false, x: 0.0, y: 0.0, width: 0.66, height: h, scale: 1.0,
+        rotation: 0.0, roundness: 0.0, feather: 0.0, expand: 0.0, opacity: 1.0, tracks: none_
     }
 }
 
@@ -155,13 +207,27 @@ new_project(width: int, height: int, num: int, den: int) -> *Project {
 
 // ── Copies that share nothing that can change ──────────────────────────────
 
+copy_tracks(ts: Track[]) -> Track[] {
+    Track[] out = []
+    for t in ts {
+        Key[] ks = []
+        for k in t.keys { ks.push(k) }
+        out.push(Track { name: t.name, keys: ks })
+    }
+    return out
+}
+
 copy_clip(c: Clip) -> Clip {
     k = c
+    k.tracks = copy_tracks(c.tracks)
+    Mask[] ms = []
+    for m in c.masks { n = m  n.tracks = copy_tracks(m.tracks)  ms.push(n) }
+    k.masks = ms
     Effect[] es = []
     for e in c.effects {
         Param[] ps = []
         for v in e.params { ps.push(v) }
-        es.push(Effect { id: e.id, package: e.package, on: e.on, params: ps })
+        es.push(Effect { id: e.id, package: e.package, on: e.on, params: ps, tracks: copy_tracks(e.tracks) })
     }
     k.effects = es
     return k
@@ -345,15 +411,37 @@ _check_clip(p: *Project, c: Clip) -> string {
     if c.speed < MIN_SPEED || c.speed > MAX_SPEED { return "a speed is a sixteenth to sixteen times" }
     if c.scale <= 0.0 { return "a scale is more than nothing" }
     if c.opacity < 0.0 || c.opacity > 1.0 { return "an opacity is 0 to 1" }
+    for t in c.tracks { why = _check_track(t)  if why != "" { return why } }
+    for e in c.effects { for t in e.tracks { why = _check_track(t)  if why != "" { return why } } }
+    for k in c.masks {
+        if k.scale <= 0.0 || k.width < 0.0 || k.height < 0.0 { return "a mask has a size" }
+        if !_share(k.feather) || !_share(k.opacity) || !_share(k.roundness) { return "a mask's feather, opacity and roundness are 0 to 1" }
+        for t in k.tracks { why = _check_track(t)  if why != "" { return why } }
+    }
     if c.volume < 0.0 { return "a volume is not below zero" }
     if c.fade_in < 0 || c.fade_out < 0 { return "a fade is not below zero" }
     if c.content == Content.Media {
         i = media_index(p, c.media)
         if i < 0 { return "a clip's file is in the bin" }
         m = p.media[i]
-        if c.offset < 0 { return "a clip shows nothing before its file starts" }
+        if m.kind != MediaKind.Image && c.offset < 0 { return "a clip shows nothing before its file starts" }
         if m.kind != MediaKind.Image && source_at(c, clip_end(c)) > m.length + SLACK { return "a clip shows nothing past the end of its file" }
         if c.sound_only && !m.sound { return "a file with no sound has none to cut" }
+    }
+    return ""
+}
+
+_share(v: float) -> bool { return v >= 0.0 && v <= 1.0 }
+
+_check_track(t: Track) -> string {
+    ks = t.keys
+    if ks.len == 0 { return "a number that is keyed has a key" }
+    for (i = 0; i < ks.len; i++) {
+        if i > 0 && ks[i - 1].at >= ks[i].at { return "keys are in order" }
+        if !_share(ks[i].x1) || !_share(ks[i].x2) { return "an ease goes only forward in time" }
+        if (t.name == "opacity" || t.name == "feather" || t.name == "roundness") && !_share(ks[i].value) { return "its keys are 0 to 1" }
+        if (t.name == "scale" || t.name == "width") && ks[i].value <= 0.0 { return "a size is more than nothing" }
+        if t.name == "volume" && ks[i].value < 0.0 { return "a volume is not below zero" }
     }
     return ""
 }

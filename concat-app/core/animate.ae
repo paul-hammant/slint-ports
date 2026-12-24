@@ -1,0 +1,378 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// animate.ae: numbers that change over a clip. What a clip is worth at a moment
+// (`posed`), and the edits of its keys; each takes a clip and gives the new one.
+
+exports (
+    Owner, Row, of_clip, of_mask, of_effect, same_row, HAIR, near, ease, value_at, content_at, timeline_at, posed,
+    keys_of, constant, worth, write, put_key, take_key, clear, clear_all, copy_keys, linear, ease_before, key_before, key_after, key_at,
+    places, move_places, stretch, has_keys, CLIP_NUMBERS, MASK_NUMBERS
+)
+
+import core.model
+import core.model (Clip, Mask, Effect, Param, Key, Track)
+import std.math
+
+// Which number: a clip's own, or one of a mask's or an effect's on it.
+enum Owner { Clip, Mask, Effect }
+struct Row { owner: Owner  id: int  name: string }
+
+of_clip(name: string) -> Row { return Row { owner: Owner.Clip, id: 0, name: name } }
+of_mask(id: int, name: string) -> Row { return Row { owner: Owner.Mask, id: id, name: name } }
+of_effect(id: int, name: string) -> Row { return Row { owner: Owner.Effect, id: id, name: name } }
+same_row(a: Row, b: Row) -> bool { return a.owner == b.owner && a.id == b.id && a.name == b.name }
+
+// As the file names them, in the order they are listed.
+const CLIP_NUMBERS[] = ["scale", "offset_x", "offset_y", "rotation", "opacity", "volume"]
+const MASK_NUMBERS[] = ["x", "y", "width", "height", "rotation", "roundness", "feather", "expand", "opacity", "scale"]
+
+// Two instants this near are one: a millisecond.
+const HAIR: long = 705600
+near(a: long, b: long) -> bool { return a - b <= HAIR && b - a <= HAIR }
+
+// ── The ride between keys ──────────────────────────────────────────────────
+
+_axis(p1: float, p2: float, t: float) -> float {
+    u = 1.0 - t
+    return 3.0 * u * u * t * p1 + 3.0 * u * t * t * p2 + t * t * t
+}
+
+_slope(p1: float, p2: float, t: float) -> float {
+    u = 1.0 - t
+    return 3.0 * u * u * p1 + 6.0 * u * t * (p2 - p1) + 3.0 * t * t * (1.0 - p2)
+}
+
+// How far along in value at `x` of the way in time, both 0 to 1: the cubic
+// solved by Newton's steps, or by halving where it is too flat for them.
+ease(k: Key, x: float) -> float {
+    if x <= 0.0 { return 0.0 }
+    if x >= 1.0 { return 1.0 }
+    if math.abs_float(k.x1 - k.y1) < 0.000001 && math.abs_float(k.x2 - k.y2) < 0.000001 { return x }
+    t = x
+    for (i = 0; i < 8; i++) {
+        off = _axis(k.x1, k.x2, t) - x
+        if math.abs_float(off) < 0.0000001 { return _axis(k.y1, k.y2, t) }
+        s = _slope(k.x1, k.x2, t)
+        if math.abs_float(s) < 0.000000001 { break }
+        t = t - off / s
+    }
+    lo = 0.0
+    hi = 1.0
+    t = x
+    for (i = 0; i < 32; i++) {
+        at = _axis(k.x1, k.x2, t)
+        if math.abs_float(at - x) < 0.0000001 { break }
+        if at > x { hi = t } else { lo = t }
+        t = (lo + hi) / 2.0
+    }
+    return _axis(k.y1, k.y2, t)
+}
+
+// `rest` with no keys, the first's before it, the last's after it.
+value_at(ks: Key[], at: long, rest: float) -> float {
+    if ks.len == 0 { return rest }
+    if at <= ks[0].at { return ks[0].value }
+    for (i = 1; i < ks.len; i++) {
+        if at <= ks[i].at {
+            long gone = at - ks[i - 1].at
+            long whole = ks[i].at - ks[i - 1].at
+            return ks[i - 1].value + (ks[i].value - ks[i - 1].value) * ease(ks[i], gone / (whole * 1.0))
+        }
+    }
+    return ks[ks.len - 1].value
+}
+
+// ── Whose number is it ─────────────────────────────────────────────────────
+
+_keys(ts: Track[], name: string) -> Key[] {
+    for t in ts { if t.name == name { return t.keys } }
+    Key[] none_ = []
+    return none_
+}
+
+keys_of(c: Clip, r: Row) -> Key[] {
+    if r.owner == Owner.Mask { for m in c.masks { if m.id == r.id { return _keys(m.tracks, r.name) } } }
+    if r.owner == Owner.Effect { for e in c.effects { if e.id == r.id { return _keys(e.tracks, r.name) } } }
+    if r.owner == Owner.Clip { return _keys(c.tracks, r.name) }
+    Key[] none_ = []
+    return none_
+}
+
+_mask_number(m: Mask, n: string) -> float {
+    if n == "x" { return m.x }
+    if n == "y" { return m.y }
+    if n == "width" { return m.width }
+    if n == "height" { return m.height }
+    if n == "scale" { return m.scale }
+    if n == "rotation" { return m.rotation }
+    if n == "roundness" { return m.roundness }
+    if n == "feather" { return m.feather }
+    if n == "expand" { return m.expand }
+    if n == "opacity" { return m.opacity }
+    return 0.0
+}
+
+// The number without its keys.
+constant(c: Clip, r: Row) -> float {
+    if r.owner == Owner.Mask { for m in c.masks { if m.id == r.id { return _mask_number(m, r.name) } } }
+    if r.owner == Owner.Effect { for e in c.effects { if e.id == r.id { for p in e.params { if p.key == r.name { return p.value } } } } }
+    if r.name == "scale" { return c.scale }
+    if r.name == "offset_x" { return c.x }
+    if r.name == "offset_y" { return c.y }
+    if r.name == "rotation" { return c.rotation }
+    if r.name == "opacity" { return c.opacity }
+    if r.name == "volume" { return c.volume }
+    return 0.0
+}
+
+worth(c: Clip, r: Row, at: long) -> float { return value_at(keys_of(c, r), at, constant(c, r)) }
+
+_mask_with(m: Mask, n: string, v: float) -> Mask {
+    k = m
+    if n == "x" { k.x = v }
+    if n == "y" { k.y = v }
+    if n == "width" { k.width = v }
+    if n == "height" { k.height = v }
+    if n == "scale" { k.scale = v }
+    if n == "rotation" { k.rotation = v }
+    if n == "roundness" { k.roundness = v }
+    if n == "feather" { k.feather = v }
+    if n == "expand" { k.expand = v }
+    if n == "opacity" { k.opacity = v }
+    return k
+}
+
+_clip_with(c: Clip, n: string, v: float) -> Clip {
+    k = c
+    if n == "scale" { k.scale = v }
+    if n == "offset_x" { k.x = v }
+    if n == "offset_y" { k.y = v }
+    if n == "rotation" { k.rotation = v }
+    if n == "opacity" { k.opacity = v }
+    if n == "volume" { k.volume = v }
+    return k
+}
+
+_params_with(ps: Param[], n: string, v: float) -> Param[] {
+    Param[] out = []
+    for p in ps { if p.key == n { out.push(Param { key: n, value: v }) } else { out.push(p) } }
+    return out
+}
+
+_set(c: Clip, r: Row, v: float) -> Clip {
+    if r.owner == Owner.Clip { return _clip_with(c, r.name, v) }
+    k = c
+    if r.owner == Owner.Mask {
+        Mask[] ms = []
+        for m in c.masks { if m.id == r.id { ms.push(_mask_with(m, r.name, v)) } else { ms.push(m) } }
+        k.masks = ms
+    } else {
+        Effect[] es = []
+        for e in c.effects { n = e  if e.id == r.id { n.params = _params_with(e.params, r.name, v) }  es.push(n) }
+        k.effects = es
+    }
+    return k
+}
+
+// ── A clip at a moment ─────────────────────────────────────────────────────
+
+// Where on the clip's content axis the timeline's `t` is, held to what shows.
+content_at(c: Clip, t: long) -> long {
+    long into = t - c.start
+    if into < 0 { into = 0 }
+    if into > c.len { into = c.len }
+    return c.offset + into
+}
+timeline_at(c: Clip, at: long) -> long { return c.start + at - c.offset }
+
+has_keys(c: Clip) -> bool {
+    if c.tracks.len > 0 { return true }
+    for m in c.masks { if m.tracks.len > 0 { return true } }
+    for e in c.effects { if e.tracks.len > 0 { return true } }
+    return false
+}
+
+// The clip as it stands at the timeline's `t`: every number that has keys at its
+// ride's value. The keys are still on it.
+posed(c: Clip, t: long) -> Clip {
+    if !has_keys(c) { return c }
+    long at = content_at(c, t)
+    k = c
+    for r in c.tracks { k = _clip_with(k, r.name, value_at(r.keys, at, 0.0)) }
+    Mask[] ms = []
+    for m in c.masks {
+        n = m
+        for r in m.tracks { n = _mask_with(n, r.name, value_at(r.keys, at, 0.0)) }
+        ms.push(n)
+    }
+    k.masks = ms
+    Effect[] es = []
+    for e in c.effects {
+        n = e
+        for r in e.tracks { n.params = _params_with(n.params, r.name, value_at(r.keys, at, 0.0)) }
+        es.push(n)
+    }
+    k.effects = es
+    return k
+}
+
+// ── Editing keys ───────────────────────────────────────────────────────────
+
+// The track of that name with these keys instead; no keys, no track.
+_tracks_with(ts: Track[], name: string, ks: Key[]) -> Track[] {
+    Track[] out = []
+    for t in ts { if t.name != name { out.push(t) } }
+    if ks.len > 0 { Key[] own = []  for k in ks { own.push(k) }  out.push(Track { name: name, keys: own }) }
+    return out
+}
+
+_set_keys(c: Clip, r: Row, ks: Key[]) -> Clip {
+    k = c
+    if r.owner == Owner.Clip { k.tracks = _tracks_with(c.tracks, r.name, ks) }
+    if r.owner == Owner.Mask {
+        Mask[] ms = []
+        for m in c.masks { n = m  if m.id == r.id { n.tracks = _tracks_with(m.tracks, r.name, ks) }  ms.push(n) }
+        k.masks = ms
+    }
+    if r.owner == Owner.Effect {
+        Effect[] es = []
+        for e in c.effects { n = e  if e.id == r.id { n.tracks = _tracks_with(e.tracks, r.name, ks) }  es.push(n) }
+        k.effects = es
+    }
+    return k
+}
+
+linear(at: long, v: float) -> Key { return Key { at: at, value: v, x1: 0.0, y1: 0.0, x2: 1.0, y2: 1.0 } }
+
+// The place of the key at `at`, -1 for none.
+key_at(ks: Key[], at: long) -> int {
+    for (i = 0; i < ks.len; i++) { if near(ks[i].at, at) { return i } }
+    return -1
+}
+
+// The nearest key before `at` and after it, not counting one at it; -1 for none.
+key_before(ks: Key[], at: long) -> int {
+    n = -1
+    for (i = 0; i < ks.len; i++) { if ks[i].at < at && !near(ks[i].at, at) { n = i } }
+    return n
+}
+key_after(ks: Key[], at: long) -> int {
+    for (i = 0; i < ks.len; i++) { if ks[i].at > at && !near(ks[i].at, at) { return i } }
+    return -1
+}
+
+// A new key eased as the one it joins behind is, so that a run of them is of
+// one kind; a straight line for the first.
+ease_before(ks: Key[], at: long, v: float) -> Key {
+    k = linear(at, v)
+    for b in ks { if b.at < at { k.x1 = b.x1  k.y1 = b.y1  k.x2 = b.x2  k.y2 = b.y2 } }
+    return k
+}
+
+// The key, in its place, instead of any that was there.
+put_key(c: Clip, r: Row, k: Key) -> Clip {
+    Key[] out = []
+    placed = false
+    for o in keys_of(c, r) {
+        if !near(o.at, k.at) {
+            if !placed && o.at > k.at { out.push(k)  placed = true }
+            out.push(o)
+        }
+    }
+    if !placed { out.push(k) }
+    return _set_keys(c, r, out)
+}
+
+take_key(c: Clip, r: Row, at: long) -> Clip {
+    Key[] out = []
+    for o in keys_of(c, r) { if !near(o.at, at) { out.push(o) } }
+    return _set_keys(c, r, out)
+}
+
+// What a control does: the number itself, or on one that has keys the key there.
+write(c: Clip, r: Row, v: float, at: long) -> Clip {
+    ks = keys_of(c, r)
+    if ks.len == 0 { return _set(c, r, v) }
+    i = key_at(ks, at)
+    if i < 0 { return put_key(c, r, ease_before(ks, at, v)) }
+    k = ks[i]
+    k.value = v
+    return put_key(c, r, k)
+}
+
+clear(c: Clip, r: Row) -> Clip { Key[] none_ = []  return _set_keys(c, r, none_) }
+
+// `c` with that number's keys as `from` has them.
+copy_keys(c: Clip, from: Clip, r: Row) -> Clip { return _set_keys(c, r, keys_of(from, r)) }
+
+// Every track of the clip through `f`, |ks: Key[]| -> Key[].
+_each(c: Clip, f: fn) -> Clip {
+    k = c
+    for t in c.tracks { Key[] n = call(f, t.keys)  k = _set_keys(k, of_clip(t.name), n) }
+    for m in c.masks { for t in m.tracks { Key[] n = call(f, t.keys)  k = _set_keys(k, of_mask(m.id, t.name), n) } }
+    for e in c.effects { for t in e.tracks { Key[] n = call(f, t.keys)  k = _set_keys(k, of_effect(e.id, t.name), n) } }
+    return k
+}
+
+clear_all(c: Clip) -> Clip { return _each(c, |_ks: Key[]| { Key[] none_ = []  return none_ }) }
+
+// Every key of the clip `by` times as far along: its speed has changed.
+stretch(c: Clip, by: float) -> Clip {
+    return _each(c, |ks: Key[]| {
+        Key[] out = []
+        for o in ks {
+            k = o
+            k.at = (o.at * by) as long
+            // Two pressed to one instant are one: the later.
+            if out.len > 0 && out[out.len - 1].at >= k.at { out[out.len - 1] = k } else { out.push(k) }
+        }
+        return out
+    })
+}
+
+_places(ts: Track[], into: long[]) -> long[] {
+    long[] out = []
+    for p in into { out.push(p) }
+    for t in ts {
+        for k in t.keys {
+            had = false
+            for p in out { if near(p, k.at) { had = true } }
+            if !had { out.push(k.at) }
+        }
+    }
+    return out
+}
+
+// The instants of the clip's content that any key of it is at, in order.
+places(c: Clip) -> long[] {
+    long[] none_ = []
+    ps = _places(c.tracks, none_)
+    for m in c.masks { ps = _places(m.tracks, ps) }
+    for e in c.effects { ps = _places(e.tracks, ps) }
+    for (i = 1; i < ps.len; i++) {
+        for (j = i; j > 0; j--) { if ps[j - 1] > ps[j] { long held = ps[j]  ps[j] = ps[j - 1]  ps[j - 1] = held } }
+    }
+    return ps
+}
+
+// Every key of the clip at one instant to another.
+move_places(c: Clip, from: long, to: long) -> Clip {
+    return _each(c, |ks: Key[]| {
+        i = key_at(ks, from)
+        if i < 0 { return ks }
+        held = ks[i]
+        held.at = to
+        Key[] out = []
+        placed = false
+        for o in ks {
+            if !near(o.at, from) && !near(o.at, to) {
+                if !placed && o.at > to { out.push(held)  placed = true }
+                out.push(o)
+            }
+        }
+        if !placed { out.push(held) }
+        return out
+    })
+}

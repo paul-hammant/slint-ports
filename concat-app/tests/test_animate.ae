@@ -1,0 +1,344 @@
+// Numbers with keys, and masks: the ride, the edits, the distances and the
+// grips. The expected values are the original's own tests'.
+import core.animate
+import core.animate (Row, HAIR)
+import core.edits
+import core.model
+import core.model (Project, Clip, Media, MediaKind, Key, Mask, MaskShape, MaskMode, Content)
+import core.project_file
+import engine.compose
+import engine.compose (Fonts)
+import engine.mask
+import engine.mask_frame
+import engine.mask_frame (Grip)
+import engine.picture
+import engine.picture (Picture)
+import engine.sound
+import soundkit.wav (Sound)
+import std.math
+import std.spec
+import std.string
+
+const S: long = 705600000
+
+near(a: float, b: float, by: float, what: string) { spec.assert_true(math.abs_float(a - b) <= by, "${what}: ${a} is about ${b}") }
+scale() -> Row { return animate.of_clip("scale") }
+
+// A clip of four seconds from the first, on its scale a key of 1 at its start
+// and of 3 two seconds in.
+riding() -> Clip {
+    c = model.new_clip(1, Content.Layer, S, 4 * S)
+    c = animate.put_key(c, scale(), animate.linear(0, 1.0))
+    return animate.put_key(c, scale(), animate.linear(2 * S, 3.0))
+}
+keys(c: Clip, r: Row) -> int { ks = animate.keys_of(c, r)  return ks.len }
+
+film() -> (*Project, int) {
+    p = model.new_project(100, 100, 10, 1)
+    m = edits.add_media(p, Media { id: 0, path: "a", name: "a", kind: MediaKind.Video, length: 4 * S, rate_num: 10, rate_den: 1, width: 100, height: 100, sound: true })
+    return p, edits.place_media(p, m, 0, 0)
+}
+the_clip(p: *Project, i: int) -> Clip { return p.timelines[0].lanes[0].clips[i] }
+put(p: *Project, id: int, f: fn) { int[] ids = []  ids.push(id)  edits.change_clips(p, ids, f) }
+
+white(w: int, h: int) -> Picture { q = picture.new_picture(w, h)  picture.fill(q, 0xffffff)  return q }
+drawn(p: *Project, t: long) -> Picture {
+    return compose.frame(p, p.timelines[0], t, 100, 100, Fonts { regular: null, bold: null, italic: null }, |_m: int, _t: long, w: int, h: int| { return white(w, h) })
+}
+light(q: Picture, x: int, y: int) -> int { hex, _a = picture.pixel(q, x, y)  return hex & 255 }
+
+a_mask(shape: MaskShape, w: float, h: float) -> Mask { m = model.new_mask(1, shape)  m.width = w  m.height = h  return m }
+// On a picture of 100 by 100 pixels.
+kept(m: Mask, u: float, v: float) -> float { Mask[] ms = []  ms.push(m)  return mask.coverage(mask.new_stack(ms, 100.0, 100.0), u, v) }
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "a number with keys") {
+        spec.it("holds its ends and runs between") callback {
+            c = riding()
+            near(animate.posed(c, 0).scale, 1.0, 0.0, "before it")
+            near(animate.posed(c, 2 * S).scale, 2.0, 0.000001, "half way")
+            near(animate.posed(c, 4 * S).scale, 3.0, 0.0, "after the last")
+            near(c.scale, 1.0, 0.0, "the clip's own is as it was")
+        }
+        spec.it("is eased as CSS's timings are") callback {
+            k = Key { at: 0, value: 0.0, x1: 0.42, y1: 0.0, x2: 0.58, y2: 1.0 }
+            near(animate.ease(k, 0.5), 0.5, 0.000001, "ease-in-out is even about its middle")
+            near(animate.ease(k, 0.25), 0.1291, 0.0002, "slow at first")
+            k.x2 = 1.0
+            near(animate.ease(k, 0.5), 0.3154, 0.0002, "ease-in")
+            near(animate.ease(animate.linear(0, 0.0), 0.3), 0.3, 0.0, "straight")
+            near(animate.ease(k, -1.0), 0.0, 0.0, "held")
+        }
+        spec.it("is written at the playhead once it has keys, and to itself before") callback {
+            c = animate.write(model.new_clip(1, Content.Layer, 0, S), scale(), 2.0, S / 2)
+            spec.assert_true(c.scale == 2.0 && !animate.has_keys(c), "itself")
+            c = animate.write(riding(), scale(), 5.0, S)
+            spec.assert_eq(keys(c, scale()), 3, "a key more")
+            near(animate.worth(c, scale(), S), 5.0, 0.0, "there")
+            c = animate.write(c, scale(), 6.0, S + HAIR)
+            spec.assert_eq(keys(c, scale()), 3, "a millisecond off is the same key")
+        }
+        spec.it("gives a new key the ease of the one it joins behind") callback {
+            c = animate.put_key(model.new_clip(1, Content.Layer, 0, 4 * S), scale(), Key { at: S, value: 1.0, x1: 0.42, y1: 0.0, x2: 1.0, y2: 1.0 })
+            c = animate.write(c, scale(), 2.0, 2 * S)
+            ks = animate.keys_of(c, scale())
+            near(ks[1].x1, 0.42, 0.0, "ease in")
+        }
+        spec.it("goes back to itself when its keys are taken off") callback {
+            c = animate.clear(riding(), scale())
+            near(animate.posed(c, 5 * S).scale, 1.0, 0.0, "itself")
+            c = animate.take_key(riding(), scale(), 0)
+            spec.assert_eq(keys(c, scale()), 1, "one taken")
+        }
+        spec.it("moves every key at an instant together") callback {
+            c = animate.put_key(riding(), animate.of_clip("rotation"), animate.linear(2 * S, 90.0))
+            c = animate.move_places(c, 2 * S, S)
+            ps = animate.places(c)
+            spec.assert_true(ps.len == 2 && ps[1] == S, "both there")
+            near(animate.worth(c, animate.of_clip("rotation"), S), 90.0, 0.0, "as they were")
+        }
+    }
+    spec.describe(fw, "keys under edits") {
+        spec.it("stay in the picture when their clip is split, trimmed and moved") callback {
+            p, id = film()
+            put(p, id, |c: Clip| { k = animate.put_key(c, scale(), animate.linear(0, 1.0))  return animate.put_key(k, scale(), animate.linear(4 * S, 5.0)) })
+            int[] ids = []
+            ids.push(id)
+            edits.split_clips(p, ids, 2 * S)
+            near(animate.posed(the_clip(p, 1), 3 * S).scale, 4.0, 0.000001, "the second half rides on")
+            edits.trim_start(p, the_clip(p, 1).id, 3 * S)
+            near(animate.posed(the_clip(p, 1), 3 * S).scale, 4.0, 0.000001, "trimmed")
+            near(animate.posed(the_clip(p, 0), S).scale, 2.0, 0.000001, "and the first as it was")
+        }
+        spec.it("stay in the picture when a title is trimmed") callback {
+            p, _id = film()
+            id = edits.place_title(p, 1, 0, "x")
+            put(p, id, |c: Clip| { k = animate.put_key(c, scale(), animate.linear(0, 1.0))  return animate.put_key(k, scale(), animate.linear(2 * S, 3.0)) })
+            edits.trim_start(p, id, S)
+            near(animate.posed(p.timelines[0].lanes[1].clips[0], S).scale, 2.0, 0.000001, "half way still")
+            edits.trim_start(p, id, 0)
+            near(animate.posed(p.timelines[0].lanes[1].clips[0], 0).scale, 1.0, 0.000001, "and back")
+        }
+        spec.it("keep to their frames when the speed changes") callback {
+            p, id = film()
+            put(p, id, |c: Clip| { k = animate.put_key(c, scale(), animate.linear(0, 1.0))  return animate.put_key(k, scale(), animate.linear(4 * S, 5.0)) })
+            edits.set_speed(p, id, 2.0)
+            near(animate.posed(the_clip(p, 0), S).scale, 3.0, 0.000001, "half way through it, at half the time")
+            edits.set_speed(p, id, 1.0)
+            near(animate.posed(the_clip(p, 0), S).scale, 2.0, 0.000001, "and back")
+        }
+        spec.it("change nothing of the clip that was copied") callback {
+            p, id = film()
+            put(p, id, |c: Clip| { return animate.put_key(c, scale(), animate.linear(0, 2.0)) })
+            q = model.copy_project(p)
+            put(q, id, |c: Clip| { return animate.write(c, scale(), 9.0, 0) })
+            near(animate.worth(the_clip(p, 0), scale(), 0), 2.0, 0.0, "the first")
+            near(animate.worth(the_clip(q, 0), scale(), 0), 9.0, 0.0, "its copy")
+        }
+        spec.it("are refused where they could not be") callback {
+            p, id = film()
+            put(p, id, |c: Clip| { return animate.put_key(c, animate.of_clip("opacity"), animate.linear(0, 2.0)) })
+            spec.assert_str_eq(model.check(p), "its keys are 0 to 1", "an opacity of two")
+        }
+    }
+    spec.describe(fw, "what is keyed is what is played") {
+        spec.it("in the picture") callback {
+            p, id = film()
+            put(p, id, |c: Clip| { k = animate.put_key(c, animate.of_clip("opacity"), animate.linear(0, 0.0))  return animate.put_key(k, animate.of_clip("opacity"), animate.linear(2 * S, 1.0)) })
+            near(light(drawn(p, 0), 50, 50) * 1.0, 0.0, 0.0, "nothing")
+            near(light(drawn(p, S), 50, 50) * 1.0, 127.0, 2.0, "half")
+            near(light(drawn(p, 3 * S), 50, 50) * 1.0, 255.0, 0.0, "all")
+        }
+        spec.it("in an effect's settings") callback {
+            p, id = film()
+            edits.add_effect(p, id, "concat.vignette")
+            e = the_clip(p, 0).effects[0].id
+            r = animate.of_effect(e, "strength")
+            put(p, id, |c: Clip| { k = animate.put_key(c, r, animate.linear(0, 10.0))  return animate.put_key(k, r, animate.linear(2 * S, 100.0)) })
+            spec.assert_true(light(drawn(p, 2 * S), 1, 1) < light(drawn(p, 0), 1, 1), "darker corners later")
+        }
+        spec.it("in the sound") callback {
+            p, id = film()
+            put(p, id, |c: Clip| { k = animate.put_key(c, animate.of_clip("volume"), animate.linear(0, 0.0))  return animate.put_key(k, animate.of_clip("volume"), animate.linear(2 * S, 1.0)) })
+            xs = make([]float, 192000)
+            for (i = 0; i < 192000; i++) { xs[i] = 1.0 }
+            l = make([]float, 100)
+            r = make([]float, 100)
+            sound.mix(p, p.timelines[0], 48000, 100, 48000, l, r, |_m: int| { return Sound { rate: 48000, channels: 1, frames: 192000, samples: xs } })
+            near(l[0], 0.5, 0.0001, "half way up")
+            near(l[99], 0.5 + 99.0 / 96000.0, 0.00001, "and rising between")
+        }
+    }
+    spec.describe(fw, "a mask") {
+        spec.it("keeps its middle and drops the far corner, or the other way about") callback {
+            for shape in [MaskShape.Linear, MaskShape.Mirror, MaskShape.Circle, MaskShape.Rectangle, MaskShape.Heart, MaskShape.Star] {
+                m = a_mask(shape, 0.5, 0.5)
+                v = 0.5
+                if shape == MaskShape.Linear { v = 0.3 }
+                spec.assert_true(kept(m, 0.5, v) > 0.999 && kept(m, 0.98, 0.98) < 0.001, "shape ${shape as int}")
+                m.invert = true
+                spec.assert_true(kept(m, 0.5, v) < 0.001 && kept(m, 0.98, 0.98) > 0.999, "inverted ${shape as int}")
+            }
+        }
+        spec.it("is round on a wide picture") callback {
+            Mask[] ms = []
+            ms.push(a_mask(MaskShape.Circle, 0.66, 0.66))
+            wide = mask.new_stack(ms, 200.0, 100.0)
+            near(mask.coverage(wide, 0.5 + 0.33 / 2.0, 0.5), 0.5, 0.001, "its side")
+            near(mask.coverage(wide, 0.5, 0.83), 0.5, 0.001, "its foot")
+        }
+        spec.it("falls off across its feather, as a smoothstep about its edge") callback {
+            m = a_mask(MaskShape.Circle, 0.66, 0.66)
+            m.feather = 0.4
+            near(kept(m, 0.83, 0.5), 0.5, 0.0001, "half on it")
+            near(kept(m, 0.78, 0.5), 0.84375, 0.001, "inside")
+            near(kept(m, 0.88, 0.5), 0.15625, 0.001, "outside")
+        }
+        spec.it("has each shape's own edge") callback {
+            near(mask.distance(MaskShape.Rectangle, 0.3, 0.2, 0.3, 0.2, 0.2), 0.2 * 0.41421356, 0.00001, "a round corner")
+            near(mask.distance(MaskShape.Rectangle, 0.3, 0.0, 0.3, 0.2, 0.2), 0.0, 0.000001, "a side")
+            near(mask.distance(MaskShape.Heart, 0.0, 0.3, 0.3, 0.3, 0.0), 0.0, 0.0001, "the heart's point")
+            spec.assert_true(mask.distance(MaskShape.Heart, 0.0, -0.28, 0.3, 0.3, 0.0) > 0.0, "its notch")
+            near(mask.distance(MaskShape.Heart, 0.3, -0.1077, 0.3, 0.3, 0.0), 0.0, 0.001, "its side")
+            near(mask.distance(MaskShape.Star, 0.0, -0.3, 0.3, 0.3, 0.0), 0.0, 0.0001, "the star's point")
+            spec.assert_true(mask.distance(MaskShape.Star, 0.0, 0.0, 0.3, 0.3, 0.0) < 0.0, "its middle")
+            spec.assert_true(mask.distance(MaskShape.Star, 0.17634, -0.24271, 0.3, 0.3, 0.0) > 0.0, "between two points")
+        }
+        spec.it("turns clockwise, and is measured from its own middle") callback {
+            m = a_mask(MaskShape.Linear, 0.66, 0.0)
+            m.rotation = 90.0
+            spec.assert_true(kept(m, 0.6, 0.5) > 0.999 && kept(m, 0.4, 0.5) < 0.001, "above is now the right")
+            n = a_mask(MaskShape.Rectangle, 0.2, 0.2)
+            n.x = 0.25
+            n.y = -0.25
+            spec.assert_true(kept(n, 0.75, 0.25) > 0.999 && kept(n, 0.5, 0.5) < 0.001, "moved")
+        }
+        spec.it("joins those above it") callback {
+            Mask[] ring = []
+            ring.push(a_mask(MaskShape.Circle, 0.8, 0.8))
+            hole = a_mask(MaskShape.Circle, 0.4, 0.4)
+            hole.mode = MaskMode.Subtract
+            ring.push(hole)
+            s = mask.new_stack(ring, 100.0, 100.0)
+            spec.assert_true(mask.coverage(s, 0.5, 0.5) < 0.001 && mask.coverage(s, 0.8, 0.5) > 0.999, "a ring")
+            Mask[] lens = []
+            a = a_mask(MaskShape.Circle, 0.6, 0.6)
+            a.x = -0.15
+            b = a_mask(MaskShape.Circle, 0.6, 0.6)
+            b.x = 0.15
+            b.mode = MaskMode.Intersect
+            lens.push(a)
+            lens.push(b)
+            t = mask.new_stack(lens, 100.0, 100.0)
+            spec.assert_true(mask.coverage(t, 0.5, 0.5) > 0.999 && mask.coverage(t, 0.1, 0.5) < 0.001 && mask.coverage(t, 0.9, 0.5) < 0.001, "a lens")
+            hole.mode = MaskMode.Off
+            spec.assert_true(kept(hole, 0.98, 0.98) == 1.0, "one that is off cuts nothing")
+        }
+        spec.it("cuts the picture where it is, and goes with it") callback {
+            p, id = film()
+            edits.add_mask(p, id, MaskShape.Circle)
+            q = drawn(p, 0)
+            spec.assert_true(light(q, 50, 50) == 255 && light(q, 5, 5) == 0, "a circle of it")
+            put(p, id, |c: Clip| { k = c  k.x = 0.3  k.scale = 0.5  return k })
+            r = drawn(p, 0)
+            spec.assert_true(light(r, 80, 50) == 255 && light(r, 57, 27) == 0, "moved and half the size")
+        }
+        spec.it("is seen the way round it was put on a flipped picture") callback {
+            p, id = film()
+            m = edits.add_mask(p, id, MaskShape.Circle)
+            edits.change_mask(p, id, m, |k: Mask| { n = k  n.x = 0.25  n.width = 0.2  n.height = 0.2  return n })
+            put(p, id, |c: Clip| { k = c  k.flip_h = true  return k })
+            spec.assert_true(light(drawn(p, 0), 75, 50) == 255 && light(drawn(p, 0), 25, 50) == 0, "still on the right")
+        }
+        spec.it("rides its own keys") callback {
+            p, id = film()
+            m = edits.add_mask(p, id, MaskShape.Circle)
+            r = animate.of_mask(m, "width")
+            h = animate.of_mask(m, "height")
+            put(p, id, |c: Clip| {
+                k = animate.put_key(animate.put_key(c, r, animate.linear(0, 0.1)), r, animate.linear(2 * S, 1.0))
+                return animate.put_key(animate.put_key(k, h, animate.linear(0, 0.1)), h, animate.linear(2 * S, 1.0))
+            })
+            spec.assert_true(light(drawn(p, 0), 80, 50) == 0 && light(drawn(p, 2 * S), 80, 50) == 255, "opening")
+        }
+        spec.it("changes shape and keeps all but its size") callback {
+            p, id = film()
+            m = edits.add_mask(p, id, MaskShape.Circle)
+            put(p, id, |c: Clip| { k = animate.put_key(c, animate.of_mask(m, "x"), animate.linear(0, 0.2))  return animate.put_key(k, animate.of_mask(m, "width"), animate.linear(0, 0.2)) })
+            edits.reshape_mask(p, id, m, MaskShape.Mirror)
+            n = the_clip(p, 0).masks[0]
+            spec.assert_true(n.shape == MaskShape.Mirror && n.height == 0.25, "a band, as thick as one is")
+            spec.assert_eq(keys(the_clip(p, 0), animate.of_mask(m, "x")), 1, "its place still keyed")
+            spec.assert_eq(keys(the_clip(p, 0), animate.of_mask(m, "width")), 0, "its size not")
+        }
+        spec.it("goes only on a picture") callback {
+            p, _id = film()
+            t = edits.place_title(p, 1, 0, "x")
+            spec.assert_eq(edits.add_mask(p, t, MaskShape.Star), 0, "not on a title")
+        }
+    }
+    spec.describe(fw, "a mask's grips") {
+        spec.it("are on its edge, turned with the picture") callback {
+            m = a_mask(MaskShape.Rectangle, 0.5, 0.25)
+            f = mask_frame.place(m, 200.0, 100.0, 300.0, 200.0, 90.0)
+            x, y = mask_frame.grip_at(f, Grip.Width)
+            near(x, 200.0, 0.001, "its width is below it")
+            near(y, 150.0, 0.001, "by half of it")
+        }
+        spec.it("do what they say and undo it when dragged back") callback {
+            m = a_mask(MaskShape.Circle, 0.5, 0.5)
+            m.rotation = 30.0
+            f = mask_frame.place(m, 200.0, 100.0, 300.0, 200.0, 20.0)
+            for g in [Grip.Move, Grip.Width, Grip.Height, Grip.Corner, Grip.Turn, Grip.Feather] {
+                ax, ay = mask_frame.grip_at(f, g)
+                same = mask_frame.dragged(f, g, ax, ay, ax, ay)
+                near(same.x + same.y + same.width + same.height + same.rotation + same.feather, 31.0, 0.0001, "grip ${g as int} left where it is")
+            }
+            ax, ay = mask_frame.grip_at(f, Grip.Move)
+            n = mask_frame.dragged(f, Grip.Move, ax, ay, ax + 30.0, ay + 10.0)
+            cx, cy = mask_frame.centre(mask_frame.place(n, 200.0, 100.0, 300.0, 200.0, 20.0))
+            near(cx, 230.0, 0.001, "along")
+            near(cy, 110.0, 0.001, "and down")
+        }
+        spec.it("trace the edge that cuts") callback {
+            f = mask_frame.place(a_mask(MaskShape.Circle, 0.5, 0.5), 0.0, 0.0, 200.0, 200.0, 0.0)
+            ls = mask_frame.outline(f)
+            worst = 0.0
+            for (i = 0; i < ls.len; i = i + 2) { d = math.abs_float(math.sqrt(ls[i] * ls[i] + ls[i + 1] * ls[i + 1]) - 50.0)  if d > worst { worst = d } }
+            near(worst, 0.0, 0.01, "a circle of 50")
+        }
+    }
+    spec.describe(fw, "the project file") {
+        spec.it("keeps keys, eases and masks") callback {
+            p, id = film()
+            edits.add_effect(p, id, "concat.exposure")
+            e = the_clip(p, 0).effects[0].id
+            m = edits.add_mask(p, id, MaskShape.Heart)
+            edits.change_mask(p, id, m, |k: Mask| { n = k  n.mode = MaskMode.Subtract  n.invert = true  n.feather = 0.3  return n })
+            put(p, id, |c: Clip| {
+                k = animate.put_key(c, scale(), Key { at: S, value: 2.0, x1: 0.42, y1: 0.0, x2: 0.58, y2: 1.0 })
+                k = animate.put_key(k, animate.of_effect(e, "stops"), animate.linear(S, 1.5))
+                k = animate.put_key(k, animate.of_clip("volume"), animate.linear(S, 0.5))
+                return animate.put_key(k, animate.of_mask(m, "width"), animate.linear(S, 0.4))
+            })
+            text = project_file.to_text(p)
+            spec.assert_contains(text, "\"scale\":{\"value\":1,\"keys\":[{\"at\":705600000,\"value\":2,\"ease\":[0.42,0,0.58,1]}]}", "as the original writes it")
+            q, err = project_file.from_text(text)
+            spec.assert_ok(err, "read")
+            spec.assert_str_eq(project_file.to_text(q), text, "the same again")
+            spec.assert_str_eq(project_file.left_out(text), "", "and nothing lost")
+            spec.assert_true(q.next > m, "the count goes on from the masks' ids")
+        }
+        spec.it("says what kinds of ease and mask it does not know") callback {
+            p, id = film()
+            put(p, id, |c: Clip| { return animate.put_key(c, scale(), Key { at: S, value: 2.0, x1: 0.42, y1: 0.0, x2: 0.58, y2: 1.0 }) })
+            text = string.replace_all(project_file.to_text(p), "[0.42,0,0.58,1]", "\"hold\"")
+            spec.assert_str_eq(project_file.left_out(text), "a kind of easing (kept as a straight line)", "the ease")
+            edits.add_mask(p, id, MaskShape.Star)
+            odd = string.replace_all(project_file.to_text(p), "\"star\"", "\"path\"")
+            spec.assert_str_eq(project_file.left_out(odd), "a kind of mask this does not know", "the mask")
+        }
+    }
+    return spec.run_summary(fw)
+}

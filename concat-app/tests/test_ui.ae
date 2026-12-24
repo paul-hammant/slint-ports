@@ -1,9 +1,10 @@
 // The panes, built with no window over a real document. The world outside is a
 // mock Host: each test says what it answers and checks what it was asked.
+import core.animate
 import core.demo
 import core.edits
 import core.model
-import core.model (Project, Clip, Media, MediaKind, Content, ShapeKind, LaneSize)
+import core.model (Project, Clip, Media, MediaKind, Content, ShapeKind, LaneSize, MaskShape, MaskMode)
 import core.project_file
 import engine.compose (Fonts)
 import engine.exporter (Encoder, Settings)
@@ -23,6 +24,8 @@ import ui.editor
 import ui.editor (Editor, Host, Found, Page)
 import ui.export_dialog (export_dialog)
 import ui.inspector (inspector)
+import ui.keyframes_pane (keyframes_pane)
+import ui.keying
 import ui.media_pane (media_pane)
 import ui.preview_pane (preview_pane)
 import ui.start_screen (start_screen)
@@ -115,6 +118,13 @@ with_clip(w: @keep *World) -> *Editor {
     w.asked = ""
     return ed
 }
+
+keys_of_(ed: @keep *Editor) -> *Surface { return live(ed, headless(620, 900) callback |root: ptr| { keyframes_pane(root, ed) }) }
+// How many keys the chosen clip's number has, and what it is at the playhead.
+ridden(ed: *Editor, name: string) -> int { c, _o = editor.one_selected(ed)  ks = animate.keys_of(c, animate.of_clip(name))  return ks.len }
+now(ed: *Editor, name: string) -> float { c, _o = keying.posed(ed)  return animate.constant(c, animate.of_clip(name)) }
+masks(ed: *Editor) -> int { c, _o = editor.one_selected(ed)  return c.masks.len }
+shape_at(ed: *Editor, i: int) -> MaskShape { c, _o = editor.one_selected(ed)  return c.masks[i].shape }
 
 clip_label(ed: *Editor, lane: int, i: int) -> string { cs = clips(ed, lane)  return "Clip ${model.clip_name(editor.project(ed), cs[i])} ${cs[i].id}" }
 
@@ -586,6 +596,195 @@ main() {
             press(s, "Mute")
             d, _p = editor.one_selected(ed)
             spec.assert_true(d.muted, "and silent")
+        }
+    }
+    spec.describe(fw, "keys") {
+        spec.it("are put on and taken off by the diamond, without moving the picture") callback {
+            ed = with_clip(world())
+            s = side_of(ed)
+            editor.seek(ed, 2 * S)
+            press(s, "Key Scale")
+            spec.assert_eq(ridden(ed, "scale"), 1, "one")
+            near(now(ed, "scale"), 1.0, 0.0, "worth what it was")
+            press(s, "Key Scale")
+            spec.assert_eq(ridden(ed, "scale"), 0, "off")
+        }
+        spec.it("take what a control writes, where the playhead is") callback {
+            ed = with_clip(world())
+            s = side_of(ed)
+            press(s, "Key Opacity")
+            editor.seek(ed, 4 * S)
+            drag_to(s, "Opacity", -80.0, 0.0)
+            spec.assert_eq(ridden(ed, "opacity"), 2, "a key there")
+            near(now(ed, "opacity"), 0.6, 0.001, "at sixty")
+            editor.seek(ed, 2 * S)
+            near(now(ed, "opacity"), 0.8, 0.001, "and half way between")
+            spec.assert_true(shows(s, "80"), "as the inspector says")
+        }
+        spec.it("are gone between by the arrows") callback {
+            ed = with_clip(world())
+            s = side_of(ed)
+            editor.seek(ed, S)
+            press(s, "Key Rotation")
+            editor.seek(ed, 3 * S)
+            press(s, "Key Rotation")
+            spec.assert_false(press(s, "Key after of Rotation"), "none further on")
+            press(s, "Key before of Rotation")
+            near(model.seconds(editor.playhead(ed)), 1.0, 0.001, "back at the first")
+        }
+        spec.it("cannot be put on from beside the clip") callback {
+            ed = with_clip(world())
+            s = side_of(ed)
+            editor.seek(ed, 12 * S)
+            spec.assert_false(press(s, "Key Scale"), "no diamond to press")
+        }
+        spec.it("follow the box in the preview") callback {
+            ed = with_clip(world())
+            press(side_of(ed), "Key Position X")
+            editor.seek(ed, 4 * S)
+            drag_to(stage_(ed), "Move in frame", 60.0, 0.0)
+            spec.assert_eq(ridden(ed, "offset_x"), 2, "a second key")
+            spec.assert_eq(ridden(ed, "offset_y"), 0, "and none where there were none")
+        }
+        spec.it("are on an effect's settings too") callback {
+            ed = with_clip(world())
+            c, _o = editor.one_selected(ed)
+            editor.add_effect(ed, c.id, "concat.exposure")
+            s = side_of(ed)
+            press(s, "Effects")
+            press(s, "Key Exposure")
+            editor.seek(ed, 4 * S)
+            drag_to(s, "Exposure", 60.0, 0.0)
+            d, _p = editor.one_selected(ed)
+            spec.assert_eq(d.effects[0].tracks[0].keys.len, 2, "two")
+            spec.assert_true(d.effects[0].params[0].value == 0.0, "its own setting as it was")
+        }
+        spec.it("are moved together on the ruler, in one step") callback {
+            ed = with_clip(world())
+            s = side_of(ed)
+            editor.seek(ed, 2 * S)
+            press(s, "Key Scale")
+            press(s, "Key Rotation")
+            lanes = timeline_of(ed)
+            steps = ed.doc.past.len
+            drag_to(lanes, "Keys 1", 80.0, 0.0)
+            c, _o = editor.one_selected(ed)
+            near(model.seconds(c.tracks[0].keys[0].at), 4.0, 0.02, "two seconds on")
+            near(model.seconds(c.tracks[1].keys[0].at), 4.0, 0.02, "both")
+            spec.assert_eq(ed.doc.past.len, steps + 1, "one step")
+            press(lanes, "Keys 1")
+            near(model.seconds(editor.playhead(ed)), 4.0, 0.02, "a press goes to it")
+            spec.assert_true(ed.keys_open, "and opens the pane")
+        }
+        spec.it("are listed in their pane, dragged along it and passed over unharmed") callback {
+            ed = with_clip(world())
+            pane = keys_of_(ed)
+            spec.assert_true(press(pane, "Key Scale"), "a key from the pane")
+            editor.seek(ed, 5 * S)
+            press(pane, "Key Scale")
+            // 10 s across 336: the first past the second, and back.
+            x, y, _w, _h = touch_box(pane, "Scale key 1")
+            pointer_down(pane, x + 8.0, y + 17.0)
+            pointer_move(pane, x + 8.0 + 200.0, y + 17.0)
+            pointer_move(pane, x + 8.0 + 67.2, y + 17.0)
+            pointer_up(pane, x + 8.0 + 67.2, y + 17.0)
+            c, _o = editor.one_selected(ed)
+            spec.assert_eq(c.tracks[0].keys.len, 2, "both are there")
+            near(model.seconds(c.tracks[0].keys[0].at), 2.0, 0.05, "two seconds in")
+            press(pane, "Scale key 2")
+            near(model.seconds(editor.playhead(ed)), 5.0, 0.001, "a press goes to one")
+            press(pane, "Clear all keys")
+            spec.assert_eq(ridden(ed, "scale"), 0, "all off")
+        }
+        spec.it("are bent and lifted on their curve") callback {
+            ed = with_clip(world())
+            pane = keys_of_(ed)
+            press(pane, "Row Opacity")
+            press(pane, "Key at the playhead")
+            editor.seek(ed, 5 * S)
+            press(pane, "Key at the playhead")
+            press(pane, "Curves")
+            drag_to(pane, "Curve key 2", 0.0, 100.0)
+            near(now(ed, "opacity"), 1.0 - 100.0 / 770.0, 0.0001, "lower by its share of a plot 770 high")
+            press(pane, "Ease")
+            press(menu_of(ed), "Menu Ease in")
+            c, _o = editor.one_selected(ed)
+            near(c.tracks[0].keys[1].x1, 0.42, 0.0, "ease in")
+            drag_to(pane, "Ease 1 handle 1", 40.0, 0.0)
+            d, _p = editor.one_selected(ed)
+            spec.assert_true(d.tracks[0].keys[1].x1 > 0.6 && d.tracks[0].keys[1].x1 < 0.8, "pulled along: ${d.tracks[0].keys[1].x1}")
+            spec.assert_true(shows(pane, "Custom"), "and called so")
+        }
+        spec.it("go with the rest when the place is reset") callback {
+            ed = with_clip(world())
+            s = side_of(ed)
+            press(s, "Key Scale")
+            drag_to(s, "Scale", 60.0, 0.0)
+            press(s, "Reset transform")
+            spec.assert_true(ridden(ed, "scale") == 0 && now(ed, "scale") == 1.0, "as it was put")
+        }
+    }
+    spec.describe(fw, "masks") {
+        spec.it("are added, picked, changed, moved and taken off") callback {
+            ed = with_clip(world())
+            s = side_of(ed)
+            press(s, "Add mask Circle")
+            press(s, "Add mask Star")
+            spec.assert_true(shape_at(ed, 1) == MaskShape.Star && masks(ed) == 2, "under the first")
+            press(s, "Move up Mask 2")
+            spec.assert_true(shape_at(ed, 0) == MaskShape.Star, "over it")
+            press(s, "Mode")
+            press(menu_of(ed), "Menu Subtract")
+            press(s, "Invert")
+            press(s, "Shape Heart")
+            c, _o = editor.one_selected(ed)
+            spec.assert_true(c.masks[0].mode == MaskMode.Subtract && c.masks[0].invert && c.masks[0].shape == MaskShape.Heart, "all on the one picked")
+            spec.assert_true(c.masks[1].mode == MaskMode.Add && !c.masks[1].invert, "and not the other")
+            press(s, "Mask 2")
+            press(s, "Remove Mask 2")
+            spec.assert_true(masks(ed) == 1 && shape_at(ed, 0) == MaskShape.Heart, "the one picked")
+        }
+        spec.it("show the numbers their shape has") callback {
+            ed = with_clip(world())
+            s = side_of(ed)
+            press(s, "Add mask Linear")
+            spec.assert_true(has_touch(s, "Mask Feather") && !has_touch(s, "Mask Width"), "a line has no width")
+            press(s, "Shape Mirror")
+            spec.assert_true(has_touch(s, "Mask Thickness") && !has_touch(s, "Mask Width"), "a band a thickness")
+            press(s, "Shape Rectangle")
+            spec.assert_true(has_touch(s, "Mask Width") && has_touch(s, "Mask Roundness"), "a box its corners")
+        }
+        spec.it("are held by their grips, in one step each") callback {
+            ed = with_clip(world())
+            press(side_of(ed), "Add mask Circle")
+            s = stage_(ed)
+            steps = ed.doc.past.len
+            drag_to(s, "Move mask", 60.0, 0.0)
+            drag_to(s, "Mask width", 20.0, 0.0)
+            drag_to(s, "Feather mask", 0.0, -20.0)
+            c, _o = editor.one_selected(ed)
+            m = c.masks[0]
+            spec.assert_true(m.x > 0.05 && m.y == 0.0 && m.width > 0.66 && m.height == 0.66 && m.feather > 0.05, "moved, wider, softer")
+            spec.assert_eq(ed.doc.past.len, steps + 3, "three steps")
+        }
+        spec.it("have keys only on what a drag changes") callback {
+            ed = with_clip(world())
+            s = side_of(ed)
+            press(s, "Add mask Circle")
+            press(s, "Key Mask Position X")
+            press(s, "Key Mask Feather")
+            editor.seek(ed, 4 * S)
+            drag_to(stage_(ed), "Move mask", 60.0, 0.0)
+            c, _o = editor.one_selected(ed)
+            m = c.masks[0].id
+            a = animate.keys_of(c, animate.of_mask(m, "x"))
+            b = animate.keys_of(c, animate.of_mask(m, "feather"))
+            spec.assert_true(a.len == 2 && b.len == 1, "its place, not its feather")
+        }
+        spec.it("are for pictures only") callback {
+            ed = fresh(world())
+            editor.add_shape(ed, ShapeKind.Square)
+            spec.assert_false(has_touch(side_of(ed), "Add mask Circle"), "none on a shape")
         }
     }
     spec.describe(fw, "projects") {

@@ -1,0 +1,288 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// keying.ae: what can be asked of the selected clip's keys and masks. A control
+// writes through here, so that on a number with keys it moves the key at the
+// playhead, or puts one there, and on any other the number itself.
+
+exports (
+    Marks, posed, inside, moves, set_number, drag_number, toggle_key, step_key, step_any, clear_row, clear_all, move_key, shape_key,
+    jump, ruler_marks, move_marks, marks_of, rows_of, mask_rows, toggle_pane, show_pane, reset_place,
+    current_mask, pick_mask, add_mask, remove_mask, move_mask, reshape_mask, set_mode, flip_mask, drag_mask, mask_name
+)
+
+import core.animate
+import core.animate (Row, Owner)
+import core.edits
+import core.model
+import core.model (Project, Clip, Content, Key, Mask, MaskShape, MaskMode)
+import engine.mask_frame
+import ui.editor
+import ui.editor (Editor)
+
+// The clip chosen as it stands at the playhead, its keys still on it.
+posed(ed: *Editor) -> (Clip, bool) {
+    c, one = editor.one_selected(ed)
+    if !one { return c, false }
+    return animate.posed(c, editor.playhead(ed)), true
+}
+
+// Whether the playhead is on the clip: a key put on from outside it would land
+// on its first or last frame, which nobody pressing the diamond means.
+inside(ed: *Editor, c: Clip) -> bool { t = editor.playhead(ed)  return t >= c.start && t <= model.clip_end(c) }
+
+// Whether what is shown of the clip chosen changes as time goes on.
+moves(ed: *Editor) -> bool { c, one = editor.one_selected(ed)  return one && animate.has_keys(c) }
+
+_at(ed: *Editor, c: Clip) -> long { return animate.content_at(c, editor.playhead(ed)) }
+
+// ── Writing ────────────────────────────────────────────────────────────────
+
+_write(ed: *Editor, r: Row, v: float) -> fn {
+    long t = editor.playhead(ed)
+    return |c: Clip| { return animate.write(c, r, v, animate.content_at(c, t)) }
+}
+set_number(ed: *Editor, label: string, r: Row, v: float) { editor.change(ed, label, _write(ed, r, v)) }
+drag_number(ed: *Editor, label: string, r: Row, v: float) { editor.drag_change(ed, label, _write(ed, r, v)) }
+
+// ── Keys ───────────────────────────────────────────────────────────────────
+
+// A key at the playhead worth what the number is there, so the picture does not
+// move; or the one there taken off.
+toggle_key(ed: *Editor, r: Row) {
+    c, one = editor.one_selected(ed)
+    if !one || !inside(ed, c) { return }
+    long at = _at(ed, c)
+    ks = animate.keys_of(c, r)
+    if animate.key_at(ks, at) >= 0 { editor.run_change(ed, "Remove key", |k: Clip| { return animate.take_key(k, r, at) })  return }
+    held = animate.ease_before(ks, at, animate.worth(c, r, at))
+    editor.run_change(ed, "Add key", |k: Clip| { return animate.put_key(k, r, held) })
+}
+
+_go(ed: *Editor, c: Clip, at: long) { editor.seek(ed, animate.timeline_at(c, at))  editor.changed(ed) }
+
+// To the number's key before (-1) or after (1) the playhead.
+step_key(ed: *Editor, r: Row, by: int) {
+    c, one = editor.one_selected(ed)
+    if !one { return }
+    ks = animate.keys_of(c, r)
+    i = animate.key_after(ks, _at(ed, c))
+    if by < 0 { i = animate.key_before(ks, _at(ed, c)) }
+    if i >= 0 { _go(ed, c, ks[i].at) }
+}
+
+// The same among every key the clip has.
+step_any(ed: *Editor, by: int) {
+    c, one = editor.one_selected(ed)
+    if !one { return }
+    long at = _at(ed, c)
+    long to = -1
+    found = false
+    for p in animate.places(c) {
+        if by < 0 && p < at && !animate.near(p, at) { to = p  found = true }
+        if by > 0 && p > at && !animate.near(p, at) && !found { to = p  found = true }
+    }
+    if found { _go(ed, c, to) }
+}
+
+clear_row(ed: *Editor, r: Row) { editor.run_change(ed, "Clear keys", |k: Clip| { return animate.clear(k, r) }) }
+clear_all(ed: *Editor) { editor.run_change(ed, "Clear all keys", |k: Clip| { return animate.clear_all(k) }) }
+
+_held_to(c: Clip, at: long) -> long {
+    if at < c.offset { return c.offset }
+    if at > c.offset + c.len { return c.offset + c.len }
+    return at
+}
+
+// The key at `from` to `to`, worth `v`, from a drag: `was` is the clip as the
+// drag found it, so that keys passed over on the way are still there.
+move_key(ed: *Editor, was: Clip, r: Row, from: long, to: long, v: float) {
+    ks = animate.keys_of(was, r)
+    i = animate.key_at(ks, from)
+    if i < 0 { return }
+    held = ks[i]
+    held.at = _held_to(was, to)
+    held.value = v
+    next = animate.put_key(animate.take_key(was, r, from), r, held)
+    editor.drag_change(ed, "Move key", |k: Clip| { return animate.copy_keys(k, next, r) })
+}
+
+// How the key at `at` is come to.
+shape_key(ed: *Editor, r: Row, at: long, x1: float, y1: float, x2: float, y2: float) {
+    editor.drag_change(ed, "Ease", |k: Clip| {
+        ks = animate.keys_of(k, r)
+        i = animate.key_at(ks, at)
+        if i < 0 { return k }
+        n = ks[i]
+        n.x1 = _share(x1)
+        n.y1 = y1
+        n.x2 = _share(x2)
+        n.y2 = y2
+        return animate.put_key(k, r, n)
+    })
+}
+_share(v: float) -> float {
+    if v < 0.0 { return 0.0 }
+    if v > 1.0 { return 1.0 }
+    return v
+}
+
+jump(ed: *Editor, c: Clip, at: long) { _go(ed, c, _held_to(c, at)) }
+
+// ── On the timeline's ruler ────────────────────────────────────────────────
+
+// The moments of the timeline the one clip chosen has keys at.
+ruler_marks(ed: *Editor) -> long[] {
+    long[] out = []
+    c, one = editor.one_selected(ed)
+    if one { for p in animate.places(c) { if p >= c.offset && p <= c.offset + c.len { out.push(animate.timeline_at(c, p)) } } }
+    return out
+}
+
+// Every key at one of them to another, from a drag that found the clip as `was`.
+move_marks(ed: *Editor, was: Clip, from: long, to: long) {
+    long a = was.offset + from - was.start
+    long b = _held_to(was, was.offset + to - was.start)
+    next = animate.move_places(was, a, b)
+    editor.drag_change(ed, "Move keys", |k: Clip| {
+        n = next
+        n.start = k.start
+        return n
+    })
+}
+
+// ── The keyframes pane ─────────────────────────────────────────────────────
+
+struct Marks { keyed: bool  here: bool  before: bool  behind: bool }
+
+marks_of(ed: *Editor, c: Clip, r: Row) -> Marks {
+    ks = animate.keys_of(c, r)
+    long at = _at(ed, c)
+    return Marks { keyed: ks.len > 0, here: animate.key_at(ks, at) >= 0, before: animate.key_before(ks, at) >= 0, behind: animate.key_after(ks, at) >= 0 }
+}
+
+// What is listed for a clip: all its own numbers, all of the current mask's, and
+// those of other masks and of its effects that have keys.
+rows_of(ed: *Editor, c: Clip) -> Row[] {
+    Row[] out = []
+    p = editor.project(ed)
+    for n in animate.CLIP_NUMBERS {
+        fits = model.has_picture(p, c)
+        if n == "volume" { fits = model.has_sound(p, c) }
+        if c.content == Content.Layer && n != "opacity" { fits = false }
+        if fits { out.push(animate.of_clip(n)) }
+    }
+    now, _any = current_mask(ed, c)
+    for m in c.masks {
+        for n in animate.MASK_NUMBERS {
+            r = animate.of_mask(m.id, n)
+            ks = animate.keys_of(c, r)
+            if ks.len > 0 || (m.id == now.id && n != "scale" && _shown(m, n)) { out.push(r) }
+        }
+    }
+    for e in c.effects { for t in e.tracks { out.push(animate.of_effect(e.id, t.name)) } }
+    return out
+}
+
+// The numbers of a mask that its shape has a control for.
+mask_rows(m: Mask) -> Row[] {
+    Row[] out = []
+    for n in animate.MASK_NUMBERS { if n != "scale" && _shown(m, n) { out.push(animate.of_mask(m.id, n)) } }
+    return out
+}
+
+// Which numbers a mask of its shape has: a line has no size, a band no width.
+_shown(m: Mask, n: string) -> bool {
+    if n == "width" { return m.shape != MaskShape.Linear && m.shape != MaskShape.Mirror }
+    if n == "height" { return m.shape != MaskShape.Linear }
+    if n == "roundness" { return m.shape == MaskShape.Rectangle }
+    return true
+}
+
+toggle_pane(ed: *Editor) { ed.keys_open = !ed.keys_open  editor.changed(ed) }
+show_pane(ed: *Editor) { ed.keys_open = true  editor.changed(ed) }
+
+// As it was first put in the frame, and its keys there gone.
+reset_place(ed: *Editor) {
+    editor.run_change(ed, "Reset transform", |k: Clip| {
+        n = k
+        for r in ["scale", "offset_x", "offset_y", "rotation", "opacity"] { n = animate.clear(n, animate.of_clip(r)) }
+        n.x = 0.0
+        n.y = 0.0
+        n.scale = 1.0
+        n.rotation = 0.0
+        n.opacity = 1.0
+        n.flip_h = false
+        n.flip_v = false
+        return n
+    })
+}
+
+// ── Masks ──────────────────────────────────────────────────────────────────
+
+// The one the inspector and the preview work on: the one picked, or the first
+// when that is gone. Where the person is looking, and no part of the project.
+current_mask(ed: *Editor, c: Clip) -> (Mask, bool) {
+    for m in c.masks { if m.id == ed.mask { return m, true } }
+    if c.masks.len > 0 { return c.masks[0], true }
+    return model.new_mask(-1, MaskShape.Circle), false
+}
+
+pick_mask(ed: *Editor, id: int) { ed.mask = id  editor.changed(ed) }
+
+mask_name(m: Mask, i: int) -> string {
+    if m.name != "" { return m.name }
+    return "Mask ${i + 1}"
+}
+
+add_mask(ed: *Editor, shape: MaskShape) {
+    c, one = editor.one_selected(ed)
+    if !one { return }
+    id = 0
+    if editor.run(ed, "Add mask", |p: *Project| { id = edits.add_mask(p, c.id, shape)  if id == 0 { return "a mask goes on a picture" } return "" }) { pick_mask(ed, id) }
+}
+
+// `edit` is |p: *Project, clip: int, mask: int| -> string.
+_with_mask(ed: *Editor, label: string, edit: fn) {
+    c, one = editor.one_selected(ed)
+    m, any = current_mask(ed, c)
+    if one && any { editor.run(ed, label, |p: *Project| { string why = call(edit, p, c.id, m.id)  return why }) }
+}
+
+remove_mask(ed: *Editor) {
+    c, _one = editor.one_selected(ed)
+    now, _any = current_mask(ed, c)
+    next = 0
+    for (i = 0; i < c.masks.len; i++) {
+        if c.masks[i].id == now.id { if i + 1 < c.masks.len { next = c.masks[i + 1].id } else if i > 0 { next = c.masks[i - 1].id } }
+    }
+    _with_mask(ed, "Remove mask", |p: *Project, k: int, m: int| { return edits.remove_mask(p, k, m) })
+    pick_mask(ed, next)
+}
+move_mask(ed: *Editor, by: int) {
+    c, _one = editor.one_selected(ed)
+    now, _any = current_mask(ed, c)
+    _with_mask(ed, "Move mask", |p: *Project, k: int, m: int| { return edits.move_mask(p, k, m, by) })
+    pick_mask(ed, now.id)
+}
+reshape_mask(ed: *Editor, shape: MaskShape) { _with_mask(ed, "Mask shape", |p: *Project, k: int, m: int| { return edits.reshape_mask(p, k, m, shape) }) }
+set_mode(ed: *Editor, mode: MaskMode) { _with_mask(ed, "Mask mode", |p: *Project, k: int, m: int| { return edits.change_mask(p, k, m, |q: Mask| { n = q  n.mode = mode  return n }) }) }
+flip_mask(ed: *Editor) { _with_mask(ed, "Invert mask", |p: *Project, k: int, m: int| { return edits.change_mask(p, k, m, |q: Mask| { n = q  n.invert = !q.invert  return n }) }) }
+
+// The current mask as a drag of a grip leaves it: only what the drag changed is
+// written, so that a number it did not touch gets no key.
+drag_mask(ed: *Editor, was: Mask, to: Mask) {
+    long t = editor.playhead(ed)
+    editor.drag_change(ed, "Mask", |c: Clip| {
+        long at = animate.content_at(c, t)
+        k = c
+        if to.x != was.x { k = animate.write(k, animate.of_mask(was.id, "x"), to.x, at) }
+        if to.y != was.y { k = animate.write(k, animate.of_mask(was.id, "y"), to.y, at) }
+        if to.width != was.width { k = animate.write(k, animate.of_mask(was.id, "width"), to.width, at) }
+        if to.height != was.height { k = animate.write(k, animate.of_mask(was.id, "height"), to.height, at) }
+        if to.rotation != was.rotation { k = animate.write(k, animate.of_mask(was.id, "rotation"), to.rotation, at) }
+        if to.feather != was.feather { k = animate.write(k, animate.of_mask(was.id, "feather"), to.feather, at) }
+        return k
+    })
+}

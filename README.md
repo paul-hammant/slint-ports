@@ -48,7 +48,7 @@ window is handed to them as a `Host`, a struct of functions.
 
 | | Checks | Needs |
 |---|---|---|
-| `test_core`, `test_engine`, `test_notes`, `test_picture`, `test_media` | documents, commands, files, sound, pictures | nothing; `test_media` the `ffmpeg` program |
+| `test_core`, `test_engine`, `test_notes`, `test_picture`, `test_animate`, `test_media` | documents, commands, files, sound, pictures, keyframes, masks | nothing; `test_media` the `ffmpeg` program |
 | `test_ui` | every pane pressed, dragged and typed into, against a mock `Host` | no display |
 | `spec_app` | a few journeys in the real window | Xvfb |
 

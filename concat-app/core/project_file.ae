@@ -12,7 +12,8 @@
 exports ( to_text, from_text, left_out, save, EXTENSION )
 
 import core.model
-import core.model (Project, Media, MediaKind, Content, ShapeKind, Align, Clip, Lane, Timeline, Title, Shape, Effect, Param)
+import core.model (Project, Media, MediaKind, Content, ShapeKind, Align, Clip, Lane, Timeline, Title, Shape, Effect, Param, Key, Track, Mask, MaskShape, MaskMode)
+import core.animate
 import core.effects
 import scenekit.paint
 import std.fs
@@ -24,6 +25,8 @@ const EXTENSION: string = ".concat"
 const EDITION: int = 1
 
 const SHAPES[] = ["square", "circle", "triangle", "parallelogram", "trapezoid", "line", "arrow", "polygon", "star", "heart"]
+const MASK_SHAPES[] = ["linear", "mirror", "circle", "rectangle", "heart", "star"]
+const MASK_MODES[] = ["add", "subtract", "intersect", "none"]
 const ALIGNS[] = ["left", "center", "right"]
 const DIGITS: string = "0123456789abcdefghijklmnopqrstuvwxyz"
 
@@ -111,13 +114,67 @@ _shape(s: Shape) -> ptr {
     return o
 }
 
+_ks(ts: Track[], name: string) -> Key[] {
+    for t in ts { if t.name == name { return t.keys } }
+    Key[] none_ = []
+    return none_
+}
+
+// A number: itself, or with keys {"value": 1, "keys": [{"at", "value", "ease"}]}.
+_ride(v: float, ks: Key[]) -> ptr {
+    if ks.len == 0 { return json.num(v) }
+    o = json.obj()
+    json.set(o, "value", json.num(v))
+    a = json.arr()
+    for k in ks {
+        q = json.obj()
+        json.set(q, "at", json.from_int(k.at))
+        json.set(q, "value", json.num(k.value))
+        if k.x1 != 0.0 || k.y1 != 0.0 || k.x2 != 1.0 || k.y2 != 1.0 {
+            e = json.arr()
+            for n in [k.x1, k.y1, k.x2, k.y2] { json.push(e, json.num(n)) }
+            json.set(q, "ease", e)
+        }
+        json.push(a, q)
+    }
+    json.set(o, "keys", a)
+    return o
+}
+
+_moving(o: ptr, k: string, v: float, base: float, ts: Track[]) {
+    ks = _ks(ts, k)
+    if ks.len > 0 || v != base { json.set(o, k, _ride(v, ks)) }
+}
+
+_mask(m: Mask) -> ptr {
+    o = json.obj()
+    json.set(o, "id", json.str("mk${m.id}"))
+    if m.name != "" { json.set(o, "name", json.str(m.name)) }
+    if m.mode != MaskMode.Add { json.set(o, "mode", json.str(MASK_MODES[m.mode as int])) }
+    _bool(o, "invert", m.invert, false)
+    s = json.obj()
+    json.set(s, "shape", json.str(MASK_SHAPES[m.shape as int]))
+    json.set(s, "width", _ride(m.width, _ks(m.tracks, "width")))
+    json.set(s, "height", _ride(m.height, _ks(m.tracks, "height")))
+    json.set(s, "roundness", _ride(m.roundness, _ks(m.tracks, "roundness")))
+    json.set(o, "source", _choice("shape", s))
+    _moving(o, "x", m.x, 0.0, m.tracks)
+    _moving(o, "y", m.y, 0.0, m.tracks)
+    _moving(o, "scale", m.scale, 1.0, m.tracks)
+    _moving(o, "rotation", m.rotation, 0.0, m.tracks)
+    _moving(o, "feather", m.feather, 0.0, m.tracks)
+    _moving(o, "expand", m.expand, 0.0, m.tracks)
+    _moving(o, "opacity", m.opacity, 1.0, m.tracks)
+    return o
+}
+
 _effect(e: Effect) -> ptr {
     o = json.obj()
     json.set(o, "id", json.str("e${e.id}"))
     json.set(o, "package", json.str(e.package))
     _bool(o, "enabled", e.on, true)
     ps = json.obj()
-    for v in e.params { json.set(ps, v.key, json.num(v.value)) }
+    for v in e.params { json.set(ps, v.key, _ride(v.value, _ks(e.tracks, v.key))) }
     json.set(o, "params", ps)
     return o
 }
@@ -144,16 +201,16 @@ _clip(lane: int, c: Clip) -> ptr {
     if c.content == Content.Shape { json.set(o, "content", _choice("shape", _shape(c.shape))) }
     if c.content == Content.Layer { json.set(o, "content", json.str("layer")) }
     pic = json.obj()
-    _num(pic, "offset_x", c.x, 0.0)
-    _num(pic, "offset_y", c.y, 0.0)
-    _num(pic, "scale", c.scale, 1.0)
-    _num(pic, "rotation", c.rotation, 0.0)
-    _num(pic, "opacity", c.opacity, 1.0)
+    _moving(pic, "offset_x", c.x, 0.0, c.tracks)
+    _moving(pic, "offset_y", c.y, 0.0, c.tracks)
+    _moving(pic, "scale", c.scale, 1.0, c.tracks)
+    _moving(pic, "rotation", c.rotation, 0.0, c.tracks)
+    _moving(pic, "opacity", c.opacity, 1.0, c.tracks)
     _bool(pic, "flip_h", c.flip_h, false)
     _bool(pic, "flip_v", c.flip_v, false)
     if json.object_size(pic) > 0 { json.set(o, "picture", pic) } else { json.free(pic) }
     snd = json.obj()
-    _num(snd, "volume", c.volume, 1.0)
+    _moving(snd, "volume", c.volume, 1.0, c.tracks)
     _whole(snd, "fade_in", c.fade_in, 0)
     _whole(snd, "fade_out", c.fade_out, 0)
     _bool(snd, "muted", c.muted, false)
@@ -162,6 +219,11 @@ _clip(lane: int, c: Clip) -> ptr {
         es = json.arr()
         for e in c.effects { json.push(es, _effect(e)) }
         json.set(o, "effects", es)
+    }
+    if c.masks.len > 0 {
+        ms = json.arr()
+        for m in c.masks { json.push(ms, _mask(m)) }
+        json.set(o, "masks", ms)
     }
     if c.dissolve > 0 {
         cut = json.obj()
@@ -249,7 +311,59 @@ _str(o: ptr, k: string, d: string) -> string { v = _get(o, k)  if v == null { re
 _long(o: ptr, k: string, d: long) -> long { v = _get(o, k)  if v == null { return d } return json.get_long(v) }
 _true(o: ptr, k: string, d: bool) -> bool { v = _get(o, k)  if v == null { return d } return json.get_bool(v) == 1 }
 
-// A number, or the first value of one with keys.
+_part(a: ptr, i: int, d: float) -> float { v, _e = json.array_get(a, i)  if v == null { return d } return json.get_number(v) }
+
+// The keys of the number `k` of `o`, `shift` later than the file has them, onto
+// `into` as a track of that name.
+_read_keys(o: ptr, k: string, shift: long, into: Track[]) -> Track[] {
+    Track[] out = []
+    for t in into { out.push(t) }
+    v = _get(o, k)
+    if v == null || json.type(v) != json.JSON_OBJECT { return out }
+    a = _get(v, "keys")
+    if a == null { return out }
+    Key[] ks = []
+    for (i = 0; i < json.array_size(a); i++) {
+        q, _e = json.array_get(a, i)
+        key = animate.linear(_long(q, "at", 0) + shift, _float(q, "value", 0.0))
+        e = _get(q, "ease")
+        if e != null && json.type(e) == json.JSON_ARRAY { key.x1 = _part(e, 0, 0.0)  key.y1 = _part(e, 1, 0.0)  key.x2 = _part(e, 2, 1.0)  key.y2 = _part(e, 3, 1.0) }
+        ks.push(key)
+    }
+    if ks.len > 0 { out.push(Track { name: k, keys: ks }) }
+    return out
+}
+
+// The mask, and "" or why this cannot draw it.
+_read_mask(o: ptr, shift: long) -> Mask! {
+    s = _get(_get(o, "source"), "shape")
+    shape = 2
+    if _get(o, "source") != null { shape = _index(MASK_SHAPES, _str(s, "shape", ""), -1) }
+    mode = _index(MASK_MODES, _str(o, "mode", "add"), -1)
+    m = model.new_mask(_id(_str(o, "id", "")), MaskShape.Circle)
+    if shape < 0 || mode < 0 { return m, "a kind of mask this does not know" }
+    m.shape = shape as MaskShape
+    m.mode = mode as MaskMode
+    m.name = _str(o, "name", "")
+    m.invert = _true(o, "invert", false)
+    if s != null {
+        m.width = _float(s, "width", m.width)
+        m.height = _float(s, "height", m.height)
+        m.roundness = _float(s, "roundness", 0.0)
+        for n in ["width", "height", "roundness"] { m.tracks = _read_keys(s, n, shift, m.tracks) }
+    }
+    m.x = _float(o, "x", 0.0)
+    m.y = _float(o, "y", 0.0)
+    m.scale = _float(o, "scale", 1.0)
+    m.rotation = _float(o, "rotation", 0.0)
+    m.feather = _float(o, "feather", 0.0)
+    m.expand = _float(o, "expand", 0.0)
+    m.opacity = _float(o, "opacity", 1.0)
+    for n in ["x", "y", "scale", "rotation", "feather", "expand", "opacity"] { m.tracks = _read_keys(o, n, shift, m.tracks) }
+    return m
+}
+
+// A number, or what one with keys is without them.
 _float(o: ptr, k: string, d: float) -> float {
     v = _get(o, k)
     if v == null { return d }
@@ -317,6 +431,7 @@ _read_clip(id: int, o: ptr) -> Clip! {
     c = model.new_clip(id, Content.Layer, _long(o, "start", 0), _long(o, "len", 0))
     c.offset = _long(o, "offset", 0)
     c.name = _str(o, "name", "")
+    long shift = 0               // the keys are on the content axis, which moves with src_in
     known = json.type(body) == json.JSON_STRING
     m = _get(body, "media")
     if m != null {
@@ -328,7 +443,8 @@ _read_clip(id: int, o: ptr) -> Clip! {
         if line != null {
             sp = _get(line, "speed")
             if sp != null { c.speed = _long(sp, "num", 1) / (_long(sp, "den", 1) * 1.0) }
-            c.offset = c.offset + (_long(line, "src_in", 0) / c.speed) as long
+            shift = (_long(line, "src_in", 0) / c.speed) as long
+            c.offset = c.offset + shift
         }
     }
     v = _get(body, "title")
@@ -343,12 +459,14 @@ _read_clip(id: int, o: ptr) -> Clip! {
         c.scale = _float(p, "scale", 1.0)
         c.rotation = _float(p, "rotation", 0.0)
         c.opacity = _float(p, "opacity", 1.0)
+        for n in ["scale", "offset_x", "offset_y", "rotation", "opacity"] { c.tracks = _read_keys(p, n, shift, c.tracks) }
         c.flip_h = _true(p, "flip_h", false)
         c.flip_v = _true(p, "flip_v", false)
     }
     s = _get(o, "sound")
     if s != null {
         c.volume = _float(s, "volume", 1.0)
+        c.tracks = _read_keys(s, "volume", shift, c.tracks)
         c.fade_in = _long(s, "fade_in", 0)
         c.fade_out = _long(s, "fade_out", 0)
         c.muted = _true(s, "muted", false)
@@ -362,9 +480,22 @@ _read_clip(id: int, o: ptr) -> Clip! {
                 k = effects.new_effect(_id(_str(e, "id", "")), d)
                 k.on = _true(e, "enabled", true)
                 ps = _get(e, "params")
-                if ps != null { for (n = 0; n < k.params.len; n++) { k.params[n].value = _float(ps, k.params[n].key, k.params[n].value) } }
+                if ps != null {
+                    for (n = 0; n < k.params.len; n++) {
+                        k.params[n].value = _float(ps, k.params[n].key, k.params[n].value)
+                        k.tracks = _read_keys(ps, k.params[n].key, shift, k.tracks)
+                    }
+                }
                 c.effects.push(k)
             }
+        }
+    }
+    ms = _get(o, "masks")
+    if ms != null {
+        for (i = 0; i < json.array_size(ms); i++) {
+            q, _e = json.array_get(ms, i)
+            k, odd = _read_mask(q, shift)
+            if odd == "" { c.masks.push(k) }
         }
     }
     cut = _get(o, "cut_in")
@@ -412,7 +543,7 @@ from_text(text: string) -> *Project! {
         if t.lanes.len == 0 { t.lanes.push(model.new_lane(1000000 + i)) }
         p.timelines.push(t)
         if t.id > top { top = t.id }
-        for l in t.lanes { if l.id > top { top = l.id }  for c in l.clips { if c.id > top { top = c.id }  for e in c.effects { if e.id > top { top = e.id } } } }
+        for l in t.lanes { if l.id > top { top = l.id }  for c in l.clips { if c.id > top { top = c.id }  for e in c.effects { if e.id > top { top = e.id } }  for m in c.masks { if m.id > top { top = m.id } } } }
     }
     view = _get(env, "view")
     if view != null { p.showing = _id(_str(view, "showing", "")) }
@@ -471,8 +602,10 @@ const TOP: string = " concat-project mint view media sequences lanes items "
 const MEDIA: string = " path name kind length rate size has_sound streams video_codec audio_codec color range origin "
 const SEQUENCE: string = " name frame linkage "
 const LANE: string = " sequence order visible muted "
-const ITEM: string = " lane start len offset name content picture sound effects cut_in link "
+const ITEM: string = " lane start len offset name content picture sound effects masks cut_in link "
 const PICTURE: string = " offset_x offset_y scale rotation opacity flip_h flip_v "
+const EFFECT: string = " id package enabled params "
+const MASK: string = " id name mode invert source x y scale rotation feather expand opacity "
 const SOUND: string = " volume fade_in fade_out muted keep_pitch "
 
 _note(out: string, what: string) -> string {
@@ -481,15 +614,33 @@ _note(out: string, what: string) -> string {
     return "${out}, ${what}"
 }
 
+_odd_eases(ks: ptr, out: string) -> string {
+    if ks == null { return out }
+    for (i = 0; i < json.array_size(ks); i++) {
+        k, _e = json.array_get(ks, i)
+        e = _get(k, "ease")
+        if e != null && json.type(e) != json.JSON_ARRAY { return _note(out, "a kind of easing (kept as a straight line)") }
+    }
+    return out
+}
+
 _strangers(o: ptr, known: string, out: string) -> string {
     found = out
     if o == null { return found }
     for (i = 0; i < json.object_size(o); i++) {
         k, v, _e = json.object_entry(o, i)
         if string.contains(known, " ${k} ") == 0 { found = _note(found, string.replace_all(k, "_", " ")) }
-        if json.type(v) == json.JSON_OBJECT { if _get(v, "keys") != null { found = _note(found, "keyframes") } }
+        if json.type(v) == json.JSON_OBJECT { found = _odd_eases(_get(v, "keys"), found) }
     }
     return found
+}
+
+// The settings an effect has, or for one that is not known none to complain of.
+_params_of(package: string) -> string {
+    d = effects.find(package)
+    out = ""
+    if d >= 0 { for (i = 0; i < effects.param_count(d); i++) { r = effects.param_at(d, i)  out = "${out} ${r.key} " } }
+    return out
 }
 
 // The names of what is in the file and will not be in the project, "" for a
@@ -518,7 +669,19 @@ left_out(text: string) -> string {
         if es != null {
             for (n = 0; n < json.array_size(es); n++) {
                 e, _q = json.array_get(es, n)
+                out = _strangers(e, EFFECT, out)
+                if effects.find(_str(e, "package", "")) >= 0 { out = _strangers(_get(e, "params"), " ${_params_of(_str(e, "package", ""))} ", out) }
                 if effects.find(_str(e, "package", "")) < 0 { out = _note(out, "the effect ${_str(e, "package", "")}") }
+            }
+        }
+        ks = _get(o, "masks")
+        if ks != null {
+            for (n = 0; n < json.array_size(ks); n++) {
+                m, _q = json.array_get(ks, n)
+                out = _strangers(m, MASK, out)
+                out = _strangers(_get(_get(m, "source"), "shape"), " shape width height roundness ", out)
+                _m, odd = _read_mask(m, 0)
+                if odd != "" { out = _note(out, odd) }
             }
         }
         cut = _get(o, "cut_in")

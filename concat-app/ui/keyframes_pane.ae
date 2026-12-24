@@ -1,0 +1,328 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// keyframes_pane.ae: the keys of the clip chosen, a row to each number: as marks
+// along the clip, or as the curve of the row picked, whose keys and eases are
+// dragged. It takes the bin's place while it is open.
+
+exports ( keyframes_pane )
+
+import core.animate
+import core.animate (Row, Owner)
+import core.model
+import core.model (Clip, Key)
+import scenekit.menu
+import scenekit.menu (MenuItem)
+import scenekit.paint
+import scenekit.scene
+import scenekit.scene (element, clipped, within, tint, wash, circle, line_at, text_at, text_in, text_elided, touch_area, clicked, double_clicked, dragged, scrolled, width_of, height_of)
+import std.string
+import ui.editor
+import ui.editor (Editor)
+import ui.icons
+import ui.keying
+import ui.numbers
+import ui.numbers (Named)
+import ui.tokens
+import ui.widgets (icon_button, choice, value_box, key_cluster, diamond, KEY_W)
+
+const HEAD: float = 36.0
+const TOOLS: float = 40.0
+const RULER: float = 22.0
+const ROW: float = 34.0
+const SIDE: float = 252.0
+const INSET: float = 16.0
+
+keyframes_pane(_ctx: ptr, ed: @keep *Editor) {
+    w = width_of(_ctx)
+    h = height_of(_ctx)
+    wash(_ctx, 0.0, 0.0, w, h, tokens.R_LG, tokens.PANEL, 1.0)
+    text_at(_ctx, 14.0, HEAD / 2.0, "Keyframes", tokens.FS, paint.BOLD, tokens.FG)
+    icon_button(_ctx, w - 32.0, 6.0, 24.0, 24.0, icons.CLOSE, 12.0, false, true, "Close keyframes") callback { keying.toggle_pane(ed) }
+    tint(_ctx, 0.0, HEAD, w, 1.0, tokens.WHITE, tokens.LINE)
+    c, one = keying.posed(ed)
+    rows = keying.rows_of(ed, c)
+    at = ed.key_row
+    if at >= rows.len { at = rows.len - 1 }
+    if at < 0 { at = 0 }
+    element(_ctx, 0.0, HEAD, w, TOOLS) { _tools(ed, c, rows, at, one && rows.len > 0, w) }
+    top = HEAD + TOOLS
+    if !one || rows.len == 0 {
+        element(_ctx, 0.0, top, w, h - top) { text_in("Select a clip to edit its keyframes", tokens.FS, paint.REGULAR, paint.CENTER, tokens.DIM) }
+        return
+    }
+    clipped(_ctx, 0.0, top + RULER, SIDE, h - top - RULER) callback |root: ptr| { _names(root, ed, c, rows, at) }
+    clipped(_ctx, SIDE, top, w - SIDE, h - top) callback |root: ptr| { _plot(root, ed, c, rows, at, w - SIDE, h - top) }
+    tint(_ctx, SIDE - 1.0, top, 1.0, h - top, tokens.WHITE, tokens.LINE)
+}
+
+// ── Tools ──────────────────────────────────────────────────────────────────
+
+const EASES[] = ["Linear", "Ease in", "Ease out", "Ease in and out"]
+const EASE_X1[] = [0.0, 0.42, 0.0, 0.42]
+const EASE_X2[] = [1.0, 1.0, 0.58, 0.58]
+
+_close(a: float, b: float) -> bool { d = a - b  return d < 0.005 && d > -0.005 }
+
+_ease_of(k: Key) -> int {
+    for (i = 0; i < EASES.len; i++) { if _close(k.x1, EASE_X1[i]) && _close(k.x2, EASE_X2[i]) && _close(k.y1, 0.0) && _close(k.y2, 1.0) { return i } }
+    return -1
+}
+
+// The key whose ease the menu sets: the one at the playhead, or the next, when
+// there is one behind it to come from; -1 for none.
+_eased(ed: *Editor, c: Clip, ks: Key[]) -> int {
+    long at = animate.content_at(c, editor.playhead(ed))
+    for (i = 1; i < ks.len; i++) { if ks[i].at >= at || animate.near(ks[i].at, at) { return i } }
+    return -1
+}
+
+_tools(_ctx: ptr, ed: *Editor, c: Clip, rows: Row[], at: int, any: bool, w: float) {
+    tint(_ctx, 0.0, TOOLS - 1.0, w, 1.0, tokens.WHITE, tokens.LINE)
+    icon_button(_ctx, 8.0, 7.0, 30.0, 26.0, icons.DOPESHEET, 15.0, ed.key_view == 0, true, "Dopesheet") callback { ed.key_view = 0  editor.changed(ed) }
+    icon_button(_ctx, 40.0, 7.0, 30.0, 26.0, icons.CURVES, 15.0, ed.key_view == 1, true, "Curves") callback { ed.key_view = 1  editor.changed(ed) }
+    live = any && keying.inside(ed, c)
+    icon_button(_ctx, 84.0, 7.0, 26.0, 26.0, icons.CHEVRON_LEFT, 14.0, false, live, "Previous key") callback { keying.step_any(ed, -1) }
+    icon_button(_ctx, 138.0, 7.0, 26.0, 26.0, icons.CHEVRON_RIGHT, 14.0, false, live, "Next key") callback { keying.step_any(ed, 1) }
+    if !any { return }
+    r = rows[at]
+    icon_button(_ctx, 111.0, 7.0, 26.0, 26.0, icons.KEYFRAME, 13.0, false, live, "Key at the playhead") callback { keying.toggle_key(ed, r) }
+    ks = animate.keys_of(c, r)
+    i = _eased(ed, c, ks)
+    if i > 0 {
+        k = ks[i]
+        on = _ease_of(k)
+        said = "Custom"
+        if on >= 0 { said = EASES[on] }
+        choice(_ctx, 176.0, 6.0, 136.0, 28.0, said, "Ease") callback |x: float, y: float| {
+            MenuItem[] m = []
+            for (n = 0; n < EASES.len; n++) { m.push(menu.item(n, EASES[n], "", n == on)) }
+            editor.open_menu(ed, m, x, y) callback |n: int| {
+                editor.begin_drag(ed)
+                keying.shape_key(ed, r, k.at, EASE_X1[n], 0.0, EASE_X2[n], 1.0)
+                editor.end_drag(ed)
+            }
+        }
+    }
+    if animate.has_keys(c) {
+        element(_ctx, w - 100.0, 7.0, 92.0, 26.0) {
+            ink = tokens.MUTED
+            if scene.hovering("Clear all keys") { ink = tokens.FG  wash(0.0, 0.0, 92.0, 26.0, tokens.R_SM, tokens.FIELD, 1.0) }
+            text_in("Clear all keys", tokens.FS, paint.REGULAR, paint.CENTER, ink)
+            touch_area("Clear all keys") { clicked() callback { keying.clear_all(ed) } }
+        }
+    }
+}
+
+// ── The rows ───────────────────────────────────────────────────────────────
+
+// Whose number: "Feather (Mask 1)". A clip's own needs no saying.
+_name(c: Clip, r: Row, d: Named) -> string {
+    if r.owner == Owner.Mask { for (i = 0; i < c.masks.len; i++) { if c.masks[i].id == r.id { return "${d.label} (${keying.mask_name(c.masks[i], i)})" } } }
+    return d.label
+}
+
+_scroll(ed: *Editor, dy: float, most: float) {
+    ed.keys_y = ed.keys_y + dy
+    if ed.keys_y > most { ed.keys_y = most }
+    if ed.keys_y < 0.0 { ed.keys_y = 0.0 }
+    editor.changed(ed)
+}
+
+_names(_ctx: ptr, ed: *Editor, c: Clip, rows: Row[], at: int) {
+    most = rows.len * ROW - height_of(_ctx)
+    touch_area(_ctx, "Key rows") { scrolled() callback |_dx: float, dy: float| { _scroll(ed, dy, most) } }
+    for (i = 0; i < rows.len; i++) {
+        r = rows[i]
+        k = i
+        d = numbers.named(c, r)
+        name = _name(c, r, d)
+        v = animate.constant(c, r)
+        element(_ctx, 0.0, i * ROW - ed.keys_y, SIDE - 1.0, ROW) {
+            if i == at { tint(0.0, 0.0, SIDE, ROW, tokens.ACCENT, 0.08) }
+            text_elided(12.0, ROW / 2.0, 104.0, name, tokens.FS, paint.REGULAR, tokens.MUTED)
+            element(0.0, 0.0, 118.0, ROW) { touch_area("Row ${name}") { clicked() callback { ed.key_row = k  editor.changed(ed) } } }
+            value_box(120.0, 4.0, 72.0, numbers.shown(v, d.n), d.n.mark, "Value of ${name}", |by: float, phase: int| {
+                if phase == scene.DRAG_START { ed.key_row = k  editor.begin_drag(ed)  return }
+                if phase == scene.DRAG_END { editor.end_drag(ed)  return }
+                keying.drag_number(ed, d.label, r, numbers.from_shown(v * d.n.scale + by * d.n.step, d.n))
+            }, || {
+                editor.ask(ed, name, numbers.shown(v, d.n)) callback |s: string| {
+                    to, bad = string.to_float(string.trim(s))
+                    if bad != "" { editor.say(ed, "“${s}” is not a number") } else { keying.set_number(ed, d.label, r, numbers.from_shown(to, d.n)) }
+                }
+            })
+            m = keying.marks_of(ed, c, r)
+            key_cluster(197.0, 8.5, m.keyed, m.here, m.before, m.behind, keying.inside(ed, c), name, |by: int| { keying.step_key(ed, r, by) }, || { ed.key_row = k  keying.toggle_key(ed, r) })
+        }
+    }
+}
+
+// ── The plot ───────────────────────────────────────────────────────────────
+
+_clock(t: long) -> string {
+    s = model.seconds(t)
+    tenths = (s * 10.0 + 0.5) as int
+    return "${tenths / 10}.${tenths % 10} s"
+}
+
+_plot(_ctx: ptr, ed: *Editor, c: Clip, rows: Row[], at: int, w: float, h: float) {
+    room = w - 2.0 * INSET
+    tint(_ctx, 0.0, 0.0, w, h, tokens.WELL, 1.0)
+    clipped(_ctx, 0.0, RULER, w, h - RULER) callback |root: ptr| {
+        if ed.key_view == 0 { _sheet(root, ed, c, rows, at, room, w) } else { _curves(root, ed, c, rows, at, room, h - RULER - 2.0 * INSET) }
+    }
+    tint(_ctx, 0.0, 0.0, w, RULER, tokens.RULER, 1.0)
+    tint(_ctx, 0.0, RULER - 1.0, w, 1.0, tokens.WHITE, tokens.LINE)
+    for (i = 0; i < 5; i = i + 2) {
+        word = _clock(c.len * i / 4)
+        side = paint.CENTER
+        if i == 0 { side = paint.LEFT }
+        if i == 4 { side = paint.RIGHT }
+        element(_ctx, INSET, 0.0, room, RULER) { text_in(word, tokens.FS_XS, paint.REGULAR, side, tokens.DIM) }
+    }
+    within(element(_ctx, 0.0, 0.0, w, RULER)) {
+        touch_area("Keyframes ruler") { dragged() callback |_p: int, x: float, _y: float| { keying.jump(ed, c, _content(c, (x - INSET) / room)) } }
+    }
+    if keying.inside(ed, c) { tint(_ctx, INSET + _share(c, animate.content_at(c, editor.playhead(ed))) * room, RULER, 1.0, h - RULER, tokens.ACCENT, 0.8) }
+}
+
+// Where along the clip a tick of its content is, 0 to 1, and back.
+_share(c: Clip, at: long) -> float { return (at - c.offset) / (c.len * 1.0) }
+_content(c: Clip, s: float) -> long { return c.offset + (s * c.len) as long }
+_shows(c: Clip, k: Key) -> bool { return k.at >= c.offset && k.at <= c.offset + c.len }
+
+_sheet(_ctx: ptr, ed: *Editor, c: Clip, rows: Row[], at: int, room: float, w: float) {
+    most = rows.len * ROW - height_of(_ctx)
+    touch_area(_ctx, "Dopesheet lanes") { scrolled() callback |_dx: float, dy: float| { _scroll(ed, dy, most) } }
+    long now = animate.content_at(c, editor.playhead(ed))
+    was, _one = editor.one_selected(ed)
+    for (i = 0; i < rows.len; i++) {
+        r = rows[i]
+        n = i
+        name = _name(c, r, numbers.named(c, r))
+        ks = animate.keys_of(c, r)
+        element(_ctx, 0.0, i * ROW - ed.keys_y, w, ROW) {
+            if i == at { tint(0.0, 0.0, w, ROW, tokens.ACCENT, 0.06) }
+            tint(0.0, ROW - 1.0, w, 1.0, tokens.WHITE, tokens.LINE * 0.5)
+            strong = tokens.LINE
+            if ks.len > 0 { strong = tokens.STRONG }
+            wash(INSET, ROW / 2.0 - 1.0, room, 2.0, 1.0, tokens.WHITE, strong)
+            for (k = 0; k < ks.len; k++) {
+                key = ks[k]
+                if _shows(c, key) {
+                    x = INSET + _share(c, key.at) * room
+                    element(x - 8.0, 0.0, 16.0, ROW) {
+                        diamond(8.0, ROW / 2.0, 5.0, tokens.ACCENT, animate.near(key.at, now))
+                        touch_area("${name} key ${k + 1}") {
+                            from = 0.0
+                            dragged() callback |phase: int, px: float, _y: float| {
+                                if phase == scene.DRAG_START { from = px  ed.key_row = n  editor.begin_drag(ed)  return }
+                                if phase == scene.DRAG_END { editor.end_drag(ed)  return }
+                                if px - from < 2.0 && from - px < 2.0 { return }
+                                keying.move_key(ed, was, r, key.at, _content(c, _share(c, key.at) + (px - from) / room), key.value)
+                            }
+                            clicked() callback { keying.jump(ed, c, key.at) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+_curves(_ctx: ptr, ed: *Editor, c: Clip, rows: Row[], at: int, room: float, tall: float) {
+    for (i = 0; i < 5; i++) {
+        strong = tokens.LINE * 0.5
+        if i % 4 == 0 { strong = tokens.LINE }
+        tint(_ctx, INSET, INSET + tall * i / 4.0, room, 1.0, tokens.WHITE, strong)
+        tint(_ctx, INSET + room * i / 4.0, INSET, 1.0, tall, tokens.WHITE, strong)
+    }
+    for (i = 0; i < rows.len; i++) { if i != at { _curve(_ctx, c, rows[i], room, tall, 1.0, 0.25) } }
+    r = rows[at]
+    _curve(_ctx, c, r, room, tall, 2.0, 1.0)
+    n_ = numbers.plotted(c, r)
+    text_at(_ctx, INSET + 4.0, INSET + 8.0, "${numbers.shown(n_.hi / n_.scale, n_)}${n_.mark}", tokens.FS_XS, paint.REGULAR, tokens.DIM)
+    text_at(_ctx, INSET + 4.0, INSET + tall - 8.0, "${numbers.shown(n_.lo / n_.scale, n_)}${n_.mark}", tokens.FS_XS, paint.REGULAR, tokens.DIM)
+    ks = animate.keys_of(c, r)
+    for (i = 1; i < ks.len; i++) { _handles(_ctx, ed, c, r, ks[i - 1], ks[i], i, room, tall) }
+    was, _one = editor.one_selected(ed)
+    long now = animate.content_at(c, editor.playhead(ed))
+    for (i = 0; i < ks.len; i++) {
+        key = ks[i]
+        if _shows(c, key) {
+            x = INSET + _share(c, key.at) * room
+            y = INSET + (1.0 - numbers.share(key.value, n_)) * tall
+            element(_ctx, x - 7.0, y - 7.0, 14.0, 14.0) {
+                circle(7.0, 7.0, 4.8, tokens.ACCENT)
+                if !animate.near(key.at, now) { circle(7.0, 7.0, 3.2, tokens.PANEL) }
+                touch_area("Curve key ${i + 1}") {
+                    ax = 0.0
+                    ay = 0.0
+                    dragged() callback |phase: int, px: float, py: float| {
+                        if phase == scene.DRAG_START { ax = px  ay = py  editor.begin_drag(ed)  return }
+                        if phase == scene.DRAG_END { editor.end_drag(ed)  return }
+                        if px - ax < 2.0 && ax - px < 2.0 && py - ay < 2.0 && ay - py < 2.0 { return }
+                        keying.move_key(ed, was, r, key.at, _content(c, _share(c, key.at) + (px - ax) / room), numbers.from_share(numbers.share(key.value, n_) - (py - ay) / tall, n_))
+                    }
+                    clicked() callback { keying.jump(ed, c, key.at) }
+                }
+            }
+        }
+    }
+}
+
+// The ride of a number along the clip, by its range.
+_curve(_ctx: ptr, c: Clip, r: Row, room: float, tall: float, width: float, a: float) {
+    ks = animate.keys_of(c, r)
+    if ks.len == 0 { return }
+    n_ = numbers.plotted(c, r)
+    steps = 96
+    lx = 0.0
+    ly = 0.0
+    for (i = 0; i <= steps; i++) {
+        s = i / (steps * 1.0)
+        x = INSET + s * room
+        y = INSET + (1.0 - numbers.share(animate.value_at(ks, _content(c, s), 0.0), n_)) * tall
+        if i > 0 { line_at(_ctx, lx, ly, x, y, width, tokens.ACCENT, a) }
+        lx = x
+        ly = y
+    }
+}
+
+// The two points a key's ease is bent by, each on a stalk from its end.
+_handles(_ctx: ptr, ed: *Editor, c: Clip, r: Row, a: Key, b: Key, i: int, room: float, tall: float) {
+    n_ = numbers.plotted(c, r)
+    x0 = INSET + _share(c, a.at) * room
+    y0 = INSET + (1.0 - numbers.share(a.value, n_)) * tall
+    x1 = INSET + _share(c, b.at) * room
+    y1 = INSET + (1.0 - numbers.share(b.value, n_)) * tall
+    wide = x1 - x0
+    high = y1 - y0
+    for (n = 0; n < 2; n++) {
+        second = n == 1
+        hx = b.x1
+        hy = b.y1
+        fx = x0
+        fy = y0
+        if second { hx = b.x2  hy = b.y2  fx = x1  fy = y1 }
+        x = x0 + hx * wide
+        y = y0 + hy * high
+        line_at(_ctx, fx, fy, x, y, 1.0, tokens.DIM, 1.0)
+        element(_ctx, x - 6.0, y - 6.0, 12.0, 12.0) {
+            wash(3.0, 3.0, 6.0, 6.0, 1.0, tokens.MUTED, 1.0)
+            touch_area("Ease ${i} handle ${n + 1}") {
+                dragged() callback |phase: int, px: float, py: float| {
+                    if phase == scene.DRAG_START { editor.begin_drag(ed)  return }
+                    if phase == scene.DRAG_END { editor.end_drag(ed)  return }
+                    to_x = hx
+                    to_y = hy
+                    if wide > 0.5 { to_x = (x - 6.0 + px - x0) / wide }
+                    if high > 0.5 || high < -0.5 { to_y = (y - 6.0 + py - y0) / high }
+                    if second { keying.shape_key(ed, r, b.at, b.x1, b.y1, to_x, to_y) } else { keying.shape_key(ed, r, b.at, to_x, to_y, b.x2, b.y2) }
+                }
+            }
+        }
+    }
+}

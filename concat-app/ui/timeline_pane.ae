@@ -8,6 +8,7 @@
 
 exports ( timeline_pane )
 
+import core.animate
 import core.model
 import core.model (Project, Timeline, Lane, Clip, Content, MediaKind, LaneSize)
 import engine.picture (Picture)
@@ -22,8 +23,9 @@ import scenekit.scene (element, clipped, within, rectangle, bordered, faded, tin
 import ui.editor
 import ui.editor (Editor)
 import ui.icons
+import ui.keying
 import ui.tokens
-import ui.widgets (icon, icon_button)
+import ui.widgets (icon, icon_button, diamond)
 
 const TABS_H: float = 36.0
 const TRAY_H: float = 40.0
@@ -98,6 +100,7 @@ _tray(_ctx: ptr, ed: *Editor, w: float) {
     icon_button(_ctx, 308.0, 7.0, 26.0, 26.0, icons.FOLD, 16.0, ed.magnetic, true, "Magnetic timeline") callback { ed.magnetic = !ed.magnetic  editor.changed(ed) }
     _divide(_ctx, 341.0)
     icon_button(_ctx, 348.0, 7.0, 26.0, 26.0, icons.TRANSITION, 16.0, false, ed.selected.len == 1, "Dissolve") callback { editor.toggle_dissolve(ed) }
+    icon_button(_ctx, 378.0, 7.0, 26.0, 26.0, icons.KEYFRAME, 14.0, ed.keys_open, true, "Keyframes") callback { keying.toggle_pane(ed) }
     icon_button(_ctx, w - 98.0, 7.0, 26.0, 26.0, icons.FIT, 15.0, false, true, "Zoom to fit") callback { editor.fit(ed) }
     icon_button(_ctx, w - 66.0, 7.0, 26.0, 26.0, icons.MINUS, 14.0, false, true, "Zoom out") callback { editor.zoom_by(ed, 1.0 / 1.4) }
     icon_button(_ctx, w - 34.0, 7.0, 26.0, 26.0, icons.PLUS, 14.0, false, true, "Zoom in") callback { editor.zoom_by(ed, 1.4) }
@@ -199,6 +202,37 @@ _lanes(_ctx: ptr, ed: *Editor, tl: Timeline) {
     if at >= -1.0 && at <= w {
         tint(_ctx, at - 0.75, 0.0, 1.5, h, tokens.PLAYHEAD, 1.0)
         path_icon_in(_ctx, "M0 0H10V6L5 11L0 6z", at - 5.0, 0.0, 10.0, 10.0, 0.0, tokens.PLAYHEAD)
+    }
+    _key_marks(_ctx, ed, tl, w)
+}
+
+// The chosen clip's keys, on the ruler's foot: pressed to go to one, dragged to
+// move every key at that moment.
+_key_marks(_ctx: ptr, ed: *Editor, tl: Timeline, w: float) {
+    marks = keying.ruler_marks(ed)
+    was, _one = editor.one_selected(ed)
+    long now = editor.playhead(ed)
+    for (i = 0; i < marks.len; i++) {
+        long at = marks[i]
+        x = editor.x_of(ed, at)
+        if x > -11.0 && x < w + 11.0 {
+            name = "Keys ${i + 1}"
+            element(_ctx, x - 11.0, editor.RULER_H - 11.0, 22.0, 22.0) {
+                if hovering(name) || animate.near(at, now) { diamond(11.0, 11.0, 10.0, tokens.ACCENT, false) }
+                diamond(11.0, 11.0, 7.5, tokens.RULER, true)
+                diamond(11.0, 11.0, 6.2, tokens.ACCENT, true)
+                touch_area(name) {
+                    from = 0.0
+                    dragged() callback |phase: int, px: float, _y: float| {
+                        if phase == scene.DRAG_START { from = px  editor.begin_drag(ed)  return }
+                        if phase == scene.DRAG_END { editor.end_drag(ed)  return }
+                        if px - from < 2.0 && from - px < 2.0 { return }
+                        keying.move_marks(ed, was, at, model.to_frame(tl, at + model.ticks((px - from) / ed.px)))
+                    }
+                    clicked() callback { editor.seek(ed, at)  keying.show_pane(ed) }
+                }
+            }
+        }
     }
 }
 
@@ -395,7 +429,9 @@ _wave(_ctx: ptr, ed: *Editor, c: Clip, under: bool, x: float, y: float, cw: floa
         if hi <= lo { hi = lo + 1 }
         most = 0.0
         for (k = lo; k < hi && k < n; k++) { if peaks[k] > most { most = peaks[k] } }
-        tall = most * c.volume * (h - 2.0)
+        loud = c.volume
+        if c.tracks.len > 0 { loud = animate.worth(c, animate.of_clip("volume"), c.offset + model.ticks(i * 3.0 / ed.px)) }
+        tall = most * loud * (h - 2.0)
         if tall > h - 2.0 { tall = h - 2.0 }
         if tall < 1.0 { tall = 1.0 }
         tint(_ctx, i * 3.0, y + h - 1.0 - tall, 2.0, tall, ink, 0.7)
@@ -418,7 +454,8 @@ _ramp(_ctx: ptr, x: float, y: float, w: float, h: float, falls: bool) {
 
 // A line across the sound at its volume, 200% at the top: up is louder.
 _volume_line(_ctx: ptr, ed: *Editor, c: Clip, label: string, y: float, cw: float, h: float) {
-    v = c.volume
+    worth = animate.worth(c, animate.of_clip("volume"), animate.content_at(c, editor.playhead(ed)))
+    v = worth
     if v > 2.0 { v = 2.0 }
     at = y + h * (1.0 - v / 2.0)
     name = "Volume of ${label}"
@@ -426,14 +463,14 @@ _volume_line(_ctx: ptr, ed: *Editor, c: Clip, label: string, y: float, cw: float
     strong = 0.7
     if live { strong = 1.0 }
     tint(_ctx, 0.0, at - 0.5, cw, 1.0, tokens.WHITE, strong)
-    if live && cw > 50.0 { rectangle(_ctx, 8.0, at - 20.0, 42.0, 16.0, tokens.R_SM, tokens.WHITE) { text_in("${(c.volume * 100.0 + 0.5) as int}%", tokens.FS_SM, paint.BOLD, paint.CENTER, 0x000000) } }
+    if live && cw > 50.0 { rectangle(_ctx, 8.0, at - 20.0, 42.0, 16.0, tokens.R_SM, tokens.WHITE) { text_in("${(worth * 100.0 + 0.5) as int}%", tokens.FS_SM, paint.BOLD, paint.CENTER, 0x000000) } }
     element(_ctx, 0.0, at - 5.0, cw, 10.0) {
         touch_area(name) {
             from = 0.0
             dragged() callback |phase: int, _x: float, py: float| {
                 if phase == scene.DRAG_START { from = py  editor.select_only(ed, c.id)  editor.begin_drag(ed)  return }
                 if phase == scene.DRAG_END { editor.end_drag(ed)  return }
-                to = c.volume - (py - from) / h * 2.0
+                to = worth - (py - from) / h * 2.0
                 if to < 0.0 { to = 0.0 }
                 if to > 2.0 { to = 2.0 }
                 if to > 0.96 && to < 1.04 { to = 1.0 }

@@ -8,11 +8,12 @@
 exports (
     add_media, remove_media, place_media, place_title, place_shape, place_layer, remove_clips, move_clips, trim_start, trim_end,
     split_clips, duplicate_clips, set_speed, detach_sound, ripple_close, add_lane, remove_lane, move_lane, add_timeline, remove_timeline,
-    rename_timeline, add_effect, remove_effect, set_param, toggle_effect, change_clips, set_dissolve, STILL_LEN, holds
+    rename_timeline, add_effect, remove_effect, set_param, add_mask, remove_mask, move_mask, change_mask, reshape_mask, toggle_effect, change_clips, set_dissolve, STILL_LEN, holds
 )
 
 import core.model
-import core.model (Project, Media, MediaKind, Content, ShapeKind, Clip, Lane, Timeline, Effect, Param)
+import core.model (Project, Media, MediaKind, Content, ShapeKind, Clip, Lane, Timeline, Effect, Param, Mask, MaskShape, Track)
+import core.animate
 import core.effects
 
 const STILL_LEN: long = 3528000000      // 5 s
@@ -178,7 +179,7 @@ trim_start(p: *Project, id: int, at: long) -> string {
     long by = to - c.start
     p.timelines[t].lanes[i].clips[j].start = to
     p.timelines[t].lanes[i].clips[j].len = c.len - by
-    if c.content == Content.Media && _timed(p, c) { p.timelines[t].lanes[i].clips[j].offset = c.offset + by }
+    p.timelines[t].lanes[i].clips[j].offset = c.offset + by      // so that its keys stay in its picture
     return ""
 }
 
@@ -209,6 +210,12 @@ _timed(p: *Project, c: Clip) -> bool {
 
 // Cut each of these that `at` goes through. "" even when it goes through none
 // is a lie, so that is refused.
+// A copy's effects and masks are not the ones it was copied from.
+_own_ids(p: *Project, c: Clip) {
+    for (e = 0; e < c.effects.len; e++) { c.effects[e].id = model.mint(p) }
+    for (m = 0; m < c.masks.len; m++) { c.masks[m].id = model.mint(p) }
+}
+
 split_clips(p: *Project, ids: int[], at: long) -> string {
     t = model.current(p)
     cut = 0
@@ -220,7 +227,7 @@ split_clips(p: *Project, ids: int[], at: long) -> string {
                 if _locked(p, i) { return "the lane is locked" }
                 right = model.copy_clip(c)
                 right.id = model.mint(p)
-                for (e = 0; e < right.effects.len; e++) { right.effects[e].id = model.mint(p) }
+                _own_ids(p, right)
                 right.start = at
                 right.len = model.clip_end(c) - at
                 right.offset = c.offset + at - c.start
@@ -245,7 +252,7 @@ duplicate_clips(p: *Project, ids: int[]) -> string {
         if i >= 0 {
             c = model.copy_clip(p.timelines[t].lanes[i].clips[j])
             c.id = model.mint(p)
-            for (e = 0; e < c.effects.len; e++) { c.effects[e].id = model.mint(p) }
+            _own_ids(p, c)
             c.start = model.first_free(p.timelines[t].lanes[i], model.clip_end(c), c.len)
             _put(p, i, c)
         }
@@ -266,6 +273,8 @@ set_speed(p: *Project, id: int, speed: float) -> string {
     long shove = 0
     long len = (c.len * c.speed / speed) as long
     if len < model.MIN_LEN { len = model.MIN_LEN }
+    // Its keys stay at the same frames of its file.
+    p.timelines[t].lanes[i].clips[j] = animate.stretch(c, c.speed / speed)
     p.timelines[t].lanes[i].clips[j].speed = speed
     p.timelines[t].lanes[i].clips[j].len = len
     p.timelines[t].lanes[i].clips[j].offset = (c.offset * c.speed / speed) as long
@@ -286,6 +295,8 @@ detach_sound(p: *Project, id: int) -> string {
     s.sound_only = true
     Effect[] none_ = []
     s.effects = none_
+    Mask[] no_masks = []
+    s.masks = no_masks
     p.timelines[t].lanes[i].clips[j].muted = true
     for (k = i - 1; k >= 0; k--) {
         if !p.timelines[t].lanes[k].locked && !model.overlaps(p.timelines[t].lanes[k], s.start, s.len, -1) { _put(p, k, s)  return "" }
@@ -376,6 +387,80 @@ toggle_effect(p: *Project, clip: int, effect: int) -> string {
     t = model.current(p)
     p.timelines[t].lanes[i].clips[j].effects[k].on = !p.timelines[t].lanes[i].clips[j].effects[k].on
     return ""
+}
+
+// ── A clip's masks ─────────────────────────────────────────────────────────
+
+_mask(p: *Project, clip: int, mask: int) -> (int, int, int) {
+    i, j = model.find_clip(p, clip)
+    if i < 0 { return -1, -1, -1 }
+    ms = p.timelines[model.current(p)].lanes[i].clips[j].masks
+    for (k = 0; k < ms.len; k++) { if ms[k].id == mask { return i, j, k } }
+    return i, j, -1
+}
+
+// Under those there are; its id, 0 when the clip has no picture of its own to cut.
+add_mask(p: *Project, clip: int, shape: MaskShape) -> int {
+    i, j = model.find_clip(p, clip)
+    if i < 0 { return 0 }
+    t = model.current(p)
+    c = p.timelines[t].lanes[i].clips[j]
+    if c.content != Content.Media || !model.has_picture(p, c) { return 0 }
+    m = model.new_mask(model.mint(p), shape)
+    p.timelines[t].lanes[i].clips[j].masks.push(m)
+    return m.id
+}
+
+remove_mask(p: *Project, clip: int, mask: int) -> string {
+    i, j, k = _mask(p, clip, mask)
+    if k < 0 { return "no such mask" }
+    t = model.current(p)
+    Mask[] out = []
+    ms = p.timelines[t].lanes[i].clips[j].masks
+    for (n = 0; n < ms.len; n++) { if n != k { out.push(ms[n]) } }
+    p.timelines[t].lanes[i].clips[j].masks = out
+    return ""
+}
+
+// Up the list by one for -1, down it for 1.
+move_mask(p: *Project, clip: int, mask: int, by: int) -> string {
+    i, j, k = _mask(p, clip, mask)
+    if k < 0 { return "no such mask" }
+    t = model.current(p)
+    ms = p.timelines[t].lanes[i].clips[j].masks
+    to = k + by
+    if to < 0 || to >= ms.len { return "no such place" }
+    held = ms[k]
+    ms[k] = ms[to]
+    ms[to] = held
+    return ""
+}
+
+// `change` is |m: Mask| -> Mask.
+change_mask(p: *Project, clip: int, mask: int, change: fn) -> string {
+    i, j, k = _mask(p, clip, mask)
+    if k < 0 { return "no such mask" }
+    t = model.current(p)
+    Mask m = call(change, p.timelines[t].lanes[i].clips[j].masks[k])
+    p.timelines[t].lanes[i].clips[j].masks[k] = m
+    return ""
+}
+
+// Another shape where the mask is: its turn, softness, mode and keys are kept,
+// but for its size, which is the new shape's own.
+reshape_mask(p: *Project, clip: int, mask: int, shape: MaskShape) -> string {
+    return change_mask(p, clip, mask, |m: Mask| {
+        if m.shape == shape { return m }
+        n = m
+        fresh = model.new_mask(m.id, shape)
+        n.shape = shape
+        n.width = fresh.width
+        n.height = fresh.height
+        Track[] kept = []
+        for t in m.tracks { if t.name != "width" && t.name != "height" { kept.push(t) } }
+        n.tracks = kept
+        return n
+    })
 }
 
 set_param(p: *Project, clip: int, effect: int, key: string, value: float) -> string {

@@ -7,9 +7,11 @@
 
 exports ( Fonts, open_fonts, frame, title_box, clip_box, text_width )
 
+import core.animate
 import core.model
 import core.model (Project, Timeline, Lane, Clip, Content, MediaKind, ShapeKind, Align, Title, Shape)
 import engine.grade
+import engine.mask
 import engine.picture
 import engine.picture (Picture, Path)
 import std.math
@@ -78,7 +80,8 @@ frame(p: *Project, tl: Timeline, t: long, w: int, h: int, fonts: Fonts, source: 
     return out
 }
 
-_draw(p: *Project, tl: Timeline, c: Clip, t: long, amount: float, out: Picture, fonts: Fonts, source: fn) {
+_draw(p: *Project, tl: Timeline, still: Clip, t: long, amount: float, out: Picture, fonts: Fonts, source: fn) {
+    c = animate.posed(still, t)
     k = out.h / (tl.height * 1.0)
     opacity = c.opacity * amount
     if c.content == Content.Layer {
@@ -106,7 +109,7 @@ _draw(p: *Project, tl: Timeline, c: Clip, t: long, amount: float, out: Picture, 
             for e in c.effects { grade.apply(own, e, s.h / (m.height * 1.0)) }
             s = own
         }
-        picture.over(out, s, out.w * (0.5 + c.x), out.h * (0.5 + c.y), dw, dh, c.rotation, opacity, c.flip_h, c.flip_v)
+        picture.over(out, s, out.w * (0.5 + c.x), out.h * (0.5 + c.y), dw, dh, c.rotation, opacity, c.flip_h, c.flip_v, mask.new_stack(c.masks, dw, dh))
         return
     }
     if c.effects.len == 0 { _figure(out, c, fonts, opacity)  return }

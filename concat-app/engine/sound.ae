@@ -7,13 +7,14 @@
 
 exports ( mix, clip_gain )
 
+import core.animate
 import core.model
 import core.model (Project, Timeline, Clip)
 import soundkit.wav (Sound)
 
 // How loud a clip is `t` ticks along the timeline: its volume and its fades.
 clip_gain(c: Clip, t: long) -> float {
-    g = c.volume
+    g = animate.worth(c, animate.of_clip("volume"), animate.content_at(c, t))
     long into = t - c.start
     long left = model.clip_end(c) - t
     if c.fade_in > 0 && into < c.fade_in { g = g * into / (c.fade_in * 1.0) }
@@ -41,14 +42,19 @@ mix(p: *Project, tl: Timeline, from: long, n: int, rate: int, l: float[], r: flo
     }
 }
 
+const RIDE: int = 32
+
 _add(c: Clip, s: Sound, a: long, tick: long, n: int, l: float[], r: float[]) {
     xs = s.samples
     ch = s.channels
     // Frames of the file to a frame out, and the one the block starts on.
     step = s.rate * c.speed * tick / (model.SECOND * 1.0)
     at = (c.offset + a - c.start) * c.speed * s.rate / (model.SECOND * 1.0)
-    faded = c.fade_in > 0 || c.fade_out > 0
+    // One that changes is worked out every so many frames and run between them.
+    rides = c.fade_in > 0 || c.fade_out > 0 || c.tracks.len > 0
     g = c.volume
+    by = 0.0
+    begun = false
     for (i = 0; i < n; i++) {
         long t = a + i * tick
         if t >= c.start && t < model.clip_end(c) {
@@ -56,7 +62,9 @@ _add(c: Clip, s: Sound, a: long, tick: long, n: int, l: float[], r: float[]) {
             f = pos as int
             if f >= 0 && f + 1 < s.frames {
                 w = pos - f
-                if faded { g = clip_gain(c, t) }
+                if rides {
+                    if i % RIDE == 0 || !begun { begun = true  g = clip_gain(c, t)  by = (clip_gain(c, t + RIDE * tick) - g) / RIDE } else { g = g + by }
+                }
                 x = xs[f * ch] + (xs[(f + 1) * ch] - xs[f * ch]) * w
                 y = x
                 if ch > 1 { y = xs[f * ch + 1] + (xs[(f + 1) * ch + 1] - xs[f * ch + 1]) * w }

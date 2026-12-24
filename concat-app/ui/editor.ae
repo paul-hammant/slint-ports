@@ -16,7 +16,7 @@ exports (
     playhead, seek, toggle_play, is_playing, tick, step_frames, to_start, to_end, frame_at, preview,
     lane_height, lane_top, lanes_height, lane_at_y, x_of, t_of, zoom_by, fit, scroll_to, scroll_lanes,
     snap, hold, drag_clip, drag_start_edge, drag_end_edge, split_at_playhead, split_at, delete_selected, duplicate_selected,
-    detach, set_volume, set_fade, set_dissolve, toggle_dissolve, change, drag_change, set_speed, add_effect, add_effect_or_layer,
+    detach, set_volume, set_fade, set_dissolve, toggle_dissolve, change, drag_change, run_change, set_speed, add_effect, add_effect_or_layer,
     import_media, add_file, add_to_timeline, drop_media, drop_done, drop_at, add_title, add_shape, add_layer, remove_media,
     lane_flag, lane_size, add_lane, remove_lane, move_lane, new_timeline, show_timeline, rename_timeline, remove_timeline,
     open_menu, close_menu, ask, ask_colour, answer, cancel_ask, new_project, adopt, open_project, open_named, save_project, save_as, title, is_dirty, leave,
@@ -24,6 +24,7 @@ exports (
     HEAD_W, RULER_H, RATE, FRAME_COUNT, frame_size, frame_name, frame_note, RATE_COUNT, rate_of, rate_name
 )
 
+import core.animate
 import core.document
 import core.document (Document)
 import core.edits
@@ -99,6 +100,12 @@ struct Editor {
     filter: int          // 0 all media, then a MediaKind and one
     media: int           // the file chosen in the bin
     tab: int             // the inspector's
+    mask: int            // the mask being worked on, by its id
+    // The keyframes pane, in the bin's place
+    keys_open: bool
+    key_view: int        // 0 dopesheet, 1 curves
+    key_row: int
+    keys_y: float
     // The timeline's view
     px: float            // to a second
     scroll: float        // seconds
@@ -547,13 +554,17 @@ change(ed: *Editor, label: string, f: fn) {
     _run(ed, label, label, now(ed), |p: *Project| { return edits.change_clips(p, ed.selected, f) })
 }
 
+// A step of its own, however soon after the last.
+run_change(ed: *Editor, label: string, f: fn) { if ed.selected.len > 0 { run(ed, label, |p: *Project| { return edits.change_clips(p, ed.selected, f) }) } }
+
 // The same from a drag: one step of undo from begin_drag to end_drag.
 drag_change(ed: *Editor, label: string, f: fn) { drag_run(ed, label, |p: *Project| { return edits.change_clips(p, ed.selected, f) }) }
 
 set_volume(ed: *Editor, id: int, v: float) {
     int[] ids = []
     ids.push(id)
-    drag_run(ed, "Volume", |p: *Project| { return edits.change_clips(p, ids, |c: Clip| { k = c  k.volume = v  return k }) })
+    long t = playhead(ed)
+    drag_run(ed, "Volume", |p: *Project| { return edits.change_clips(p, ids, |c: Clip| { return animate.write(c, animate.of_clip("volume"), v, animate.content_at(c, t)) }) })
 }
 
 set_fade(ed: *Editor, id: int, out: bool, len: long) {

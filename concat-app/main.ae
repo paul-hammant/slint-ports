@@ -30,6 +30,8 @@ import ui.editor (Editor)
 import ui.export_dialog (export_dialog)
 import ui.host
 import ui.inspector (inspector)
+import ui.keyframes_pane (keyframes_pane)
+import ui.keying
 import ui.media_pane (media_pane)
 import ui.preview_pane (preview_pane)
 import ui.start_screen (start_screen)
@@ -39,6 +41,7 @@ import ui.tokens
 
 const TICK_MS: int = 25
 const BIN_W: int = 440
+const KEYS_W: int = 620
 const INSPECTOR_W: int = 300
 const TIMELINE_H: int = 392
 
@@ -61,15 +64,18 @@ main() {
                     weight(1)
                     hstack(5) {
                         weight(1)
-                        bin = surface(BIN_W, 380) callback |root: ptr| { media_pane(root, ed) }
+                        bin = surface(BIN_W, 380) callback |root: ptr| { if ed.keys_open { keyframes_pane(root, ed) } else { media_pane(root, ed) } }
                         ui.set_width(surface_widget(bin), BIN_W)
+                        editor.watch(ed, || { ui.set_width(surface_widget(bin), _bin_width(ed)) }, false)
                         watchers.live(ed.watchers, bin, 1.0, false)
+                        watchers.watch_time(ed.watchers, || { if ed.keys_open { scene.refresh(bin) } })
                         stage = surface(600, 380) callback |root: ptr| { preview_pane(root, ed) }
                         ui.style_weight(surface_widget(stage), 1)
                         watchers.live(ed.watchers, stage, 1.0, true)
                         side = surface(INSPECTOR_W, 380) callback |root: ptr| { inspector(root, ed) }
                         ui.set_width(surface_widget(side), INSPECTOR_W)
                         watchers.live(ed.watchers, side, 1.0, false)
+                        watchers.watch_time(ed.watchers, || { if keying.moves(ed) { scene.refresh(side) } })
                     }
                     lanes = surface(1200, TIMELINE_H) callback |root: ptr| { timeline_pane(root, ed) }
                     ui.style_height(surface_widget(lanes), TIMELINE_H)
@@ -121,6 +127,8 @@ _fonts() -> string {
     return "assets/fonts"
 }
 
+_bin_width(ed: *Editor) -> int { if ed.keys_open { return KEYS_W } return BIN_W }
+
 _is(v: bool) -> int { if v { return 1 } return 0 }
 
 _keys(ed: *Editor) {
@@ -147,6 +155,7 @@ _keys(ed: *Editor) {
     ui.shortcut_when("S", free, || { editor.split_at_playhead(ed) })
     ui.shortcut_when("B", free, || { ed.razor = !ed.razor  editor.changed(ed) })
     ui.shortcut_when("N", free, || { ed.snapping = !ed.snapping  editor.changed(ed) })
+    ui.shortcut_when("K", free, || { keying.toggle_pane(ed) })
     ui.shortcut_when("F", free, || { editor.fit(ed) })
     ui.shortcut_when("plus", free, || { editor.zoom_by(ed, 1.4) })
     ui.shortcut_when("minus", free, || { editor.zoom_by(ed, 1.0 / 1.4) })

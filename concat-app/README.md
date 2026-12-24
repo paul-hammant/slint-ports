@@ -23,6 +23,11 @@ Exporting needs the `ffmpeg` program.
 - Film strips and waves; volume and fades set on the clip.
 - Titles, ten shapes, adjustment layers; position, scale, rotation and opacity by
   handles in the preview or by number; speed; detached audio.
+- Keyframes on place, size, turn, opacity, volume, every number of a mask and every
+  setting of an effect: diamonds in the inspector and on the ruler, and a pane with
+  the dopesheet and the curves. Eases are CSS's cubic timings, as in the original.
+- Masks on video and stills: six shapes, stacked by adding, subtracting and
+  intersecting, with feather and expansion, held by grips in the preview.
 - Seven effects, checked against the original's own reference values, and the dissolve.
 - Undo and redo, and the original's `.concat` project format. Opening a project
   that uses something this port lacks says so, because saving would lose it.
@@ -30,7 +35,8 @@ Exporting needs the `ffmpeg` program.
 
 ## Not ported
 
-Keyframes, masks, blend modes, crop, speed curves, chroma key; the other effects and
+Stretching a picture one way (and so its Width and Height keys), blend modes, crop,
+speed curves, masks an effect is held to, mask tracking, chroma key; the other effects and
 transitions, LUTs and custom effects; captions, speech, voices, transcripts and every
 AI feature; voiceover recording; stickers, templates and nested timelines; the audio
 page, pitch and loudness; HDR; the GPU renderer; movable panels, themes, languages

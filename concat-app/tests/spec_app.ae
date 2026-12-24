@@ -21,6 +21,9 @@ make_film(path: string) -> bool {
     return code == 0
 }
 
+// How bright a pixel is, its three channels added.
+lit(px: byte[], w: int, x: int, y: int) -> int { i = (y * w + x) * 4  return (px[i] as int) + (px[i + 1] as int) + (px[i + 2] as int) }
+
 // The whole name of the clip whose area's begins so.
 clip_like(start: string) -> string {
     for (i = 1; i < 60; i++) { if has("${start} ${i}") { return "${start} ${i}" } }
@@ -85,6 +88,12 @@ main() {
             press("Add card.mp4")
             press_double("File card.mp4")
             sleep(300)
+            press("Add mask Circle")
+            press("Key Opacity")
+            uidriver.window_key("K")
+            spec.assert_true(wait_shows("Keyframes", 20), "the keyframes pane")
+            spec.assert_true(has("Opacity key 1") && has("Keys 1"), "its key there and on the ruler")
+            press("Close keyframes")
             uidriver.answer_prompt("save", "${out}/film.mp4")
             press("Export")
             press("Destination")
@@ -97,6 +106,11 @@ main() {
             spec.assert_eq(avcodec.height(film), 480, "of the lines asked")
             ms = avcodec.duration_ms(film)
             spec.assert_true(ms >= 1900 && ms <= 2100, "two seconds: ${ms}")
+            w = avcodec.width(film)
+            px = make([]byte, w * 480 * 4)
+            avcodec.next_frame_into(film, px as ptr, w * 480 * 4)
+            spec.assert_true(lit(px, w, 8, 8) < 40, "cut away at the corner: ${lit(px, w, 8, 8)}")
+            spec.assert_true(lit(px, w, w / 2 - 100, 240) > 80, "and there in the circle: ${lit(px, w, w / 2 - 100, 240)}")
             avcodec.close(film)
             press("Close export")
             uidriver.answer_prompt("save", "${out}/Dawn.concat")
