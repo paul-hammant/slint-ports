@@ -1,0 +1,147 @@
+// Sound and export by what comes out, with counting mocks; then once with real
+// files and the real FFmpeg, there and back.
+import core.edits
+import core.model
+import core.model (Project, Media, MediaKind, Clip)
+import engine.compose
+import engine.compose (Fonts)
+import engine.exporter
+import engine.exporter (Encoder, Settings)
+import engine.media
+import engine.picture
+import engine.picture (Picture)
+import engine.sound
+import soundkit.wav
+import soundkit.wav (Sound)
+import std.fs
+import std.math
+import std.os
+import std.spec
+import std.string
+
+const S: long = 705600000
+
+near(a: float, b: float, by: float, what: string) { spec.assert_true(math.abs_float(a - b) <= by, "${what}: ${a} is about ${b}") }
+
+// Each sample its own place in the file, in seconds.
+ramp() -> Sound {
+    xs = make([]float, 48000)
+    for (i = 0; i < 48000; i++) { xs[i] = i / 48000.0 }
+    return Sound { rate: 48000, channels: 1, frames: 48000, samples: xs }
+}
+
+one_second() -> (*Project, int) {
+    p = model.new_project(64, 36, 10, 1)
+    m = edits.add_media(p, Media { id: 0, path: "a", name: "a", kind: MediaKind.Video, length: S, rate_num: 10, rate_den: 1, width: 64, height: 36, sound: true })
+    return p, edits.place_media(p, m, 0, 0)
+}
+
+heard(p: *Project, from: long) -> float {
+    l = make([]float, 10)
+    r = make([]float, 10)
+    sound.mix(p, p.timelines[0], from, 10, 48000, l, r, |_m: int| { return ramp() })
+    return l[0]
+}
+
+change(p: *Project, id: int, f: fn) { int[] ids = []  ids.push(id)  edits.change_clips(p, ids, f) }
+fonts() -> Fonts { return Fonts { regular: null, bold: null, italic: null } }
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "a timeline's sound") {
+        spec.it("is each clip's file where the clip is, at its speed") callback {
+            p, v = one_second()
+            near(heard(p, 24000), 0.5, 0.001, "half way")
+            int[] ids = []
+            ids.push(v)
+            edits.move_clips(p, ids, S / 2, 0)
+            near(heard(p, 36000), 0.25, 0.001, "half a second later")
+            near(heard(p, 12000), 0.0, 0.0001, "silence before it")
+            edits.set_speed(p, v, 2.0)
+            near(heard(p, 36000), 0.5, 0.001, "twice as far in")
+        }
+        spec.it("fades, and is silent when muted") callback {
+            p, v = one_second()
+            change(p, v, |c: Clip| { k = c  k.volume = 0.5  k.fade_out = S / 2  return k })
+            near(heard(p, 24000), 0.25, 0.001, "half as loud")
+            near(heard(p, 36000), 0.1875, 0.001, "and half of that, half way down")
+            p.timelines[0].lanes[0].muted = true
+            near(heard(p, 24000), 0.0, 0.0001, "the lane is muted")
+        }
+    }
+    spec.describe(fw, "an export") {
+        spec.it("hands the encoder every frame at its size, then finishes") callback {
+            p, _v = one_second()
+            log = ""
+            frames = 0
+            enc = Encoder {
+                begin: |s: Settings, num: int, den: int, _w: string| { log = "${log}begin ${s.width}x${s.height}@${num}/${den} "  return "" },
+                frame: |f: Picture| { frames = frames + 1  spec.assert_true(f.w == 32 && f.h == 18, "the size asked for")  return "" },
+                finish: |keep: bool| { if keep { log = "${log}keep" } else { log = "${log}drop" }  return "" }
+            }
+            j = exporter.start(p, Settings { path: "/tmp/spec-export.mp4", width: 32, height: 18, codec: 0, mbps: 1.0 }, enc, fonts(), |_m: int, _a: long, w: int, h: int| { return picture.new_picture(w, h) }, |_m: int| { return ramp() })
+            while !exporter.is_done(j) { exporter.step(j) }
+            spec.assert_eq(frames, 10, "a second at ten a second")
+            spec.assert_str_eq(log, "begin 32x18@10/1 keep", "in order")
+            spec.assert_str_eq(j.error, "", "no trouble")
+            spec.assert_eq(fs.file_exists("/tmp/spec-export.mp4.sound.wav"), 0, "and nothing left behind")
+        }
+        spec.it("stops at an error, or when told to, and keeps nothing") callback {
+            p, _v = one_second()
+            kept = 0
+            enc = Encoder { begin: |_s: Settings, _n: int, _d: int, _w: string| { return "" }, frame: |_f: Picture| { return "disk full" }, finish: |keep: bool| { if keep { kept = kept + 1 }  return "" } }
+            none_ = |_m: int, _a: long, _w: int, _h: int| { return picture.new_picture(0, 0) }
+            j = exporter.start(p, Settings { path: "/tmp/spec-export2.mp4", width: 32, height: 18, codec: 0, mbps: 1.0 }, enc, fonts(), none_, |_m: int| { return ramp() })
+            exporter.step(j)
+            spec.assert_true(exporter.is_done(j) && j.error == "disk full", "said")
+            j2 = exporter.start(p, Settings { path: "/tmp/spec-export3.mp4", width: 32, height: 18, codec: 0, mbps: 1.0 }, enc, fonts(), none_, |_m: int| { return ramp() })
+            exporter.cancel(j2)
+            spec.assert_str_eq(j2.error, "Cancelled", "told to")
+            spec.assert_eq(kept, 0, "nothing kept")
+            q = model.new_project(64, 36, 10, 1)
+            j3 = exporter.start(q, Settings { path: "/tmp/x.mp4", width: 32, height: 18, codec: 0, mbps: 1.0 }, enc, fonts(), none_, |_m: int| { return ramp() })
+            spec.assert_true(exporter.is_done(j3) && string.contains(j3.error, "nothing") == 1, "an empty timeline")
+        }
+    }
+    if os.os_which("ffmpeg") != null {
+        spec.describe(fw, "with FFmpeg") {
+            spec.it("writes a file that reads back as what was drawn") callback {
+                dir = "${os.temp_dir()}/concat-media-test"
+                fs.mkdir_p(dir)
+                // Ten frames, each redder than the last, with a tone beside.
+                p, _v = one_second()
+                n = 48000
+                l = make([]float, n)
+                for (i = 0; i < n; i++) { l[i] = 0.5 * math.sin(i * 0.0576) }
+                tone = Sound { rate: 48000, channels: 1, frames: n, samples: l }
+                file = "${dir}/out.mp4"
+                j = exporter.start(p, Settings { path: file, width: 64, height: 36, codec: 0, mbps: 4.0 }, exporter.ffmpeg(), fonts(), |_m: int, at: long, w: int, h: int| {
+                    q = picture.new_picture(w, h)
+                    picture.fill(q, (((at * 10 / S) as int * 20 + 40) << 16) | 0x2020)
+                    return q
+                }, |_m: int| { return tone })
+                while !exporter.is_done(j) { exporter.step(j) }
+                spec.assert_str_eq(j.error, "", "written")
+
+                lib = media.open_library()
+                m, err = media.probe(lib, file)
+                spec.assert_ok(err, "read")
+                spec.assert_true(m.width == 64 && m.height == 36 && m.sound && m.kind == MediaKind.Video, "a video with sound")
+                near(model.seconds(m.length), 1.0, 0.06, "a second long")
+                a, _x = picture.pixel(media.picture_at(lib, file, 0, 64, 36), 32, 18)
+                b, _y = picture.pixel(media.picture_at(lib, file, 850, 64, 36), 32, 18)
+                near((a >> 16) * 1.0, 40.0, 6.0, "the first frame")
+                near((b >> 16) * 1.0, 200.0, 8.0, "the ninth")
+                c, _z = picture.pixel(media.picture_at(lib, file, 210, 64, 36), 32, 18)
+                near((c >> 16) * 1.0, 80.0, 6.0, "and back to the third")
+                s = media.sound_of(lib, file)
+                near(wav.peaks(s, 10000, 10000, 1)[0], 0.5, 0.06, "the tone")
+                _m2, bad = media.probe(lib, "${dir}/nothing.mp4")
+                spec.assert_err_contains(bad, "not a file", "one that is not there")
+                media.close_all(lib)
+                fs.delete(file)
+            }
+        }
+    }
+    return spec.run_summary(fw)
+}

@@ -1,0 +1,68 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// sound.ae: what a timeline sounds like, a block at a time: for the speakers as
+// it plays, and for the file it is exported to.
+
+exports ( mix, clip_gain )
+
+import core.model
+import core.model (Project, Timeline, Clip)
+import soundkit.wav (Sound)
+
+// How loud a clip is `t` ticks along the timeline: its volume and its fades.
+clip_gain(c: Clip, t: long) -> float {
+    g = c.volume
+    long into = t - c.start
+    long left = model.clip_end(c) - t
+    if c.fade_in > 0 && into < c.fade_in { g = g * into / (c.fade_in * 1.0) }
+    if c.fade_out > 0 && left < c.fade_out { g = g * left / (c.fade_out * 1.0) }
+    return g
+}
+
+// `n` frames at `rate` from frame `from` of the timeline, added up in `l` and
+// `r`. `sound` is |media: int| -> Sound.
+mix(p: *Project, tl: Timeline, from: long, n: int, rate: int, l: float[], r: float[], sound: fn) {
+    for (i = 0; i < n; i++) { l[i] = 0.0  r[i] = 0.0 }
+    long tick = model.SECOND / rate
+    long a = from * tick
+    long b = a + n * tick
+    for lane in tl.lanes {
+        if !lane.muted {
+            for (k = 0; k < lane.clips.len; k++) {
+                c = lane.clips[k]
+                if c.start < b && model.clip_end(c) > a && !c.muted && model.has_sound(p, c) {
+                    Sound s = call(sound, c.media)
+                    if s.frames > 0 { _add(c, s, a, tick, n, l, r) }
+                }
+            }
+        }
+    }
+}
+
+_add(c: Clip, s: Sound, a: long, tick: long, n: int, l: float[], r: float[]) {
+    xs = s.samples
+    ch = s.channels
+    // Frames of the file to a frame out, and the one the block starts on.
+    step = s.rate * c.speed * tick / (model.SECOND * 1.0)
+    at = (c.offset + a - c.start) * c.speed * s.rate / (model.SECOND * 1.0)
+    faded = c.fade_in > 0 || c.fade_out > 0
+    g = c.volume
+    for (i = 0; i < n; i++) {
+        long t = a + i * tick
+        if t >= c.start && t < model.clip_end(c) {
+            pos = at + i * step
+            f = pos as int
+            if f >= 0 && f + 1 < s.frames {
+                w = pos - f
+                if faded { g = clip_gain(c, t) }
+                x = xs[f * ch] + (xs[(f + 1) * ch] - xs[f * ch]) * w
+                y = x
+                if ch > 1 { y = xs[f * ch + 1] + (xs[(f + 1) * ch + 1] - xs[f * ch + 1]) * w }
+                l[i] = l[i] + x * g
+                r[i] = r[i] + y * g
+            }
+        }
+    }
+}

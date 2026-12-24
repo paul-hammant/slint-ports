@@ -1,0 +1,210 @@
+// The compositor, by its pixels, and each effect against the original's own
+// probes: the numbers its GPU suite checks its shaders with.
+import core.edits
+import core.effects
+import core.model
+import core.model (Project, Media, MediaKind, Content, ShapeKind, Clip, Effect)
+import engine.compose
+import engine.compose (Fonts)
+import engine.grade
+import engine.picture
+import engine.picture (Picture)
+import std.math
+import std.spec
+
+const S: long = 705600000
+
+near(a: float, b: float, by: float, what: string) { spec.assert_true(math.abs_float(a - b) <= by, "${what}: ${a} is about ${b}") }
+
+with(package: string, key: string, value: float) -> Effect {
+    e = effects.new_effect(1, effects.find(package))
+    for (i = 0; i < e.params.len; i++) { if e.params[i].key == key { e.params[i].value = value } }
+    return e
+}
+
+probe(e: Effect, r: float, g: float, b: float, er: float, eg: float, eb: float) {
+    x, y, z = grade.shade(e, r, g, b, 0.5, 0.5)
+    near(x, er, 0.001 + er * 0.001, "${e.package} red")
+    near(y, eg, 0.001 + eg * 0.001, "${e.package} green")
+    near(z, eb, 0.001, "${e.package} blue")
+}
+
+red(p: Picture, x: int, y: int) -> int { c, _a = picture.pixel(p, x, y)  return c >> 16 }
+at(p: Picture, x: int, y: int) -> int { c, _a = picture.pixel(p, x, y)  return c }
+
+flat(w: int, h: int, hex: int) -> Picture { p = picture.new_picture(w, h)  picture.fill(p, hex)  return p }
+
+no_fonts() -> Fonts { return Fonts { regular: null, bold: null, italic: null } }
+
+// A 160 x 90 timeline with a file of one colour for ten seconds on it.
+scene() -> (*Project, int) {
+    p = model.new_project(160, 90, 30, 1)
+    m = edits.add_media(p, Media { id: 0, path: "a", name: "a", kind: MediaKind.Video, length: S * 10, rate_num: 30, rate_den: 1, width: 160, height: 90, sound: false })
+    return p, edits.place_media(p, m, 0, 0)
+}
+
+shot(p: *Project, t: long) -> Picture {
+    return compose.frame(p, p.timelines[0], t, 160, 90, no_fonts(), |_m: int, at_: long, w: int, h: int| {
+        // Red goes up with the time in the file: 10 for each second.
+        return flat(w, h, (((at_ / S) as int * 10 + 100) << 16) | 0x2030)
+    })
+}
+
+change(p: *Project, id: int, f: fn) { int[] ids = []  ids.push(id)  edits.change_clips(p, ids, f) }
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "a picture") {
+        spec.it("is laid over another, turned and seen through") callback {
+            d = flat(40, 40, 0x000000)
+            picture.over(d, flat(10, 10, 0xffffff), 20.0, 20.0, 20.0, 10.0, 0.0, 1.0, false, false)
+            spec.assert_true(at(d, 11, 20) == 0xffffff && at(d, 28, 20) == 0xffffff, "20 across")
+            spec.assert_true(at(d, 20, 13) == 0 && at(d, 20, 26) == 0, "10 down")
+            d = flat(40, 40, 0x000000)
+            picture.over(d, flat(10, 10, 0xffffff), 20.0, 20.0, 20.0, 10.0, 90.0, 0.5, false, false)
+            near(red(d, 20, 12) * 1.0, 128.0, 1.5, "turned a quarter, half there")
+            spec.assert_eq(at(d, 12, 20), 0, "and narrow now")
+        }
+        spec.it("is flipped, not smeared") callback {
+            s = flat(20, 20, 0x000000)
+            for (y = 0; y < 20; y++) { for (x = 0; x < 10; x++) { s.px[(y * 20 + x) * 4] = 255 as byte } }
+            d = flat(20, 20, 0)
+            picture.over(d, s, 10.0, 10.0, 20.0, 20.0, 0.0, 1.0, true, false)
+            spec.assert_true(red(d, 2, 10) == 0 && red(d, 17, 10) == 255, "the red half is on the right")
+        }
+        spec.it("fills a path by winding, edges smoothed") callback {
+            d = flat(20, 20, 0)
+            p = picture.new_path()
+            picture.move_to(p, 2.5, 4.0)
+            picture.line_to(p, 12.5, 4.0)
+            picture.line_to(p, 12.5, 14.0)
+            picture.line_to(p, 2.5, 14.0)
+            // The other way round inside it: a hole.
+            picture.move_to(p, 5.0, 6.0)
+            picture.line_to(p, 5.0, 10.0)
+            picture.line_to(p, 9.0, 10.0)
+            picture.line_to(p, 9.0, 6.0)
+            picture.fill_path(d, p, 0xffffff, 1.0)
+            spec.assert_true(red(d, 3, 8) == 255 && red(d, 11, 8) == 255, "the ring")
+            spec.assert_eq(red(d, 7, 8), 0, "the hole")
+            near(red(d, 2, 8) * 1.0, 128.0, 2.0, "half a pixel is half as bright")
+        }
+        spec.it("blurs without losing light, and leaves one colour alone") callback {
+            d = flat(41, 41, 0x406080)
+            picture.box_blur(d, 5)
+            spec.assert_eq(at(d, 20, 20), 0x406080, "flat stays flat")
+            s = flat(41, 41, 0)
+            s.px[(20 * 41 + 20) * 4] = 255 as byte
+            picture.box_blur(s, 1)
+            spec.assert_true(red(s, 20, 20) < 255 && red(s, 20, 20) > 0 && red(s, 22, 20) >= 0, "a dot spreads")
+        }
+    }
+    spec.describe(fw, "effects, by the original's probes") {
+        spec.it("exposure") callback {
+            probe(with("concat.exposure", "stops", 0.0), 0.18, 0.18, 0.18, 0.18, 0.18, 0.18)
+            probe(with("concat.exposure", "stops", -4.0), 0.8, 0.4, 0.2, 0.05, 0.025, 0.0125)
+            probe(with("concat.exposure", "stops", 4.0), 0.1, 0.05, 0.02, 1.6, 0.8, 0.32)
+            probe(with("concat.exposure", "stops", -1.5), 4.0, 2.0, 0.5, 1.4142, 0.7071, 0.1768)
+        }
+        spec.it("contrast") callback {
+            probe(with("concat.contrast", "amount", -100.0), 0.36, 0.09, 0.18, 0.18, 0.18, 0.18)
+            probe(with("concat.contrast", "amount", 100.0), 0.36, 0.09, 0.18, 0.72, 0.045, 0.18)
+            probe(with("concat.contrast", "amount", 100.0), 4.0, 0.5, -0.02, 88.8889, 1.38889, -0.02)
+            probe(with("concat.contrast", "amount", 50.0), 0.36, 0.09, 0.18, 0.509117, 0.0636396, 0.18)
+        }
+        spec.it("saturation") callback {
+            probe(with("concat.saturation", "amount", -100.0), 0.6, 0.3, 0.1, 0.333173, 0.333173, 0.333173)
+            probe(with("concat.saturation", "amount", 100.0), 0.6, 0.3, 0.1, 1.42701, 0.239652, -0.00566044)
+            probe(with("concat.saturation", "amount", -30.0), 0.6, 0.3, 0.1, 0.452557, 0.316664, 0.199006)
+        }
+        spec.it("mono") callback {
+            probe(with("concat.mono", "colour", 40.0), 0.3, 0.2, 0.12, 0.23914, 0.23914, 0.23914)
+            low = with("concat.mono", "colour", -100.0)
+            low.params[1].value = 0.0
+            probe(low, 0.45, 0.4, 0.35, 0.38916, 0.38916, 0.38916)
+        }
+        spec.it("vignette: the middle as it came, the corners down") callback {
+            v = with("concat.vignette", "strength", 50.0)
+            probe(v, 0.18, 0.18, 0.18, 0.18, 0.18, 0.18)
+            r, _g, _b = grade.shade(v, 0.18, 0.18, 0.18, 0.0, 0.0)
+            spec.assert_true(r < 0.05, "a corner")
+        }
+        spec.it("over a picture come to what they come to on a colour") callback {
+            p = flat(8, 8, 0x808080)
+            grade.apply(p, with("concat.exposure", "stops", 1.0), 1.0)
+            near(red(p, 4, 4) / 255.0, grade.to_display(grade.to_light(128.0 / 255.0) * 2.0), 0.004, "a stop up")
+            grade.apply(p, with("concat.pixelate", "size", 4.0), 1.0)
+            grade.apply(p, with("concat.gaussian-blur", "radius", 3.0), 1.0)
+            near(red(p, 4, 4) / 255.0, grade.to_display(grade.to_light(128.0 / 255.0) * 2.0), 0.004, "flat through a blur and blocks")
+        }
+    }
+    spec.describe(fw, "a frame") {
+        spec.it("shows the file's moment, through a trim and a speed") callback {
+            p, v = scene()
+            spec.assert_eq(red(shot(p, S * 3), 80, 45), 130, "three seconds in")
+            edits.trim_start(p, v, S * 2)
+            spec.assert_eq(at(shot(p, S), 80, 45), 0, "nothing before it starts")
+            spec.assert_eq(red(shot(p, S * 3), 80, 45), 130, "the same frame at three seconds")
+            edits.set_speed(p, v, 2.0)
+            spec.assert_eq(red(shot(p, S * 3), 80, 45), 140, "a second in is two of the file, from two")
+        }
+        spec.it("stacks lanes, hides one, and fades by opacity") callback {
+            p, _v = scene()
+            s = edits.place_shape(p, 1, 0, ShapeKind.Square)
+            change(p, s, |c: Clip| { k = c  k.shape.fill = 0x00ff00  return k })
+            spec.assert_eq(at(shot(p, 0), 80, 45), 0x00ff00, "the shape on top")
+            spec.assert_eq(red(shot(p, 0), 5, 5), 100, "the video round it")
+            change(p, s, |c: Clip| { k = c  k.opacity = 0.5  return k })
+            near(red(shot(p, 0), 80, 45) * 1.0, 50.0, 1.5, "half of each")
+            p.timelines[0].lanes[1].visible = false
+            spec.assert_eq(red(shot(p, 0), 80, 45), 100, "the lane is hidden")
+        }
+        spec.it("places, sizes and turns a clip") callback {
+            p, v = scene()
+            change(p, v, |c: Clip| { k = c  k.scale = 0.5  k.x = 0.25  return k })
+            f = shot(p, 0)
+            spec.assert_true(at(f, 40, 45) == 0 && red(f, 120, 45) == 100, "half size, a quarter right")
+        }
+        spec.it("dissolves from the clip before") callback {
+            p, v = scene()
+            edits.trim_end(p, v, S * 4)
+            w = edits.place_media(p, p.media[0].id, 0, S * 4)
+            edits.set_dissolve(p, w, S)
+            near(red(shot(p, S * 4), 80, 45) * 1.0, 130.0, 1.0, "all of the last frame")
+            near(red(shot(p, S * 4 + S / 2), 80, 45) * 1.0, 115.0, 1.5, "half and half")
+            spec.assert_eq(red(shot(p, S * 5), 80, 45), 110, "and then its own")
+        }
+        spec.it("puts an adjustment on what is under it only") callback {
+            p, _v = scene()
+            a = edits.place_layer(p, 1, 0, "concat.saturation")
+            i, j = model.find_clip(p, a)
+            p.timelines[0].lanes[i].clips[j].effects[0].params[0].value = -100.0
+            c = at(shot(p, 0), 80, 45)
+            spec.assert_true((c >> 16) == (c & 255), "grey")
+            s = edits.place_shape(p, 2, 0, ShapeKind.Square)
+            change(p, s, |k: Clip| { q = k  q.shape.fill = 0xff0000  return q })
+            spec.assert_eq(at(shot(p, 0), 80, 45), 0xff0000, "what is over it is not touched")
+        }
+        spec.it("sets a title in its face, in the middle, on its plate") callback {
+            p = model.new_project(320, 180, 30, 1)
+            id = edits.place_title(p, 0, 0, "HI")
+            change(p, id, |c: Clip| { k = c  k.title.size = 0.4  return k })
+            fonts = compose.open_fonts("assets/fonts")
+            spec.assert_true(fonts.bold != null, "the font is there")
+            none_ = |_m: int, _a: long, _w: int, _h: int| { return picture.new_picture(0, 0) }
+            f = compose.frame(p, p.timelines[0], 0, 320, 180, fonts, none_)
+            lit = 0
+            left = 0
+            for (y = 0; y < 180; y++) { for (x = 0; x < 320; x++) { if red(f, x, y) > 128 { lit = lit + 1  if x < 160 { left = left + 1 } } } }
+            spec.assert_true(lit > 1500 && lit < 9000, "words, not a block: ${lit}")
+            spec.assert_true(left > lit / 4 && left < lit * 9 / 10, "on both sides of the middle")
+            w, h = compose.title_box(fonts, p.timelines[0].lanes[0].clips[0].title, 180.0)
+            near(h, 72.0, 0.01, "the caps are 0.4 of the frame")
+            spec.assert_true(w > 40.0 && w < 200.0, "and as wide as the words")
+            change(p, id, |c: Clip| { k = c  k.title.plate = 0x0000ff  return k })
+            f = compose.frame(p, p.timelines[0], 0, 320, 180, fonts, none_)
+            spec.assert_eq(at(f, (160.0 - w / 2.0 - 1.0) as int, 90), 0x0000ff, "the plate comes out past the words")
+        }
+    }
+    return spec.run_summary(fw)
+}

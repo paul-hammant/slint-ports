@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// exporter.ae: a timeline to a video file. The frames go one at a time down a pipe
+// to ffmpeg, which encodes them with the sound beside; a step at a time, so the
+// window goes on answering and can stop it.
+
+exports ( Job, Settings, Encoder, start, step, cancel, progress, is_done, ffmpeg, RATE, CODEC_COUNT, codec_name, codec_note )
+
+import core.model
+import core.model (Project, Timeline)
+import engine.compose
+import engine.compose (Fonts)
+import engine.picture (Picture)
+import engine.sound
+import soundkit.wav
+import std.bytes
+import std.fs
+import std.io
+import std.ipc
+import std.list
+import std.os
+import std.string
+
+const RATE: int = 48000
+const CODEC_COUNT: int = 3
+const CODECS[] = ["libx264", "libx265", "libsvtav1"]
+const CODEC_NAMES[] = ["H.264", "HEVC", "AV1"]
+const CODEC_NOTES[] = ["Plays everywhere", "Half the size", "The smallest, and slowest"]
+
+codec_name(i: int) -> string { return CODEC_NAMES[i] }
+codec_note(i: int) -> string { return CODEC_NOTES[i] }
+
+struct Settings { path: string  width: int  height: int  codec: int  mbps: float }
+
+// What takes the frames: ffmpeg, or in a test something that counts them.
+struct Encoder {
+    begin: fn            // |s: Settings, num: int, den: int, wav: string| -> string, "" or why not
+    frame: fn            // |p: Picture| -> string
+    finish: fn           // |keep: bool| -> string
+}
+
+struct Job {
+    p: *Project
+    tl: Timeline
+    s: Settings
+    enc: Encoder
+    fonts: Fonts
+    source: fn
+    at: int
+    total: int
+    sound: string
+    error: string
+    done: bool
+}
+
+// The whole timeline showing, as it is now: `p` is the job's own copy, so the
+// person can go on editing. `sound` is |media: int| -> Sound.
+start(p: @keep *Project, s: Settings, enc: @keep Encoder, fonts: @keep Fonts, source: @keep fn, sound: fn) -> *Job {
+    j = heap.new(Job)
+    j.p = p
+    j.tl = p.timelines[model.current(p)]
+    j.s = s
+    j.enc = enc
+    j.fonts = fonts
+    j.source = source
+    j.error = ""
+    long end = model.timeline_end(j.tl)
+    long f = model.frame_len(j.tl)
+    j.total = ((end + f - 1) / f) as int
+    if j.total == 0 { j.error = "There is nothing to export"  j.done = true  return j }
+    j.sound = "${s.path}.sound.wav"
+    n = (end / (model.SECOND / RATE)) as int
+    l = make([]float, n)
+    r = make([]float, n)
+    engine_sound(p, j.tl, n, l, r, sound)
+    j.error = wav.write(j.sound, l, r, n, RATE, 16)
+    if j.error == "" {
+        b = enc.begin
+        string why = call(b, s, j.tl.rate_num, j.tl.rate_den, j.sound)
+        j.error = why
+    }
+    if j.error != "" { _end(j, false) }
+    return j
+}
+
+engine_sound(p: *Project, tl: Timeline, n: int, l: float[], r: float[], heard: fn) { sound.mix(p, tl, 0, n, RATE, l, r, heard) }
+
+// One frame more.
+step(j: *Job) {
+    if j.done { return }
+    pic = compose.frame(j.p, j.tl, j.at * model.frame_len(j.tl), j.s.width, j.s.height, j.fonts, j.source)
+    f = j.enc.frame
+    string why = call(f, pic)
+    if why != "" { j.error = why  _end(j, false)  return }
+    j.at = j.at + 1
+    if j.at >= j.total { _end(j, true) }
+}
+
+cancel(j: *Job) { if !j.done { j.error = "Cancelled"  _end(j, false) } }
+
+_end(j: *Job, keep: bool) {
+    f = j.enc.finish
+    string why = call(f, keep)
+    if why != "" && j.error == "" { j.error = why }
+    fs.delete(j.sound)
+    j.done = true
+}
+
+progress(j: *Job) -> float { if j.total == 0 { return 0.0 } return j.at / (j.total * 1.0) }
+is_done(j: *Job) -> bool { return j.done }
+
+// ── ffmpeg ─────────────────────────────────────────────────────────────────
+
+struct Pipe { to: int  from: int  pid: int  path: string }
+
+ffmpeg() -> Encoder {
+    pipe = heap.new(Pipe)
+    pipe.to = -1
+    return Encoder {
+        begin: |s: Settings, num: int, den: int, sound: string| { return _begin(pipe, s, num, den, sound) },
+        frame: |p: Picture| {
+            n = p.w * p.h * 4
+            err = ipc.write(pipe.to, bytes.string_from_slice(p.px[0..n]))
+            if err != "" { return "ffmpeg stopped: ${err}" }
+            return ""
+        },
+        finish: |keep: bool| { return _finish(pipe, keep) }
+    }
+}
+
+_begin(pipe: *Pipe, s: Settings, num: int, den: int, sound: string) -> string {
+    if os.os_which("ffmpeg") == null { return "Exporting needs the ffmpeg program, and it is not installed" }
+    argv = list.new()
+    defer list.free(argv)
+    for a in ["-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", "${s.width}x${s.height}", "-r", "${num}/${den}", "-i", "-",
+              "-i", sound, "-map", "0:v", "-map", "1:a", "-c:v", CODECS[s.codec], "-pix_fmt", "yuv420p", "-b:v", "${(s.mbps * 1000.0) as int}k",
+              "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", s.path] { list.add(argv, a) }
+    to, from, pid, err = os.run_stdio("ffmpeg", argv, null, stderr_to: os.STDERR_FILE, stderr_path: "${s.path}.log")
+    if err != "" { return "ffmpeg did not start: ${err}" }
+    pipe.to = to
+    pipe.from = from
+    pipe.pid = pid
+    pipe.path = s.path
+    return ""
+}
+
+_finish(pipe: *Pipe, keep: bool) -> string {
+    if pipe.to < 0 { return "" }
+    io.fd_close(pipe.to)
+    code, _e = os.wait_pid(pipe.pid)
+    io.fd_close(pipe.from)
+    pipe.to = -1
+    log = "${pipe.path}.log"
+    said, _r = fs.read(log)
+    fs.delete(log)
+    if !keep { fs.delete(pipe.path)  return "" }
+    if code != 0 { return "ffmpeg could not write it: ${string.trim(said)}" }
+    return ""
+}

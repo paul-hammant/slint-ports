@@ -1,0 +1,360 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// compose.ae: the picture at a moment of a timeline. The preview and the export
+// both ask this, at their own sizes, so what is seen is what is written.
+
+exports ( Fonts, open_fonts, frame, title_box, clip_box, text_width )
+
+import core.model
+import core.model (Project, Timeline, Lane, Clip, Content, MediaKind, ShapeKind, Align, Title, Shape)
+import engine.grade
+import engine.picture
+import engine.picture (Picture, Path)
+import std.math
+import std.string
+import vg.font
+import vg.geom.polypath
+
+// The faces a title is set in.
+struct Fonts { regular: ptr  bold: ptr  italic: ptr }
+
+open_fonts(dir: string) -> Fonts {
+    return Fonts { regular: _open("${dir}/HankenGrotesk-Regular.ttf"), bold: _open("${dir}/HankenGrotesk-Bold.ttf"), italic: _open("${dir}/HankenGrotesk-Italic.ttf") }
+}
+
+_open(path: string) -> ptr {
+    f = font.font_load(path)
+    if font.font_ok(f) == 1 { return f }
+    return null
+}
+
+// The outlines of a line of words, its baseline starting at (x, y).
+_outlines(face: ptr, s: string, x: float, y: float, size: float) -> ptr {
+    pp = polypath.pp_new()
+    k = size / font.font_upem(face)
+    o = font.font_text_outlines(face, s, 4)
+    j = 0
+    for (c = 0; c < font.outl_nctrs(o); c++) {
+        polypath.pp_begin(pp, 1)
+        last = font.outl_ctr_end(o, c)
+        while j <= last { polypath.pp_push(pp, x + font.outl_px(o, j) * k, y - font.outl_py(o, j) * k)  j = j + 1 }
+    }
+    font.outl_free(o)
+    return pp
+}
+
+_face(f: Fonts, t: Title) -> ptr {
+    if t.italic { return f.italic }
+    if t.bold { return f.bold }
+    return f.regular
+}
+
+// A cap is this much of the face's size.
+const CAP: float = 0.7
+
+// The picture at `t`, `w` by `h`. `source` is |media: int, at: long, w: int, h: int|
+// -> Picture: that moment of a file, no larger than asked, 0 wide when it cannot be read.
+frame(p: *Project, tl: Timeline, t: long, w: int, h: int, fonts: Fonts, source: fn) -> Picture {
+    out = picture.new_picture(w, h)
+    picture.fill(out, tl.ground)
+    for l in tl.lanes {
+        if l.visible {
+            for (i = 0; i < l.clips.len; i++) {
+                c = l.clips[i]
+                if t >= c.start && t < model.clip_end(c) && model.has_picture(p, c) {
+                    amount = 1.0
+                    if c.dissolve > 0 && t < c.start + c.dissolve {
+                        // The clip before holds its last frame while this one melts in.
+                        amount = (t - c.start) / (c.dissolve * 1.0)
+                        for k in l.clips { if model.clip_end(k) == c.start { _draw(p, tl, k, c.start - model.frame_len(tl), 1.0, out, fonts, source) } }
+                    }
+                    _draw(p, tl, c, t, amount, out, fonts, source)
+                }
+            }
+        }
+    }
+    return out
+}
+
+_draw(p: *Project, tl: Timeline, c: Clip, t: long, amount: float, out: Picture, fonts: Fonts, source: fn) {
+    k = out.h / (tl.height * 1.0)
+    opacity = c.opacity * amount
+    if c.content == Content.Layer {
+        // Its effects on all that is under it, as much as it is opaque.
+        held = out
+        copy = picture.new_picture(out.w, out.h)
+        picture.blend_all(copy, out, 1.0)
+        for e in c.effects { grade.apply(copy, e, k) }
+        picture.blend_all(held, copy, opacity)
+        return
+    }
+    if c.content == Content.Media {
+        m = p.media[model.media_index(p, c.media)]
+        fw, fh = _fit(m.width, m.height, out.w, out.h)
+        dw = fw * c.scale
+        dh = fh * c.scale
+        // Asked for no larger than it will be seen, nor than the file has.
+        aw = _least(dw, m.width)
+        ah = _least(dh, m.height)
+        Picture s = call(source, c.media, model.source_at(c, t), aw, ah)
+        if s.w < 1 { return }
+        if c.effects.len > 0 {
+            own = picture.new_picture(s.w, s.h)
+            picture.blend_all(own, s, 1.0)
+            for e in c.effects { grade.apply(own, e, s.h / (m.height * 1.0)) }
+            s = own
+        }
+        picture.over(out, s, out.w * (0.5 + c.x), out.h * (0.5 + c.y), dw, dh, c.rotation, opacity, c.flip_h, c.flip_v)
+        return
+    }
+    if c.effects.len == 0 { _figure(out, c, fonts, opacity)  return }
+    layer = picture.new_picture(out.w, out.h)
+    _figure(layer, c, fonts, 1.0)
+    for e in c.effects { grade.apply(layer, e, k) }
+    picture.blend_all(out, layer, opacity)
+}
+
+_least(want: float, most: int) -> int {
+    v = (want + 0.999) as int
+    if most > 0 && v > most { v = most }
+    if v < 2 { v = 2 }
+    return v / 2 * 2
+}
+
+// As large as fits, its proportion kept.
+_fit(mw: int, mh: int, w: int, h: int) -> (float, float) {
+    if mw < 1 || mh < 1 { return w * 1.0, h * 1.0 }
+    k = w / (mw * 1.0)
+    if h / (mh * 1.0) < k { k = h / (mh * 1.0) }
+    return mw * k, mh * k
+}
+
+// ── Titles and shapes ──────────────────────────────────────────────────────
+
+_figure(out: Picture, c: Clip, fonts: Fonts, opacity: float) {
+    if c.content == Content.Title { _title(out, c, fonts, opacity) } else { _shape(out, c, opacity) }
+}
+
+_lines(s: string) -> string[] {
+    string[] out = []
+    rest = s
+    while true {
+        cut = string.index_of(rest, "\n")
+        if cut < 0 { out.push(rest)  return out }
+        out.push(string.substring(rest, 0, cut))
+        rest = string.substring(rest, cut + 1, string.length(rest))
+    }
+    return out
+}
+
+text_width(fonts: Fonts, t: Title, s: string, h: float) -> float {
+    face = _face(fonts, t)
+    if face == null { return 0.0 }
+    return font.font_text_width(face, s) * t.size * h / CAP / font.font_upem(face)
+}
+
+// The words' width and height in a frame `h` high, with their plate.
+title_box(fonts: Fonts, t: Title, h: float) -> (float, float) {
+    ls = _lines(t.text)
+    widest = 0.0
+    for s in ls { w = text_width(fonts, t, s, h)  if w > widest { widest = w } }
+    cap = t.size * h
+    tall = cap + (ls.len - 1) * cap * t.line_height / CAP
+    if t.plate >= 0 { return widest + t.plate_x * h * 2.0, tall + t.plate_y * h * 2.0 }
+    return widest, tall
+}
+
+// A point of the clip's own, from its middle, to where it is in the picture.
+_at(c: Clip, w: int, h: int, co: float, si: float, x: float, y: float) -> (float, float) {
+    sx = x * c.scale
+    sy = y * c.scale
+    if c.flip_h { sx = -sx }
+    if c.flip_v { sy = -sy }
+    return w * (0.5 + c.x) + sx * co - sy * si, h * (0.5 + c.y) + sx * si + sy * co
+}
+
+_title(out: Picture, c: Clip, fonts: Fonts, opacity: float) {
+    t = c.title
+    h = out.h * 1.0
+    face = _face(fonts, t)
+    if face == null { return }
+    a = c.rotation * 0.017453292519943295
+    co = math.cos(a)
+    si = math.sin(a)
+    bw, bh = title_box(fonts, t, h)
+    pad_x = 0.0
+    if t.plate >= 0 {
+        pad_x = t.plate_x * h
+        path = picture.new_path()
+        _round_box(path, c, out, co, si, bw, bh, t.plate_radius * bh / 2.0)
+        picture.fill_path(out, path, t.plate, opacity)
+        heap.free(path)
+        bh = bh - t.plate_y * h * 2.0
+    }
+    ls = _lines(t.text)
+    size = t.size * h / CAP
+    for (i = 0; i < ls.len; i++) {
+        w = text_width(fonts, t, ls[i], h)
+        x = -w / 2.0
+        if t.align == Align.Left { x = -bw / 2.0 + pad_x }
+        if t.align == Align.Right { x = bw / 2.0 - pad_x - w }
+        y = -bh / 2.0 + t.size * h + i * size * t.line_height
+        words = _outlines(face, ls[i], x, y, size)
+        if t.shadow { _ink(out, c, words, co, si, h * 0.004, h * 0.006, 0x000000, opacity * 0.6) }
+        if t.stroke_width > 0.0 {
+            line = polypath.pp_stroke(words, t.stroke_width * h * 2.0, polypath.PP_JOIN_ROUND, polypath.PP_CAP_ROUND, 4.0)
+            _ink(out, c, line, co, si, 0.0, 0.0, t.stroke, opacity * t.opacity)
+            polypath.pp_free(line)
+        }
+        _ink(out, c, words, co, si, 0.0, 0.0, t.color, opacity * t.opacity)
+        polypath.pp_free(words)
+    }
+}
+
+// Outlines, turned and placed as the clip is, filled with one colour.
+_ink(out: Picture, c: Clip, pp: ptr, co: float, si: float, dx: float, dy: float, hex: int, opacity: float) {
+    path = picture.new_path()
+    i = 0
+    for (k = 0; k < polypath.pp_nctrs(pp); k++) {
+        picture.end_path(path)
+        last = polypath.pp_ctr_end(pp, k)
+        while i <= last {
+            x, y = _at(c, out.w, out.h, co, si, polypath.pp_x(pp, i), polypath.pp_y(pp, i))
+            picture.line_to(path, x + dx, y + dy)
+            i = i + 1
+        }
+    }
+    picture.fill_path(out, path, hex, opacity)
+    heap.free(path)
+}
+
+_round_box(path: *Path, c: Clip, out: Picture, co: float, si: float, w: float, h: float, radius: float) {
+    r = radius
+    if r > w / 2.0 { r = w / 2.0 }
+    for (corner = 0; corner < 4; corner++) {
+        cx = w / 2.0 - r
+        cy = h / 2.0 - r
+        if corner == 1 || corner == 2 { cx = -cx }
+        if corner >= 2 { cy = -cy }
+        for (s = 0; s <= 8; s++) {
+            a = (corner + s / 8.0) * 1.5707963267948966
+            x, y = _at(c, out.w, out.h, co, si, cx + r * math.cos(a), cy + r * math.sin(a))
+            picture.line_to(path, x, y)
+            if r <= 0.0 { break }
+        }
+    }
+}
+
+// A figure's corners from its middle, in units of half its width and height.
+_corners(s: Shape) -> float[] {
+    float[] o = []
+    if s.kind == ShapeKind.Triangle { for v in [0.0, -1.0, 1.0, 1.0, -1.0, 1.0] { o.push(v) } }
+    if s.kind == ShapeKind.Parallelogram { for v in [-0.6, -1.0, 1.0, -1.0, 0.6, 1.0, -1.0, 1.0] { o.push(v) } }
+    if s.kind == ShapeKind.Trapezoid { for v in [-0.6, -1.0, 0.6, -1.0, 1.0, 1.0, -1.0, 1.0] { o.push(v) } }
+    if s.kind == ShapeKind.Circle { return _ring(64, 1.0, 1.0) }
+    if s.kind == ShapeKind.Polygon { return _ring(s.sides, 1.0, 1.0) }
+    if s.kind == ShapeKind.Star { return _ring(s.points * 2, 1.0, s.inner) }
+    if s.kind == ShapeKind.Heart {
+        for (i = 0; i < 48; i++) {
+            a = i * 0.1308996938995747
+            q = math.sin(a)
+            o.push(q * q * q)
+            o.push(-(13.0 * math.cos(a) - 5.0 * math.cos(2.0 * a) - 2.0 * math.cos(3.0 * a) - math.cos(4.0 * a)) / 15.0 + 0.1)
+        }
+    }
+    return o
+}
+
+// Points round a circle from the top, every other one `inner` out.
+_ring(n: int, outer: float, inner: float) -> float[] {
+    float[] o = []
+    for (i = 0; i < n; i++) {
+        a = i * 6.283185307179586 / n
+        r = outer
+        if i % 2 == 1 { r = inner }
+        o.push(r * math.sin(a))
+        o.push(-r * math.cos(a))
+    }
+    return o
+}
+
+_shape(out: Picture, c: Clip, opacity: float) {
+    s = c.shape
+    h = out.h * 1.0
+    w2 = s.width * h / 2.0
+    h2 = w2
+    if s.height > 0.0 { h2 = s.height * h / 2.0 }
+    a = c.rotation * 0.017453292519943295
+    co = math.cos(a)
+    si = math.sin(a)
+    outline = polypath.pp_new()
+    if s.kind == ShapeKind.Line || s.kind == ShapeKind.Arrow {
+        thick = s.stroke_width * h
+        polypath.pp_begin(outline, 0)
+        polypath.pp_push(outline, -w2, 0.0)
+        polypath.pp_push(outline, w2, 0.0)
+        body = polypath.pp_stroke(outline, thick, polypath.PP_JOIN_ROUND, polypath.PP_CAP_ROUND, 4.0)
+        hex = s.stroke
+        if hex < 0 { hex = s.fill }
+        _ink(out, c, body, co, si, 0.0, 0.0, hex, opacity)
+        polypath.pp_free(body)
+        if s.kind == ShapeKind.Arrow {
+            head = polypath.pp_new()
+            polypath.pp_begin(head, 1)
+            polypath.pp_push(head, w2 + thick * 2.0, 0.0)
+            polypath.pp_push(head, w2 - thick * 2.0, -thick * 2.5)
+            polypath.pp_push(head, w2 - thick * 2.0, thick * 2.5)
+            _ink(out, c, head, co, si, 0.0, 0.0, hex, opacity)
+            polypath.pp_free(head)
+        }
+        polypath.pp_free(outline)
+        return
+    }
+    polypath.pp_begin(outline, 1)
+    if s.kind == ShapeKind.Square {
+        r = s.radius * _low(w2, h2)
+        for (corner = 0; corner < 4; corner++) {
+            cx = w2 - r
+            cy = h2 - r
+            if corner == 1 || corner == 2 { cx = -cx }
+            if corner >= 2 { cy = -cy }
+            for (k = 0; k <= 8; k++) {
+                q = (corner + k / 8.0) * 1.5707963267948966
+                polypath.pp_push(outline, cx + r * math.cos(q), cy + r * math.sin(q))
+                if r <= 0.0 { break }
+            }
+        }
+    } else {
+        o = _corners(s)
+        for (i = 0; i + 1 < o.len; i = i + 2) { polypath.pp_push(outline, o[i] * w2, o[i + 1] * h2) }
+    }
+    if s.fill >= 0 { _ink(out, c, outline, co, si, 0.0, 0.0, s.fill, opacity) }
+    if s.stroke >= 0 && s.stroke_width > 0.0 {
+        line = polypath.pp_stroke(outline, s.stroke_width * h, polypath.PP_JOIN_ROUND, polypath.PP_CAP_ROUND, 4.0)
+        _ink(out, c, line, co, si, 0.0, 0.0, s.stroke, opacity)
+        polypath.pp_free(line)
+    }
+    polypath.pp_free(outline)
+}
+
+_low(a: float, b: float) -> float { if a < b { return a } return b }
+
+// Where a clip's box is on a frame `w` by `h`: its middle, its size, its turn.
+clip_box(p: *Project, c: Clip, w: float, h: float, fonts: Fonts) -> (float, float, float, float) {
+    bw = 0.0
+    bh = 0.0
+    if c.content == Content.Media {
+        i = model.media_index(p, c.media)
+        if i >= 0 { bw, bh = _fit(p.media[i].width, p.media[i].height, w as int, h as int) }
+    }
+    if c.content == Content.Title { bw, bh = title_box(fonts, c.title, h) }
+    if c.content == Content.Shape {
+        bw = c.shape.width * h
+        bh = bw
+        if c.shape.height > 0.0 { bh = c.shape.height * h }
+        if c.shape.kind == ShapeKind.Line || c.shape.kind == ShapeKind.Arrow { bh = c.shape.stroke_width * h * 3.0 }
+    }
+    return w * (0.5 + c.x), h * (0.5 + c.y), bw * c.scale, bh * c.scale
+}

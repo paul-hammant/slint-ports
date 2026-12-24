@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// media.ae: files, read with FFmpeg's libraries. What a file is, its picture at
+// a moment, its sound. Decoders are kept open where they stopped, so playing on
+// costs a frame and only a jump costs a seek.
+
+exports ( Library, open_library, probe, picture_at, sound_of, close_all )
+
+import contrib.avcodec
+import core.model
+import core.model (Media, MediaKind)
+import engine.picture
+import engine.picture (Picture)
+import soundkit.wav (Sound)
+import std.bytes
+import std.path
+import std.string
+
+struct Open { path: string  w: int  h: int  dec: ptr  at: int  held: Picture  still: bool  used: int }
+struct Heard { path: string  sound: Sound }
+struct Library { open: Open[]  heard: Heard[]  clock: int }
+
+const MOST_OPEN: int = 12
+const JUMP_MS: int = 1500            // further on than this is quicker by a seek
+
+open_library() -> *Library { return heap.new(Library) }
+
+const STILLS: string = " png jpg jpeg webp bmp gif tif tiff "
+
+_is_still(file: string) -> bool {
+    dot = -1
+    for (i = 0; i < string.length(file); i++) { if string.char_at(file, i) as int == 46 { dot = i } }
+    if dot < 0 { return false }
+    return string.contains(STILLS, " ${string.to_lower(string.substring(file, dot + 1, string.length(file)))} ") == 1
+}
+
+// What a file is, as the bin keeps it; its id is the bin's to give.
+probe(lib: *Library, file: string) -> Media! {
+    out = Media { id: 0, path: file, name: path.basename(file), kind: MediaKind.Video, length: 0, rate_num: 30, rate_den: 1, width: 0, height: 0, sound: false }
+    s = sound_of(lib, file)
+    out.sound = s.frames > 0
+    dec, err = avcodec.open(file, 0, 0)
+    if err != "" {
+        if !out.sound { return out, "${out.name} is not a file FFmpeg can read" }
+        out.kind = MediaKind.Audio
+        out.length = model.ticks(s.frames / (s.rate * 1.0))
+        return out
+    }
+    out.width = avcodec.width(dec)
+    out.height = avcodec.height(dec)
+    if _is_still(file) { out.kind = MediaKind.Image } else {
+        num, den = avcodec.fps(dec)
+        if num > 0 && den > 0 { out.rate_num = num  out.rate_den = den }
+        out.length = model.ticks(avcodec.duration_ms(dec) / 1000.0)
+    }
+    avcodec.close(dec)
+    return out
+}
+
+// The place in the library of a decoder for this file at this size.
+_opened(lib: *Library, file: string, w: int, h: int) -> int {
+    for (i = 0; i < lib.open.len; i++) { if lib.open[i].path == file && lib.open[i].w == w && lib.open[i].h == h { return i } }
+    dec, err = avcodec.open(file, w, h)
+    if err != "" { return -1 }
+    o = Open { path: file, w: w, h: h, dec: dec, at: -1, held: picture.new_picture(w, h), still: _is_still(file), used: 0 }
+    if lib.open.len < MOST_OPEN { lib.open.push(o)  return lib.open.len - 1 }
+    oldest = 0
+    for (i = 1; i < lib.open.len; i++) { if lib.open[i].used < lib.open[oldest].used { oldest = i } }
+    avcodec.close(lib.open[oldest].dec)
+    lib.open[oldest] = o
+    return oldest
+}
+
+// The frame showing `ms` into the file; 0 wide when it cannot be read. The
+// picture is the library's: it is painted over by the next asked of this file.
+picture_at(lib: *Library, file: string, ms: int, w: int, h: int) -> Picture {
+    i = _opened(lib, file, w, h)
+    if i < 0 { return picture.new_picture(0, 0) }
+    lib.clock = lib.clock + 1
+    lib.open[i].used = lib.clock
+    dec = lib.open[i].dec
+    held = lib.open[i].held
+    cap = w * h * 4
+    if lib.open[i].still {
+        if lib.open[i].at < 0 { _n, _e = avcodec.next_frame_into(dec, held.px as ptr, cap)  lib.open[i].at = 0 }
+        return held
+    }
+    num, den = avcodec.fps(dec)
+    gap = 33
+    if num > 0 { gap = 1000 * den / num }
+    at = lib.open[i].at
+    if at >= 0 && ms >= at && ms < at + gap { return held }
+    if at < 0 || ms < at || ms > at + JUMP_MS {
+        if avcodec.seek(dec, ms) != "" { return held }
+        at = -1
+    }
+    // On from there to the frame wanted; the last one there is, past the end.
+    for (n = 0; n < 2000; n++) {
+        _n2, err = avcodec.next_frame_into(dec, held.px as ptr, cap)
+        if err != "" { lib.open[i].at = -1  return held }
+        at = avcodec.pts_ms(dec)
+        if at + gap > ms { break }
+    }
+    lib.open[i].at = at
+    return held
+}
+
+// The whole of a file's sound, kept once read; no frames when it has none.
+sound_of(lib: *Library, file: string) -> Sound {
+    for (i = 0; i < lib.heard.len; i++) { if lib.heard[i].path == file { return lib.heard[i].sound } }
+    data, n, rate, channels, err = avcodec.audio_pcm(file)
+    float[] none_ = []
+    out = Sound { rate: 0, channels: 0, frames: 0, samples: none_ }
+    if err == "" && channels > 0 {
+        view = string.bytes(data)
+        count = n / 2
+        xs = make([]float, count)
+        for (i = 0; i < count; i++) {
+            v = (view[i * 2] as int) | ((view[i * 2 + 1] as int) << 8)
+            if v >= 32768 { v = v - 65536 }
+            xs[i] = v / 32768.0
+        }
+        out = Sound { rate: rate, channels: channels, frames: count / channels, samples: xs }
+    }
+    lib.heard.push(Heard { path: file, sound: out })
+    return out
+}
+
+close_all(lib: *Library) {
+    for o in lib.open { avcodec.close(o.dec) }
+    Open[] none_ = []
+    lib.open = none_
+}

@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// grade.ae: what each effect does to a colour, in light: 0 black, 1 the white of
+// an ordinary screen, 0.18 middle grey, as the original's shaders work.
+
+exports ( shade, apply, to_light, to_display )
+
+import core.effects
+import core.model (Effect)
+import engine.picture
+import engine.picture (Picture)
+import std.math
+
+const MID_GREY: float = 0.18
+
+// A screen's encoding into light, and back. A channel below black, a colour no
+// screen has, keeps its sign.
+to_light(v: float) -> float { if v < 0.0 { return -math.pow(-v, 2.4) } return math.pow(v, 2.4) }
+to_display(v: float) -> float { if v < 0.0 { return -math.pow(-v, 1.0 / 2.4) } return math.pow(v, 1.0 / 2.4) }
+
+_luma(r: float, g: float, b: float) -> float { return 0.2126 * r + 0.7152 * g + 0.0722 * b }
+
+_contrast(v: float, amount: float) -> float {
+    if v <= 0.0 { return v }
+    return MID_GREY * math.pow(v / MID_GREY, amount)
+}
+
+_s_curve(v: float, amount: float) -> float {
+    c = v
+    if c < 0.0 { c = 0.0 }
+    if c > 1.0 { c = 1.0 }
+    return c + (c * c * (3.0 - 2.0 * c) - c) * amount + v - c
+}
+
+_smoothstep(a: float, b: float, x: float) -> float {
+    t = (x - a) / (b - a)
+    if t < 0.0 { t = 0.0 }
+    if t > 1.0 { t = 1.0 }
+    return t * t * (3.0 - 2.0 * t)
+}
+
+// One colour of the picture, (u, v) from 0 to 1 across and down it. An effect
+// that looks at more than one pixel leaves a colour as it is here.
+shade(e: Effect, r: float, g: float, b: float, u: float, v: float) -> (float, float, float) {
+    if e.package == "concat.exposure" {
+        k = math.pow(2.0, effects.value_of(e, "stops"))
+        return r * k, g * k, b * k
+    }
+    if e.package == "concat.contrast" {
+        k = 1.0 + effects.value_of(e, "amount") / 100.0
+        return _contrast(r, k), _contrast(g, k), _contrast(b, k)
+    }
+    if e.package == "concat.saturation" {
+        s = effects.value_of(e, "amount") / 100.0
+        k = (1.0 + s) * (1.0 + s)
+        if s > 0.0 { k = 1.0 + 2.0 * s }
+        // By the display's levels, not in light: as the eye sees them.
+        dr = to_display(r)
+        dg = to_display(g)
+        db = to_display(b)
+        y = _luma(dr, dg, db)
+        return to_light(y + (dr - y) * k), to_light(y + (dg - y) * k), to_light(y + (db - y) * k)
+    }
+    if e.package == "concat.mono" {
+        f = effects.value_of(e, "colour") / 100.0
+        wr = 0.3 + 0.35 * f
+        wb = 0.11 - 0.05 * f
+        y = to_display(r) * wr + to_display(g) * (1.0 - wr - wb) + to_display(b) * wb
+        o = to_light(_s_curve(y, effects.value_of(e, "contrast") / 100.0 * 0.8))
+        return o, o, o
+    }
+    if e.package == "concat.vignette" {
+        s = effects.value_of(e, "strength") / 100.0
+        dx = (u - 0.5) * 2.0
+        dy = (v - 0.5) * 2.0
+        fall = _smoothstep(1.4 - s * 0.9, 1.6 - s * 0.3, math.sqrt(dx * dx + dy * dy))
+        k = math.pow(1.0 - fall * (0.4 + 0.6 * s), 2.4)
+        return r * k, g * k, b * k
+    }
+    return r, g, b
+}
+
+const STEPS: int = 4095
+
+// The effect over the whole picture. `scale` is how many of its pixels there
+// are to one of the timeline's, so a blur looks the same in a small preview.
+apply(p: Picture, e: Effect, scale: float) {
+    if !e.on { return }
+    if e.package == "concat.gaussian-blur" {
+        picture.box_blur(p, (effects.value_of(e, "radius") * scale + 0.5) as int)
+        return
+    }
+    if e.package == "concat.pixelate" { _pixelate(p, effects.value_of(e, "size") * scale)  return }
+    light = make([]float, 256)
+    for (i = 0; i < 256; i++) { light[i] = to_light(i / 255.0) }
+    screen = make([]byte, STEPS + 1)
+    // Finer in the dark, where a step of light is a bigger step to look at.
+    for (i = 0; i <= STEPS; i++) { s = i / (STEPS * 1.0)  screen[i] = (to_display(s * s) * 255.0 + 0.5) as int as byte }
+    px = p.px
+    // Each channel by itself: worked out once for its 256 values.
+    if e.package == "concat.exposure" || e.package == "concat.contrast" {
+        table = make([]byte, 256)
+        for (i = 0; i < 256; i++) { v, _g, _b = shade(e, light[i], 0.0, 0.0, 0.5, 0.5)  table[i] = _byte(screen, v) }
+        n = p.w * p.h * 4
+        for (i = 0; i < n; i = i + 4) { px[i] = table[px[i] as int]  px[i + 1] = table[px[i + 1] as int]  px[i + 2] = table[px[i + 2] as int] }
+        return
+    }
+    at = 0
+    for (y = 0; y < p.h; y++) {
+        v = (y + 0.5) / p.h
+        for (x = 0; x < p.w; x++) {
+            if px[at + 3] as int > 0 {
+                r, g, b = shade(e, light[px[at] as int], light[px[at + 1] as int], light[px[at + 2] as int], (x + 0.5) / p.w, v)
+                px[at] = _byte(screen, r)
+                px[at + 1] = _byte(screen, g)
+                px[at + 2] = _byte(screen, b)
+            }
+            at = at + 4
+        }
+    }
+}
+
+_byte(screen: byte[], light: float) -> byte {
+    if light <= 0.0 { return 0 as byte }
+    if light >= 1.0 { return 255 as byte }
+    return screen[(math.sqrt(light) * STEPS + 0.5) as int]
+}
+
+// Each block its own mean.
+_pixelate(p: Picture, size: float) {
+    block = (size + 0.5) as int
+    if block < 2 { return }
+    px = p.px
+    for (by = 0; by < p.h; by = by + block) {
+        for (bx = 0; bx < p.w; bx = bx + block) {
+            r = 0
+            g = 0
+            b = 0
+            a = 0
+            n = 0
+            for (y = by; y < by + block && y < p.h; y++) {
+                for (x = bx; x < bx + block && x < p.w; x++) {
+                    i = (y * p.w + x) * 4
+                    k = px[i + 3] as int
+                    r = r + (px[i] as int) * k
+                    g = g + (px[i + 1] as int) * k
+                    b = b + (px[i + 2] as int) * k
+                    a = a + k
+                    n = n + 1
+                }
+            }
+            if a > 0 { r = r / a  g = g / a  b = b / a }
+            for (y = by; y < by + block && y < p.h; y++) {
+                for (x = bx; x < bx + block && x < p.w; x++) {
+                    i = (y * p.w + x) * 4
+                    px[i] = r as byte
+                    px[i + 1] = g as byte
+                    px[i + 2] = b as byte
+                    px[i + 3] = (a / n) as byte
+                }
+            }
+        }
+    }
+}

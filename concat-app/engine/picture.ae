@@ -1,0 +1,307 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// picture.ae: a picture in memory and the four things done to one: filled,
+// drawn on by a path, laid over by another picture, and blurred.
+//
+// Pixels are RGBA, a byte each, the colour not multiplied by the opacity.
+
+exports ( Picture, Path, new_picture, fill, clear, pixel, over, blend_all, new_path, move_to, line_to, end_path, fill_path, box_blur )
+
+import std.math
+
+struct Picture { w: int  h: int  px: byte[] }
+
+// Closed contours: `ends` holds the point each stops before.
+struct Path { xs: float[]  ys: float[]  ends: int[] }
+
+new_picture(w: int, h: int) -> Picture { return Picture { w: w, h: h, px: make([]byte, w * h * 4) } }
+
+fill(p: Picture, hex: int) {
+    px = p.px
+    r = ((hex >> 16) & 255) as byte
+    g = ((hex >> 8) & 255) as byte
+    b = (hex & 255) as byte
+    n = p.w * p.h * 4
+    for (i = 0; i < n; i = i + 4) { px[i] = r  px[i + 1] = g  px[i + 2] = b  px[i + 3] = 255 as byte }
+}
+
+clear(p: Picture) { px = p.px  n = p.w * p.h * 4  for (i = 0; i < n; i++) { px[i] = 0 as byte } }
+
+// 0xRRGGBB and the opacity 0 to 255 at (x, y).
+pixel(p: Picture, x: int, y: int) -> (int, int) {
+    i = (y * p.w + x) * 4
+    px = p.px
+    return ((px[i] as int) << 16) | ((px[i + 1] as int) << 8) | (px[i + 2] as int), px[i + 3] as int
+}
+
+// (r, g, b) at `a` opaque (all 0 to 255) onto the pixel at byte `i`.
+_blend(px: byte[], i: int, r: int, g: int, b: int, a: int) {
+    if a <= 0 { return }
+    under = px[i + 3] as int
+    if a >= 255 {
+        px[i] = r as byte
+        px[i + 1] = g as byte
+        px[i + 2] = b as byte
+        px[i + 3] = 255 as byte
+        return
+    }
+    if under == 255 {
+        k = 255 - a
+        px[i] = ((r * a + (px[i] as int) * k + 127) / 255) as byte
+        px[i + 1] = ((g * a + (px[i + 1] as int) * k + 127) / 255) as byte
+        px[i + 2] = ((b * a + (px[i + 2] as int) * k + 127) / 255) as byte
+        return
+    }
+    left = under * (255 - a) / 255
+    out = a + left
+    px[i] = ((r * a + (px[i] as int) * left) / out) as byte
+    px[i + 1] = ((g * a + (px[i + 1] as int) * left) / out) as byte
+    px[i + 2] = ((b * a + (px[i + 2] as int) * left) / out) as byte
+    px[i + 3] = out as byte
+}
+
+// `src` onto `dst`: its middle at (cx, cy), `w` by `h` there, turned `degrees`
+// clockwise. Each pixel under it is looked up in the source between its four
+// nearest.
+over(dst: Picture, src: Picture, cx: float, cy: float, w: float, h: float, degrees: float, opacity: float, flip_h: bool, flip_v: bool) {
+    if w < 0.5 || h < 0.5 || src.w < 1 || src.h < 1 { return }
+    a = degrees * 0.017453292519943295
+    co = math.cos(a)
+    si = math.sin(a)
+    rx = math.abs_float(w * co) / 2.0 + math.abs_float(h * si) / 2.0
+    ry = math.abs_float(w * si) / 2.0 + math.abs_float(h * co) / 2.0
+    x0 = _clip(math.floor(cx - rx) as int, dst.w)
+    x1 = _clip(math.ceil(cx + rx) as int, dst.w)
+    y0 = _clip(math.floor(cy - ry) as int, dst.h)
+    y1 = _clip(math.ceil(cy + ry) as int, dst.h)
+    sx = src.w / w
+    sy = src.h / h
+    if flip_h { sx = -sx }
+    if flip_v { sy = -sy }
+    strength = (opacity * 256.0 + 0.5) as int
+    from = src.px
+    to = dst.px
+    lim_x = src.w - 1
+    lim_y = src.h - 1
+    du = co * sx * 256.0
+    dv = -si * sy * 256.0
+    for (y = y0; y < y1; y++) {
+        py = y + 0.5 - cy
+        px = x0 + 0.5 - cx
+        // In 256ths of a source pixel, stepped along the row.
+        u = ((px * co + py * si) * sx + src.w / 2.0) * 256.0 - 128.0
+        v = ((-px * si + py * co) * sy + src.h / 2.0) * 256.0 - 128.0
+        at = (y * dst.w + x0) * 4
+        for (x = x0; x < x1; x++) {
+            ui_ = (u + 65536.0) as int - 65536
+            vi = (v + 65536.0) as int - 65536
+            if ui_ >= -128 && vi >= -128 && ui_ < src.w * 256 - 128 && vi < src.h * 256 - 128 {
+                fx = ui_ & 255
+                fy = vi & 255
+                ix = ui_ >> 8
+                iy = vi >> 8
+                jx = ix + 1
+                jy = iy + 1
+                if ix < 0 { ix = 0 }
+                if iy < 0 { iy = 0 }
+                if jx > lim_x { jx = lim_x }
+                if jy > lim_y { jy = lim_y }
+                p00 = (iy * src.w + ix) * 4
+                p01 = (iy * src.w + jx) * 4
+                p10 = (jy * src.w + ix) * 4
+                p11 = (jy * src.w + jx) * 4
+                w11 = fx * fy
+                w10 = (256 - fx) * fy
+                w01 = fx * (256 - fy)
+                w00 = 65536 - w11 - w10 - w01
+                al = (from[p00 + 3] as int) * w00 + (from[p01 + 3] as int) * w01 + (from[p10 + 3] as int) * w10 + (from[p11 + 3] as int) * w11
+                if al > 0 {
+                    r = ((from[p00] as int) * w00 + (from[p01] as int) * w01 + (from[p10] as int) * w10 + (from[p11] as int) * w11) >> 16
+                    g = ((from[p00 + 1] as int) * w00 + (from[p01 + 1] as int) * w01 + (from[p10 + 1] as int) * w10 + (from[p11 + 1] as int) * w11) >> 16
+                    b = ((from[p00 + 2] as int) * w00 + (from[p01 + 2] as int) * w01 + (from[p10 + 2] as int) * w10 + (from[p11 + 2] as int) * w11) >> 16
+                    _blend(to, at, r, g, b, ((al >> 16) * strength) >> 8)
+                }
+            }
+            u = u + du
+            v = v + dv
+            at = at + 4
+        }
+    }
+}
+
+_clip(v: int, most: int) -> int {
+    if v < 0 { return 0 }
+    if v > most { return most }
+    return v
+}
+
+// One picture over another of its size, no lookup between pixels.
+blend_all(dst: Picture, src: Picture, opacity: float) {
+    strength = (opacity * 256.0 + 0.5) as int
+    from = src.px
+    to = dst.px
+    n = dst.w * dst.h * 4
+    for (i = 0; i < n; i = i + 4) {
+        a = from[i + 3] as int
+        if a > 0 { _blend(to, i, from[i] as int, from[i + 1] as int, from[i + 2] as int, (a * strength) >> 8) }
+    }
+}
+
+// ── Paths ──────────────────────────────────────────────────────────────────
+
+new_path() -> *Path { return heap.new(Path) }
+move_to(p: *Path, x: float, y: float) { end_path(p)  line_to(p, x, y) }
+line_to(p: *Path, x: float, y: float) { p.xs.push(x)  p.ys.push(y) }
+
+end_path(p: *Path) {
+    n = p.xs.len
+    last = 0
+    if p.ends.len > 0 { last = p.ends[p.ends.len - 1] }
+    if n > last { p.ends.push(n) }
+}
+
+const SUB: int = 4                 // scan lines to a pixel
+
+// The inside of the path, by nonzero winding, its edges smoothed: four scan
+// lines to a row and the exact share of a pixel across.
+fill_path(dst: Picture, p: *Path, hex: int, opacity: float) {
+    end_path(p)
+    n = p.xs.len
+    if n < 3 { return }
+    xs = p.xs
+    ys = p.ys
+    ends = p.ends
+    top = ys[0]
+    low = ys[0]
+    for y in ys { if y < top { top = y }  if y > low { low = y } }
+    y0 = _clip(math.floor(top) as int, dst.h)
+    y1 = _clip(math.ceil(low) as int, dst.h)
+    r = (hex >> 16) & 255
+    g = (hex >> 8) & 255
+    b = hex & 255
+    cover = make([]float, dst.w + 2)
+    hit_x = make([]float, n + 1)
+    hit_d = make([]int, n + 1)
+    to = dst.px
+    for (y = y0; y < y1; y++) {
+        for (i = 0; i < dst.w + 2; i++) { cover[i] = 0.0 }
+        any = false
+        for (s = 0; s < SUB; s++) {
+            sy = y + (s + 0.5) / SUB
+            hits = 0
+            start = 0
+            for (c = 0; c < ends.len; c++) {
+                stop = ends[c]
+                j = stop - 1
+                for (i = start; i < stop; i++) {
+                    ya = ys[j]
+                    yb = ys[i]
+                    if (ya <= sy && yb > sy) || (yb <= sy && ya > sy) {
+                        x = xs[j] + (sy - ya) * (xs[i] - xs[j]) / (yb - ya)
+                        d = 1
+                        if yb < ya { d = -1 }
+                        k = hits
+                        while k > 0 {
+                            if hit_x[k - 1] <= x { break }
+                            hit_x[k] = hit_x[k - 1]
+                            hit_d[k] = hit_d[k - 1]
+                            k = k - 1
+                        }
+                        hit_x[k] = x
+                        hit_d[k] = d
+                        hits = hits + 1
+                    }
+                    j = i
+                }
+                start = stop
+            }
+            wind = 0
+            left = 0.0
+            for (k = 0; k < hits; k++) {
+                if wind == 0 { left = hit_x[k]  wind = hit_d[k] } else {
+                    wind = wind + hit_d[k]
+                    if wind == 0 { any = true  _span(cover, dst.w, left, hit_x[k]) }
+                }
+            }
+        }
+        if any {
+            at = y * dst.w * 4
+            for (x = 0; x < dst.w; x++) {
+                if cover[x] > 0.0 { _blend(to, at, r, g, b, (cover[x] / SUB * opacity * 255.0 + 0.5) as int) }
+                at = at + 4
+            }
+        }
+    }
+}
+
+// [a, b) of a scan line, whole pixels and the parts at its ends.
+_span(cover: float[], w: int, a: float, b: float) {
+    lo = a
+    hi = b
+    if lo < 0.0 { lo = 0.0 }
+    if hi > w { hi = w * 1.0 }
+    if hi <= lo { return }
+    i = lo as int
+    j = hi as int
+    if i == j { cover[i] = cover[i] + hi - lo  return }
+    cover[i] = cover[i] + i + 1 - lo
+    for (k = i + 1; k < j; k++) { cover[k] = cover[k] + 1.0 }
+    cover[j] = cover[j] + hi - j
+}
+
+// ── Blur ───────────────────────────────────────────────────────────────────
+
+// Three running means of `radius` each way: as good as a Gaussian to look at,
+// and as quick at 50 as at 5. A clear pixel lends no colour.
+box_blur(p: Picture, radius: int) {
+    if radius < 1 { return }
+    long_ = p.w
+    if p.h > long_ { long_ = p.h }
+    line = make([]int, long_ * 4)
+    for (pass = 0; pass < 3; pass++) {
+        for (y = 0; y < p.h; y++) { _mean(p.px, line, y * p.w * 4, 4, p.w, radius) }
+        for (x = 0; x < p.w; x++) { _mean(p.px, line, x * 4, p.w * 4, p.h, radius) }
+    }
+}
+
+_mean(px: byte[], line: int[], start: int, step: int, n: int, radius: int) {
+    at = start
+    for (i = 0; i < n; i++) {
+        a = px[at + 3] as int
+        line[i * 4] = (px[at] as int) * a
+        line[i * 4 + 1] = (px[at + 1] as int) * a
+        line[i * 4 + 2] = (px[at + 2] as int) * a
+        line[i * 4 + 3] = a
+        at = at + step
+    }
+    r = 0
+    g = 0
+    b = 0
+    a = 0
+    for (i = -radius; i <= radius; i++) {
+        k = _clip(i, n - 1) * 4
+        r = r + line[k]
+        g = g + line[k + 1]
+        b = b + line[k + 2]
+        a = a + line[k + 3]
+    }
+    size = radius * 2 + 1
+    at = start
+    for (i = 0; i < n; i++) {
+        if a > 0 {
+            px[at] = (r / a) as byte
+            px[at + 1] = (g / a) as byte
+            px[at + 2] = (b / a) as byte
+        }
+        px[at + 3] = (a / size) as byte
+        out = _clip(i - radius, n - 1) * 4
+        in_ = _clip(i + radius + 1, n - 1) * 4
+        r = r + line[in_] - line[out]
+        g = g + line[in_ + 1] - line[out + 1]
+        b = b + line[in_ + 2] - line[out + 2]
+        a = a + line[in_ + 3] - line[out + 3]
+        at = at + step
+    }
+}
