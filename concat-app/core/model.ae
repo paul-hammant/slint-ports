@@ -12,7 +12,7 @@ exports (
     SECOND, MediaKind, Content, ShapeKind, Align, LaneSize, Media, Title, Shape, Effect, Param, Clip, Lane, Timeline, Project,
     new_project, new_clip, new_title, new_shape, new_lane, new_timeline, mint, copy_project, copy_lane, copy_clip, current,
     media_index, timeline_index, find_clip, clip_end, lane_end, timeline_end, overlaps, source_at, first_free,
-    seconds, ticks, frame_len, to_frame, timecode, has_picture, has_sound, clip_name, check, lanes_of, MIN_LEN, MAX_SPEED, MIN_SPEED
+    seconds, ticks, frame_len, to_frame, timecode, from_timecode, has_picture, has_sound, clip_name, check, lanes_of, MIN_LEN, MAX_SPEED, MIN_SPEED
 )
 
 import std.string
@@ -294,6 +294,26 @@ timecode(t: Timeline, at: long) -> string {
     long fps = (t.rate_num + t.rate_den / 2) / t.rate_den
     long s = f / fps
     return "${_two(s / 3600)}:${_two(s / 60 % 60)}:${_two(s % 60)}:${_two(f % fps)}"
+}
+
+// And back, as typed: "10:03" is ten seconds and three frames; -1 when it is not one.
+from_timecode(t: Timeline, text: string) -> long {
+    long fps = (t.rate_num + t.rate_den / 2) / t.rate_den
+    rest = string.trim(text)
+    long[] parts = []
+    while rest != "" {
+        cut = string.index_of(rest, ":")
+        part = rest
+        if cut >= 0 { part = string.substring(rest, 0, cut)  rest = string.substring(rest, cut + 1, string.length(rest)) } else { rest = "" }
+        n, bad = string.to_int(part)
+        if bad != "" || n < 0 { return -1 }
+        parts.push(n as long)
+    }
+    k = parts.len
+    if k < 1 || k > 4 { return -1 }
+    long s = 0
+    for (i = 0; i < k - 1; i++) { s = s * 60 + parts[i] }
+    return (s * fps + parts[k - 1]) * frame_len(t)
 }
 
 _two(v: long) -> string { if v < 10 { return "0${v}" } return "${v}" }

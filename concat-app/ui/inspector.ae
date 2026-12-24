@@ -1,0 +1,377 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// inspector.ae: the settings of the clip chosen, a tab to each side of it: what
+// it is and where, its sound, and its effects.
+
+exports ( inspector )
+
+import core.edits
+import core.effects
+import core.effects (ParamDef)
+import core.model
+import core.model (Project, Clip, Content, ShapeKind, Align, Effect, MediaKind)
+import scenekit.menu
+import scenekit.menu (MenuItem)
+import scenekit.paint
+import scenekit.scene
+import scenekit.scene (element, column, stacked, gap, used_by, within, clipped, rectangle, tint, wash, text_at, text_in, text_elided, touch_area, clicked, scrolled, width_of, height_of)
+import std.math
+import std.string
+import ui.editor
+import ui.editor (Editor)
+import ui.icons
+import ui.tokens
+import ui.widgets (icon, icon_button, button, choice, switch_, rail, value_box, segments, swatch, unit, near)
+
+const HEAD: float = 44.0
+const ROW: float = 34.0
+
+inspector(_ctx: ptr, ed: @keep *Editor) {
+    w = width_of(_ctx)
+    h = height_of(_ctx)
+    wash(_ctx, 0.0, 0.0, w, h, tokens.R_LG, tokens.PANEL, 1.0)
+    c, one = editor.one_selected(ed)
+    if !one {
+        said = "Choose a clip to see its settings"
+        if ed.selected.len > 1 { said = "${ed.selected.len} clips chosen" }
+        element(_ctx, 0.0, 0.0, w, h) { text_in(said, tokens.FS, paint.REGULAR, paint.CENTER, tokens.DIM) }
+        return
+    }
+    names, kinds = _tabs(ed, c)
+    on = ed.tab
+    if on >= names.len { on = 0 }
+    segments(_ctx, 10.0, 9.0, w - 20.0, names, on) callback |i: int| { ed.tab = i  ed.inspect_y = 0.0  editor.changed(ed) }
+    tint(_ctx, 0.0, HEAD, w, 1.0, tokens.WHITE, tokens.LINE)
+    clipped(_ctx, 0.0, HEAD + 1.0, w, h - HEAD - 2.0) callback |root: ptr| {
+        touch_area(root, "Settings") {
+            scrolled() callback |_dx: float, dy: float| {
+                ed.inspect_y = ed.inspect_y + dy
+                most = ed.inspect_h - (h - HEAD - 2.0)
+                if ed.inspect_y > most { ed.inspect_y = most }
+                if ed.inspect_y < 0.0 { ed.inspect_y = 0.0 }
+                editor.changed(ed)
+            }
+        }
+        col = column(root, tokens.PAD, 4.0 - ed.inspect_y, w - 2.0 * tokens.PAD)
+        if kinds[on] == LOOK { _look(col, ed, c) }
+        if kinds[on] == SOUND { _sound(col, ed, c) }
+        if kinds[on] == EFFECTS { _effects(col, ed, c) }
+        ed.inspect_h = used_by(col) + 16.0
+        if ed.inspect_h > h - HEAD {
+            tall = (h - HEAD) * (h - HEAD) / ed.inspect_h
+            wash(root, w - 5.0, ed.inspect_y * (h - HEAD - tall) / (ed.inspect_h - h + HEAD) + 2.0, 3.0, tall - 6.0, 1.5, tokens.FIELD_ACTIVE, 1.0)
+        }
+    }
+}
+
+const LOOK: int = 0
+const SOUND: int = 1
+const EFFECTS: int = 2
+
+_tabs(ed: *Editor, c: Clip) -> (string[], int[]) {
+    string[] names = []
+    int[] kinds = []
+    p = editor.project(ed)
+    if model.has_picture(p, c) {
+        name = "Video"
+        if c.content == Content.Title { name = "Text" }
+        if c.content == Content.Shape { name = "Shape" }
+        if c.content == Content.Layer { name = "Layer" }
+        names.push(name)
+        kinds.push(LOOK)
+    }
+    if model.has_sound(p, c) { names.push("Audio")  kinds.push(SOUND) }
+    if model.has_picture(p, c) { names.push("Effects")  kinds.push(EFFECTS) }
+    return names, kinds
+}
+
+// ── Rows ───────────────────────────────────────────────────────────────────
+
+_section(_ctx: ptr, name: string) {
+    within(stacked(_ctx, 34.0)) { text_at(0.0, 18.0, name, tokens.FS_LG, paint.BOLD, tokens.FG) }
+}
+
+// A named row, for a control at its right.
+_row(_ctx: ptr, name: string) -> ptr {
+    r = stacked(_ctx, ROW)
+    text_at(r, 0.0, ROW / 2.0, name, tokens.FS, paint.REGULAR, tokens.MUTED)
+    return r
+}
+
+// How a number is shown, moved and typed: `scale` of it to one shown, `step`
+// shown units to a pixel dragged, between lo and hi as shown.
+struct Number { scale: float  step: float  lo: float  hi: float  places: int  mark: string }
+
+
+_shown(v: float, n: Number) -> string {
+    x = v * n.scale
+    if n.places == 0 { return "${math.floor(x + 0.5) as int}" }
+    k = 10.0
+    if n.places == 2 { k = 100.0 }
+    r = math.floor(math.abs_float(x) * k + 0.5) as int
+    sign = ""
+    if x < 0.0 && r > 0 { sign = "-" }
+    d = k as int
+    part = "${r % d}"
+    if n.places == 2 && r % d < 10 { part = "0${part}" }
+    return "${sign}${r / d}.${part}"
+}
+
+_within(v: float, n: Number) -> float {
+    if v < n.lo { return n.lo / n.scale }
+    if v > n.hi { return n.hi / n.scale }
+    return v / n.scale
+}
+
+// `set` is |v: float| { }: a drag's worth of these is one step of undo.
+_number(_ctx: ptr, ed: *Editor, name: string, v: float, n: Number, set: @keep fn) {
+    r = _row(_ctx, name)
+    wide = 78.0
+    value_box(r, width_of(r) - wide, 4.0, wide, _shown(v, n), n.mark, name, |by: float, phase: int| {
+        if phase == scene.DRAG_START { editor.begin_drag(ed)  return }
+        if phase == scene.DRAG_END { editor.end_drag(ed)  return }
+        call(set, _within(v * n.scale + by * n.step, n))
+    }, || {
+        editor.ask(ed, name, _shown(v, n)) callback |s: string| {
+            to, bad = string.to_float(string.trim(s))
+            if bad != "" { editor.say(ed, "“${s}” is not a number") } else { editor.begin_drag(ed)  call(set, _within(to, n))  editor.end_drag(ed) }
+        }
+    })
+}
+
+_percent(lo: float, hi: float) -> Number { return Number { scale: 100.0, step: 0.5, lo: lo, hi: hi, places: 0, mark: "%" } }
+_fine(lo: float, hi: float) -> Number { return Number { scale: 100.0, step: 0.1, lo: lo, hi: hi, places: 1, mark: "%" } }
+
+_toggle(_ctx: ptr, name: string, on: bool, press: @keep fn) {
+    r = _row(_ctx, name)
+    switch_(r, width_of(r) - 30.0, 8.0, on, name, press)
+}
+
+// A colour: its digits and a swatch, either of which asks for another. `-1` is none.
+_colour(_ctx: ptr, ed: *Editor, name: string, hex: int, set: @keep fn) {
+    r = _row(_ctx, name)
+    w = width_of(r)
+    ask = || { editor.ask_colour(ed, name, hex, set) }
+    shown = "none"
+    if hex >= 0 { shown = "#${paint.hex_text(hex)}" }
+    element(r, w - 104.0, 4.0, 72.0, 26.0) {
+        wash(0.0, 0.0, 72.0, 26.0, tokens.R_SM, tokens.FIELD, 1.0)
+        text_in(shown, tokens.FS, paint.REGULAR, paint.CENTER, tokens.FG)
+        touch_area("${name} digits") { clicked() callback { call(ask) } }
+    }
+    swatch(r, w - 26.0, 4.0, 26.0, hex, name, ask)
+}
+
+_choose(_ctx: ptr, ed: *Editor, name: string, now: int, names: @keep string[], set: @keep fn) {
+    r = _row(_ctx, name)
+    choice(r, width_of(r) - 150.0, 3.0, 150.0, 28.0, names[now], name) callback |x: float, y: float| {
+        MenuItem[] m = []
+        for (i = 0; i < names.len; i++) { m.push(menu.item(i, names[i], "", i == now)) }
+        editor.open_menu(ed, m, x, y, set)
+    }
+}
+
+// ── What it is and where ───────────────────────────────────────────────────
+
+_look(_ctx: ptr, ed: *Editor, c: Clip) {
+    if c.content == Content.Title { _title(_ctx, ed, c) }
+    if c.content == Content.Shape { _shape(_ctx, ed, c) }
+    if c.content == Content.Layer {
+        _section(_ctx, "Layer")
+        within(stacked(_ctx, 20.0)) { text_at(0.0, 8.0, "It treats everything under it.", tokens.FS, paint.REGULAR, tokens.DIM) }
+    } else {
+        _section(_ctx, "Transform")
+        _number(_ctx, ed, "Scale", c.scale, _percent(1.0, 2000.0)) callback |v: float| { editor.drag_change(ed, "Scale", |k: Clip| { n = k  n.scale = v  return n }) }
+        _number(_ctx, ed, "Position X", c.x, _fine(-200.0, 200.0)) callback |v: float| { editor.drag_change(ed, "Position", |k: Clip| { n = k  n.x = v  return n }) }
+        _number(_ctx, ed, "Position Y", c.y, _fine(-200.0, 200.0)) callback |v: float| { editor.drag_change(ed, "Position", |k: Clip| { n = k  n.y = v  return n }) }
+        _number(_ctx, ed, "Rotation", c.rotation, Number { scale: 1.0, step: 0.5, lo: -360.0, hi: 360.0, places: 0, mark: "°" }) callback |v: float| { editor.drag_change(ed, "Turn", |k: Clip| { n = k  n.rotation = v  return n }) }
+    }
+    _number(_ctx, ed, "Opacity", c.opacity, _percent(0.0, 100.0)) callback |v: float| { editor.drag_change(ed, "Opacity", |k: Clip| { n = k  n.opacity = v  return n }) }
+    if c.content == Content.Media {
+        r = _row(_ctx, "Mirror")
+        w = width_of(r)
+        icon_button(r, w - 60.0, 3.0, 28.0, 28.0, icons.FLIP_H, 15.0, c.flip_h, true, "Flip horizontal") callback { editor.change(ed, "Flip", |k: Clip| { n = k  n.flip_h = !k.flip_h  return n }) }
+        icon_button(r, w - 28.0, 3.0, 28.0, 28.0, icons.FLIP_V, 15.0, c.flip_v, true, "Flip vertical") callback { editor.change(ed, "Flip", |k: Clip| { n = k  n.flip_v = !k.flip_v  return n }) }
+    }
+    if c.content != Content.Layer {
+        gap(_ctx, 6.0)
+        button(stacked(_ctx, 30.0), 0.0, 0.0, 110.0, 28.0, "Reset", icons.RESET, false, "Reset transform") callback {
+            editor.change(ed, "Reset transform", |k: Clip| { n = k  n.x = 0.0  n.y = 0.0  n.scale = 1.0  n.rotation = 0.0  n.opacity = 1.0  n.flip_h = false  n.flip_v = false  return n })
+        }
+    }
+    if _timed(ed, c) { _speed(_ctx, ed, c) }
+    if c.dissolve > 0 {
+        _section(_ctx, "Transition")
+        _number(_ctx, ed, "Dissolve", model.seconds(c.dissolve), Number { scale: 1.0, step: 0.02, lo: 0.0, hi: 10.0, places: 2, mark: "s" }) callback |v: float| { editor.set_dissolve(ed, c.id, model.ticks(v)) }
+    }
+}
+
+_timed(ed: *Editor, c: Clip) -> bool {
+    if c.content != Content.Media { return false }
+    i = model.media_index(editor.project(ed), c.media)
+    return i >= 0 && editor.project(ed).media[i].kind != MediaKind.Image
+}
+
+const SPEEDS[] = [0.25, 0.5, 1.0, 1.5, 2.0, 4.0]
+const SPEED_NAMES[] = ["0.25x", "0.5x", "1x", "1.5x", "2x", "4x"]
+
+_speed(_ctx: ptr, ed: *Editor, c: Clip) {
+    _section(_ctx, "Speed")
+    _number(_ctx, ed, "Rate", c.speed, Number { scale: 1.0, step: 0.01, lo: model.MIN_SPEED, hi: model.MAX_SPEED, places: 2, mark: "x" }) callback |v: float| { editor.set_speed(ed, v) }
+    at = -1
+    for (i = 0; i < SPEEDS.len; i++) { if near(SPEEDS[i], c.speed) { at = i } }
+    r = stacked(_ctx, 32.0)
+    segments(r, 0.0, 2.0, width_of(r), SPEED_NAMES[..], at) callback |i: int| { editor.set_speed(ed, SPEEDS[i]) }
+}
+
+const ALIGNS[] = ["Left", "Centre", "Right"]
+const ALIGN_OF[] = [Align.Left, Align.Center, Align.Right]
+
+_title(_ctx: ptr, ed: *Editor, c: Clip) {
+    t = c.title
+    _section(_ctx, "Text")
+    r = stacked(_ctx, 60.0)
+    w = width_of(r)
+    element(r, 0.0, 0.0, w, 54.0) {
+        fill = tokens.WELL
+        if scene.hovering("Words") { fill = tokens.FIELD }
+        wash(0.0, 0.0, w, 54.0, tokens.R_SM, fill, 1.0)
+        rest = t.text
+        y = 14.0
+        while rest != "" && y < 50.0 {
+            cut = string.index_of(rest, "\n")
+            line = rest
+            if cut >= 0 { line = string.substring(rest, 0, cut)  rest = string.substring(rest, cut + 1, string.length(rest)) } else { rest = "" }
+            text_elided(9.0, y, w - 18.0, line, tokens.FS, paint.REGULAR, tokens.FG)
+            y = y + 14.0
+        }
+        touch_area("Words") { clicked() callback { _words(ed, t.text) } }
+    }
+    _section(_ctx, "Typography")
+    _number(_ctx, ed, "Size", t.size, _fine(0.5, 100.0)) callback |v: float| { editor.drag_change(ed, "Text size", |k: Clip| { n = k  n.title.size = v  return n }) }
+    _toggle(_ctx, "Bold", t.bold) callback { editor.change(ed, "Bold", |k: Clip| { n = k  n.title.bold = !k.title.bold  return n }) }
+    _toggle(_ctx, "Italic", t.italic) callback { editor.change(ed, "Italic", |k: Clip| { n = k  n.title.italic = !k.title.italic  return n }) }
+    _colour(_ctx, ed, "Color", t.color) callback |hex: int| { editor.change(ed, "Text colour", |k: Clip| { n = k  n.title.color = hex  return n }) }
+    _choose(_ctx, ed, "Align", t.align as int, ALIGNS[..]) callback |i: int| { editor.change(ed, "Align", |k: Clip| { n = k  n.title.align = ALIGN_OF[i]  return n }) }
+    _number(_ctx, ed, "Line height", t.line_height, Number { scale: 1.0, step: 0.01, lo: 0.5, hi: 4.0, places: 2, mark: "x" }) callback |v: float| { editor.drag_change(ed, "Line height", |k: Clip| { n = k  n.title.line_height = v  return n }) }
+    _number(_ctx, ed, "Outline", t.stroke_width, _fine(0.0, 10.0)) callback |v: float| { editor.drag_change(ed, "Outline", |k: Clip| { n = k  n.title.stroke_width = v  return n }) }
+    if t.stroke_width > 0.0 { _colour(_ctx, ed, "Outline color", t.stroke) callback |hex: int| { editor.change(ed, "Outline colour", |k: Clip| { n = k  n.title.stroke = hex  return n }) } }
+    _toggle(_ctx, "Drop shadow", t.shadow) callback { editor.change(ed, "Drop shadow", |k: Clip| { n = k  n.title.shadow = !k.title.shadow  return n }) }
+    _toggle(_ctx, "Background", t.plate >= 0) callback { editor.change(ed, "Background", |k: Clip| { n = k  n.title.plate = _flip(k.title.plate, 0x000000)  return n }) }
+    if t.plate >= 0 {
+        _colour(_ctx, ed, "Background color", t.plate) callback |hex: int| { editor.change(ed, "Background colour", |k: Clip| { n = k  n.title.plate = hex  return n }) }
+        _number(_ctx, ed, "Roundness", t.plate_radius, _fine(0.0, 50.0)) callback |v: float| { editor.drag_change(ed, "Roundness", |k: Clip| { n = k  n.title.plate_radius = v  return n }) }
+    }
+}
+
+// A colour or none: none, and `back` again.
+_flip(hex: int, back: int) -> int { if hex >= 0 { return -1 } return back }
+
+// Lines are typed with "\n" between them: the question is one line.
+_words(ed: *Editor, text: string) {
+    editor.ask(ed, "Text (\\n starts a line)", string.replace_all(text, "\n", "\\n")) callback |s: string| {
+        to = string.replace_all(s, "\\n", "\n")
+        if to != "" { editor.change(ed, "Text", |k: Clip| { n = k  n.title.text = to  return n }) }
+    }
+}
+
+const KINDS[] = ["Square", "Circle", "Triangle", "Parallelogram", "Trapezoid", "Line", "Arrow", "Polygon", "Star", "Heart"]
+const KIND_OF[] = [ShapeKind.Square, ShapeKind.Circle, ShapeKind.Triangle, ShapeKind.Parallelogram, ShapeKind.Trapezoid, ShapeKind.Line, ShapeKind.Arrow, ShapeKind.Polygon, ShapeKind.Star, ShapeKind.Heart]
+
+_shape(_ctx: ptr, ed: *Editor, c: Clip) {
+    s = c.shape
+    open_ = s.kind == ShapeKind.Line || s.kind == ShapeKind.Arrow
+    _section(_ctx, "Shape")
+    _choose(_ctx, ed, "Figure", s.kind as int, KINDS[..]) callback |i: int| { editor.change(ed, "Figure", |k: Clip| { n = k  n.shape.kind = KIND_OF[i]  return n }) }
+    _number(_ctx, ed, "Width", s.width, _fine(1.0, 400.0)) callback |v: float| { editor.drag_change(ed, "Width", |k: Clip| { n = k  n.shape.width = v  return n }) }
+    if !open_ {
+        tall = s.height
+        if tall <= 0.0 { tall = s.width }
+        _number(_ctx, ed, "Height", tall, _fine(1.0, 400.0)) callback |v: float| { editor.drag_change(ed, "Height", |k: Clip| { n = k  n.shape.height = v  return n }) }
+        _toggle(_ctx, "Fill", s.fill >= 0) callback { editor.change(ed, "Fill", |k: Clip| { n = k  n.shape.fill = _flip(k.shape.fill, 0xffffff)  return n }) }
+        if s.fill >= 0 { _colour(_ctx, ed, "Fill color", s.fill) callback |hex: int| { editor.change(ed, "Fill colour", |k: Clip| { n = k  n.shape.fill = hex  return n }) } }
+        _toggle(_ctx, "Outline", s.stroke >= 0) callback { editor.change(ed, "Outline", |k: Clip| { n = k  n.shape.stroke = _flip(k.shape.stroke, 0x000000)  return n }) }
+    }
+    if s.stroke >= 0 {
+        _colour(_ctx, ed, "Line color", s.stroke) callback |hex: int| { editor.change(ed, "Line colour", |k: Clip| { n = k  n.shape.stroke = hex  return n }) }
+        _number(_ctx, ed, "Thickness", s.stroke_width, _fine(0.1, 20.0)) callback |v: float| { editor.drag_change(ed, "Thickness", |k: Clip| { n = k  n.shape.stroke_width = v  return n }) }
+    }
+    if s.kind == ShapeKind.Square { _number(_ctx, ed, "Roundness", s.radius, _percent(0.0, 100.0)) callback |v: float| { editor.drag_change(ed, "Roundness", |k: Clip| { n = k  n.shape.radius = v  return n }) } }
+    whole = Number { scale: 1.0, step: 0.05, lo: 3.0, hi: 24.0, places: 0, mark: "" }
+    if s.kind == ShapeKind.Polygon { _number(_ctx, ed, "Sides", s.sides * 1.0, whole) callback |v: float| { editor.drag_change(ed, "Sides", |k: Clip| { n = k  n.shape.sides = (v + 0.5) as int  return n }) } }
+    if s.kind == ShapeKind.Star {
+        _number(_ctx, ed, "Points", s.points * 1.0, whole) callback |v: float| { editor.drag_change(ed, "Points", |k: Clip| { n = k  n.shape.points = (v + 0.5) as int  return n }) }
+        _number(_ctx, ed, "Inner", s.inner, _percent(5.0, 95.0)) callback |v: float| { editor.drag_change(ed, "Inner", |k: Clip| { n = k  n.shape.inner = v  return n }) }
+    }
+}
+
+// ── Sound ──────────────────────────────────────────────────────────────────
+
+_sound(_ctx: ptr, ed: *Editor, c: Clip) {
+    _section(_ctx, "Volume")
+    _number(_ctx, ed, "Level", c.volume, _percent(0.0, 200.0)) callback |v: float| { editor.drag_change(ed, "Volume", |k: Clip| { n = k  n.volume = v  return n }) }
+    r = stacked(_ctx, 30.0)
+    rail(r, 0.0, 0.0, width_of(r), c.volume / 2.0, "Volume rail", |pos: float, phase: int| {
+        if phase == scene.DRAG_START { editor.begin_drag(ed) }
+        v = pos * 2.0
+        if math.abs_float(v - 1.0) < 0.02 { v = 1.0 }
+        editor.drag_change(ed, "Volume", |k: Clip| { n = k  n.volume = v  return n })
+        if phase == scene.DRAG_END { editor.end_drag(ed) }
+    }, || { editor.change(ed, "Volume", |k: Clip| { n = k  n.volume = 1.0  return n }) })
+    _toggle(_ctx, "Mute", c.muted) callback { editor.change(ed, "Mute", |k: Clip| { n = k  n.muted = !k.muted  return n }) }
+    _section(_ctx, "Fades")
+    secs = Number { scale: 1.0, step: 0.02, lo: 0.0, hi: model.seconds(c.len), places: 2, mark: "s" }
+    _number(_ctx, ed, "Fade in", model.seconds(c.fade_in), secs) callback |v: float| { editor.set_fade(ed, c.id, false, model.ticks(v)) }
+    _number(_ctx, ed, "Fade out", model.seconds(c.fade_out), secs) callback |v: float| { editor.set_fade(ed, c.id, true, model.ticks(v)) }
+    if model.has_picture(editor.project(ed), c) {
+        gap(_ctx, 6.0)
+        button(stacked(_ctx, 30.0), 0.0, 0.0, 130.0, 28.0, "Detach audio", icons.WAVEFORM, false, "Detach audio") callback { editor.detach(ed, c.id) }
+    } else { _speed(_ctx, ed, c) }
+}
+
+// ── Effects ────────────────────────────────────────────────────────────────
+
+_effects(_ctx: ptr, ed: *Editor, c: Clip) {
+    head = stacked(_ctx, 38.0)
+    text_at(head, 0.0, 20.0, "Effects", tokens.FS_LG, paint.BOLD, tokens.FG)
+    choice(head, width_of(head) - 86.0, 6.0, 86.0, 28.0, "Add", "Add effect") callback |x: float, y: float| {
+        MenuItem[] m = []
+        for (i = 0; i < effects.EFFECT_COUNT; i++) { m.push(menu.item(i, effects.name_of(i), effects.group_of(i), false)) }
+        editor.open_menu(ed, m, x - 120.0, y) callback |i: int| { editor.add_effect(ed, c.id, effects.package_of(i)) }
+    }
+    if c.effects.len == 0 { within(stacked(_ctx, 24.0)) { text_at(0.0, 10.0, "None yet. They run from the top down.", tokens.FS, paint.REGULAR, tokens.DIM) } }
+    for (i = 0; i < c.effects.len; i++) { _effect(_ctx, ed, c, c.effects[i]) }
+}
+
+_effect(_ctx: ptr, ed: *Editor, c: Clip, e: Effect) {
+    d = effects.find(e.package)
+    name = e.package
+    if d >= 0 { name = effects.name_of(d) }
+    id = e.id
+    r = stacked(_ctx, ROW)
+    w = width_of(r)
+    tint(r, 0.0, 0.0, w, 1.0, tokens.WHITE, tokens.LINE)
+    text_at(r, 0.0, ROW / 2.0, name, tokens.FS, paint.BOLD, tokens.FG)
+    switch_(r, w - 62.0, 8.0, e.on, "Use ${name}") callback { editor.run(ed, "Effect", |p: *Project| { return edits.toggle_effect(p, c.id, id) }) }
+    icon_button(r, w - 26.0, 4.0, 26.0, 26.0, icons.TRASH, 13.0, false, true, "Remove ${name}") callback { editor.run(ed, "Remove effect", |p: *Project| { return edits.remove_effect(p, c.id, id) }) }
+    if d < 0 { return }
+    for (i = 0; i < effects.param_count(d); i++) { _param(_ctx, ed, c.id, e, effects.param_at(d, i)) }
+    gap(_ctx, 6.0)
+}
+
+_param(_ctx: ptr, ed: *Editor, clip: int, e: Effect, d: ParamDef) {
+    v = effects.value_of(e, d.key)
+    id = e.id
+    r = stacked(_ctx, 46.0)
+    w = width_of(r)
+    text_at(r, 0.0, 10.0, d.label, tokens.FS, paint.REGULAR, tokens.MUTED)
+    element(r, 0.0, 0.0, w, 20.0) { text_in("${effects.value_text(d, v)} ${d.unit}", tokens.FS, paint.REGULAR, paint.RIGHT, tokens.FG) }
+    set = |to: float| { editor.drag_run(ed, "Effect setting", |p: *Project| { return edits.set_param(p, clip, id, d.key, to) }) }
+    rail(r, 0.0, 19.0, w, (v - d.lo) / (d.hi - d.lo), d.label, |pos: float, phase: int| {
+        if phase == scene.DRAG_START { editor.begin_drag(ed) }
+        call(set, d.lo + math.floor(pos * (d.hi - d.lo) / d.step + 0.5) * d.step)
+        if phase == scene.DRAG_END { editor.end_drag(ed) }
+    }, || { editor.begin_drag(ed)  call(set, d.start)  editor.end_drag(ed) })
+}

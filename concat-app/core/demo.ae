@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// demo.ae: a short film of titles, shapes and grading, that needs no files.
+
+exports ( demo_project )
+
+import core.edits
+import core.model
+import core.model (Project, Clip, ShapeKind)
+
+const S: long = 705600000
+
+_dress(p: *Project, id: int, f: fn) { int[] ids = []  ids.push(id)  edits.change_clips(p, ids, f) }
+
+_shape(p: *Project, lane: int, at: long, len: long, kind: ShapeKind, name: string, f: fn) -> int {
+    id = edits.place_shape(p, lane, at, kind)
+    edits.trim_end(p, id, at + len)
+    _dress(p, id, |c: Clip| { k = c  k.name = name  return k })
+    _dress(p, id, f)
+    return id
+}
+
+_title(p: *Project, lane: int, at: long, len: long, text: string, f: fn) -> int {
+    id = edits.place_title(p, lane, at, text)
+    edits.trim_end(p, id, at + len)
+    _dress(p, id, f)
+    return id
+}
+
+demo_project() -> *Project {
+    p = model.new_project(1920, 1080, 30, 1)
+    p.timelines[0].name = "Core"
+    for (i = 0; i < 2; i++) { edits.add_lane(p) }
+    // Two skies, the second melting in from the first.
+    _shape(p, 0, 0, 6 * S, ShapeKind.Square, "Night", |c: Clip| { k = c  k.shape.width = 1.8  k.shape.height = 1.0  k.shape.fill = 0x1d1b4b  return k })
+    day = _shape(p, 0, 6 * S, 6 * S, ShapeKind.Square, "Dawn", |c: Clip| { k = c  k.shape.width = 1.8  k.shape.height = 1.0  k.shape.fill = 0xe8795a  return k })
+    edits.set_dissolve(p, day, S * 3 / 2)
+    _shape(p, 1, S / 2, 5 * S, ShapeKind.Circle, "Moon", |c: Clip| { k = c  k.x = 0.27  k.y = -0.22  k.shape.width = 0.22  k.shape.fill = 0xf4f1de  return k })
+    _shape(p, 1, 7 * S, 5 * S, ShapeKind.Circle, "Sun", |c: Clip| { k = c  k.y = 0.24  k.shape.width = 0.5  k.shape.fill = 0xffd166  return k })
+    _shape(p, 2, 0, 12 * S, ShapeKind.Triangle, "Mountain", |c: Clip| { k = c  k.x = -0.22  k.y = 0.31  k.shape.width = 1.0  k.shape.height = 0.55  k.shape.fill = 0x14213d  return k })
+    v = edits.place_layer(p, 3, 0, "concat.vignette")
+    edits.trim_end(p, v, 12 * S)
+    _title(p, 4, S, 4 * S, "Before the light", |c: Clip| { k = c  k.title.size = 0.1  k.title.shadow = true  return k })
+    _title(p, 4, 7 * S, 4 * S, "Made of shapes and words", |c: Clip| { k = c  k.y = -0.2  k.title.size = 0.075  k.title.italic = true  return k })
+    return p
+}

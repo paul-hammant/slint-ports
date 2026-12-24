@@ -1,0 +1,913 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// editor.ae: what the window shows and what can be asked of it. The panes read
+// this and call these functions; none keeps anything of its own, and none
+// touches the project but through an edit here.
+//
+// Everything outside the window (files, decoders, dialogs, the clock) is behind
+// Host.
+
+exports (
+    Editor, Host, Found, Page, new_editor, watch, changed, moved, now, say, notice_off,
+    run, drag_run, begin_drag, end_drag, undo, redo, timeline, project, length, rate_text,
+    select, select_only, select_none, is_selected, one_selected, forget_gone,
+    playhead, seek, toggle_play, is_playing, tick, step_frames, to_start, to_end, frame_at, preview,
+    lane_height, lane_top, lanes_height, lane_at_y, x_of, t_of, zoom_by, fit, scroll_to, scroll_lanes,
+    snap, hold, drag_clip, drag_start_edge, drag_end_edge, split_at_playhead, split_at, delete_selected, duplicate_selected,
+    detach, set_volume, set_fade, set_dissolve, toggle_dissolve, change, drag_change, set_speed, add_effect, add_effect_or_layer,
+    import_media, add_file, add_to_timeline, drop_media, drop_done, drop_at, add_title, add_shape, add_layer, remove_media,
+    lane_flag, lane_size, add_lane, remove_lane, move_lane, new_timeline, show_timeline, rename_timeline, remove_timeline,
+    open_menu, close_menu, ask, ask_colour, answer, cancel_ask, new_project, adopt, open_project, open_named, save_project, save_as, title, is_dirty, leave,
+    open_export, close_export, pick_export_path, export_frame, is_exporting, start_export, export_step, cancel_export, set_frame, set_rate, set_ground, source_of, peaks,
+    HEAD_W, RULER_H, RATE, FRAME_COUNT, frame_size, frame_name, frame_note, RATE_COUNT, rate_of, rate_name
+)
+
+import core.document
+import core.document (Document)
+import core.edits
+import core.effects
+import core.model
+import core.model (Project, Timeline, Lane, Clip, Media, MediaKind, Content, ShapeKind, LaneSize)
+import core.project_file
+import engine.compose
+import engine.compose (Fonts)
+import engine.exporter
+import engine.exporter (Encoder, Job, Settings)
+import engine.picture
+import engine.picture (Picture)
+import engine.sound
+import engine.thumbs
+import engine.thumbs (Thumbs)
+import scenekit.menu
+import scenekit.menu (Menu, MenuItem)
+import scenekit.paint
+import scenekit.question
+import scenekit.question (Question)
+import scenekit.scene (Surface)
+import scenekit.watchers
+import scenekit.watchers (Watchers)
+import soundkit.speaker (Output)
+import soundkit.transport
+import soundkit.transport (Transport)
+import soundkit.wav (Sound)
+import std.path
+import std.string
+
+struct Found { media: Media  error: string }
+
+struct Host {
+    now: fn              // || -> long, milliseconds
+    choose_file: fn      // |title| -> string, "" when nothing was chosen
+    choose_save: fn      // |title, name| -> string
+    probe: fn            // |path| -> Found
+    picture: fn          // |path, ms, w, h| -> Picture, 0 wide when it cannot be read
+    sound: fn            // |path| -> Sound
+    load: fn             // |path| -> string, "" when it cannot be read
+    save: fn             // |project: ptr, path| -> string, "" or why not
+    recent: fn           // || -> string[], the projects opened lately, the last first
+    remember: fn         // |path| { }
+    encoder: Encoder
+}
+
+enum Page { Media, Text, Shapes, Effects, Layers, Transitions }
+
+const RATE: int = 48000
+const FRAME: long = 14700            // ticks to a frame of sound
+const HEAD_W: float = 188.0
+const RULER_H: float = 28.0
+const SNAP_PX: float = 8.0
+const MIN_PX: float = 2.0            // to a second
+const MAX_PX: float = 1200.0
+
+struct Editor {
+    doc: *Document
+    host: Host
+    fonts: Fonts
+    at: *Transport
+    thumbs: *Thumbs
+    watchers: *Watchers
+    menu: *Menu
+    asking: *Question
+    path: string         // the project's file, "" until it is saved
+    notice: string       // said over the preview until it is dismissed
+    started: bool        // past the start screen
+    // What is chosen
+    selected: int[]
+    page: Page
+    filter: int          // 0 all media, then a MediaKind and one
+    media: int           // the file chosen in the bin
+    tab: int             // the inspector's
+    // The timeline's view
+    px: float            // to a second
+    scroll: float        // seconds
+    scroll_y: float
+    lanes_w: float
+    lanes_h: float
+    lanes: *Surface
+    razor: bool
+    snapping: bool
+    head_snap: bool
+    magnetic: bool
+    snapped: long        // where a drag has caught, -1 when it has not
+    dropping: int        // the file being dragged in, 0 for none
+    drop_lane: int
+    drop_time: long
+    // A drag: when it began, and where what it holds was
+    drag_now: long
+    held_start: long
+    held_len: long
+    held_lane: int
+    held_more: long      // whatever else the drag needs of where it began
+    // Panes
+    bin_y: float
+    inspect_y: float
+    inspect_h: float
+    quality: int         // the preview's size: 1 full, 2 half, 4 a quarter
+    // The preview as last made
+    shown: Picture
+    shown_mark: int
+    shown_at: long
+    // A new project
+    new_frame: int
+    new_rate: int
+    // Export
+    export_open: bool
+    export_path: string
+    export_codec: int
+    export_size: int     // 0 the timeline's, then heights
+    export_mbps: float
+    job: *Job
+    export_said: string
+}
+
+new_editor(p: @keep *Project, host: @keep Host, fonts: @keep Fonts, out: @keep Output) -> *Editor {
+    ed = heap.new(Editor)
+    ed.doc = document.new_document(p)
+    ed.host = host
+    ed.fonts = fonts
+    ed.path = ""
+    ed.notice = ""
+    ed.export_path = ""
+    ed.export_said = ""
+    ed.px = 32.0
+    ed.lanes_w = 900.0
+    ed.lanes_h = 260.0
+    ed.snapping = true
+    ed.head_snap = true
+    ed.snapped = -1
+    ed.quality = 2
+    ed.new_rate = 6
+    ed.export_mbps = 12.0
+    ed.shown_mark = -1
+    ed.shown = picture.new_picture(0, 0)
+    ed.watchers = watchers.new_watchers()
+    ed.menu = menu.new_menu()
+    ed.asking = question.new_question()
+    ed.thumbs = thumbs.new_thumbs() callback |file: string, ms: int, w: int, h: int| {
+        f = ed.host.picture
+        Picture pic = call(f, file, ms, w, h)
+        return pic
+    }
+    ed.at = transport.new_transport(RATE, out) callback |from: long, n: int, l: float[], r: float[]| {
+        d = ed.doc.project
+        sound.mix(d, d.timelines[model.current(d)], from, n, RATE, l, r, |m: int| { return _sound(ed, m) })
+    }
+    return ed
+}
+
+watch(ed: *Editor, redraw: @keep fn, ticks: bool) { watchers.watch(ed.watchers, redraw, ticks) }
+changed(ed: *Editor) { watchers.changed(ed.watchers) }
+moved(ed: *Editor) { watchers.moved(ed.watchers) }
+now(ed: *Editor) -> long { f = ed.host.now  long t = call(f)  return t }
+say(ed: *Editor, what: string) { ed.notice = what  changed(ed) }
+notice_off(ed: *Editor) { say(ed, "") }
+
+project(ed: *Editor) -> *Project { return ed.doc.project }
+timeline(ed: *Editor) -> Timeline { return ed.doc.project.timelines[model.current(ed.doc.project)] }
+length(ed: *Editor) -> long { return model.timeline_end(timeline(ed)) }
+
+_media_path(ed: *Editor, id: int) -> string {
+    i = model.media_index(ed.doc.project, id)
+    if i < 0 { return "" }
+    return ed.doc.project.media[i].path
+}
+
+_sound(ed: *Editor, id: int) -> Sound {
+    f = ed.host.sound
+    Sound s = call(f, _media_path(ed, id))
+    return s
+}
+
+// How loud a file is along its length.
+peaks(ed: *Editor, media: int, file: string) -> float[] { return thumbs.peaks_of(ed.thumbs, file, _sound(ed, media)) }
+
+// ── Edits ──────────────────────────────────────────────────────────────────
+
+// Every edit goes through here: `edit` is |draft: *Project| -> string. What was
+// refused is said, and nothing has happened.
+run(ed: *Editor, label: string, edit: fn) -> bool { return _run(ed, label, "", now(ed), edit) }
+
+_run(ed: *Editor, label: string, key: string, at: long, edit: fn) -> bool {
+    why = document.edit(ed.doc, label, key, at, edit)
+    ed.notice = why
+    if why == "" { forget_gone(ed) }
+    changed(ed)
+    return why == ""
+}
+
+// A drag's edits are one step of undo, however slowly it goes.
+begin_drag(ed: *Editor) { document.end_gesture(ed.doc)  ed.drag_now = now(ed)  ed.snapped = -1 }
+drag_run(ed: *Editor, label: string, edit: fn) -> bool { return _run(ed, label, label, ed.drag_now, edit) }
+end_drag(ed: *Editor) { document.end_gesture(ed.doc)  ed.snapped = -1  changed(ed) }
+
+undo(ed: *Editor) { if document.undo(ed.doc) { ed.notice = ""  forget_gone(ed)  changed(ed) } }
+redo(ed: *Editor) { if document.redo(ed.doc) { ed.notice = ""  forget_gone(ed)  changed(ed) } }
+
+// Nothing stays selected that is not there.
+forget_gone(ed: *Editor) {
+    int[] left = []
+    for id in ed.selected { i, _j = model.find_clip(ed.doc.project, id)  if i >= 0 { left.push(id) } }
+    ed.selected = left
+}
+
+// ── Selection ──────────────────────────────────────────────────────────────
+
+is_selected(ed: *Editor, id: int) -> bool { return edits.holds(ed.selected, id) }
+
+// Choose a clip; `more` adds it to what is chosen, or takes it out.
+select(ed: *Editor, id: int, more: bool) {
+    int[] out = []
+    had = is_selected(ed, id)
+    if more { for k in ed.selected { if k != id { out.push(k) } } }
+    if !more || !had { out.push(id) }
+    if !had { ed.inspect_y = 0.0 }
+    ed.selected = out
+    changed(ed)
+}
+select_only(ed: *Editor, id: int) { select(ed, id, false) }
+select_none(ed: *Editor) { int[] none_ = []  ed.selected = none_  changed(ed) }
+
+// The one clip chosen, and true; false with none or several.
+one_selected(ed: *Editor) -> (Clip, bool) {
+    if ed.selected.len == 1 {
+        i, j = model.find_clip(ed.doc.project, ed.selected[0])
+        if i >= 0 { return timeline(ed).lanes[i].clips[j], true }
+    }
+    return model.new_clip(0, Content.Layer, 0, 0), false
+}
+
+// ── Time ───────────────────────────────────────────────────────────────────
+
+playhead(ed: *Editor) -> long { return transport.position(ed.at) * FRAME }
+is_playing(ed: *Editor) -> bool { return ed.at.playing }
+
+_put_head(ed: *Editor, t: long) {
+    long to = t
+    if to < 0 { to = 0 }
+    transport.locate(ed.at, model.to_frame(timeline(ed), to) / FRAME)
+}
+
+seek(ed: *Editor, t: long) { _put_head(ed, t)  moved(ed) }
+
+toggle_play(ed: *Editor) {
+    if ed.at.playing { transport.stop(ed.at)  _put_head(ed, playhead(ed))  changed(ed)  return }
+    if length(ed) <= 0 { return }
+    if playhead(ed) >= length(ed) - model.frame_len(timeline(ed)) { _put_head(ed, 0) }
+    transport.play(ed.at)
+    changed(ed)
+}
+
+// As time goes on while it plays: more sound, and a stop at the end.
+tick(ed: *Editor) {
+    if !ed.at.playing { return }
+    transport.pump(ed.at)
+    if playhead(ed) >= length(ed) {
+        transport.stop(ed.at)
+        _put_head(ed, length(ed))
+        changed(ed)
+        return
+    }
+    x = x_of(ed, playhead(ed))
+    if x > ed.lanes_w * 0.92 { ed.scroll = model.seconds(playhead(ed)) - ed.lanes_w * 0.1 / ed.px }
+    moved(ed)
+}
+
+step_frames(ed: *Editor, n: int) { seek(ed, playhead(ed) + n * model.frame_len(timeline(ed))) }
+to_start(ed: *Editor) { ed.scroll = 0.0  seek(ed, 0) }
+to_end(ed: *Editor) { seek(ed, length(ed)) }
+
+// That moment of a file, for the compositor.
+source_of(ed: *Editor, media: int, at: long, w: int, h: int) -> Picture {
+    f = ed.host.picture
+    Picture pic = call(f, _media_path(ed, media), (at / (model.SECOND / 1000)) as int, w, h)
+    return pic
+}
+
+frame_at(ed: *Editor, t: long, w: int, h: int) -> Picture {
+    return compose.frame(ed.doc.project, timeline(ed), t, w, h, ed.fonts, |m: int, at: long, sw: int, sh: int| { return source_of(ed, m, at, sw, sh) })
+}
+
+// What is under the playhead, to be shown `w` by `h`; made again only when it
+// or the project has changed. The last frame shows at the very end.
+preview(ed: *Editor, w: int, h: int) -> Picture {
+    tl = timeline(ed)
+    long t = playhead(ed)
+    long end = length(ed)
+    if end > 0 && t >= end && t < end + model.frame_len(tl) { t = end - 1 }
+    t = t / model.frame_len(tl) * model.frame_len(tl)
+    pw = w
+    ph = h
+    q = ed.quality
+    if tl.height / q < ph { ph = tl.height / q  pw = ph * tl.width / tl.height }
+    if pw < 2 { pw = 2 }
+    if ph < 2 { ph = 2 }
+    if ed.shown.w == pw && ed.shown.h == ph && ed.shown_at == t && ed.shown_mark == ed.doc.mark { return ed.shown }
+    ed.shown = frame_at(ed, t, pw, ph)
+    ed.shown_at = t
+    ed.shown_mark = ed.doc.mark
+    return ed.shown
+}
+
+// ── The timeline's geometry ────────────────────────────────────────────────
+// Lane 0 is at the bottom, under the rest in the picture as on the screen.
+
+lane_height(ed: *Editor, i: int) -> float {
+    l = timeline(ed).lanes[i]
+    if l.size == LaneSize.Small { return 44.0 }
+    if l.size == LaneSize.Medium { return 80.0 }
+    if l.size == LaneSize.Large { return 108.0 }
+    tall = 44.0
+    if l.clips.len == 0 { return 56.0 }
+    for (k = 0; k < l.clips.len; k++) {
+        c = l.clips[k]
+        if c.content == Content.Media {
+            if model.has_picture(ed.doc.project, c) { return 108.0 }
+            tall = 80.0
+        }
+    }
+    return tall
+}
+
+// From the first lane's top, before scrolling.
+lane_top(ed: *Editor, i: int) -> float {
+    y = 0.0
+    for (k = model.lanes_of(ed.doc.project) - 1; k > i; k--) { y = y + lane_height(ed, k) }
+    return y
+}
+
+lanes_height(ed: *Editor) -> float { return lane_top(ed, -1) }
+
+// The lane at `y` under the ruler; one past the last above them all, -1 below.
+lane_at_y(ed: *Editor, y: float) -> int {
+    at = y + ed.scroll_y
+    n = model.lanes_of(ed.doc.project)
+    if at < 0.0 { return n }
+    for (i = n - 1; i >= 0; i--) { if at < lane_top(ed, i) + lane_height(ed, i) { return i } }
+    return -1
+}
+
+x_of(ed: *Editor, t: long) -> float { return (model.seconds(t) - ed.scroll) * ed.px }
+t_of(ed: *Editor, x: float) -> long { return model.ticks(x / ed.px + ed.scroll) }
+
+// `factor` more pixels to a second, about the playhead when it is in view.
+zoom_by(ed: *Editor, factor: float) {
+    x = x_of(ed, playhead(ed))
+    if x < 0.0 || x > ed.lanes_w { x = ed.lanes_w / 2.0 }
+    at = x / ed.px + ed.scroll
+    ed.px = ed.px * factor
+    if ed.px < MIN_PX { ed.px = MIN_PX }
+    if ed.px > MAX_PX { ed.px = MAX_PX }
+    scroll_to(ed, at - x / ed.px)
+}
+
+fit(ed: *Editor) {
+    s = model.seconds(length(ed))
+    if s <= 0.0 { s = 30.0 }
+    ed.px = (ed.lanes_w - 60.0) / s
+    if ed.px > MAX_PX { ed.px = MAX_PX }
+    if ed.px < MIN_PX { ed.px = MIN_PX }
+    scroll_to(ed, 0.0)
+}
+
+scroll_to(ed: *Editor, s: float) {
+    ed.scroll = s
+    if s < 0.0 { ed.scroll = 0.0 }
+    changed(ed)
+}
+
+scroll_lanes(ed: *Editor, dy: float) {
+    most = lanes_height(ed) + 40.0 - ed.lanes_h
+    ed.scroll_y = ed.scroll_y + dy
+    if ed.scroll_y > most { ed.scroll_y = most }
+    if ed.scroll_y < 0.0 { ed.scroll_y = 0.0 }
+    changed(ed)
+}
+
+// ── Dragging clips ─────────────────────────────────────────────────────────
+
+_nearer(ed: *Editor, best: long, edge: long, t: long) -> long {
+    long d = edge - t
+    long b = best - t
+    if d < 0 { d = -d }
+    if b < 0 { b = -b }
+    if best < 0 { b = model.ticks(SNAP_PX / ed.px) }
+    if d <= b { return edge }
+    return best
+}
+
+// The edge `t` is close enough to catch on: another clip's, the start or the
+// playhead; -1 when there is none. `but` are the clips being moved.
+snap(ed: *Editor, t: long, but: int[]) -> long {
+    if !ed.snapping { return -1 }
+    long best = _nearer(ed, -1, 0, t)
+    if ed.head_snap { best = _nearer(ed, best, playhead(ed), t) }
+    for l in timeline(ed).lanes {
+        for (k = 0; k < l.clips.len; k++) {
+            c = l.clips[k]
+            if !edits.holds(but, c.id) { best = _nearer(ed, best, c.start, t)  best = _nearer(ed, best, model.clip_end(c), t) }
+        }
+    }
+    return best
+}
+
+hold(ed: *Editor, id: int) {
+    begin_drag(ed)
+    i, j = model.find_clip(ed.doc.project, id)
+    if i < 0 { return }
+    c = timeline(ed).lanes[i].clips[j]
+    ed.held_start = c.start
+    ed.held_len = c.len
+    ed.held_lane = i
+}
+
+// The clip `id`, and the others chosen with it, to `by` ticks from where the
+// drag began and onto the lane `lane`. phase as a dragged handler has it.
+drag_clip(ed: *Editor, id: int, phase: int, by: long, lane: int) {
+    if phase == 0 {
+        if !is_selected(ed, id) { select_only(ed, id) }
+        hold(ed, id)
+        return
+    }
+    if phase == 1 {
+        i, j = model.find_clip(ed.doc.project, id)
+        if i < 0 { return }
+        long want = model.to_frame(timeline(ed), ed.held_start + by)
+        ed.snapped = -1
+        long a = snap(ed, want, ed.selected)
+        long b = snap(ed, want + ed.held_len, ed.selected)
+        if a >= 0 { want = a  ed.snapped = a } else if b >= 0 { want = b - ed.held_len  ed.snapped = b }
+        if want < 0 { want = 0 }
+        c = timeline(ed).lanes[i].clips[j]
+        up = lane - i
+        long step = want - c.start
+        if up == 0 && step == 0 { changed(ed)  return }
+        // On another lane when there is room there; else along the one it is on.
+        draft = |to: int| { return document.edit(ed.doc, "Move", "Move", ed.drag_now, |p: *Project| { return edits.move_clips(p, ed.selected, step, to) }) }
+        string why = call(draft, up)
+        if why != "" && up != 0 { string again = call(draft, 0)  why = again }
+        changed(ed)
+        return
+    }
+    end_drag(ed)
+}
+
+drag_start_edge(ed: *Editor, id: int, phase: int, by: long) { _drag_edge(ed, id, phase, by, false) }
+drag_end_edge(ed: *Editor, id: int, phase: int, by: long) { _drag_edge(ed, id, phase, by, true) }
+
+_drag_edge(ed: *Editor, id: int, phase: int, by: long, end: bool) {
+    if phase == 0 {
+        select_only(ed, id)
+        hold(ed, id)
+        return
+    }
+    if phase == 2 { end_drag(ed)  return }
+    long from = ed.held_start
+    if end { from = from + ed.held_len }
+    long want = model.to_frame(timeline(ed), from + by)
+    ed.snapped = snap(ed, want, ed.selected)
+    if ed.snapped >= 0 { want = ed.snapped }
+    if end { drag_run(ed, "Trim", |p: *Project| { return edits.trim_end(p, id, want) }) }
+    else { drag_run(ed, "Trim", |p: *Project| { return edits.trim_start(p, id, want) }) }
+}
+
+split_at(ed: *Editor, id: int, t: long) {
+    int[] ids = []
+    ids.push(id)
+    long at = model.to_frame(timeline(ed), t)
+    run(ed, "Split", |p: *Project| { return edits.split_clips(p, ids, at) })
+}
+
+// What is chosen, or with nothing chosen every clip on a lane that is not locked.
+split_at_playhead(ed: *Editor) {
+    ids = ed.selected
+    if ids.len == 0 {
+        int[] all = []
+        for l in timeline(ed).lanes { if !l.locked { for (k = 0; k < l.clips.len; k++) { all.push(l.clips[k].id) } } }
+        ids = all
+    }
+    long at = playhead(ed)
+    run(ed, "Split", |p: *Project| { return edits.split_clips(p, ids, at) })
+}
+
+// On a magnetic timeline what follows closes the gap.
+delete_selected(ed: *Editor) {
+    ids = ed.selected
+    if ids.len == 0 { return }
+    close = ed.magnetic
+    run(ed, "Delete", |p: *Project| {
+        for id in ids {
+            i, j = model.find_clip(p, id)
+            if i >= 0 {
+                c = p.timelines[model.current(p)].lanes[i].clips[j]
+                int[] one = []
+                one.push(id)
+                why = edits.remove_clips(p, one)
+                if why != "" { return why }
+                if close { edits.ripple_close(p, i, model.clip_end(c), c.len) }
+            }
+        }
+        return ""
+    })
+}
+
+duplicate_selected(ed: *Editor) {
+    if ed.selected.len == 0 { return }
+    run(ed, "Duplicate", |p: *Project| { return edits.duplicate_clips(p, ed.selected) })
+}
+
+detach(ed: *Editor, id: int) { run(ed, "Detach audio", |p: *Project| { return edits.detach_sound(p, id) }) }
+
+// ── A clip's settings ──────────────────────────────────────────────────────
+
+// `f` is |c: Clip| -> Clip. Changes of one kind close together are one step.
+change(ed: *Editor, label: string, f: fn) {
+    if ed.selected.len == 0 { return }
+    _run(ed, label, label, now(ed), |p: *Project| { return edits.change_clips(p, ed.selected, f) })
+}
+
+// The same from a drag: one step of undo from begin_drag to end_drag.
+drag_change(ed: *Editor, label: string, f: fn) { drag_run(ed, label, |p: *Project| { return edits.change_clips(p, ed.selected, f) }) }
+
+set_volume(ed: *Editor, id: int, v: float) {
+    int[] ids = []
+    ids.push(id)
+    drag_run(ed, "Volume", |p: *Project| { return edits.change_clips(p, ids, |c: Clip| { k = c  k.volume = v  return k }) })
+}
+
+set_fade(ed: *Editor, id: int, out: bool, len: long) {
+    int[] ids = []
+    ids.push(id)
+    drag_run(ed, "Fade", |p: *Project| {
+        return edits.change_clips(p, ids, |c: Clip| {
+            k = c
+            long most = c.len - c.fade_in
+            if !out { most = c.len - c.fade_out }
+            long to = len
+            if to > most { to = most }
+            if to < 0 { to = 0 }
+            if out { k.fade_out = to } else { k.fade_in = to }
+            return k
+        })
+    })
+}
+
+set_speed(ed: *Editor, speed: float) {
+    if ed.selected.len != 1 { return }
+    id = ed.selected[0]
+    _run(ed, "Speed", "Speed", now(ed), |p: *Project| { return edits.set_speed(p, id, speed) })
+}
+
+set_dissolve(ed: *Editor, id: int, len: long) { _run(ed, "Transition", "Transition", now(ed), |p: *Project| { return edits.set_dissolve(p, id, len) }) }
+
+// A second's dissolve into the clip chosen, or none if it has one.
+toggle_dissolve(ed: *Editor) {
+    c, ok = one_selected(ed)
+    if !ok { say(ed, "Choose the clip to dissolve into")  return }
+    if c.dissolve > 0 { set_dissolve(ed, c.id, 0) } else { set_dissolve(ed, c.id, model.SECOND) }
+}
+
+add_effect(ed: *Editor, id: int, package: string) { run(ed, "Add effect", |p: *Project| { return edits.add_effect(p, id, package) }) }
+
+// On the clip chosen; with none, on a layer of its own over everything.
+add_effect_or_layer(ed: *Editor, package: string) {
+    c, ok = one_selected(ed)
+    if ok { add_effect(ed, c.id, package) } else { add_layer(ed, package) }
+}
+
+// ── The bin, and new clips ─────────────────────────────────────────────────
+
+import_media(ed: *Editor) {
+    f = ed.host.choose_file
+    string file = call(f, "Import media")
+    if file != "" { add_file(ed, file) }
+}
+
+add_file(ed: *Editor, file: string) -> int {
+    f = ed.host.probe
+    Found got = call(f, file)
+    if got.error != "" { say(ed, got.error)  return 0 }
+    id = 0
+    run(ed, "Import", |p: *Project| { id = edits.add_media(p, got.media)  return "" })
+    ed.media = id
+    ed.page = Page.Media
+    changed(ed)
+    return id
+}
+
+// `place` is |p: *Project| -> int, the new clip.
+_place(ed: *Editor, label: string, place: fn) {
+    id = 0
+    if run(ed, label, |p: *Project| { int k = call(place, p)  id = k  if k == 0 { return "it could not be placed" } return "" }) { ed.tab = 0  select_only(ed, id) }
+}
+
+add_to_timeline(ed: *Editor, media: int) { _place(ed, "Add clip", |p: *Project| { return edits.place_media(p, media, 0, playhead(ed)) }) }
+
+_top(p: *Project) -> int { return model.lanes_of(p) - 1 }
+// Over what is there: the lowest lane above every clip at the playhead.
+_over(p: *Project, t: long) -> int {
+    tl = p.timelines[model.current(p)]
+    n = 0
+    for (i = 0; i < tl.lanes.len; i++) { if model.overlaps(tl.lanes[i], t, model.SECOND, -1) { n = i + 1 } }
+    if n >= tl.lanes.len { edits.add_lane(p) }
+    return n
+}
+
+// `dress` is |c: Clip| -> Clip: how this kind of title is set.
+add_title(ed: *Editor, text: string, dress: fn) {
+    long t = playhead(ed)
+    _place(ed, "Add text", |p: *Project| {
+        int[] ids = []
+        ids.push(edits.place_title(p, _over(p, t), t, text))
+        edits.change_clips(p, ids, dress)
+        return ids[0]
+    })
+}
+add_shape(ed: *Editor, kind: ShapeKind) { long t = playhead(ed)  _place(ed, "Add shape", |p: *Project| { return edits.place_shape(p, _over(p, t), t, kind) }) }
+add_layer(ed: *Editor, package: string) { long t = playhead(ed)  _place(ed, "Add layer", |p: *Project| { return edits.place_layer(p, _over(p, t), t, package) }) }
+
+remove_media(ed: *Editor, id: int) { run(ed, "Remove media", |p: *Project| { return edits.remove_media(p, id) }) }
+
+// The lane and the moment under a point of the window, and whether it is over
+// the lanes at all.
+drop_at(ed: *Editor, x: float, y: float) -> (int, long, bool) {
+    ox = 0.0
+    oy = 0.0
+    if ed.lanes != null { ox, oy = menu.surface_xy(ed.lanes) }
+    lx = x - ox - HEAD_W
+    ly = y - oy - LANES_Y
+    if lx < 0.0 || ly < 0.0 || ly > ed.lanes_h || lx > ed.lanes_w { return 0, 0, false }
+    lane = lane_at_y(ed, ly)
+    if lane < 0 { lane = 0 }
+    long t = model.to_frame(timeline(ed), t_of(ed, lx))
+    int[] none_ = []
+    long s = snap(ed, t, none_)
+    if s >= 0 { t = s }
+    return lane, t, true
+}
+
+// Above the lanes on the timeline's surface: its tabs, tools and ruler.
+const LANES_Y: float = 104.0
+
+drop_media(ed: *Editor, media: int, x: float, y: float) {
+    lane, t, over = drop_at(ed, x, y)
+    ed.dropping = 0
+    if over { ed.dropping = media  ed.drop_lane = lane  ed.drop_time = t }
+    changed(ed)
+}
+
+drop_done(ed: *Editor) {
+    m = ed.dropping
+    ed.dropping = 0
+    if m == 0 { changed(ed)  return }
+    _place(ed, "Add clip", |p: *Project| {
+        lane = ed.drop_lane
+        while lane >= model.lanes_of(p) { edits.add_lane(p) }
+        return edits.place_media(p, m, lane, ed.drop_time)
+    })
+}
+
+// ── Lanes and timelines ────────────────────────────────────────────────────
+
+// which: 0 seen, 1 muted, 2 locked.
+lane_flag(ed: *Editor, lane: int, which: int) {
+    run(ed, "Lane", |p: *Project| {
+        t = model.current(p)
+        l = p.timelines[t].lanes[lane]
+        if which == 0 { p.timelines[t].lanes[lane].visible = !l.visible }
+        if which == 1 { p.timelines[t].lanes[lane].muted = !l.muted }
+        if which == 2 { p.timelines[t].lanes[lane].locked = !l.locked }
+        return ""
+    })
+}
+
+lane_size(ed: *Editor, lane: int, size: LaneSize) { run(ed, "Row height", |p: *Project| { p.timelines[model.current(p)].lanes[lane].size = size  return "" }) }
+
+add_lane(ed: *Editor, bottom: bool) {
+    run(ed, "Add track", |p: *Project| {
+        edits.add_lane(p)
+        if bottom { return edits.move_lane(p, _top(p), 0) }
+        return ""
+    })
+}
+remove_lane(ed: *Editor, lane: int) { run(ed, "Delete track", |p: *Project| { return edits.remove_lane(p, lane) }) }
+move_lane(ed: *Editor, lane: int, by: int) { run(ed, "Move track", |p: *Project| { return edits.move_lane(p, lane, lane + by) }) }
+
+_stop(ed: *Editor) { if ed.at.playing { transport.stop(ed.at) } }
+
+new_timeline(ed: *Editor) { _stop(ed)  if run(ed, "New timeline", |p: *Project| { return edits.add_timeline(p) }) { select_none(ed)  to_start(ed) } }
+rename_timeline(ed: *Editor, id: int, name: string) { if name != "" { run(ed, "Rename timeline", |p: *Project| { return edits.rename_timeline(p, id, name) }) } }
+remove_timeline(ed: *Editor, id: int) { _stop(ed)  run(ed, "Delete timeline", |p: *Project| { return edits.remove_timeline(p, id) }) }
+
+show_timeline(ed: *Editor, id: int) {
+    if ed.doc.project.showing == id { return }
+    _stop(ed)
+    run(ed, "Show timeline", |p: *Project| { p.showing = id  return "" })
+    to_start(ed)
+    changed(ed)
+}
+
+// ── The frame and the rate ─────────────────────────────────────────────────
+
+const FRAME_COUNT: int = 8
+const WIDTHS[] = [1920, 3840, 1080, 1080, 1080, 1080, 1440, 2560]
+const HEIGHTS[] = [1080, 2160, 1920, 1080, 1350, 1440, 1080, 1080]
+const FRAME_NOTES[] = ["16:9", "16:9 4K", "9:16", "1:1", "4:5", "3:4", "4:3", "21:9"]
+frame_size(i: int) -> (int, int) { return WIDTHS[i], HEIGHTS[i] }
+frame_name(i: int) -> string { return "${WIDTHS[i]} × ${HEIGHTS[i]}" }
+frame_note(i: int) -> string { return FRAME_NOTES[i] }
+
+const RATE_COUNT: int = 11
+const RATE_NUMS[] = [10, 20, 24000, 24, 25, 30000, 30, 48, 50, 60000, 60]
+const RATE_DENS[] = [1, 1, 1001, 1, 1, 1001, 1, 1, 1, 1001, 1]
+const RATE_NAMES[] = ["10 fps", "20 fps", "23.976 fps", "24 fps", "25 fps", "29.97 fps", "30 fps", "48 fps", "50 fps", "59.94 fps", "60 fps"]
+rate_of(i: int) -> (int, int) { return RATE_NUMS[i], RATE_DENS[i] }
+rate_name(i: int) -> string { return RATE_NAMES[i] }
+
+rate_text(t: Timeline) -> string {
+    for (i = 0; i < RATE_COUNT; i++) { if RATE_NUMS[i] * t.rate_den == t.rate_num * RATE_DENS[i] { return RATE_NAMES[i] } }
+    return "${t.rate_num}/${t.rate_den} fps"
+}
+
+set_frame(ed: *Editor, i: int) {
+    w, h = frame_size(i)
+    run(ed, "Frame", |p: *Project| { t = model.current(p)  p.timelines[t].width = w  p.timelines[t].height = h  return "" })
+}
+set_rate(ed: *Editor, i: int) {
+    num, den = rate_of(i)
+    run(ed, "Frame rate", |p: *Project| { t = model.current(p)  p.timelines[t].rate_num = num  p.timelines[t].rate_den = den  return "" })
+}
+set_ground(ed: *Editor, hex: int) { run(ed, "Background", |p: *Project| { p.timelines[model.current(p)].ground = hex  return "" }) }
+
+// ── Menus and questions ────────────────────────────────────────────────────
+
+open_menu(ed: *Editor, items: @keep MenuItem[], x: float, y: float, pick: @keep fn) { menu.show(ed.menu, items, x, y, pick)  changed(ed) }
+close_menu(ed: *Editor) { menu.put_away(ed.menu)  changed(ed) }
+ask(ed: *Editor, what: string, text: string, done: @keep fn) { question.ask(ed.asking, what, text, done)  changed(ed) }
+
+// `done` is |hex: int|, told only of a colour.
+ask_colour(ed: *Editor, what: string, hex: int, done: @keep fn) {
+    was = "ffffff"
+    if hex >= 0 { was = paint.hex_text(hex) }
+    ask(ed, "${what}: a colour, as six hex digits", was) callback |s: string| {
+        to = paint.hex_of(s)
+        if to < 0 { say(ed, "“${s}” is not a colour") } else { call(done, to) }
+    }
+}
+
+answer(ed: *Editor, text: string) { if question.answer(ed.asking, text) { changed(ed) } }
+cancel_ask(ed: *Editor) { question.cancel(ed.asking)  changed(ed) }
+
+// ── Projects ───────────────────────────────────────────────────────────────
+
+const SUFFIX: string = ".concat"
+
+title(ed: *Editor) -> string {
+    if ed.path == "" { return "Untitled project" }
+    name = path.basename(ed.path)
+    if string.ends_with(name, SUFFIX) == 1 { name = string.substring(name, 0, string.length(name) - string.length(SUFFIX)) }
+    return name
+}
+
+is_dirty(ed: *Editor) -> bool { return document.is_dirty(ed.doc) }
+
+// Another project in place of this one.
+adopt(ed: *Editor, p: @keep *Project, file: string) {
+    _stop(ed)
+    ed.doc = document.new_document(p)
+    ed.path = file
+    ed.notice = ""
+    ed.started = true
+    ed.shown_mark = -1
+    ed.scroll_y = 0.0
+    ed.media = 0
+    int[] none_ = []
+    ed.selected = none_
+    thumbs.forget(ed.thumbs)
+    transport.locate(ed.at, 0)
+    fit(ed)
+}
+
+new_project(ed: *Editor) {
+    w, h = frame_size(ed.new_frame)
+    num, den = rate_of(ed.new_rate)
+    adopt(ed, model.new_project(w, h, num, den), "")
+}
+
+// Back to the start screen.
+leave(ed: *Editor) { _stop(ed)  ed.started = false  changed(ed) }
+
+open_project(ed: *Editor) {
+    f = ed.host.choose_file
+    string file = call(f, "Open project")
+    if file != "" { open_named(ed, file) }
+}
+
+open_named(ed: *Editor, file: string) {
+    f = ed.host.load
+    string text = call(f, file)
+    if text == "" { say(ed, "${path.basename(file)} could not be read")  return }
+    p, why = project_file.from_text(text)
+    if why != "" { say(ed, "${path.basename(file)}: ${why}")  return }
+    adopt(ed, p, file)
+    _remember(ed, file)
+    lost = project_file.left_out(text)
+    if lost != "" { say(ed, "This port does not know, and would not save: ${lost}") }
+}
+
+_remember(ed: *Editor, file: string) { f = ed.host.remember  call(f, file) }
+
+save_project(ed: *Editor) { if ed.path == "" { save_as(ed) } else { _save_to(ed, ed.path) } }
+
+save_as(ed: *Editor) {
+    f = ed.host.choose_save
+    string file = call(f, "Save project as", "${title(ed)}${SUFFIX}")
+    if file == "" { return }
+    if string.ends_with(file, SUFFIX) == 0 { file = "${file}${SUFFIX}" }
+    _save_to(ed, file)
+}
+
+_save_to(ed: *Editor, file: string) {
+    f = ed.host.save
+    string why = call(f, ed.doc.project as ptr, file)
+    if why != "" { say(ed, "It was not saved: ${why}")  return }
+    ed.path = file
+    document.mark_saved(ed.doc)
+    _remember(ed, file)
+    changed(ed)
+}
+
+// ── Export ─────────────────────────────────────────────────────────────────
+
+open_export(ed: *Editor) { _stop(ed)  ed.export_open = true  ed.export_said = ""  changed(ed) }
+close_export(ed: *Editor) { cancel_export(ed)  ed.export_open = false  changed(ed) }
+
+pick_export_path(ed: *Editor) {
+    f = ed.host.choose_save
+    string file = call(f, "Export to", "${title(ed)}.mp4")
+    if file == "" { return }
+    if string.ends_with(file, ".mp4") == 0 { file = "${file}.mp4" }
+    ed.export_path = file
+    changed(ed)
+}
+
+_even(v: int) -> int { return v / 2 * 2 }
+
+// The size written: the timeline's, or so many lines of it.
+export_frame(ed: *Editor) -> (int, int) {
+    tl = timeline(ed)
+    if ed.export_size == 0 { return _even(tl.width), _even(tl.height) }
+    return _even(ed.export_size * tl.width / tl.height), ed.export_size
+}
+
+is_exporting(ed: *Editor) -> bool { if ed.job == null { return false } return !exporter.is_done(ed.job) }
+
+start_export(ed: *Editor) {
+    if is_exporting(ed) { return }
+    if ed.export_path == "" { pick_export_path(ed) }
+    if ed.export_path == "" { return }
+    w, h = export_frame(ed)
+    ed.job = exporter.start(model.copy_project(ed.doc.project), Settings { path: ed.export_path, width: w, height: h, codec: ed.export_codec, mbps: ed.export_mbps },
+        ed.host.encoder, ed.fonts, |m: int, at: long, sw: int, sh: int| { return source_of(ed, m, at, sw, sh) }, |m: int| { return _sound(ed, m) })
+    _export_over(ed)
+    changed(ed)
+}
+
+// Frames for up to `ms` of the clock, so that the window answers between.
+export_step(ed: *Editor, ms: int) {
+    if !is_exporting(ed) { return }
+    long until = now(ed) + ms
+    exporter.step(ed.job)
+    while !exporter.is_done(ed.job) && now(ed) < until { exporter.step(ed.job) }
+    _export_over(ed)
+    changed(ed)
+}
+
+_export_over(ed: *Editor) {
+    if !exporter.is_done(ed.job) { ed.export_said = ""  return }
+    ed.export_said = ed.job.error
+    if ed.job.error == "" { ed.export_said = "Exported to ${ed.export_path}" }
+}
+
+cancel_export(ed: *Editor) { if is_exporting(ed) { exporter.cancel(ed.job)  _export_over(ed)  changed(ed) } }

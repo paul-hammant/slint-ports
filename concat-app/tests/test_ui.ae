@@ -1,0 +1,732 @@
+// The panes, built with no window over a real document. The world outside is a
+// mock Host: each test says what it answers and checks what it was asked.
+import core.demo
+import core.edits
+import core.model
+import core.model (Project, Clip, Media, MediaKind, Content, ShapeKind, LaneSize)
+import core.project_file
+import engine.compose (Fonts)
+import engine.exporter (Encoder, Settings)
+import engine.picture
+import engine.picture (Picture)
+import engine.thumbs
+import scenekit.menu
+import scenekit.menu (menu_layer, Skin)
+import scenekit.scene
+import scenekit.scene (Surface, headless, press, press_double, press_right, drag_to, wheel, has_touch, shows, refresh, pointer_down, pointer_move, pointer_up, touch_box)
+import soundkit.speaker (Output)
+import soundkit.wav (Sound)
+import std.math
+import std.spec
+import std.string
+import ui.editor
+import ui.editor (Editor, Host, Found, Page)
+import ui.export_dialog (export_dialog)
+import ui.inspector (inspector)
+import ui.media_pane (media_pane)
+import ui.preview_pane (preview_pane)
+import ui.start_screen (start_screen)
+import ui.timeline_pane (timeline_pane)
+import ui.title_bar (title_bar)
+
+const S: long = 705600000
+
+// What the mock was asked for, a word each; and what it is to answer.
+struct World { asked: string  file: string  save_to: string  text: string  refuse: string  bad: string  recent: string[]  clock: long  played: int  held: int  frames: int }
+
+world() -> *World {
+    w = heap.new(World)
+    w.asked = ""
+    w.file = ""
+    w.save_to = ""
+    w.text = ""
+    w.refuse = ""
+    w.bad = ""
+    return w
+}
+
+// A second of 48k sound at half strength to every file; ten seconds long.
+mock(w: @keep *World) -> Host {
+    return Host {
+        now: || { w.clock = w.clock + 1  return w.clock },
+        choose_file: |_t: string| { w.asked = "${w.asked}file "  return w.file },
+        choose_save: |_t: string, name: string| { w.asked = "${w.asked}save-as:${name} "  return w.save_to },
+        probe: |file: string| {
+            w.asked = "${w.asked}probe:${file} "
+            kind = MediaKind.Video
+            if string.ends_with(file, ".wav") == 1 { kind = MediaKind.Audio }
+            return Found { media: Media { id: 0, path: file, name: file, kind: kind, length: 10 * S, rate_num: 30, rate_den: 1, width: 1920, height: 1080, sound: true }, error: w.bad }
+        },
+        picture: |file: string, ms: int, pw: int, ph: int| {
+            w.asked = "${w.asked}picture:${file}@${ms} "
+            p = picture.new_picture(pw, ph)
+            picture.fill(p, 0x336699)
+            return p
+        },
+        sound: |_file: string| {
+            xs = make([]float, 48000)
+            for (i = 0; i < 48000; i++) { xs[i] = 0.5 }
+            return Sound { rate: 48000, channels: 1, frames: 48000, samples: xs }
+        },
+        load: |file: string| { w.asked = "${w.asked}load:${file} "  return w.text },
+        save: |_p: ptr, file: string| { w.asked = "${w.asked}save:${file} "  return w.refuse },
+        recent: || { return w.recent },
+        remember: |file: string| { w.asked = "${w.asked}remember:${file} " },
+        encoder: Encoder {
+            begin: |s: Settings, num: int, den: int, _wav: string| { w.asked = "${w.asked}encode:${s.path}:${s.width}x${s.height}@${num}/${den} "  return w.refuse },
+            frame: |_p: Picture| { w.frames = w.frames + 1  return "" },
+            finish: |keep: bool| { if keep { w.asked = "${w.asked}kept " } else { w.asked = "${w.asked}dropped " }  return "" }
+        }
+    }
+}
+
+// A sound card whose queue the test plays off.
+card(w: @keep *World) -> Output { return Output { push: |_l: float[], _r: float[], n: int| { w.held = w.held + n  return n }, queued: || { return w.held }, flush: || { w.held = 0 } } }
+
+editor_with(p: @keep *Project, w: @keep *World) -> *Editor {
+    ed = editor.new_editor(p, mock(w), Fonts { regular: null, bold: null, italic: null }, card(w))
+    ed.started = true
+    return ed
+}
+fresh(w: @keep *World) -> *Editor { return editor_with(model.new_project(1920, 1080, 30, 1), w) }
+
+live(ed: *Editor, s: @keep *Surface) -> *Surface { editor.watch(ed, || { refresh(s) }, true)  return s }
+timeline_of(ed: @keep *Editor) -> *Surface { s = headless(1188, 500) callback |root: ptr| { timeline_pane(root, ed) }  ed.lanes = s  return live(ed, s) }
+bin_of(ed: @keep *Editor) -> *Surface { return live(ed, headless(440, 420) callback |root: ptr| { media_pane(root, ed) }) }
+side_of(ed: @keep *Editor) -> *Surface { return live(ed, headless(300, 1400) callback |root: ptr| { inspector(root, ed) }) }
+stage_(ed: @keep *Editor) -> *Surface { return live(ed, headless(740, 450) callback |root: ptr| { preview_pane(root, ed) }) }
+bar_of(ed: @keep *Editor) -> *Surface { return live(ed, headless(1400, 32) callback |root: ptr| { title_bar(root, ed) }) }
+menu_of(ed: @keep *Editor) -> *Surface {
+    return live(ed, headless(1400, 900) callback |root: ptr| { menu_layer(root, ed.menu, Skin { ground: 0, line: 0, ink: 0, dim: 0, hot: 0, hot_ink: 0, width: 200.0, size: 12.0, row: 26.0 }, || { editor.changed(ed) }) })
+}
+
+clips(ed: *Editor, lane: int) -> Clip[] { return editor.timeline(ed).lanes[lane].clips }
+near(a: float, b: float, by: float, what: string) { spec.assert_true(math.abs_float(a - b) <= by, "${what}: ${a} is about ${b}") }
+at(ed: *Editor, lane: int, i: int) -> float { cs = clips(ed, lane)  return model.seconds(cs[i].start) }
+long_(ed: *Editor, lane: int, i: int) -> float { cs = clips(ed, lane)  return model.seconds(cs[i].len) }
+count(ed: *Editor, lane: int) -> int { cs = clips(ed, lane)  return cs.len }
+
+// A ten second film on the lowest lane, chosen, at 40 pixels to a second.
+with_clip(w: @keep *World) -> *Editor {
+    ed = fresh(w)
+    id = editor.add_file(ed, "film.mp4")
+    editor.add_to_timeline(ed, id)
+    ed.px = 40.0
+    w.asked = ""
+    return ed
+}
+
+clip_label(ed: *Editor, lane: int, i: int) -> string { cs = clips(ed, lane)  return "Clip ${model.clip_name(editor.project(ed), cs[i])} ${cs[i].id}" }
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "the bin") {
+        spec.it("imports the file the dialog names, and shows it") callback {
+            w = world()
+            w.file = "film.mp4"
+            ed = fresh(w)
+            s = bin_of(ed)
+            spec.assert_true(press(s, "Import"), "import")
+            spec.assert_contains(w.asked, "file probe:film.mp4", "asked for, then looked into")
+            spec.assert_true(shows(s, "film.mp4"), "its name")
+            spec.assert_true(shows(s, "0:10"), "its length")
+        }
+        spec.it("says why a file cannot be imported and keeps nothing") callback {
+            w = world()
+            w.file = "notes.txt"
+            w.bad = "notes.txt is not a file FFmpeg can read"
+            ed = fresh(w)
+            press(bin_of(ed), "Import")
+            spec.assert_str_eq(ed.notice, w.bad, "said")
+            spec.assert_eq(editor.project(ed).media.len, 0, "nothing")
+        }
+        spec.it("does nothing when the dialog is cancelled") callback {
+            w = world()
+            ed = fresh(w)
+            press(bin_of(ed), "Import")
+            spec.assert_str_eq(w.asked, "file ", "only asked")
+            spec.assert_false(editor.is_dirty(ed), "clean")
+        }
+        spec.it("filters by kind") callback {
+            ed = fresh(world())
+            editor.add_file(ed, "film.mp4")
+            editor.add_file(ed, "song.wav")
+            s = bin_of(ed)
+            press(s, "Audio")
+            spec.assert_true(has_touch(s, "File song.wav"), "the song")
+            spec.assert_false(has_touch(s, "File film.mp4"), "not the film")
+            press(s, "Images")
+            spec.assert_true(shows(s, "Nothing of that kind in this project."), "none")
+        }
+        spec.it("puts a file at the playhead on a double click") callback {
+            ed = fresh(world())
+            editor.add_file(ed, "film.mp4")
+            editor.seek(ed, 2 * S)
+            press_double(bin_of(ed), "File film.mp4")
+            near(at(ed, 0, 0), 2.0, 0.001, "at two seconds")
+            spec.assert_eq(ed.selected.len, 1, "and chosen")
+        }
+        spec.it("drops a file dragged over the lanes where it was let go") callback {
+            ed = fresh(world())
+            editor.add_file(ed, "film.mp4")
+            ed.px = 40.0
+            lanes = timeline_of(ed)
+            s = bin_of(ed)
+            // Both surfaces are at the window's corner here: the middle lane, 5 s along.
+            x, y, tw, th = touch_box(s, "File film.mp4")
+            to_x = editor.HEAD_W + 200.0
+            to_y = 104.0 + 56.0 + 28.0
+            pointer_down(s, x + 1.0, y + 1.0)
+            pointer_move(s, to_x, to_y)
+            spec.assert_true(ed.dropping > 0, "marked as it goes over")
+            pointer_up(s, to_x, to_y)
+            spec.assert_eq(ed.dropping, 0, "no longer")
+            near(at(ed, 1, 0), 5.0, 0.1, "five seconds in, on the middle lane")
+            drag_to(s, "File film.mp4", 5.0, 5.0)
+            spec.assert_eq(count(ed, 0) + count(ed, 1) + count(ed, 2), 1, "let go over nothing, nothing")
+        }
+        spec.it("adds titles, shapes, layers and effects") callback {
+            ed = fresh(world())
+            s = bin_of(ed)
+            press(s, "Text page")
+            press(s, "Add Lower third")
+            c, one = editor.one_selected(ed)
+            spec.assert_true(one && c.content == Content.Title, "a title, chosen")
+            near(c.y, 0.32, 0.001, "low in the frame")
+            spec.assert_eq(ed.doc.past.len, 1, "in one step")
+            press(s, "Shapes page")
+            press(s, "Add Star")
+            d, _o = editor.one_selected(ed)
+            spec.assert_true(d.shape.kind == ShapeKind.Star, "a star")
+            spec.assert_eq(count(ed, 1), 1, "over the title")
+            press(s, "Effects page")
+            press(s, "Add Mono")
+            e, _o2 = editor.one_selected(ed)
+            spec.assert_eq(e.effects.len, 1, "on the star")
+            editor.select_none(ed)
+            press(s, "Add Mono")
+            f, _o3 = editor.one_selected(ed)
+            spec.assert_true(f.content == Content.Layer, "on a layer with nothing chosen")
+        }
+    }
+    spec.describe(fw, "the timeline") {
+        spec.it("moves a clip along by dragging, in one step of undo") callback {
+            ed = with_clip(world())
+            s = timeline_of(ed)
+            steps = ed.doc.past.len
+            drag_to(s, clip_label(ed, 0, 0), 120.0, 0.0)
+            near(at(ed, 0, 0), 3.0, 0.05, "three seconds on")
+            spec.assert_eq(ed.doc.past.len, steps + 1, "one step")
+            editor.undo(ed)
+            near(at(ed, 0, 0), 0.0, 0.001, "back")
+        }
+        spec.it("keeps a slow drag one step, however long it is held") callback {
+            w = world()
+            ed = with_clip(w)
+            s = timeline_of(ed)
+            steps = ed.doc.past.len
+            x, y, cw, _h = touch_box(s, clip_label(ed, 0, 0))
+            pointer_down(s, x + 100.0, y + 30.0)
+            pointer_move(s, x + 150.0, y + 30.0)
+            w.clock = w.clock + 5000
+            pointer_move(s, x + 180.0, y + 30.0)
+            pointer_up(s, x + 180.0, y + 30.0)
+            spec.assert_eq(ed.doc.past.len, steps + 1, "one step")
+            near(at(ed, 0, 0), 2.0, 0.05, "all the way")
+        }
+        spec.it("moves a clip to the lane it is dragged over") callback {
+            ed = with_clip(world())
+            s = timeline_of(ed)
+            drag_to(s, clip_label(ed, 0, 0), 0.0, -80.0)
+            spec.assert_eq(count(ed, 0), 0, "gone from the lowest")
+            spec.assert_eq(count(ed, 1), 1, "on the next")
+        }
+        spec.it("catches on the playhead when near it, unless told not to") callback {
+            ed = with_clip(world())
+            s = timeline_of(ed)
+            editor.seek(ed, 3 * S)
+            drag_to(s, clip_label(ed, 0, 0), 115.0, 0.0)
+            spec.assert_true(at(ed, 0, 0) == 3.0, "on it: ${at(ed, 0, 0)}")
+            editor.undo(ed)
+            press(s, "Snap to edges")
+            drag_to(s, clip_label(ed, 0, 0), 115.0, 0.0)
+            near(at(ed, 0, 0), 2.875, 0.02, "where it was put")
+        }
+        spec.it("trims an end, and no further than the file goes") callback {
+            ed = with_clip(world())
+            s = timeline_of(ed)
+            drag_to(s, "End of ${clip_label(ed, 0, 0)}", -80.0, 0.0)
+            near(long_(ed, 0, 0), 8.0, 0.05, "eight seconds")
+            drag_to(s, "End of ${clip_label(ed, 0, 0)}", 200.0, 0.0)
+            near(long_(ed, 0, 0), 10.0, 0.001, "ten and no more")
+            drag_to(s, "Start of ${clip_label(ed, 0, 0)}", 40.0, 0.0)
+            near(at(ed, 0, 0), 1.0, 0.05, "its start")
+        }
+        spec.it("splits at the playhead, and with the split tool where it is pressed") callback {
+            ed = with_clip(world())
+            s = timeline_of(ed)
+            editor.seek(ed, 4 * S)
+            press(s, "Split at playhead")
+            spec.assert_eq(count(ed, 0), 2, "two")
+            press(s, "Split tool")
+            press(s, clip_label(ed, 0, 1))
+            spec.assert_eq(count(ed, 0), 3, "three")
+            near(at(ed, 0, 2), 7.0, 0.05, "in the middle of the second")
+        }
+        spec.it("chooses several with shift, and deletes them together") callback {
+            ed = with_clip(world())
+            s = timeline_of(ed)
+            editor.seek(ed, 4 * S)
+            press(s, "Split at playhead")
+            press(s, clip_label(ed, 0, 0))
+            s.mods = 1
+            press(s, clip_label(ed, 0, 1))
+            spec.assert_eq(ed.selected.len, 2, "both")
+            s.mods = 0
+            press(s, "Delete selected")
+            spec.assert_eq(count(ed, 0), 0, "gone")
+            press(s, "Undo")
+            spec.assert_eq(count(ed, 0), 2, "and back at once")
+        }
+        spec.it("closes the gap when it is magnetic") callback {
+            ed = with_clip(world())
+            s = timeline_of(ed)
+            editor.seek(ed, 4 * S)
+            press(s, "Split at playhead")
+            press(s, "Magnetic timeline")
+            press(s, clip_label(ed, 0, 0))
+            press(s, "Delete selected")
+            spec.assert_eq(count(ed, 0), 1, "one left")
+            near(at(ed, 0, 0), 0.0, 0.001, "from the start")
+        }
+        spec.it("sets volume by its line and fades by their knobs") callback {
+            ed = with_clip(world())
+            s = timeline_of(ed)
+            label = clip_label(ed, 0, 0)
+            drag_to(s, "Fade in of ${label}", 40.0, 0.0)
+            drag_to(s, "Fade out of ${label}", -80.0, 0.0)
+            c, _o = editor.one_selected(ed)
+            near(model.seconds(c.fade_in), 1.0, 0.05, "in")
+            near(model.seconds(c.fade_out), 2.0, 0.05, "out")
+            x, y, _w, _h = touch_box(s, "Volume of ${label}")
+            pointer_down(s, x + 200.0, y + 5.0)
+            pointer_move(s, x + 200.0, y - 5.0)
+            pointer_up(s, x + 200.0, y - 5.0)
+            d, _p = editor.one_selected(ed)
+            spec.assert_true(d.volume > 1.2, "louder: ${d.volume}")
+        }
+        spec.it("refuses to touch a locked lane, and hides and mutes one") callback {
+            ed = with_clip(world())
+            s = timeline_of(ed)
+            press(s, "Lock lane 1")
+            spec.assert_false(has_touch(s, clip_label(ed, 0, 0)), "nothing to press")
+            editor.delete_selected(ed)
+            spec.assert_eq(count(ed, 0), 1, "it is still there")
+            spec.assert_str_eq(ed.notice, "the lane is locked", "and why")
+            press(s, "Hide lane 1")
+            press(s, "Mute lane 1")
+            l = editor.timeline(ed).lanes[0]
+            spec.assert_true(!l.visible && l.muted, "both")
+        }
+        spec.it("sizes, adds, moves and deletes lanes from their menus") callback {
+            ed = with_clip(world())
+            s = timeline_of(ed)
+            m = menu_of(ed)
+            press(s, "Row height 1")
+            press(m, "Menu Small")
+            spec.assert_true(editor.lane_height(ed, 0) == 44.0, "small")
+            press(s, "Add track")
+            spec.assert_eq(model.lanes_of(editor.project(ed)), 4, "four")
+            press(s, "More of lane 1")
+            press(m, "Menu Move up")
+            spec.assert_eq(count(ed, 1), 1, "it went with its clip")
+            press(s, "More of lane 4")
+            press(m, "Menu Delete")
+            spec.assert_eq(model.lanes_of(editor.project(ed)), 3, "three")
+        }
+        spec.it("keeps several timelines, and names them") callback {
+            ed = with_clip(world())
+            s = timeline_of(ed)
+            press(s, "New timeline")
+            spec.assert_eq(count(ed, 0), 0, "an empty one")
+            press_double(s, "Tab Timeline 2")
+            editor.answer(ed, "Trailer")
+            spec.assert_true(has_touch(s, "Tab Trailer"), "named")
+            press(s, "Tab Timeline 1")
+            spec.assert_eq(count(ed, 0), 1, "the first as it was")
+            press_right(s, "Tab Trailer")
+            press(menu_of(ed), "Menu Delete timeline")
+            spec.assert_eq(editor.project(ed).timelines.len, 1, "one")
+        }
+        spec.it("seeks along the ruler, and zooms about the playhead") callback {
+            ed = with_clip(world())
+            s = timeline_of(ed)
+            x, y, _w, _h = touch_box(s, "Ruler")
+            pointer_down(s, x + 200.0, y + 10.0)
+            pointer_up(s, x + 200.0, y + 10.0)
+            near(model.seconds(editor.playhead(ed)), 5.0, 0.02, "five seconds")
+            was = editor.x_of(ed, editor.playhead(ed))
+            press(s, "Zoom in")
+            near(ed.px, 56.0, 0.01, "closer")
+            near(editor.x_of(ed, editor.playhead(ed)), was, 0.5, "the playhead where it was")
+            press(s, "Zoom to fit")
+            near(ed.px, 94.0, 0.1, "ten seconds across it all")
+        }
+        spec.it("takes the clip's menu, with only what applies") callback {
+            ed = with_clip(world())
+            s = timeline_of(ed)
+            press_right(s, clip_label(ed, 0, 0))
+            m = menu_of(ed)
+            press(m, "Menu Detach audio")
+            spec.assert_eq(model.lanes_of(editor.project(ed)), 4, "a lane under it for the sound")
+            sound = clips(ed, 0)[0]
+            spec.assert_true(sound.sound_only, "the sound alone")
+            press_right(s, clip_label(ed, 0, 0))
+            spec.assert_false(has_touch(menu_of(ed), "Menu Detach audio"), "which has none to detach")
+        }
+        spec.it("dissolves only where two clips meet") callback {
+            ed = with_clip(world())
+            s = timeline_of(ed)
+            press(s, "Dissolve")
+            spec.assert_str_eq(ed.notice, "a transition goes where one clip meets the next", "nothing before it")
+            editor.seek(ed, 4 * S)
+            press(s, "Split at playhead")
+            press(s, clip_label(ed, 0, 1))
+            press(s, "Dissolve")
+            c, _o = editor.one_selected(ed)
+            near(model.seconds(c.dissolve), 1.0, 0.001, "a second")
+        }
+    }
+    spec.describe(fw, "the preview") {
+        spec.it("moves, sizes and turns what is chosen by its box") callback {
+            ed = fresh(world())
+            editor.add_shape(ed, ShapeKind.Square)
+            s = stage_(ed)
+            drag_to(s, "Move in frame", 60.0, 0.0)
+            c, _o = editor.one_selected(ed)
+            spec.assert_true(c.x > 0.08 && c.x < 0.12 && c.y == 0.0, "along: ${c.x}")
+            drag_to(s, "Size by the bottom right", 30.0, 30.0)
+            d, _p = editor.one_selected(ed)
+            spec.assert_true(d.scale > 1.2, "larger: ${d.scale}")
+            drag_to(s, "Turn", 60.0, 0.0)
+            e, _q = editor.one_selected(ed)
+            spec.assert_true(e.rotation > 10.0 && e.rotation < 90.0, "round: ${e.rotation}")
+            spec.assert_eq(ed.doc.past.len, 4, "a step to each")
+        }
+        spec.it("catches the middle of the frame") callback {
+            ed = fresh(world())
+            editor.add_shape(ed, ShapeKind.Square)
+            s = stage_(ed)
+            drag_to(s, "Move in frame", 60.0, 3.0)
+            c, _o = editor.one_selected(ed)
+            spec.assert_true(c.y == 0.0, "still on the line")
+        }
+        spec.it("chooses what is pressed, and nothing beside the frame") callback {
+            ed = fresh(world())
+            editor.add_shape(ed, ShapeKind.Square)
+            editor.select_none(ed)
+            s = stage_(ed)
+            spec.assert_true(press(s, "Pick Shape"), "press it")
+            spec.assert_eq(ed.selected.len, 1, "chosen")
+            pointer_down(s, 4.0, 60.0)
+            spec.assert_eq(ed.selected.len, 0, "let go")
+        }
+        spec.it("plays on the sound card's clock and stops at the end") callback {
+            w = world()
+            ed = with_clip(w)
+            s = stage_(ed)
+            press(s, "Play")
+            for (i = 0; i < 20; i++) { editor.tick(ed)  w.held = w.held - 1920 }
+            near(model.seconds(editor.playhead(ed)), 0.8, 0.09, "as much as was heard")
+            press(s, "Pause")
+            spec.assert_false(editor.is_playing(ed), "stopped")
+            editor.seek(ed, 10 * S - S / 10)
+            press(s, "Play")
+            for (i = 0; i < 40; i++) { editor.tick(ed)  if w.held > 0 { w.held = 0 } }
+            spec.assert_false(editor.is_playing(ed), "at the end")
+            near(model.seconds(editor.playhead(ed)), 10.0, 0.001, "exactly")
+        }
+        spec.it("steps by frames") callback {
+            ed = with_clip(world())
+            s = stage_(ed)
+            press(s, "On a frame")
+            press(s, "On a frame")
+            press(s, "Back a frame")
+            spec.assert_true(shows(s, "00:00:00:01"), "one in")
+            press(s, "Timecode")
+            editor.answer(ed, "4:15")
+            near(model.seconds(editor.playhead(ed)), 4.5, 0.001, "to a time typed")
+            press(s, "Timecode")
+            editor.answer(ed, "noon")
+            spec.assert_str_eq(ed.notice, "“noon” is not a time", "if it is one")
+            press(s, "To the end")
+            spec.assert_true(shows(s, "00:00:10:00"), "the end")
+        }
+        spec.it("makes a picture once while nothing changes") callback {
+            w = world()
+            ed = with_clip(w)
+            a = editor.preview(ed, 320, 180)
+            asked = w.asked
+            _b = editor.preview(ed, 320, 180)
+            spec.assert_str_eq(w.asked, asked, "not asked again")
+            hex, _a = picture.pixel(a, 160, 90)
+            spec.assert_eq(hex, 0x336699, "the file's own")
+            editor.step_frames(ed, 3)
+            _c = editor.preview(ed, 320, 180)
+            spec.assert_contains(w.asked, "@100", "but for another moment")
+        }
+        spec.it("changes the frame and its rate from the menu") callback {
+            ed = with_clip(world())
+            s = stage_(ed)
+            m = menu_of(ed)
+            press(s, "Frame")
+            press(m, "Menu 1080 × 1920")
+            spec.assert_eq(editor.timeline(ed).height, 1920, "upright")
+            press(s, "Frame")
+            press(m, "Menu Frame rate…")
+            press(m, "Menu 29.97 fps")
+            spec.assert_eq(editor.timeline(ed).rate_den, 1001, "and its rate")
+        }
+        spec.it("says what was refused until it is dismissed") callback {
+            ed = fresh(world())
+            s = stage_(ed)
+            editor.say(ed, "No")
+            spec.assert_true(shows(s, "No"), "said")
+            press(s, "Dismiss")
+            spec.assert_false(shows(s, "No"), "gone")
+        }
+    }
+    spec.describe(fw, "the inspector") {
+        spec.it("shows the tabs the clip has") callback {
+            ed = with_clip(world())
+            s = side_of(ed)
+            for t in ["Video", "Audio", "Effects"] { spec.assert_true(has_touch(s, t), t) }
+            editor.add_title(ed, "Hi", |c: Clip| { return c })
+            spec.assert_true(has_touch(s, "Text") && !has_touch(s, "Audio"), "a title has no sound")
+            editor.select_none(ed)
+            spec.assert_true(shows(s, "Choose a clip to see its settings"), "nothing")
+        }
+        spec.it("scrubs a number, and takes one typed") callback {
+            ed = with_clip(world())
+            s = side_of(ed)
+            drag_to(s, "Opacity", -40.0, 0.0)
+            c, _o = editor.one_selected(ed)
+            near(c.opacity, 0.8, 0.001, "eighty")
+            press_double(s, "Scale")
+            editor.answer(ed, "150")
+            d, _p = editor.one_selected(ed)
+            near(d.scale, 1.5, 0.001, "typed")
+            press_double(s, "Scale")
+            editor.answer(ed, "big")
+            spec.assert_str_eq(ed.notice, "“big” is not a number", "refused")
+            press_double(s, "Opacity")
+            editor.answer(ed, "900")
+            e, _q = editor.one_selected(ed)
+            near(e.opacity, 1.0, 0.001, "held to what there is")
+        }
+        spec.it("changes a title's words, colour and style") callback {
+            ed = fresh(world())
+            editor.add_title(ed, "Hello", |c: Clip| { return c })
+            s = side_of(ed)
+            press(s, "Words")
+            editor.answer(ed, "Two\\nlines")
+            press(s, "Italic")
+            press(s, "Background")
+            press(s, "Color")
+            editor.answer(ed, "#ff8800")
+            c, _o = editor.one_selected(ed)
+            spec.assert_str_eq(c.title.text, "Two\nlines", "words")
+            spec.assert_true(c.title.italic && c.title.plate == 0, "italic on a plate")
+            spec.assert_eq(c.title.color, 0xff8800, "orange")
+            press(s, "Color")
+            editor.answer(ed, "orange")
+            spec.assert_str_eq(ed.notice, "“orange” is not a colour", "a word is not")
+        }
+        spec.it("turns a shape into another") callback {
+            ed = fresh(world())
+            editor.add_shape(ed, ShapeKind.Square)
+            s = side_of(ed)
+            press(s, "Figure")
+            press(menu_of(ed), "Menu Star")
+            c, _o = editor.one_selected(ed)
+            spec.assert_true(c.shape.kind == ShapeKind.Star && has_touch(s, "Points"), "with its points")
+        }
+        spec.it("sets the speed, and the clip's length with it") callback {
+            ed = with_clip(world())
+            s = side_of(ed)
+            press(s, "2x")
+            near(long_(ed, 0, 0), 5.0, 0.01, "half as long")
+        }
+        spec.it("adds an effect, sets it, turns it off and takes it out") callback {
+            ed = with_clip(world())
+            s = side_of(ed)
+            press(s, "Effects")
+            press(s, "Add effect")
+            press(menu_of(ed), "Menu Exposure")
+            spec.assert_true(shows(s, "0.00 EV"), "as it starts")
+            drag_to(s, "Exposure", 60.0, 0.0)
+            c, _o = editor.one_selected(ed)
+            spec.assert_true(c.effects[0].params[0].value > 1.0, "brighter")
+            press_double(s, "Exposure")
+            spec.assert_true(shows(s, "0.00 EV"), "put back")
+            press(s, "Use Exposure")
+            d, _p = editor.one_selected(ed)
+            spec.assert_false(d.effects[0].on, "off")
+            press(s, "Remove Exposure")
+            e, _q = editor.one_selected(ed)
+            spec.assert_eq(e.effects.len, 0, "gone")
+        }
+        spec.it("sets the sound's volume by the rail") callback {
+            ed = with_clip(world())
+            s = side_of(ed)
+            press(s, "Audio")
+            drag_to(s, "Volume rail", -60.0, 0.0)
+            c, _o = editor.one_selected(ed)
+            spec.assert_true(c.volume < 0.7, "quieter: ${c.volume}")
+            press(s, "Mute")
+            d, _p = editor.one_selected(ed)
+            spec.assert_true(d.muted, "and silent")
+        }
+    }
+    spec.describe(fw, "projects") {
+        spec.it("starts one of the shape and rate chosen") callback {
+            ed = fresh(world())
+            ed.started = false
+            demoed = 0
+            s = live(ed, headless(1200, 700) callback |root: ptr| { start_screen(root, ed, || { demoed = demoed + 1 }) })
+            press(s, "1080 × 1920")
+            press(s, "Frame rate")
+            press(menu_of(ed), "Menu 24 fps")
+            press(s, "Create project")
+            t = editor.timeline(ed)
+            spec.assert_true(ed.started && t.width == 1080 && t.rate_num == 24, "upright, at 24")
+            press(s, "Open the demo")
+            spec.assert_eq(demoed, 1, "or the demo")
+        }
+        spec.it("saves where the dialog says, then to the same place") callback {
+            w = world()
+            w.save_to = "/films/Dawn"
+            ed = with_clip(w)
+            bar = bar_of(ed)
+            spec.assert_true(shows(bar, "Untitled project"), "no name yet")
+            editor.save_project(ed)
+            spec.assert_contains(w.asked, "save-as:Untitled project.concat save:/films/Dawn.concat remember:/films/Dawn.concat", "asked, saved, remembered")
+            spec.assert_true(shows(bar, "Dawn") && shows(bar, "saved"), "its name")
+            editor.add_shape(ed, ShapeKind.Star)
+            spec.assert_true(shows(bar, "edited"), "edited")
+            w.asked = ""
+            editor.save_project(ed)
+            spec.assert_str_eq(w.asked, "save:/films/Dawn.concat remember:/films/Dawn.concat ", "not asked again")
+            spec.assert_false(editor.is_dirty(ed), "clean")
+        }
+        spec.it("says so when it was not saved, and stays unsaved") callback {
+            w = world()
+            w.save_to = "/full/a.concat"
+            w.refuse = "disk full"
+            ed = with_clip(w)
+            editor.save_project(ed)
+            spec.assert_str_eq(ed.notice, "It was not saved: disk full", "said")
+            spec.assert_true(editor.is_dirty(ed) && ed.path == "", "as it was")
+        }
+        spec.it("opens one from the list of those opened lately") callback {
+            w = world()
+            w.text = project_file.to_text(demo.demo_project())
+            w.recent.push("/films/Dawn.concat")
+            ed = fresh(w)
+            ed.started = false
+            s = headless(1200, 700) callback |root: ptr| { start_screen(root, ed, || { return }) }
+            press(s, "Recent /films/Dawn.concat")
+            spec.assert_true(ed.started, "in it")
+            spec.assert_str_eq(editor.title(ed), "Dawn", "by its file's name")
+            near(model.seconds(editor.length(ed)), 12.0, 0.001, "all twelve seconds")
+        }
+        spec.it("keeps the project it has when a file cannot be read") callback {
+            w = world()
+            ed = with_clip(w)
+            editor.open_named(ed, "/x/gone.concat")
+            spec.assert_str_eq(ed.notice, "gone.concat could not be read", "said")
+            w.text = "{ this is not"
+            editor.open_named(ed, "/x/bad.concat")
+            spec.assert_true(string.starts_with(ed.notice, "bad.concat: ") == 1, "and why: ${ed.notice}")
+            spec.assert_eq(count(ed, 0), 1, "still there")
+        }
+        spec.it("reaches everything from the title bar's menus") callback {
+            w = world()
+            ed = with_clip(w)
+            bar = bar_of(ed)
+            m = menu_of(ed)
+            press(bar, "File")
+            press(m, "Menu Import media…")
+            spec.assert_contains(w.asked, "file ", "import")
+            press(bar, "Edit")
+            press(m, "Menu Magnetic timeline")
+            spec.assert_true(ed.magnetic, "magnetic")
+            press(bar, "Edit")
+            press(m, "Menu Undo “Add clip”")
+            spec.assert_eq(count(ed, 0), 0, "undone by name")
+            press(bar, "View")
+            press(m, "Menu Preview: quarter")
+            spec.assert_eq(ed.quality, 4, "a quarter")
+        }
+    }
+    spec.describe(fw, "exporting") {
+        spec.it("writes each frame at the size asked, and says where") callback {
+            w = world()
+            w.save_to = "/tmp/out"
+            ed = fresh(w)
+            editor.add_shape(ed, ShapeKind.Star)
+            editor.open_export(ed)
+            s = live(ed, headless(1200, 700) callback |root: ptr| { export_dialog(root, ed) })
+            press(s, "Resolution")
+            press(menu_of(ed), "Menu 480p")
+            press(s, "HEVC")
+            press(s, "Start export")
+            spec.assert_contains(w.asked, "save-as:Untitled project.mp4 encode:/tmp/out.mp4:852x480@30/1", "asked where, then begun")
+            for (i = 0; i < 400 && editor.is_exporting(ed); i++) { editor.export_step(ed, 0) }
+            spec.assert_eq(w.frames, 90, "three seconds of them")
+            spec.assert_contains(w.asked, "kept", "kept")
+            spec.assert_true(shows(s, "Exported to /tmp/out.mp4"), "said")
+        }
+        spec.it("stops when cancelled, and keeps nothing") callback {
+            w = world()
+            w.save_to = "/tmp/out"
+            ed = fresh(w)
+            editor.add_shape(ed, ShapeKind.Star)
+            editor.open_export(ed)
+            s = live(ed, headless(1200, 700) callback |root: ptr| { export_dialog(root, ed) })
+            press(s, "Start export")
+            editor.export_step(ed, 0)
+            press(s, "Cancel export")
+            spec.assert_false(editor.is_exporting(ed), "stopped")
+            spec.assert_contains(w.asked, "dropped", "dropped")
+            press(s, "Close export")
+            spec.assert_false(ed.export_open, "away")
+        }
+        spec.it("says why it could not begin") callback {
+            w = world()
+            w.save_to = "/tmp/out"
+            w.refuse = "ffmpeg is not installed"
+            ed = fresh(w)
+            editor.add_shape(ed, ShapeKind.Star)
+            editor.start_export(ed)
+            spec.assert_str_eq(ed.export_said, "ffmpeg is not installed", "why")
+            empty = fresh(w)
+            editor.start_export(empty)
+            spec.assert_str_eq(empty.export_said, "There is nothing to export", "nor of nothing")
+        }
+    }
+    spec.describe(fw, "small pictures") {
+        spec.it("are made after they are wanted, the last wanted first, once") callback {
+            made = ""
+            t = thumbs.new_thumbs(|file: string, ms: int, w: int, h: int| { made = "${made}${file}@${ms}:${w}x${h} "  return picture.new_picture(w, h) })
+            a = thumbs.thumb(t, "f", 0, 1920, 1080)
+            thumbs.thumb(t, "f", 500, 1920, 1080)
+            thumbs.thumb(t, "f", 500, 1920, 1080)
+            spec.assert_true(a.w == 0 && made == "", "nothing yet")
+            while thumbs.wanting(t) { thumbs.work(t) }
+            spec.assert_str_eq(made, "f@500:96x54 f@0:96x54 ", "each once")
+            spec.assert_true(thumbs.thumb(t, "f", 400, 1920, 1080).w == 96, "the nearest, until its own is made")
+        }
+    }
+    return spec.run_summary(fw)
+}

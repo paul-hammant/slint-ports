@@ -1,0 +1,471 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// timeline_pane.ae: the timelines' tabs, the tools, the ruler and the lanes: each
+// clip with its film strip or its wave, dragged along and between lanes, trimmed
+// by its ends, faded by its knobs.
+
+exports ( timeline_pane )
+
+import core.model
+import core.model (Project, Timeline, Lane, Clip, Content, MediaKind, LaneSize)
+import engine.picture (Picture)
+import engine.thumbs
+import std.string
+import scenekit.menu
+import scenekit.menu (MenuItem, window_xy)
+import scenekit.paint
+import scenekit.scene
+import scenekit.scene (element, clipped, within, rectangle, bordered, faded, tint, wash, circle, line_at, image_at, path_icon_in, text_at, text_in, text_elided,
+    touch_area, clicked, double_clicked, right_clicked, dragged, scrolled, hovering, width_of, height_of, modifiers_of, surface_of)
+import ui.editor
+import ui.editor (Editor)
+import ui.icons
+import ui.tokens
+import ui.widgets (icon, icon_button)
+
+const TABS_H: float = 36.0
+const TRAY_H: float = 40.0
+const BAR: float = 17.0              // a clip's name
+
+timeline_pane(_ctx: ptr, ed: @keep *Editor) {
+    w = width_of(_ctx)
+    h = height_of(_ctx)
+    top = TABS_H + TRAY_H + editor.RULER_H
+    ed.lanes_w = w - editor.HEAD_W
+    ed.lanes_h = h - top
+    tl = editor.timeline(ed)
+    wash(_ctx, 0.0, 0.0, w, h, tokens.R_LG, tokens.PANEL, 1.0)
+    _tabs(_ctx, ed, w)
+    element(_ctx, 0.0, TABS_H, w, TRAY_H) { _tray(ed, w) }
+    tint(_ctx, 0.0, top, w, h - top, tokens.LANE, 1.0)
+    clipped(_ctx, 0.0, top, editor.HEAD_W, h - top) callback |root: ptr| { _headers(root, ed, tl) }
+    clipped(_ctx, editor.HEAD_W, top - editor.RULER_H, w - editor.HEAD_W, h - top + editor.RULER_H) callback |root: ptr| { _lanes(root, ed, tl) }
+    tint(_ctx, 0.0, top - editor.RULER_H, editor.HEAD_W, editor.RULER_H, tokens.RULER, 1.0)
+    tint(_ctx, 0.0, top - 1.0, editor.HEAD_W, 1.0, tokens.WHITE, tokens.LINE)
+    tint(_ctx, editor.HEAD_W - 1.0, top - editor.RULER_H, 1.0, h - top + editor.RULER_H, tokens.WHITE, tokens.LINE)
+}
+
+// ── Tabs ───────────────────────────────────────────────────────────────────
+
+_tabs(_ctx: ptr, ed: *Editor, w: float) {
+    tint(_ctx, 0.0, TABS_H - 1.0, w, 1.0, tokens.WHITE, tokens.LINE)
+    ts = editor.project(ed).timelines
+    for (i = 0; i < ts.len; i++) {
+        id = ts[i].id
+        name = ts[i].name
+        box = element(_ctx, 8.0 + i * 118.0, 5.0, 114.0, TABS_H - 5.0) {
+            ink = tokens.MUTED
+            if hovering("Tab ${name}") { ink = tokens.FG }
+            if id == editor.project(ed).showing { wash(0.0, 0.0, 114.0, TABS_H - 5.0, tokens.R_SM, tokens.RAISED, 1.0)  ink = tokens.FG }
+            text_elided(12.0, 15.0, 94.0, name, tokens.FS, paint.REGULAR, ink)
+        }
+        ox, oy = window_xy(box, 0.0, 0.0)
+        touch_area(box, "Tab ${name}") {
+            clicked() callback { editor.show_timeline(ed, id) }
+            double_clicked() callback { _rename(ed, id, name) }
+            right_clicked() callback |x: float, y: float| {
+                MenuItem[] m = []
+                m.push(menu.item(0, "Rename…", "", false))
+                m.push(menu.item(1, "Delete timeline", "", false))
+                editor.open_menu(ed, m, ox + x, oy + y) callback |k: int| { if k == 0 { _rename(ed, id, name) } else { editor.remove_timeline(ed, id) } }
+            }
+        }
+    }
+    icon_button(_ctx, 12.0 + ts.len * 118.0, 7.0, 24.0, 24.0, icons.PLUS, 12.0, false, true, "New timeline") callback { editor.new_timeline(ed) }
+}
+
+_rename(ed: *Editor, id: int, name: string) { editor.ask(ed, "Rename timeline", name) callback |s: string| { editor.rename_timeline(ed, id, s) } }
+
+// ── Tools ──────────────────────────────────────────────────────────────────
+
+_tray(_ctx: ptr, ed: *Editor, w: float) {
+    tint(_ctx, 0.0, TRAY_H - 1.0, w, 1.0, tokens.WHITE, tokens.LINE)
+    some = ed.selected.len > 0
+    icon_button(_ctx, 8.0, 7.0, 26.0, 26.0, icons.PLUS, 14.0, false, true, "Add track") callback { editor.add_lane(ed, false) }
+    _divide(_ctx, 41.0)
+    icon_button(_ctx, 48.0, 7.0, 26.0, 26.0, icons.UNDO, 16.0, false, ed.doc.past.len > 0, "Undo") callback { editor.undo(ed) }
+    icon_button(_ctx, 78.0, 7.0, 26.0, 26.0, icons.REDO, 16.0, false, ed.doc.future.len > 0, "Redo") callback { editor.redo(ed) }
+    _divide(_ctx, 111.0)
+    icon_button(_ctx, 118.0, 7.0, 26.0, 26.0, icons.SPLIT, 16.0, false, true, "Split at playhead") callback { editor.split_at_playhead(ed) }
+    icon_button(_ctx, 148.0, 7.0, 26.0, 26.0, icons.RAZOR, 16.0, ed.razor, true, "Split tool") callback { ed.razor = !ed.razor  editor.changed(ed) }
+    icon_button(_ctx, 178.0, 7.0, 26.0, 26.0, icons.COPY, 15.0, false, some, "Duplicate selected") callback { editor.duplicate_selected(ed) }
+    icon_button(_ctx, 208.0, 7.0, 26.0, 26.0, icons.TRASH, 16.0, false, some, "Delete selected") callback { editor.delete_selected(ed) }
+    _divide(_ctx, 241.0)
+    icon_button(_ctx, 248.0, 7.0, 26.0, 26.0, icons.MAGNET, 16.0, ed.snapping, true, "Snap to edges") callback { ed.snapping = !ed.snapping  editor.changed(ed) }
+    icon_button(_ctx, 278.0, 7.0, 26.0, 26.0, icons.SNAP_PLAYHEAD, 16.0, ed.head_snap, true, "Snap playhead") callback { ed.head_snap = !ed.head_snap  editor.changed(ed) }
+    icon_button(_ctx, 308.0, 7.0, 26.0, 26.0, icons.FOLD, 16.0, ed.magnetic, true, "Magnetic timeline") callback { ed.magnetic = !ed.magnetic  editor.changed(ed) }
+    _divide(_ctx, 341.0)
+    icon_button(_ctx, 348.0, 7.0, 26.0, 26.0, icons.TRANSITION, 16.0, false, ed.selected.len == 1, "Dissolve") callback { editor.toggle_dissolve(ed) }
+    icon_button(_ctx, w - 98.0, 7.0, 26.0, 26.0, icons.FIT, 15.0, false, true, "Zoom to fit") callback { editor.fit(ed) }
+    icon_button(_ctx, w - 66.0, 7.0, 26.0, 26.0, icons.MINUS, 14.0, false, true, "Zoom out") callback { editor.zoom_by(ed, 1.0 / 1.4) }
+    icon_button(_ctx, w - 34.0, 7.0, 26.0, 26.0, icons.PLUS, 14.0, false, true, "Zoom in") callback { editor.zoom_by(ed, 1.4) }
+}
+
+_divide(_ctx: ptr, x: float) { tint(_ctx, x, 12.0, 1.0, 16.0, tokens.WHITE, tokens.STRONG) }
+
+// ── Lanes' headers ─────────────────────────────────────────────────────────
+
+_headers(_ctx: ptr, ed: *Editor, tl: Timeline) {
+    touch_area(_ctx, "Track headers") { scrolled() callback |_dx: float, dy: float| { editor.scroll_lanes(ed, dy) } }
+    for (i = tl.lanes.len - 1; i >= 0; i--) {
+        l = tl.lanes[i]
+        n = i + 1
+        lane = i
+        tall = editor.lane_height(ed, i)
+        element(_ctx, 0.0, editor.lane_top(ed, i) - ed.scroll_y, editor.HEAD_W - 1.0, tall) {
+            tint(0.0, tall - 1.0, editor.HEAD_W, 1.0, tokens.WHITE, tokens.LINE)
+            ox, oy = window_xy(0.0, 0.0)
+            icon_button(8.0, 6.0, 26.0, 26.0, icons.ROWS, 12.0, l.size != LaneSize.Auto, true, "Row height ${n}") callback { _size_menu(ed, lane, l.size, ox + 8.0, oy + 34.0) }
+            lock = icons.UNLOCK
+            if l.locked { lock = icons.LOCK }
+            icon_button(35.0, 6.0, 26.0, 26.0, lock, 12.0, l.locked, true, "Lock lane ${n}") callback { editor.lane_flag(ed, lane, 2) }
+            eye = icons.EYE
+            if !l.visible { eye = icons.EYE_OFF }
+            icon_button(62.0, 6.0, 26.0, 26.0, eye, 12.0, !l.visible, true, "Hide lane ${n}") callback { editor.lane_flag(ed, lane, 0) }
+            ear = icons.VOLUME
+            if l.muted { ear = icons.VOLUME_OFF }
+            icon_button(89.0, 6.0, 26.0, 26.0, ear, 12.0, l.muted, true, "Mute lane ${n}") callback { editor.lane_flag(ed, lane, 1) }
+            icon_button(editor.HEAD_W - 32.0, 6.0, 26.0, 26.0, icons.MORE, 14.0, false, true, "More of lane ${n}") callback { _more_menu(ed, lane, tl.lanes.len, ox + 100.0, oy + 34.0) }
+        }
+    }
+}
+
+const SIZES[] = ["Auto", "Small", "Medium", "Large"]
+const SIZE_OF[] = [LaneSize.Auto, LaneSize.Small, LaneSize.Medium, LaneSize.Large]
+
+_size_menu(ed: *Editor, lane: int, now: LaneSize, x: float, y: float) {
+    MenuItem[] m = []
+    for (i = 0; i < SIZES.len; i++) { m.push(menu.item(i, SIZES[i], "", SIZE_OF[i] == now)) }
+    editor.open_menu(ed, m, x, y) callback |i: int| { editor.lane_size(ed, lane, SIZE_OF[i]) }
+}
+
+_more_menu(ed: *Editor, lane: int, count: int, x: float, y: float) {
+    MenuItem[] m = []
+    if lane < count - 1 { m.push(menu.item(0, "Move up", "", false)) }
+    if lane > 0 { m.push(menu.item(1, "Move down", "", false)) }
+    m.push(menu.item(2, "Add a track at the bottom", "", false))
+    if count > 1 { m.push(menu.item(3, "Delete", "", false)) }
+    editor.open_menu(ed, m, x, y) callback |i: int| {
+        if i == 0 { editor.move_lane(ed, lane, 1) }
+        if i == 1 { editor.move_lane(ed, lane, -1) }
+        if i == 2 { editor.add_lane(ed, true) }
+        if i == 3 { editor.remove_lane(ed, lane) }
+    }
+}
+
+// ── The ruler and the lanes ────────────────────────────────────────────────
+
+const STEPS[] = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1800, 3600]
+
+_step(px: float) -> int {
+    for s in STEPS { if s * px >= 92.0 { return s } }
+    return 7200
+}
+
+_lanes(_ctx: ptr, ed: *Editor, tl: Timeline) {
+    w = width_of(_ctx)
+    h = height_of(_ctx)
+    sf = surface_of(_ctx)
+    ruler = editor.RULER_H
+    step = _step(ed.px)
+    first = (ed.scroll / step) as int
+    clipped(_ctx, 0.0, 0.0, w, h) callback |all: ptr| {
+        area = element(all, 0.0, ruler, w, h - ruler)
+        touch_area(area, "Lanes") {
+            clicked() callback { editor.select_none(ed) }
+            scrolled() callback |dx: float, dy: float| {
+                if (modifiers_of(sf) & 10) != 0 { editor.zoom_by(ed, _wheel(dy))  return }
+                if dx != 0.0 { editor.scroll_to(ed, ed.scroll + dx / ed.px) }
+                if dy != 0.0 { editor.scroll_lanes(ed, dy) }
+            }
+        }
+        for (i = tl.lanes.len - 1; i >= 0; i--) { tint(area, 0.0, editor.lane_top(ed, i) - ed.scroll_y + editor.lane_height(ed, i) - 1.0, w, 1.0, tokens.WHITE, tokens.LINE) }
+        for (s = first * step; (s - ed.scroll) * ed.px < w; s = s + step) { tint(area, (s - ed.scroll) * ed.px, 0.0, 1.0, h - ruler, tokens.WHITE, tokens.GRID * 0.6) }
+        for (i = 0; i < tl.lanes.len; i++) { _lane(area, ed, tl.lanes[i], i, w, h - ruler) }
+        if ed.dropping > 0 { _drop_mark(area, ed, h - ruler) }
+        if ed.snapped >= 0 { tint(area, editor.x_of(ed, ed.snapped), 0.0, 1.0, h - ruler, tokens.ACCENT, 0.9) }
+    }
+    tint(_ctx, 0.0, 0.0, w, ruler, tokens.RULER, 1.0)
+    tint(_ctx, 0.0, ruler - 1.0, w, 1.0, tokens.WHITE, tokens.LINE)
+    for (s = first * step; (s - ed.scroll) * ed.px < w; s = s + step) {
+        x = (s - ed.scroll) * ed.px
+        tint(_ctx, x, ruler - 8.0, 1.0, 8.0, tokens.WHITE, tokens.GRID * 2.0)
+        text_at(_ctx, x + 5.0, 11.0, model.timecode(tl, s * model.SECOND), tokens.FS_XS, paint.REGULAR, tokens.DIM)
+    }
+    within(element(_ctx, 0.0, 0.0, w, ruler)) { touch_area("Ruler") { dragged() callback |_phase: int, x: float, _y: float| { editor.seek(ed, editor.t_of(ed, x)) } } }
+    at = editor.x_of(ed, editor.playhead(ed))
+    if at >= -1.0 && at <= w {
+        tint(_ctx, at - 0.75, 0.0, 1.5, h, tokens.PLAYHEAD, 1.0)
+        path_icon_in(_ctx, "M0 0H10V6L5 11L0 6z", at - 5.0, 0.0, 10.0, 10.0, 0.0, tokens.PLAYHEAD)
+    }
+}
+
+_wheel(dy: float) -> float { if dy < 0.0 { return 1.15 } return 1.0 / 1.15 }
+
+_drop_mark(_ctx: ptr, ed: *Editor, h: float) {
+    p = editor.project(ed)
+    i = model.media_index(p, ed.dropping)
+    if i < 0 { return }
+    long len = p.media[i].length
+    if len <= 0 { len = 5 * model.SECOND }
+    y = -ed.scroll_y - 44.0
+    tall = 44.0
+    if ed.drop_lane < model.lanes_of(p) { y = editor.lane_top(ed, ed.drop_lane) - ed.scroll_y  tall = editor.lane_height(ed, ed.drop_lane) }
+    if y < 0.0 { tall = tall + y  y = 0.0 }
+    if tall < 6.0 { tall = 6.0 }
+    x = editor.x_of(ed, ed.drop_time)
+    wash(_ctx, x, y + 3.0, model.seconds(len) * ed.px, tall - 7.0, tokens.R_SM, tokens.ACCENT, 0.25)
+    bordered(_ctx, x, y + 3.0, model.seconds(len) * ed.px, tall - 7.0, tokens.R_SM, 1.5, tokens.ACCENT, 1.0)
+}
+
+_lane(_ctx: ptr, ed: *Editor, l: Lane, i: int, w: float, h: float) {
+    y = editor.lane_top(ed, i) - ed.scroll_y
+    tall = editor.lane_height(ed, i)
+    if y > h || y + tall < 0.0 { return }
+    strong = 1.0
+    if !l.visible { strong = 0.45 }
+    faded(_ctx, strong) {
+        for (k = 0; k < l.clips.len; k++) {
+            c = l.clips[k]
+            x = editor.x_of(ed, c.start)
+            cw = model.seconds(c.len) * ed.px
+            if x < w && x + cw > 0.0 { _clip(ed, c, i, l.locked, x, y + 4.0, cw, tall - 9.0, w) }
+        }
+    }
+}
+
+// ── A clip ─────────────────────────────────────────────────────────────────
+
+// Its colour, what is behind its body, and its badge.
+_paint(ed: *Editor, c: Clip) -> (int, int, string) {
+    if c.content == Content.Title { return tokens.TEXT, tokens.TEXT_WELL, icons.TEXT_MARK }
+    if c.content == Content.Shape { return tokens.SHAPE, tokens.SHAPE_WELL, icons.SHAPES }
+    if c.content == Content.Layer { return tokens.LAYER, tokens.LAYER_WELL, icons.SLIDERS }
+    p = editor.project(ed)
+    if !model.has_picture(p, c) { return tokens.AUDIO, tokens.AUDIO_WELL, "" }
+    if p.media[model.media_index(p, c.media)].kind == MediaKind.Image { return tokens.STILL, tokens.STILL_WELL, "" }
+    return tokens.VIDEO, tokens.VIDEO_WELL, ""
+}
+
+_first_line(s: string) -> string {
+    cut = string.index_of(s, "\n")
+    if cut < 0 { return s }
+    return string.substring(s, 0, cut)
+}
+
+_clip(_ctx: ptr, ed: *Editor, c: Clip, lane: int, locked: bool, x: float, y: float, cw: float, h: float, view: float) {
+    p = editor.project(ed)
+    id = c.id
+    name = _first_line(model.clip_name(p, c))
+    mark, well, badge = _paint(ed, c)
+    bar = BAR
+    if c.content != Content.Media { bar = h }       // all of it its name
+    label = "Clip ${name} ${id}"
+    sounded = model.has_sound(p, c) && !c.muted
+    pictured = c.content == Content.Media && model.has_picture(p, c)
+    body = h - bar
+    band = 0.0
+    if body > 0.0 && sounded { band = body  if pictured { band = body * 0.34 } }
+    element(_ctx, x, y, cw, h) {
+        wash(0.0, 0.0, cw, h, tokens.R_SM, well, 1.0)
+        if body > 0.0 {
+            wash(0.0, 0.0, cw, bar + 4.0, tokens.R_SM, mark, 1.0)
+            tint(0.0, bar, cw, 4.0, well, 1.0)
+            if pictured { _strip(ed, c, x, bar, cw, body - band, view) }
+            if band > 0.0 { _wave(ed, c, pictured, x, bar + body - band, cw, band, view) }
+        } else { wash(0.0, 0.0, cw, h, tokens.R_SM, mark, 1.0) }
+        tx = 7.0
+        if badge != "" && cw > 20.0 { icon(badge, 6.0, (bar - 11.0) / 2.0, 11.0, tokens.WHITE)  tx = 22.0 }
+        // The name stays in view as its clip goes off the left.
+        if x < 0.0 { tx = tx - x }
+        if cw - tx > 24.0 { text_elided(tx, bar / 2.0, cw - tx - 7.0, name, tokens.FS_SM, paint.BOLD, tokens.WHITE) }
+        if c.effects.len > 0 && c.content != Content.Layer && cw > 60.0 {
+            wash(cw - 24.0, (bar - 14.0) / 2.0, 20.0, 14.0, tokens.R_XS, 0x000000, 0.25)
+            element(cw - 24.0, 0.0, 20.0, bar) { text_in("fx", 9.0, paint.BOLD, paint.CENTER, tokens.WHITE) }
+        }
+        if c.dissolve > 0 {
+            dw = model.seconds(c.dissolve) * ed.px
+            wash(0.0, 0.0, dw, h, tokens.R_SM, tokens.SEAM, 0.45)
+            line_at(0.0, h, dw, 0.0, 1.2, tokens.WHITE, 0.8)
+        }
+        if editor.is_selected(ed, id) { bordered(0.0, 0.0, cw, h, tokens.R_SM, 2.0, tokens.ACCENT, 1.0) } else { bordered(0.0, 0.0, cw, h, tokens.R_SM, 1.0, mark, 1.0) }
+        if locked { wash(0.0, 0.0, cw, h, tokens.R_SM, tokens.LANE, 0.45)  return }
+        ox, oy = window_xy(0.0, 0.0)
+        sf = scene.surface_of()
+        lanes_y = y
+        touch_area(label) {
+            from_x = 0.0
+            travelled = false
+            adding = false
+            dragged() callback |phase: int, px: float, py: float| {
+                if ed.razor { if phase == scene.DRAG_START { editor.split_at(ed, id, c.start + model.ticks(px / ed.px)) }  return }
+                if phase == scene.DRAG_START {
+                    from_x = px
+                    travelled = false
+                    adding = (modifiers_of(sf) & 11) != 0
+                    if adding { editor.select(ed, id, true)  return }
+                    editor.drag_clip(ed, id, phase, 0, lane)
+                    return
+                }
+                if adding { return }
+                if phase == scene.DRAG_MOVE && !travelled && px - from_x < 4.0 && from_x - px < 4.0 && py > 0.0 && py < h { return }
+                travelled = true
+                editor.drag_clip(ed, id, phase, model.ticks((px - from_x) / ed.px), editor.lane_at_y(ed, lanes_y + py))
+            }
+            clicked() callback { if !ed.razor && (modifiers_of(sf) & 11) == 0 { editor.select_only(ed, id) } }
+            right_clicked() callback |mx: float, my: float| { _clip_menu(ed, c, ox + mx, oy + my) }
+        }
+        if !ed.razor {
+            if band >= 12.0 { _volume_line(ed, c, label, bar + body - band, cw, band) }
+            if band >= 12.0 && cw >= 28.0 && editor.is_selected(ed, id) { _fades(ed, c, label, bar + body - band, cw, band) }
+            if cw >= 18.0 {
+                element(0.0, 0.0, 7.0, h) { touch_area("Start of ${label}") { dragged() callback |phase: int, px: float, _y: float| { _edge(ed, id, phase, px, false) } } }
+                element(cw - 7.0, 0.0, 7.0, h) { touch_area("End of ${label}") { dragged() callback |phase: int, px: float, _y: float| { _edge(ed, id, phase, px, true) } } }
+            }
+        }
+    }
+}
+
+// The areas are 7 wide and pressed near enough their middles.
+_edge(ed: *Editor, id: int, phase: int, px: float, end: bool) {
+    long by = model.ticks((px - 3.5) / ed.px)
+    if end { editor.drag_end_edge(ed, id, phase, by) } else { editor.drag_start_edge(ed, id, phase, by) }
+}
+
+_clip_menu(ed: *Editor, c: Clip, x: float, y: float) {
+    if !editor.is_selected(ed, c.id) { editor.select_only(ed, c.id) }
+    p = editor.project(ed)
+    MenuItem[] m = []
+    m.push(menu.item(0, "Split at playhead", "S", false))
+    m.push(menu.item(1, "Duplicate", "Ctrl+D", false))
+    if model.has_sound(p, c) && model.has_picture(p, c) { m.push(menu.item(2, "Detach audio", "", false)) }
+    m.push(menu.item(3, "Dissolve from the clip before", "", c.dissolve > 0))
+    m.push(menu.rule())
+    m.push(menu.item(4, "Delete", "Del", false))
+    editor.open_menu(ed, m, x, y) callback |i: int| {
+        if i == 0 { editor.split_at_playhead(ed) }
+        if i == 1 { editor.duplicate_selected(ed) }
+        if i == 2 { editor.detach(ed, c.id) }
+        if i == 3 { editor.toggle_dissolve(ed) }
+        if i == 4 { editor.delete_selected(ed) }
+    }
+}
+
+// Pictures of the file along the clip, only those in view. Each is of a moment
+// on a grid as coarse as a tile is long, so that a small zoom asks for none anew.
+_strip(_ctx: ptr, ed: *Editor, c: Clip, x: float, y: float, cw: float, h: float, view: float) {
+    p = editor.project(ed)
+    m = p.media[model.media_index(p, c.media)]
+    if m.width < 1 || m.height < 1 || h < 8.0 { return }
+    tile = h * m.width / m.height
+    if tile < 8.0 { tile = 8.0 }
+    grid = 250
+    while grid * ed.px * 2.0 < tile * 1000.0 { grid = grid * 2 }
+    first = 0
+    if x < 0.0 { first = (-x / tile) as int }
+    clipped(_ctx, 0.0, y, cw, h) callback |root: ptr| {
+        for (i = first; i * tile < cw && x + i * tile < view; i++) {
+            long t = c.start + model.ticks((i + 0.5) * tile / ed.px)
+            if t >= model.clip_end(c) { t = model.clip_end(c) - 1 }
+            ms = (model.source_at(c, t) / (model.SECOND / 1000)) as int / grid * grid
+            if m.kind == MediaKind.Image { ms = 0 }
+            Picture pic = thumbs.thumb(ed.thumbs, m.path, ms, m.width, m.height)
+            if pic.w > 0 { image_at(root, i * tile, 0.0, tile, h, pic.w, pic.h, pic.px) }
+        }
+    }
+}
+
+// Its loudness, in bars 2 wide with 1 between, up from the foot.
+_wave(_ctx: ptr, ed: *Editor, c: Clip, under: bool, x: float, y: float, cw: float, h: float, view: float) {
+    p = editor.project(ed)
+    file = p.media[model.media_index(p, c.media)].path
+    peaks = editor.peaks(ed, c.media, file)
+    ink = tokens.WAVE
+    if under { ink = tokens.WAVE_VIDEO  tint(_ctx, 0.0, y, cw, 1.0, tokens.WHITE, tokens.LINE) }
+    n = peaks.len
+    from = 0.0
+    if x < 0.0 { from = -x }
+    for (i = (from / 3.0) as int; i * 3.0 < cw && x + i * 3.0 < view; i++) {
+        long a = model.source_at(c, c.start + model.ticks(i * 3.0 / ed.px))
+        long b = model.source_at(c, c.start + model.ticks((i + 1) * 3.0 / ed.px))
+        lo = (model.seconds(a) * thumbs.PEAKS_A_SECOND) as int
+        hi = (model.seconds(b) * thumbs.PEAKS_A_SECOND) as int
+        if hi <= lo { hi = lo + 1 }
+        most = 0.0
+        for (k = lo; k < hi && k < n; k++) { if peaks[k] > most { most = peaks[k] } }
+        tall = most * c.volume * (h - 2.0)
+        if tall > h - 2.0 { tall = h - 2.0 }
+        if tall < 1.0 { tall = 1.0 }
+        tint(_ctx, i * 3.0, y + h - 1.0 - tall, 2.0, tall, ink, 0.7)
+    }
+    // The fades, shaded off.
+    _ramp(_ctx, 0.0, y, model.seconds(c.fade_in) * ed.px, h, false)
+    out = model.seconds(c.fade_out) * ed.px
+    _ramp(_ctx, cw - out, y, out, h, true)
+}
+
+_ramp(_ctx: ptr, x: float, y: float, w: float, h: float, falls: bool) {
+    if w < 2.0 { return }
+    for (i = 0.0; i < w; i = i + 2.0) {
+        k = i / w
+        if falls { k = 1.0 - k }
+        tint(_ctx, x + i, y, 2.0, h * (1.0 - k), 0x000000, 0.45)
+    }
+    if falls { line_at(_ctx, x, y, x + w, y + h, 1.0, tokens.WHITE, 0.65) } else { line_at(_ctx, x, y + h, x + w, y, 1.0, tokens.WHITE, 0.65) }
+}
+
+// A line across the sound at its volume, 200% at the top: up is louder.
+_volume_line(_ctx: ptr, ed: *Editor, c: Clip, label: string, y: float, cw: float, h: float) {
+    v = c.volume
+    if v > 2.0 { v = 2.0 }
+    at = y + h * (1.0 - v / 2.0)
+    name = "Volume of ${label}"
+    live = hovering(_ctx, name)
+    strong = 0.7
+    if live { strong = 1.0 }
+    tint(_ctx, 0.0, at - 0.5, cw, 1.0, tokens.WHITE, strong)
+    if live && cw > 50.0 { rectangle(_ctx, 8.0, at - 20.0, 42.0, 16.0, tokens.R_SM, tokens.WHITE) { text_in("${(c.volume * 100.0 + 0.5) as int}%", tokens.FS_SM, paint.BOLD, paint.CENTER, 0x000000) } }
+    element(_ctx, 0.0, at - 5.0, cw, 10.0) {
+        touch_area(name) {
+            from = 0.0
+            dragged() callback |phase: int, _x: float, py: float| {
+                if phase == scene.DRAG_START { from = py  editor.select_only(ed, c.id)  editor.begin_drag(ed)  return }
+                if phase == scene.DRAG_END { editor.end_drag(ed)  return }
+                to = c.volume - (py - from) / h * 2.0
+                if to < 0.0 { to = 0.0 }
+                if to > 2.0 { to = 2.0 }
+                if to > 0.96 && to < 1.04 { to = 1.0 }
+                editor.set_volume(ed, c.id, to)
+            }
+        }
+    }
+}
+
+_fades(_ctx: ptr, ed: *Editor, c: Clip, label: string, y: float, cw: float, h: float) {
+    in_x = model.seconds(c.fade_in) * ed.px
+    if in_x < 11.0 { in_x = 11.0 }
+    out_x = cw - model.seconds(c.fade_out) * ed.px
+    if out_x > cw - 11.0 { out_x = cw - 11.0 }
+    _knob(_ctx, ed, c, "Fade in of ${label}", in_x, y + 6.0, false)
+    _knob(_ctx, ed, c, "Fade out of ${label}", out_x, y + 6.0, true)
+}
+
+_knob(_ctx: ptr, ed: *Editor, c: Clip, name: string, x: float, y: float, out: bool) {
+    element(_ctx, x - 8.0, y - 8.0, 16.0, 16.0) {
+        r = 4.5
+        if hovering(name) { r = 6.0 }
+        circle(8.0, 8.0, r + 1.0, 0x000000)
+        circle(8.0, 8.0, r, tokens.WHITE)
+        touch_area(name) {
+            from = 0.0
+            dragged() callback |phase: int, px: float, _y: float| {
+                if phase == scene.DRAG_START { from = px  editor.begin_drag(ed)  return }
+                if phase == scene.DRAG_END { editor.end_drag(ed)  return }
+                long by = model.ticks((px - from) / ed.px)
+                if out { editor.set_fade(ed, c.id, true, c.fade_out - by) } else { editor.set_fade(ed, c.id, false, c.fade_in + by) }
+            }
+        }
+    }
+}

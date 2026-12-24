@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// title_bar.ae: the menus, the project's name and Export, across the top.
+
+exports ( title_bar )
+
+import scenekit.menu
+import scenekit.menu (MenuItem, window_xy)
+import scenekit.paint
+import scenekit.scene (element, tint, wash, text_in, touch_area, clicked, hovering, width_of)
+import core.document
+import ui.editor
+import ui.editor (Editor)
+import ui.icons
+import ui.tokens
+import ui.widgets (button)
+
+title_bar(_ctx: ptr, ed: @keep *Editor) {
+    w = width_of(_ctx)
+    tint(_ctx, 0.0, 0.0, w, tokens.TITLE_H, tokens.PAGE, 1.0)
+    if !ed.started { return }
+    _menu(_ctx, 8.0, 42.0, "File") callback |x: float, y: float| { _file(ed, x, y) }
+    _menu(_ctx, 52.0, 42.0, "Edit") callback |x: float, y: float| { _edit(ed, x, y) }
+    _menu(_ctx, 96.0, 46.0, "View") callback |x: float, y: float| { _view(ed, x, y) }
+    state = "saved"
+    if editor.is_dirty(ed) { state = "edited" }
+    if ed.path == "" { state = "not saved yet" }
+    element(_ctx, w / 2.0 - 260.0, 0.0, 260.0, tokens.TITLE_H) { text_in(editor.title(ed), tokens.FS, paint.REGULAR, paint.RIGHT, tokens.MUTED) }
+    element(_ctx, w / 2.0 + 7.0, 0.0, 200.0, tokens.TITLE_H) { text_in(state, tokens.FS_XS, paint.REGULAR, paint.LEFT, tokens.DIM) }
+    button(_ctx, w - 88.0, 4.0, 80.0, 24.0, "Export", icons.EXPORT, true, "Export") callback { editor.open_export(ed) }
+}
+
+_menu(_ctx: ptr, x: float, w: float, name: string, open: @keep fn) {
+    box = element(_ctx, x, 4.0, w, 24.0) {
+        ink = tokens.MUTED
+        if hovering(name) { wash(0.0, 0.0, w, 24.0, tokens.R_SM, tokens.FIELD, 1.0)  ink = tokens.FG }
+        text_in(name, tokens.FS, paint.REGULAR, paint.CENTER, ink)
+    }
+    mx, my = window_xy(box, 0.0, 27.0)
+    touch_area(box, name) { clicked() callback { call(open, mx, my) } }
+}
+
+_file(ed: *Editor, x: float, y: float) {
+    MenuItem[] m = []
+    m.push(menu.item(0, "New project…", "Ctrl+N", false))
+    m.push(menu.item(1, "Open project…", "Ctrl+O", false))
+    m.push(menu.rule())
+    m.push(menu.item(2, "Save", "Ctrl+S", false))
+    m.push(menu.item(3, "Save as…", "Ctrl+Shift+S", false))
+    m.push(menu.rule())
+    m.push(menu.item(4, "Import media…", "Ctrl+I", false))
+    m.push(menu.item(5, "Export…", "Ctrl+E", false))
+    editor.open_menu(ed, m, x, y) callback |i: int| {
+        if i == 0 { editor.leave(ed) }
+        if i == 1 { editor.open_project(ed) }
+        if i == 2 { editor.save_project(ed) }
+        if i == 3 { editor.save_as(ed) }
+        if i == 4 { editor.import_media(ed) }
+        if i == 5 { editor.open_export(ed) }
+    }
+}
+
+_edit(ed: *Editor, x: float, y: float) {
+    MenuItem[] m = []
+    m.push(menu.item(0, _said("Undo", document.undo_label(ed.doc)), "Ctrl+Z", false))
+    m.push(menu.item(1, _said("Redo", document.redo_label(ed.doc)), "Ctrl+Shift+Z", false))
+    m.push(menu.rule())
+    m.push(menu.item(2, "Split at playhead", "S", false))
+    m.push(menu.item(3, "Duplicate", "Ctrl+D", false))
+    m.push(menu.item(4, "Delete", "Del", false))
+    m.push(menu.rule())
+    m.push(menu.item(5, "Magnetic timeline", "", ed.magnetic))
+    m.push(menu.item(6, "Snap to edges", "N", ed.snapping))
+    m.push(menu.item(7, "Snap playhead", "", ed.head_snap))
+    editor.open_menu(ed, m, x, y) callback |i: int| {
+        if i == 0 { editor.undo(ed) }
+        if i == 1 { editor.redo(ed) }
+        if i == 2 { editor.split_at_playhead(ed) }
+        if i == 3 { editor.duplicate_selected(ed) }
+        if i == 4 { editor.delete_selected(ed) }
+        if i == 5 { ed.magnetic = !ed.magnetic }
+        if i == 6 { ed.snapping = !ed.snapping }
+        if i == 7 { ed.head_snap = !ed.head_snap }
+        editor.changed(ed)
+    }
+}
+
+_said(verb: string, what: string) -> string {
+    if what == "" { return verb }
+    return "${verb} “${what}”"
+}
+
+_view(ed: *Editor, x: float, y: float) {
+    MenuItem[] m = []
+    m.push(menu.item(0, "Zoom in", "+", false))
+    m.push(menu.item(1, "Zoom out", "-", false))
+    m.push(menu.item(2, "Zoom to fit", "F", false))
+    m.push(menu.rule())
+    m.push(menu.item(3, "Preview: full", "", ed.quality == 1))
+    m.push(menu.item(4, "Preview: half", "", ed.quality == 2))
+    m.push(menu.item(5, "Preview: quarter", "", ed.quality == 4))
+    editor.open_menu(ed, m, x, y) callback |i: int| {
+        if i == 0 { editor.zoom_by(ed, 1.4) }
+        if i == 1 { editor.zoom_by(ed, 1.0 / 1.4) }
+        if i == 2 { editor.fit(ed) }
+        if i == 3 { ed.quality = 1 }
+        if i == 4 { ed.quality = 2 }
+        if i == 5 { ed.quality = 4 }
+        editor.changed(ed)
+    }
+}

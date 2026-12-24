@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// host.ae: the world outside the window: files, FFmpeg's decoders, the
+// platform's dialogs and its clock. The only place this app touches any of them.
+
+exports ( desktop )
+
+import core.model (Media, Project)
+import core.project_file
+import engine.exporter
+import engine.media
+import engine.picture (Picture)
+import soundkit.wav (Sound)
+import std.bytes
+import std.fs
+import std.os
+import std.os (os_getenv)
+import std.string
+import ui
+import ui.editor (Host, Found)
+
+const KEPT: int = 12                 // how many projects are remembered
+
+desktop() -> Host {
+    lib = media.open_library()
+    list = _recent_file()
+    return Host {
+        now: || { return os.now_monotonic_ms() },
+        choose_file: |title: string| { return ui.open_file(title, "") },
+        choose_save: |title: string, name: string| { return ui.save_file(title, name) },
+        probe: |file: string| {
+            m, err = media.probe(lib, file)
+            return Found { media: m, error: err }
+        },
+        picture: |file: string, ms: int, w: int, h: int| { return media.picture_at(lib, file, ms, w, h) },
+        sound: |file: string| { return media.sound_of(lib, file) },
+        load: |file: string| { t, _e = fs.read(file)  return t },
+        save: |p: ptr, file: string| { return project_file.save(p as *Project, file) },
+        recent: || { return _recent(list) },
+        remember: |file: string| { _remember(list, file) },
+        encoder: exporter.ffmpeg()
+    }
+}
+
+// $XDG_CONFIG_HOME/concat-aether/recent: a path to a line, the last opened first.
+_recent_file() -> string {
+    dir = os_getenv("XDG_CONFIG_HOME")
+    if dir != null { return "${dir}/concat-aether/recent" }
+    home = os_getenv("HOME")
+    if home == null { return "" }
+    return "${home}/.config/concat-aether/recent"
+}
+
+// Those that are still there.
+_recent(list: string) -> string[] {
+    string[] out = []
+    text, err = fs.read(list)
+    if err != "" { return out }
+    rest = text
+    while rest != "" {
+        cut = string.index_of(rest, "\n")
+        line = rest
+        if cut >= 0 { line = string.substring(rest, 0, cut)  rest = string.substring(rest, cut + 1, string.length(rest)) } else { rest = "" }
+        if line != "" && fs.file_exists(line) == 1 { out.push(line) }
+    }
+    return out
+}
+
+_remember(list: string, file: string) {
+    if list == "" { return }
+    out = "${file}\n"
+    n = 1
+    for k in _recent(list) { if k != file && n < KEPT { out = "${out}${k}\n"  n = n + 1 } }
+    fs.mkdir_p(string.substring(list, 0, string.length(list) - 7))
+    fs.write_atomic(list, string.bytes(out))
+}

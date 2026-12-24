@@ -1,0 +1,251 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// preview_pane.ae: the picture under the playhead, a box about the clip chosen to
+// move, size and turn it by, and the transport.
+
+exports ( preview_pane, stage_of )
+
+import core.model
+import core.model (Clip, Content, Timeline)
+import engine.compose
+import engine.picture (Picture)
+import scenekit.menu
+import scenekit.menu (MenuItem)
+import scenekit.paint
+import scenekit.scene
+import scenekit.scene (element, clipped, within, rectangle, bordered, tint, wash, circle, line_at, image_at, text_at, text_in, touch_area, clicked, double_clicked, dragged, width_of, height_of, modifiers_of, canvas_of)
+import std.math
+import ui.editor
+import ui.editor (Editor)
+import ui.icons
+import ui.tokens
+import ui.widgets (icon_button, choice, icon)
+
+const HEAD: float = 36.0
+const RAD: float = 0.017453292519943295
+
+preview_pane(_ctx: ptr, ed: @keep *Editor) {
+    w = width_of(_ctx)
+    h = height_of(_ctx)
+    tl = editor.timeline(ed)
+    wash(_ctx, 0.0, 0.0, w, h, tokens.R_LG, tokens.PANEL, 1.0)
+    text_at(_ctx, 14.0, HEAD / 2.0, "Preview", tokens.FS, paint.BOLD, tokens.FG)
+    element(_ctx, 0.0, 0.0, w, HEAD) { text_in("${tl.width} × ${tl.height} · ${editor.rate_text(tl)}", tokens.FS, paint.REGULAR, paint.CENTER, tokens.DIM) }
+    tint(_ctx, 0.0, HEAD, w, 1.0, tokens.WHITE, tokens.LINE)
+    room = h - HEAD - tokens.TRANSPORT_H
+    clipped(_ctx, 0.0, HEAD + 1.0, w, room - 1.0) callback |root: ptr| { _stage(root, ed, tl, w, room - 1.0) }
+    element(_ctx, 0.0, h - tokens.TRANSPORT_H, w, tokens.TRANSPORT_H) { _transport(ed, tl, w) }
+    if ed.notice != "" { _notice(_ctx, ed, w, h - tokens.TRANSPORT_H - 44.0) }
+}
+
+_notice(_ctx: ptr, ed: *Editor, w: float, y: float) {
+    wide = w - 40.0
+    if wide > 520.0 { wide = 520.0 }
+    rectangle(_ctx, (w - wide) / 2.0, y, wide, 32.0, tokens.R, tokens.RAISED) {
+        bordered(0.0, 0.0, wide, 32.0, tokens.R, 1.0, tokens.WHITE, tokens.STRONG)
+        scene.text_elided(12.0, 16.0, wide - 50.0, ed.notice, tokens.FS, paint.REGULAR, tokens.FG)
+        icon_button(wide - 29.0, 4.0, 24.0, 24.0, icons.CLOSE, 12.0, false, true, "Dismiss") callback { editor.notice_off(ed) }
+    }
+}
+
+// The frame in a space `w` by `h`: its corner and its size.
+stage_of(tl: Timeline, w: float, h: float) -> (float, float, float, float) {
+    k = (w - 40.0) / tl.width
+    if (h - 34.0) / tl.height < k { k = (h - 34.0) / tl.height }
+    if k < 0.01 { k = 0.01 }
+    fw = tl.width * k
+    fh = tl.height * k
+    return (w - fw) / 2.0, (h - fh) / 2.0, fw, fh
+}
+
+_stage(_ctx: ptr, ed: *Editor, tl: Timeline, w: float, h: float) {
+    x, y, fw, fh = stage_of(tl, w, h)
+    touch_area(_ctx, "Preview background") { clicked() callback { editor.select_none(ed) } }
+    element(_ctx, x, y, fw, fh) {
+        c_, _px, _py, z = canvas_of()
+        if c_ > 0 {
+            Picture pic = editor.preview(ed, (fw * z) as int, (fh * z) as int)
+            image_at(0.0, 0.0, fw, fh, pic.w, pic.h, pic.px)
+        }
+        if editor.length(ed) <= 0 { text_in("Nothing under the playhead", tokens.FS, paint.REGULAR, paint.CENTER, tokens.DIM) }
+        // What is chosen, by a press where it is drawn: the topmost.
+        long t = editor.playhead(ed)
+        p = editor.project(ed)
+        for l in tl.lanes {
+            if l.visible && !l.locked {
+                for (i = 0; i < l.clips.len; i++) {
+                    c = l.clips[i]
+                    if t >= c.start && t < model.clip_end(c) && c.content != Content.Layer && model.has_picture(p, c) && !editor.is_selected(ed, c.id) {
+                        cx, cy, bw, bh = compose.clip_box(p, c, fw, fh, ed.fonts)
+                        element(cx - bw / 2.0, cy - bh / 2.0, bw, bh) {
+                            id = c.id
+                            sf = scene.surface_of()
+                            touch_area("Pick ${model.clip_name(p, c)}") { clicked() callback { editor.select(ed, id, (modifiers_of(sf) & 11) != 0) } }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    c, one = editor.one_selected(ed)
+    long at = editor.playhead(ed)
+    if one && at >= c.start && at < model.clip_end(c) && c.content != Content.Layer && model.has_picture(editor.project(ed), c) {
+        element(_ctx, x, y, fw, fh) { _box(ed, c, fw, fh) }
+    }
+}
+
+// The box about the clip, with its corners to size it by and a stalk to turn it.
+_box(_ctx: ptr, ed: *Editor, c: Clip, fw: float, fh: float) {
+    p = editor.project(ed)
+    cx, cy, bw, bh = compose.clip_box(p, c, fw, fh, ed.fonts)
+    co = math.cos(c.rotation * RAD)
+    si = math.sin(c.rotation * RAD)
+    hw = bw / 2.0
+    hh = bh / 2.0
+    xs = [-hw, hw, hw, -hw]
+    ys = [-hh, -hh, hh, hh]
+    for (i = 0; i < 4; i++) {
+        j = (i + 1) % 4
+        line_at(_ctx, cx + xs[i] * co - ys[i] * si, cy + xs[i] * si + ys[i] * co, cx + xs[j] * co - ys[j] * si, cy + xs[j] * si + ys[j] * co, 1.5, tokens.ACCENT, 1.0)
+    }
+    element(_ctx, cx - hw, cy - hh, bw, bh) {
+        touch_area("Move in frame") {
+            from_x = 0.0
+            from_y = 0.0
+            dragged() callback |phase: int, mx: float, my: float| {
+                if phase == scene.DRAG_START { from_x = mx  from_y = my  editor.begin_drag(ed)  return }
+                if phase == scene.DRAG_END { editor.end_drag(ed)  return }
+                nx = _catch(c.x + (mx - from_x) / fw, fw)
+                ny = _catch(c.y + (my - from_y) / fh, fh)
+                _shape(ed, "Position", c.id, |k: Clip| { v = k  v.x = nx  v.y = ny  return v })
+            }
+            double_clicked() callback {
+                if c.content == Content.Title { editor.ask(ed, "Text", c.title.text) callback |s: string| { editor.change(ed, "Text", |k: Clip| { v = k  v.title.text = s  return v }) } }
+            }
+        }
+    }
+    for (i = 0; i < 4; i++) {
+        px = cx + xs[i] * co - ys[i] * si
+        py = cy + xs[i] * si + ys[i] * co
+        name = CORNERS[i]
+        element(_ctx, px - 8.0, py - 8.0, 16.0, 16.0) {
+            wash(4.0, 4.0, 8.0, 8.0, 1.5, tokens.ACCENT, 1.0)
+            bordered(4.0, 4.0, 8.0, 8.0, 1.5, 1.0, tokens.ON_ACCENT, 1.0)
+            touch_area("Size by the ${name}") {
+                dragged() callback |phase: int, mx: float, my: float| {
+                    if phase == scene.DRAG_START { editor.begin_drag(ed)  return }
+                    if phase == scene.DRAG_END { editor.end_drag(ed)  return }
+                    // As far from the middle as the pointer is.
+                    dx = px - 8.0 + mx - cx
+                    dy = py - 8.0 + my - cy
+                    s = c.scale * math.sqrt(dx * dx + dy * dy) / math.sqrt(hw * hw + hh * hh)
+                    if s < 0.02 { s = 0.02 }
+                    if s > 20.0 { s = 20.0 }
+                    _shape(ed, "Scale", c.id, |k: Clip| { v = k  v.scale = s  return v })
+                }
+            }
+        }
+    }
+    sx = cx + (hh + 22.0) * si
+    sy = cy - (hh + 22.0) * co
+    line_at(_ctx, cx + hh * si, cy - hh * co, sx, sy, 1.5, tokens.ACCENT, 1.0)
+    element(_ctx, sx - 9.0, sy - 9.0, 18.0, 18.0) {
+        circle(9.0, 9.0, 5.0, tokens.ACCENT)
+        touch_area("Turn") {
+            dragged() callback |phase: int, mx: float, my: float| {
+                if phase == scene.DRAG_START { editor.begin_drag(ed)  return }
+                if phase == scene.DRAG_END { editor.end_drag(ed)  return }
+                a = math.atan2(sx - 9.0 + mx - cx, cy - (sy - 9.0 + my)) / RAD
+                a = math.floor(a + 0.5)
+                for q in [-180.0, -90.0, 0.0, 90.0, 180.0] { if math.abs_float(a - q) < 3.0 { a = q } }
+                _shape(ed, "Turn", c.id, |k: Clip| { v = k  v.rotation = a  return v })
+            }
+        }
+    }
+    said = "${(c.scale * 100.0 + 0.5) as int}% · ${math.floor(c.rotation + 0.5) as int}°"
+    foot = math.abs_float(hw * si) + math.abs_float(hh * co)
+    rectangle(_ctx, cx - 36.0, cy + foot + 9.0, 72.0, 20.0, tokens.R_SM, tokens.ACCENT) { text_in(said, tokens.FS_SM, paint.BOLD, paint.CENTER, tokens.ON_ACCENT) }
+}
+
+const CORNERS[] = ["top left", "top right", "bottom right", "bottom left"]
+
+// Middle, when that near it.
+_catch(v: float, across: float) -> float { if math.abs_float(v) * across < 6.0 { return 0.0 } return v }
+
+_shape(ed: *Editor, label: string, id: int, f: fn) {
+    if !editor.is_selected(ed, id) { return }
+    editor.drag_change(ed, label, f)
+}
+
+// ── Transport ──────────────────────────────────────────────────────────────
+
+_transport(_ctx: ptr, ed: *Editor, tl: Timeline, w: float) {
+    tint(_ctx, 0.0, 0.0, w, 1.0, tokens.WHITE, tokens.LINE)
+    rectangle(_ctx, 10.0, 9.0, 104.0, 28.0, tokens.R_SM, tokens.WELL) {
+        now = model.timecode(tl, editor.playhead(ed))
+        text_in(now, tokens.FS, paint.REGULAR, paint.CENTER, tokens.FG)
+        touch_area("Timecode") {
+            clicked() callback {
+                editor.ask(ed, "Go to", now) callback |s: string| {
+                    long t = model.from_timecode(tl, s)
+                    if t < 0 { editor.say(ed, "“${s}” is not a time") } else { editor.seek(ed, t) }
+                }
+            }
+        }
+    }
+    text_at(_ctx, 122.0, 23.0, "/ ${model.timecode(tl, editor.length(ed))}", tokens.FS, paint.REGULAR, tokens.DIM)
+    mid = w / 2.0 - 70.0
+    if mid < 216.0 { mid = 216.0 }
+    icon_button(_ctx, mid, 9.0, 28.0, 28.0, icons.SKIP_BACK, 15.0, false, true, "To the start") callback { editor.to_start(ed) }
+    icon_button(_ctx, mid + 28.0, 9.0, 28.0, 28.0, icons.STEP_BACK, 15.0, false, true, "Back a frame") callback { editor.step_frames(ed, -1) }
+    face = icons.PLAY
+    word = "Play"
+    if editor.is_playing(ed) { face = icons.PAUSE  word = "Pause" }
+    element(_ctx, mid + 56.0, 9.0, 28.0, 28.0) {
+        icon(face, 6.0, 6.0, 16.0, tokens.ACCENT)
+        touch_area(word) { clicked() callback { editor.toggle_play(ed) } }
+    }
+    icon_button(_ctx, mid + 84.0, 9.0, 28.0, 28.0, icons.STEP_FORWARD, 15.0, false, true, "On a frame") callback { editor.step_frames(ed, 1) }
+    icon_button(_ctx, mid + 112.0, 9.0, 28.0, 28.0, icons.SKIP_FORWARD, 15.0, false, true, "To the end") callback { editor.to_end(ed) }
+    if w > 520.0 {
+        choice(_ctx, w - 172.0, 9.0, 82.0, 28.0, _frame_word(tl), "Frame") callback |x: float, y: float| { _frame_menu(ed, tl, x - 60.0, y) }
+        choice(_ctx, w - 84.0, 9.0, 74.0, 28.0, _quality(ed.quality), "Preview quality") callback |x: float, y: float| { _quality_menu(ed, x - 60.0, y) }
+    }
+}
+
+_quality(q: int) -> string {
+    if q == 1 { return "Full" }
+    if q == 2 { return "Half" }
+    return "Quarter"
+}
+
+_quality_menu(ed: *Editor, x: float, y: float) {
+    MenuItem[] m = []
+    for q in [1, 2, 4] { m.push(menu.item(q, _quality(q), "", ed.quality == q)) }
+    editor.open_menu(ed, m, x, y) callback |i: int| { ed.quality = i  editor.changed(ed) }
+}
+
+_frame_word(tl: Timeline) -> string {
+    for (i = 0; i < editor.FRAME_COUNT; i++) { fw, fh = editor.frame_size(i)  if fw == tl.width && fh == tl.height { return editor.frame_note(i) } }
+    return "Custom"
+}
+
+// The frame, its rate and what is behind everything.
+_frame_menu(ed: *Editor, tl: Timeline, x: float, y: float) {
+    MenuItem[] m = []
+    for (i = 0; i < editor.FRAME_COUNT; i++) { fw, fh = editor.frame_size(i)  m.push(menu.item(i, editor.frame_name(i), editor.frame_note(i), fw == tl.width && fh == tl.height)) }
+    m.push(menu.rule())
+    m.push(menu.item(100, "Frame rate…", editor.rate_text(tl), false))
+    m.push(menu.item(101, "Background…", "#${paint.hex_text(tl.ground)}", false))
+    editor.open_menu(ed, m, x, y) callback |i: int| {
+        if i < 100 { editor.set_frame(ed, i) }
+        if i == 100 {
+            MenuItem[] r = []
+            for (k = 0; k < editor.RATE_COUNT; k++) { r.push(menu.item(k, editor.rate_name(k), "", editor.rate_name(k) == editor.rate_text(tl))) }
+            editor.open_menu(ed, r, x, y) callback |k: int| { editor.set_rate(ed, k) }
+        }
+        if i == 101 { editor.ask_colour(ed, "Background", tl.ground) callback |hex: int| { editor.set_ground(ed, hex) } }
+    }
+}

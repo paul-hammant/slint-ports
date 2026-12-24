@@ -1,0 +1,299 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// media_pane.ae: the bin of files, and beside it everything else that can go on
+// the timeline: titles, shapes, effects, adjustment layers and a transition.
+// A press on one puts it at the playhead; a file can be dragged to its place.
+
+exports ( media_pane )
+
+import core.effects
+import core.model
+import core.model (Clip, Media, MediaKind, ShapeKind)
+import engine.picture (Picture)
+import engine.thumbs
+import scenekit.menu
+import scenekit.menu (MenuItem, window_xy)
+import scenekit.paint
+import scenekit.scene
+import scenekit.scene (element, clipped, within, rectangle, bordered, tint, wash, image_at, text_at, text_in, text_elided, touch_area, clicked, double_clicked, right_clicked, dragged, scrolled, hovering, width_of, height_of)
+import ui.editor
+import ui.editor (Editor, Page)
+import ui.icons
+import ui.tokens
+import ui.widgets (icon, button)
+
+const TABS: float = 50.0
+const SIDE: float = 104.0
+const TILE_W: float = 96.0
+const TILE_H: float = 54.0
+const CELL_W: float = 104.0
+const CELL_H: float = 78.0
+
+const PAGES[] = ["Media", "Text", "Shapes", "Effects", "Adjust", "Transitions"]
+const PAGE_ICONS[] = [icons.FILM, icons.TEXT_MARK, icons.SHAPES, icons.SPARKLE, icons.SLIDERS, icons.TRANSITION]
+const PAGE_OF[] = [Page.Media, Page.Text, Page.Shapes, Page.Effects, Page.Layers, Page.Transitions]
+
+media_pane(_ctx: ptr, ed: @keep *Editor) {
+    w = width_of(_ctx)
+    h = height_of(_ctx)
+    wash(_ctx, 0.0, 0.0, w, h, tokens.R_LG, tokens.PANEL, 1.0)
+    each = (w - 16.0) / PAGES.len
+    for (i = 0; i < PAGES.len; i++) {
+        name = PAGES[i]
+        to = PAGE_OF[i]
+        element(_ctx, 8.0 + each * i, 5.0, each - 2.0, TABS - 10.0) {
+            ink = tokens.MUTED
+            if hovering("${name} page") { ink = tokens.FG }
+            if ed.page == to { wash(0.0, 0.0, each - 2.0, TABS - 10.0, tokens.R_SM, tokens.FIELD, 1.0)  ink = tokens.FG }
+            icon(PAGE_ICONS[i], (each - 16.0) / 2.0, 6.0, 14.0, ink)
+            element(0.0, 22.0, each - 2.0, 16.0) { text_in(name, tokens.FS_SM, paint.REGULAR, paint.CENTER, ink) }
+            touch_area("${name} page") { clicked() callback { ed.page = to  ed.bin_y = 0.0  editor.changed(ed) } }
+        }
+    }
+    tint(_ctx, 0.0, TABS, w, 1.0, tokens.WHITE, tokens.LINE)
+    left = 0.0
+    if ed.page == Page.Media {
+        left = SIDE
+        _filters(_ctx, ed, h)
+        tint(_ctx, SIDE, TABS, 1.0, h - TABS, tokens.WHITE, tokens.LINE)
+    }
+    clipped(_ctx, left + 1.0, TABS + 1.0, w - left - 1.0, h - TABS - 2.0) callback |root: ptr| {
+        touch_area(root, "Bin") {
+            scrolled() callback |_dx: float, dy: float| {
+                ed.bin_y = ed.bin_y + dy
+                if ed.bin_y < 0.0 { ed.bin_y = 0.0 }
+                editor.changed(ed)
+            }
+        }
+        inner = w - left - 1.0
+        element(root, 8.0, 8.0 - ed.bin_y, inner - 16.0, h) {
+            if ed.page == Page.Media { _files(ed, inner - 16.0) }
+            if ed.page == Page.Text { _titles(ed) }
+            if ed.page == Page.Shapes { _shapes(ed, inner - 16.0) }
+            if ed.page == Page.Effects { _effects(ed, inner - 16.0) }
+            if ed.page == Page.Layers { _layers(ed, inner - 16.0) }
+            if ed.page == Page.Transitions { _transitions(ed, inner - 16.0) }
+        }
+    }
+}
+
+const FILTERS[] = ["All media", "Video", "Audio", "Images"]
+
+_wanted(ed: *Editor, m: Media) -> bool {
+    if ed.filter == 1 { return m.kind == MediaKind.Video }
+    if ed.filter == 2 { return m.kind == MediaKind.Audio }
+    if ed.filter == 3 { return m.kind == MediaKind.Image }
+    return true
+}
+
+_count(ed: *Editor, filter: int) -> int {
+    n = 0
+    for m in editor.project(ed).media {
+        if filter == 0 || (filter == 1 && m.kind == MediaKind.Video) || (filter == 2 && m.kind == MediaKind.Audio) || (filter == 3 && m.kind == MediaKind.Image) { n = n + 1 }
+    }
+    return n
+}
+
+_filters(_ctx: ptr, ed: *Editor, h: float) {
+    text_at(_ctx, 12.0, TABS + 18.0, "Media", tokens.FS_SM, paint.REGULAR, tokens.MUTED)
+    for (i = 0; i < FILTERS.len; i++) {
+        name = FILTERS[i]
+        k = i
+        element(_ctx, 5.0, TABS + 31.0 + i * 25.0, SIDE - 10.0, 23.0) {
+            ink = tokens.MUTED
+            if hovering(name) { ink = tokens.FG }
+            if ed.filter == i { wash(0.0, 0.0, SIDE - 10.0, 23.0, tokens.R_SM, tokens.FIELD_ACTIVE, 1.0)  ink = tokens.FG }
+            text_at(16.0, 11.5, name, tokens.FS_SM, paint.REGULAR, ink)
+            n = _count(ed, i)
+            if n > 0 { element(0.0, 0.0, SIDE - 17.0, 23.0) { text_in("${n}", tokens.FS_XS, paint.REGULAR, paint.RIGHT, tokens.DIM) } }
+            touch_area(name) { clicked() callback { ed.filter = k  ed.bin_y = 0.0  editor.changed(ed) } }
+        }
+    }
+}
+
+// ── Files ──────────────────────────────────────────────────────────────────
+
+_files(_ctx: ptr, ed: *Editor, w: float) {
+    element(_ctx, 0.0, 0.0, 96.0, 28.0) {
+        ink = tokens.MUTED
+        if hovering("Import") { ink = tokens.FG }
+        bordered(0.0, 0.0, 96.0, 28.0, tokens.R_SM, 1.0, tokens.WHITE, tokens.STRONG)
+        icon(icons.IMPORT, 14.0, 8.0, 12.0, ink)
+        text_at(33.0, 14.0, "Import", tokens.FS, paint.REGULAR, ink)
+        touch_area("Import") { clicked() callback { editor.import_media(ed) } }
+    }
+    across = (w / CELL_W) as int
+    if across < 1 { across = 1 }
+    n = 0
+    for m in editor.project(ed).media {
+        if _wanted(ed, m) {
+            element(_ctx, (n % across) * CELL_W, 38.0 + (n / across) * CELL_H, TILE_W, CELL_H - 6.0) { _tile(ed, m) }
+            n = n + 1
+        }
+    }
+    if n == 0 {
+        said = "Drop video and audio files here to import them."
+        if editor.project(ed).media.len > 0 { said = "Nothing of that kind in this project." }
+        text_elided(_ctx, 2.0, 58.0, w, said, tokens.FS, paint.REGULAR, tokens.DIM)
+    }
+}
+
+_clock(t: long) -> string {
+    s = (model.seconds(t) + 0.5) as int
+    two = "${s % 60}"
+    if s % 60 < 10 { two = "0${two}" }
+    return "${s / 60}:${two}"
+}
+
+_tile(_ctx: ptr, ed: *Editor, m: Media) {
+    id = m.id
+    wash(_ctx, 0.0, 0.0, TILE_W, TILE_H, tokens.R_SM, tokens.WELL, 1.0)
+    drawn = false
+    if m.kind != MediaKind.Audio {
+        ms = 0
+        if m.length > 0 { ms = (m.length / 10 / (model.SECOND / 1000)) as int }
+        Picture pic = thumbs.thumb(ed.thumbs, m.path, ms, m.width, m.height)
+        if pic.w > 0 {
+            // Its shape kept, over the tile's.
+            pw = TILE_H * pic.w / pic.h
+            clipped(_ctx, 0.0, 0.0, TILE_W, TILE_H) callback |root: ptr| {
+                if pw >= TILE_W { image_at(root, (TILE_W - pw) / 2.0, 0.0, pw, TILE_H, pic.w, pic.h, pic.px) }
+                else { tall = TILE_W * pic.h / pic.w  image_at(root, 0.0, (TILE_H - tall) / 2.0, TILE_W, tall, pic.w, pic.h, pic.px) }
+            }
+            drawn = true
+        }
+    }
+    if !drawn {
+        d = icons.FILM
+        if m.kind == MediaKind.Audio { d = icons.MUSIC }
+        if m.kind == MediaKind.Image { d = icons.IMAGE }
+        icon(_ctx, d, TILE_W / 2.0 - 10.0, TILE_H / 2.0 - 10.0, 20.0, tokens.DIM)
+    }
+    if m.length > 0 {
+        rectangle(_ctx, TILE_W - 33.0, TILE_H - 18.0, 29.0, 14.0, tokens.R_XS, 0x000000) { text_in(_clock(m.length), tokens.FS_XS, paint.BOLD, paint.CENTER, tokens.WHITE) }
+    }
+    if ed.media == id { bordered(_ctx, 0.0, 0.0, TILE_W, TILE_H, tokens.R_SM, 2.0, tokens.ACCENT, 1.0) }
+    text_elided(_ctx, 0.0, TILE_H + 10.0, TILE_W, m.name, tokens.FS_SM, paint.REGULAR, tokens.MUTED)
+    ox, oy = window_xy(_ctx, 0.0, 0.0)
+    touch_area(_ctx, "File ${m.name}") {
+        dragged() callback |phase: int, x: float, y: float| {
+            if phase == scene.DRAG_START { ed.media = id  editor.changed(ed) }
+            if phase == scene.DRAG_MOVE { editor.drop_media(ed, id, ox + x, oy + y) }
+            if phase == scene.DRAG_END { editor.drop_done(ed) }
+        }
+        double_clicked() callback { editor.add_to_timeline(ed, id) }
+        right_clicked() callback |x: float, y: float| {
+            MenuItem[] items = []
+            items.push(menu.item(0, "Add at playhead", "", false))
+            items.push(menu.item(1, "Remove from project", "", false))
+            editor.open_menu(ed, items, ox + x, oy + y) callback |i: int| {
+                if i == 0 { editor.add_to_timeline(ed, id) }
+                if i == 1 { editor.remove_media(ed, id) }
+            }
+        }
+    }
+    if hovering(_ctx, "File ${m.name}") || hovering(_ctx, "Add ${m.name}") {
+        rectangle(_ctx, 4.0, 4.0, 20.0, 20.0, tokens.R_SM, tokens.ACCENT) {
+            icon(icons.PLUS, 4.0, 4.0, 12.0, tokens.ON_ACCENT)
+            touch_area("Add ${m.name}") { clicked() callback { editor.add_to_timeline(ed, id) } }
+        }
+    }
+}
+
+// ── The rest ───────────────────────────────────────────────────────────────
+
+_card(_ctx: ptr, x: float, y: float, w: float, h: float, name: string, press: @keep fn) -> ptr {
+    fill = tokens.WELL
+    if hovering(_ctx, name) { fill = tokens.FIELD }
+    box = rectangle(_ctx, x, y, w, h, tokens.R_SM, fill)
+    touch_area(box, name) { clicked() callback { call(press) } }
+    return box
+}
+
+const TITLES[] = ["Title", "Subtitle", "Lower third", "Caption"]
+const TITLE_SIZE[] = [0.12, 0.07, 0.05, 0.045]
+const TITLE_SHOWN[] = [20.0, 15.0, 13.0, 12.0]
+
+_titles(_ctx: ptr, ed: *Editor) {
+    for (i = 0; i < TITLES.len; i++) {
+        k = i
+        within(_card(_ctx, (i % 2) * 150.0, (i / 2) * 74.0, 142.0, 66.0, "Add ${TITLES[i]}", || { _place_title(ed, k) })) {
+            weight = paint.REGULAR
+            if k < 2 { weight = paint.BOLD }
+            if k == 2 { tint(12.0, 24.0, 2.0, 18.0, tokens.ACCENT, 1.0) }
+            text_in(TITLES[k], TITLE_SHOWN[k], weight, paint.CENTER, tokens.FG)
+        }
+    }
+}
+
+_place_title(ed: *Editor, k: int) {
+    editor.add_title(ed, TITLES[k], |c: Clip| {
+        v = c
+        v.title.size = TITLE_SIZE[k]
+        v.title.bold = k < 2
+        if k == 2 { v.y = 0.32  v.x = -0.25 }
+        if k == 3 { v.y = 0.4  v.title.plate = 0x000000 }
+        return v
+    })
+}
+
+const SHAPES[] = ["Square", "Circle", "Triangle", "Parallelogram", "Trapezoid", "Line", "Arrow", "Polygon", "Star", "Heart"]
+const SHAPE_KINDS[] = [ShapeKind.Square, ShapeKind.Circle, ShapeKind.Triangle, ShapeKind.Parallelogram, ShapeKind.Trapezoid, ShapeKind.Line, ShapeKind.Arrow, ShapeKind.Polygon, ShapeKind.Star, ShapeKind.Heart]
+// As they look, in a box of 24.
+const SHAPE_PATHS[] = [
+    "M4 4h16v16H4z", "M3 12a9 9 0 1 0 18 0a9 9 0 1 0 -18 0", "M12 4L21 20H3z", "M8 6H22L16 18H2z", "M7 6H17L22 18H2z", "M3 12H21",
+    "M3 12H20 M14 6l6 6-6 6", "M7.5 4.2H16.5L21 12L16.5 19.8H7.5L3 12z", "M12 3L14.6 9.2L21.4 9.8L16.3 14.2L17.8 20.8L12 17.3L6.2 20.8L7.7 14.2L2.6 9.8L9.4 9.2z",
+    "M12 20.5C5 15.5 3 12 3 8.8A4.6 4.6 0 0 1 12 7A4.6 4.6 0 0 1 21 8.8C21 12 19 15.5 12 20.5z"
+]
+
+_shapes(_ctx: ptr, ed: *Editor, w: float) {
+    across = (w / 80.0) as int
+    if across < 1 { across = 1 }
+    for (i = 0; i < SHAPES.len; i++) {
+        kind = SHAPE_KINDS[i]
+        d = SHAPE_PATHS[i]
+        name = SHAPES[i]
+        within(_card(_ctx, (i % across) * 80.0, (i / across) * 78.0, 74.0, 72.0, "Add ${name}", || { editor.add_shape(ed, kind) })) {
+            icon(d, 23.0, 12.0, 28.0, tokens.SHAPE)
+            element(0.0, 48.0, 74.0, 20.0) { text_in(name, tokens.FS_XS, paint.REGULAR, paint.CENTER, tokens.MUTED) }
+        }
+    }
+}
+
+_effects(_ctx: ptr, ed: *Editor, w: float) {
+    c, one = editor.one_selected(ed)
+    said = "Goes on a layer of its own, over everything beneath."
+    if one { said = "Goes on ${model.clip_name(editor.project(ed), c)}." }
+    text_elided(_ctx, 2.0, 8.0, w, said, tokens.FS_SM, paint.REGULAR, tokens.DIM)
+    for (i = 0; i < effects.EFFECT_COUNT; i++) {
+        package = effects.package_of(i)
+        k = i
+        within(_card(_ctx, 0.0, 22.0 + i * 46.0, w, 41.0, "Add ${effects.name_of(i)}", || { editor.add_effect_or_layer(ed, package) })) {
+            text_at(11.0, 14.0, effects.name_of(k), tokens.FS, paint.BOLD, tokens.FG)
+            text_elided(11.0, 29.0, w - 90.0, effects.note_of(k), tokens.FS_SM, paint.REGULAR, tokens.MUTED)
+            element(0.0, 0.0, w - 11.0, 41.0) { text_in(effects.group_of(k), tokens.FS_XS, paint.REGULAR, paint.RIGHT, tokens.DIM) }
+        }
+    }
+}
+
+_layers(_ctx: ptr, ed: *Editor, w: float) {
+    within(_card(_ctx, 0.0, 0.0, w, 66.0, "Add Adjustment layer", || { editor.add_layer(ed, "") })) {
+        wash(10.0, 12.0, 56.0, 42.0, tokens.R_SM, tokens.LAYER_WELL, 1.0)
+        icon(icons.SLIDERS, 28.0, 23.0, 20.0, tokens.LAYER)
+        text_at(78.0, 20.0, "Adjustment layer", tokens.FS, paint.BOLD, tokens.FG)
+        text_elided(78.0, 37.0, w - 88.0, "Grades everything beneath it for as long as it runs.", tokens.FS_SM, paint.REGULAR, tokens.MUTED)
+        text_elided(78.0, 51.0, w - 88.0, "Place it, add effects to it, and trim it to its span.", tokens.FS_SM, paint.REGULAR, tokens.MUTED)
+    }
+}
+
+_transitions(_ctx: ptr, ed: *Editor, w: float) {
+    within(_card(_ctx, 0.0, 0.0, w, 66.0, "Add Dissolve", || { editor.toggle_dissolve(ed) })) {
+        wash(10.0, 12.0, 34.0, 42.0, tokens.R_SM, tokens.VIDEO, 1.0)
+        wash(32.0, 12.0, 34.0, 42.0, tokens.R_SM, tokens.SEAM, 0.7)
+        text_at(78.0, 20.0, "Dissolve", tokens.FS, paint.BOLD, tokens.FG)
+        text_elided(78.0, 37.0, w - 88.0, "The clip chosen melts in from the one it meets.", tokens.FS_SM, paint.REGULAR, tokens.MUTED)
+        text_elided(78.0, 51.0, w - 88.0, "Press again to take it out.", tokens.FS_SM, paint.REGULAR, tokens.MUTED)
+    }
+}

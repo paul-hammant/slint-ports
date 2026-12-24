@@ -28,6 +28,7 @@ app() {    # app part port
     fi
     export AETHER_UI_TEST_PORT="$2" AETHER_UI_NO_ANIMATION=1 LIBGL_ALWAYS_SOFTWARE=1 GTK_A11Y=none
     export FONTCONFIG_FILE="$ROOT/$1/assets/fonts.conf" SPEC_OUT="$OUT/$1-files"
+    export XDG_CONFIG_HOME="$OUT/$1-files/config"
     rm -rf "$SPEC_OUT"; mkdir -p "$SPEC_OUT"
     exec 9<> <(:)
     Xvfb -displayfd 9 -screen 0 1700x1100x24 >/dev/null 2>&1 & local xvfb=$!

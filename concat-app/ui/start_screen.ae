@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// start_screen.ae: before a project: a new one of some shape and rate, one from a
+// file, or one opened lately.
+
+exports ( start_screen )
+
+import scenekit.menu
+import scenekit.menu (MenuItem)
+import scenekit.paint
+import scenekit.scene (element, column, stacked, gap, within, rectangle, bordered, tint, wash, text_at, text_in, text_elided, touch_area, clicked, hovering, width_of, height_of)
+import std.path
+import ui.editor
+import ui.editor (Editor)
+import ui.icons
+import ui.tokens
+import ui.widgets (icon, icon_button, button, choice)
+
+const GROUND: int = 0x0e0e10
+const CARD: int = 0x161619
+
+start_screen(_ctx: ptr, ed: @keep *Editor, demo: @keep fn) {
+    w = width_of(_ctx)
+    h = height_of(_ctx)
+    tint(_ctx, 0.0, 0.0, w, h, GROUND, 1.0)
+    touch_area(_ctx, "Start screen")
+    left = (w - 880.0) / 2.0
+    top = (h - 520.0) / 2.0
+    if top < 20.0 { top = 20.0 }
+    text_at(_ctx, left, top + 12.0, "Welcome", 24.0, paint.BOLD, tokens.FG)
+    text_at(_ctx, left, top + 40.0, "A free video editor that runs entirely on this machine.", tokens.FS_LG, paint.REGULAR, tokens.MUTED)
+    element(_ctx, left, top + 70.0, 430.0, 420.0) { _new(ed, demo) }
+    element(_ctx, left + 450.0, top + 70.0, 430.0, 420.0) { _lately(ed) }
+    if ed.notice != "" {
+        rectangle(_ctx, left, top + 506.0, 880.0, 32.0, tokens.R, tokens.RAISED) {
+            text_elided(12.0, 16.0, 830.0, ed.notice, tokens.FS, paint.REGULAR, tokens.FG)
+            icon_button(851.0, 4.0, 24.0, 24.0, icons.CLOSE, 12.0, false, true, "Dismiss") callback { editor.notice_off(ed) }
+        }
+    }
+}
+
+_new(_ctx: ptr, ed: *Editor, demo: @keep fn) {
+    wash(_ctx, 0.0, 0.0, 430.0, 420.0, tokens.R_LG, CARD, 1.0)
+    text_at(_ctx, 18.0, 25.0, "New project", tokens.FS_LG, paint.BOLD, tokens.FG)
+    text_at(_ctx, 18.0, 46.0, "Pick a shape and a frame rate", tokens.FS, paint.REGULAR, tokens.MUTED)
+    for (i = 0; i < editor.FRAME_COUNT; i++) {
+        k = i
+        name = editor.frame_name(i)
+        fw, fh = editor.frame_size(i)
+        element(_ctx, 18.0 + (i % 4) * 100.0, 66.0 + (i / 4) * 116.0, 94.0, 108.0) {
+            fill = 0x101013
+            if hovering(name) { fill = 0x26262b }
+            wash(0.0, 0.0, 94.0, 108.0, tokens.R, fill, 1.0)
+            if ed.new_frame == k { bordered(0.0, 0.0, 94.0, 108.0, tokens.R, 1.5, tokens.ACCENT, 1.0) }
+            // The shape itself, in 50 by 50.
+            s = 50.0 / fw
+            if fh > fw { s = 50.0 / fh }
+            bordered(47.0 - fw * s / 2.0, 34.0 - fh * s / 2.0, fw * s, fh * s, 2.0, 1.5, tokens.FG, 0.8)
+            element(0.0, 64.0, 94.0, 18.0) { text_in(editor.frame_note(k), tokens.FS, paint.BOLD, paint.CENTER, tokens.FG) }
+            element(0.0, 82.0, 94.0, 16.0) { text_in(name, tokens.FS_XS, paint.REGULAR, paint.CENTER, tokens.DIM) }
+            touch_area(name) { clicked() callback { ed.new_frame = k  editor.changed(ed) } }
+        }
+    }
+    text_at(_ctx, 18.0, 320.0, "Frame rate", tokens.FS, paint.REGULAR, tokens.MUTED)
+    choice(_ctx, 290.0, 306.0, 122.0, 28.0, editor.rate_name(ed.new_rate), "Frame rate") callback |x: float, y: float| {
+        MenuItem[] m = []
+        for (i = 0; i < editor.RATE_COUNT; i++) { m.push(menu.item(i, editor.rate_name(i), "", i == ed.new_rate)) }
+        editor.open_menu(ed, m, x, y - 330.0) callback |i: int| { ed.new_rate = i  editor.changed(ed) }
+    }
+    button(_ctx, 18.0, 368.0, 190.0, 34.0, "Create", icons.PLUS, true, "Create project") callback { editor.new_project(ed) }
+    button(_ctx, 222.0, 368.0, 190.0, 34.0, "Look round a demo", icons.SPARKLE, false, "Open the demo") callback { call(demo) }
+}
+
+_lately(_ctx: ptr, ed: *Editor) {
+    wash(_ctx, 0.0, 0.0, 430.0, 420.0, tokens.R_LG, CARD, 1.0)
+    text_at(_ctx, 18.0, 25.0, "Recent projects", tokens.FS_LG, paint.BOLD, tokens.FG)
+    button(_ctx, 292.0, 12.0, 122.0, 28.0, "Open project", icons.FOLDER, false, "Open project") callback { editor.open_project(ed) }
+    f = ed.host.recent
+    string[] files = call(f)
+    if files.len == 0 {
+        element(_ctx, 0.0, 170.0, 430.0, 20.0) { text_in("No projects yet", tokens.FS_LG, paint.BOLD, paint.CENTER, tokens.MUTED) }
+        element(_ctx, 0.0, 192.0, 430.0, 20.0) { text_in("Everything you make or open shows up here.", tokens.FS, paint.REGULAR, paint.CENTER, tokens.DIM) }
+        return
+    }
+    for (i = 0; i < files.len && i < 7; i++) {
+        file = files[i]
+        element(_ctx, 10.0, 52.0 + i * 51.0, 410.0, 47.0) {
+            if hovering("Recent ${file}") { wash(0.0, 0.0, 410.0, 47.0, tokens.R, 0x26262b, 1.0) }
+            icon(icons.FILM, 12.0, 15.0, 17.0, tokens.ACCENT)
+            text_elided(42.0, 16.0, 350.0, path.basename(file), tokens.FS, paint.BOLD, tokens.FG)
+            text_elided(42.0, 32.0, 350.0, path.dirname(file), tokens.FS_SM, paint.REGULAR, tokens.DIM)
+            touch_area("Recent ${file}") { clicked() callback { editor.open_named(ed, file) } }
+        }
+    }
+}

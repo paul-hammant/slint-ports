@@ -1,0 +1,156 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// widgets.ae: the controls the panes are made of. Each draws the value it is
+// given and reports what was asked of it; none keeps a value.
+
+exports ( icon, icon_button, button, choice, switch_, rail, value_box, segments, swatch, unit, near, SEGMENT_H )
+
+import scenekit.menu (window_xy)
+import scenekit.paint
+import scenekit.scene
+import scenekit.scene (element, rectangle, bordered, faded, text_at, text_in, text_elided, path_icon_in, circle,
+    tint, wash, touch_area, clicked, double_clicked, dragged, width_of, height_of, hovering)
+import ui.icons
+import ui.tokens
+
+// One of Lucide's, at its own weight.
+icon(_ctx: ptr, d: string, x: float, y: float, size: float, hex: int) {
+    width = 1.9 * size / 24.0
+    if d == icons.PLAY || d == icons.PAUSE || d == icons.MORE { width = 0.0 }
+    path_icon_in(_ctx, d, x, y, size, 24.0, width, hex)
+}
+
+icon_button(_ctx: ptr, x: float, y: float, w: float, h: float, d: string, size: float, on: bool, enabled: bool, label: string, press: @keep fn) {
+    element(_ctx, x, y, w, h) {
+        ink = tokens.FG
+        if hovering(label) && enabled { wash(0.0, 0.0, w, h, tokens.R_SM, tokens.FIELD, 1.0) }
+        if on { wash(0.0, 0.0, w, h, tokens.R_SM, tokens.WELL, 1.0)  ink = tokens.ACCENT }
+        strong = 1.0
+        if !enabled { strong = 0.35 }
+        faded(strong) { icon(d, (w - size) / 2.0, (h - size) / 2.0, size, ink) }
+        if enabled { touch_area(label) { clicked() callback { call(press) } } }
+    }
+}
+
+button(_ctx: ptr, x: float, y: float, w: float, h: float, text: string, d: string, primary: bool, label: string, press: @keep fn) {
+    fill = tokens.FIELD
+    ink = tokens.FG
+    if hovering(_ctx, label) { fill = tokens.FIELD_HOVER }
+    if primary { fill = tokens.ACCENT  ink = tokens.ON_ACCENT  if hovering(_ctx, label) { fill = tokens.ACCENT_HOVER } }
+    rectangle(_ctx, x, y, w, h, tokens.R_SM, fill) {
+        if d != "" {
+            icon(d, 10.0, (h - 12.0) / 2.0, 12.0, ink)
+            element(20.0, 0.0, w - 26.0, h) { text_in(text, tokens.FS, paint.BOLD, paint.CENTER, ink) }
+        } else { text_in(text, tokens.FS, paint.BOLD, paint.CENTER, ink) }
+        touch_area(label) { clicked() callback { call(press) } }
+    }
+}
+
+// What is chosen, and a chevron. `open` is |x, y| { }: put a menu there, a point
+// of the window under the box.
+choice(_ctx: ptr, x: float, y: float, w: float, h: float, text: string, label: string, open: @keep fn) {
+    fill = tokens.FIELD
+    if hovering(_ctx, label) { fill = tokens.FIELD_HOVER }
+    box = rectangle(_ctx, x, y, w, h, tokens.R_SM, fill) {
+        text_elided(9.0, h / 2.0, w - 30.0, text, tokens.FS, paint.REGULAR, tokens.FG)
+        icon(icons.CHEVRON_DOWN, w - 19.0, (h - 11.0) / 2.0, 11.0, tokens.MUTED)
+    }
+    at_x, at_y = window_xy(box, 0.0, h + 3.0)
+    touch_area(box, label) { clicked() callback { call(open, at_x, at_y) } }
+}
+
+switch_(_ctx: ptr, x: float, y: float, on: bool, label: string, press: @keep fn) {
+    element(_ctx, x, y, 30.0, 18.0) {
+        fill = tokens.FIELD_ACTIVE
+        knob = 0x232327
+        at = 9.0
+        if on { fill = tokens.ACCENT  knob = tokens.ON_ACCENT  at = 21.0 }
+        wash(0.0, 0.0, 30.0, 18.0, 9.0, fill, 1.0)
+        circle(at, 9.0, 6.5, knob)
+        touch_area(label) { clicked() callback { call(press) } }
+    }
+}
+
+// A line to drag along: `pos` 0 to 1, `move` is |pos: float, phase: int| { }.
+rail(_ctx: ptr, x: float, y: float, w: float, pos: float, label: string, move: @keep fn, reset: @keep fn) {
+    element(_ctx, x, y, w, 26.0) {
+        room = w - 11.0
+        wash(0.0, 11.0, w, 4.0, 2.0, tokens.WELL, 1.0)
+        wash(0.0, 11.0, 5.5 + room * pos, 4.0, 2.0, tokens.ACCENT, 1.0)
+        tall = 18.0
+        if hovering(label) { tall = 20.0 }
+        wash(room * pos, 13.0 - tall / 2.0, 11.0, tall, tokens.R_XS, tokens.GRIP, 1.0)
+        bordered(room * pos, 13.0 - tall / 2.0, 11.0, tall, tokens.R_XS, 1.0, 0x000000, 0.5)
+        touch_area(label) {
+            dragged() callback |phase: int, px: float, _y: float| { call(move, unit((px - 5.5) / room), phase) }
+            double_clicked() callback { call(reset) }
+        }
+    }
+}
+
+// A number in a well, its unit beside it. Dragging along it changes it: `scrub`
+// is |by: float, phase: int| { }, the units moved since it was pressed. A double
+// click asks for one to be typed.
+value_box(_ctx: ptr, x: float, y: float, w: float, text: string, mark: string, label: string, scrub: @keep fn, type_: @keep fn) {
+    element(_ctx, x, y, w, 26.0) {
+        fill = tokens.FIELD
+        if hovering(label) { fill = tokens.FIELD_HOVER }
+        wash(0.0, 0.0, w, 26.0, tokens.R_SM, fill, 1.0)
+        room = w
+        if mark != "" {
+            room = w - 24.0
+            wash(room, 0.0, 24.0, 26.0, tokens.R_SM, tokens.WELL, 1.0)
+            tint(room, 0.0, 6.0, 26.0, tokens.WELL, 1.0)
+            element(room, 0.0, 24.0, 26.0) { text_in(mark, tokens.FS_SM, paint.REGULAR, paint.CENTER, tokens.DIM) }
+        }
+        text_at(8.0, 13.0, text, tokens.FS, paint.REGULAR, tokens.FG)
+        from = 0.0
+        touch_area(label) {
+            dragged() callback |phase: int, px: float, _y: float| {
+                if phase == scene.DRAG_START { from = px }
+                call(scrub, px - from, phase)
+            }
+            double_clicked() callback { call(type_) }
+        }
+    }
+}
+
+const SEGMENT_H: float = 26.0
+
+// Names side by side, one of them chosen. `pick` is |i: int| { }.
+segments(_ctx: ptr, x: float, y: float, w: float, names: string[], on: int, pick: @keep fn) {
+    n = names.len
+    element(_ctx, x, y, w, SEGMENT_H) {
+        wash(0.0, 0.0, w, SEGMENT_H, tokens.R_SM, tokens.WELL, 1.0)
+        bordered(0.0, 0.0, w, SEGMENT_H, tokens.R_SM, 1.0, tokens.WHITE, tokens.LINE)
+        each = (w - 4.0) / n
+        for (i = 0; i < n; i++) {
+            name = names[i]
+            element(2.0 + each * i, 2.0, each, SEGMENT_H - 4.0) {
+                ink = tokens.MUTED
+                if i == on { wash(0.0, 0.0, each, SEGMENT_H - 4.0, tokens.R_XS, tokens.FIELD_ACTIVE, 1.0)  ink = tokens.FG }
+                text_in(name, tokens.FS, paint.REGULAR, paint.CENTER, ink)
+                k = i
+                touch_area(name) { clicked() callback { call(pick, k) } }
+            }
+        }
+    }
+}
+
+swatch(_ctx: ptr, x: float, y: float, size: float, hex: int, label: string, press: @keep fn) {
+    element(_ctx, x, y, size, size) {
+        if hex >= 0 { wash(0.0, 0.0, size, size, tokens.R_XS, hex, 1.0) } else { icon(icons.CLOSE, 5.0, 5.0, size - 10.0, tokens.DIM) }
+        bordered(0.0, 0.0, size, size, tokens.R_XS, 1.0, tokens.WHITE, tokens.STRONG)
+        touch_area(label) { clicked() callback { call(press) } }
+    }
+}
+
+unit(v: float) -> float {
+    if v < 0.0 { return 0.0 }
+    if v > 1.0 { return 1.0 }
+    return v
+}
+
+near(a: float, b: float) -> bool { d = a - b  return d < 0.0005 && d > -0.0005 }

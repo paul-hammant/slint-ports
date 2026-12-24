@@ -41,8 +41,49 @@ _smoothstep(a: float, b: float, x: float) -> float {
     return t * t * (3.0 - 2.0 * t)
 }
 
-// One colour of the picture, (u, v) from 0 to 1 across and down it. An effect
-// that looks at more than one pixel leaves a colour as it is here.
+// The effects that work on a screen's levels and not in light, as the eye sees
+// them, with their settings read once for a whole picture.
+enum Kind { None, Saturation, Mono, Vignette }
+struct Look { kind: Kind  a: float  b: float  c: float }
+
+_look(e: Effect) -> Look {
+    if e.package == "concat.saturation" {
+        s = effects.value_of(e, "amount") / 100.0
+        k = (1.0 + s) * (1.0 + s)
+        if s > 0.0 { k = 1.0 + 2.0 * s }
+        return Look { kind: Kind.Saturation, a: k, b: 0.0, c: 0.0 }
+    }
+    if e.package == "concat.mono" {
+        f = effects.value_of(e, "colour") / 100.0
+        return Look { kind: Kind.Mono, a: 0.3 + 0.35 * f, b: 0.11 - 0.05 * f, c: effects.value_of(e, "contrast") / 100.0 * 0.8 }
+    }
+    if e.package == "concat.vignette" {
+        s = effects.value_of(e, "strength") / 100.0
+        return Look { kind: Kind.Vignette, a: 1.4 - s * 0.9, b: 1.6 - s * 0.3, c: 0.4 + 0.6 * s }
+    }
+    return Look { kind: Kind.None, a: 0.0, b: 0.0, c: 0.0 }
+}
+
+_levels(l: Look, r: float, g: float, b: float, u: float, v: float) -> (float, float, float) {
+    if l.kind == Kind.Saturation {
+        y = _luma(r, g, b)
+        return y + (r - y) * l.a, y + (g - y) * l.a, y + (b - y) * l.a
+    }
+    if l.kind == Kind.Mono {
+        o = _s_curve(r * l.a + g * (1.0 - l.a - l.b) + b * l.b, l.c)
+        return o, o, o
+    }
+    if l.kind == Kind.Vignette {
+        dx = (u - 0.5) * 2.0
+        dy = (v - 0.5) * 2.0
+        k = 1.0 - _smoothstep(l.a, l.b, math.sqrt(dx * dx + dy * dy)) * l.c
+        return r * k, g * k, b * k
+    }
+    return r, g, b
+}
+
+// One colour of the picture in light, (u, v) from 0 to 1 across and down it. An
+// effect that looks at more than one pixel leaves a colour as it is here.
 shade(e: Effect, r: float, g: float, b: float, u: float, v: float) -> (float, float, float) {
     if e.package == "concat.exposure" {
         k = math.pow(2.0, effects.value_of(e, "stops"))
@@ -52,37 +93,11 @@ shade(e: Effect, r: float, g: float, b: float, u: float, v: float) -> (float, fl
         k = 1.0 + effects.value_of(e, "amount") / 100.0
         return _contrast(r, k), _contrast(g, k), _contrast(b, k)
     }
-    if e.package == "concat.saturation" {
-        s = effects.value_of(e, "amount") / 100.0
-        k = (1.0 + s) * (1.0 + s)
-        if s > 0.0 { k = 1.0 + 2.0 * s }
-        // By the display's levels, not in light: as the eye sees them.
-        dr = to_display(r)
-        dg = to_display(g)
-        db = to_display(b)
-        y = _luma(dr, dg, db)
-        return to_light(y + (dr - y) * k), to_light(y + (dg - y) * k), to_light(y + (db - y) * k)
-    }
-    if e.package == "concat.mono" {
-        f = effects.value_of(e, "colour") / 100.0
-        wr = 0.3 + 0.35 * f
-        wb = 0.11 - 0.05 * f
-        y = to_display(r) * wr + to_display(g) * (1.0 - wr - wb) + to_display(b) * wb
-        o = to_light(_s_curve(y, effects.value_of(e, "contrast") / 100.0 * 0.8))
-        return o, o, o
-    }
-    if e.package == "concat.vignette" {
-        s = effects.value_of(e, "strength") / 100.0
-        dx = (u - 0.5) * 2.0
-        dy = (v - 0.5) * 2.0
-        fall = _smoothstep(1.4 - s * 0.9, 1.6 - s * 0.3, math.sqrt(dx * dx + dy * dy))
-        k = math.pow(1.0 - fall * (0.4 + 0.6 * s), 2.4)
-        return r * k, g * k, b * k
-    }
-    return r, g, b
+    l = _look(e)
+    if l.kind == Kind.None { return r, g, b }
+    x, y, z = _levels(l, to_display(r), to_display(g), to_display(b), u, v)
+    return to_light(x), to_light(y), to_light(z)
 }
-
-const STEPS: int = 4095
 
 // The effect over the whole picture. `scale` is how many of its pixels there
 // are to one of the timeline's, so a blur looks the same in a small preview.
@@ -93,39 +108,36 @@ apply(p: Picture, e: Effect, scale: float) {
         return
     }
     if e.package == "concat.pixelate" { _pixelate(p, effects.value_of(e, "size") * scale)  return }
-    light = make([]float, 256)
-    for (i = 0; i < 256; i++) { light[i] = to_light(i / 255.0) }
-    screen = make([]byte, STEPS + 1)
-    // Finer in the dark, where a step of light is a bigger step to look at.
-    for (i = 0; i <= STEPS; i++) { s = i / (STEPS * 1.0)  screen[i] = (to_display(s * s) * 255.0 + 0.5) as int as byte }
     px = p.px
     // Each channel by itself: worked out once for its 256 values.
     if e.package == "concat.exposure" || e.package == "concat.contrast" {
         table = make([]byte, 256)
-        for (i = 0; i < 256; i++) { v, _g, _b = shade(e, light[i], 0.0, 0.0, 0.5, 0.5)  table[i] = _byte(screen, v) }
+        for (i = 0; i < 256; i++) { v, _g, _b = shade(e, to_light(i / 255.0), 0.0, 0.0, 0.5, 0.5)  table[i] = _byte(to_display(v)) }
         n = p.w * p.h * 4
         for (i = 0; i < n; i = i + 4) { px[i] = table[px[i] as int]  px[i + 1] = table[px[i + 1] as int]  px[i + 2] = table[px[i + 2] as int] }
         return
     }
+    l = _look(e)
+    if l.kind == Kind.None { return }
     at = 0
     for (y = 0; y < p.h; y++) {
         v = (y + 0.5) / p.h
         for (x = 0; x < p.w; x++) {
             if px[at + 3] as int > 0 {
-                r, g, b = shade(e, light[px[at] as int], light[px[at + 1] as int], light[px[at + 2] as int], (x + 0.5) / p.w, v)
-                px[at] = _byte(screen, r)
-                px[at + 1] = _byte(screen, g)
-                px[at + 2] = _byte(screen, b)
+                r, g, b = _levels(l, (px[at] as int) / 255.0, (px[at + 1] as int) / 255.0, (px[at + 2] as int) / 255.0, (x + 0.5) / p.w, v)
+                px[at] = _byte(r)
+                px[at + 1] = _byte(g)
+                px[at + 2] = _byte(b)
             }
             at = at + 4
         }
     }
 }
 
-_byte(screen: byte[], light: float) -> byte {
-    if light <= 0.0 { return 0 as byte }
-    if light >= 1.0 { return 255 as byte }
-    return screen[(math.sqrt(light) * STEPS + 0.5) as int]
+_byte(level: float) -> byte {
+    if level <= 0.0 { return 0 as byte }
+    if level >= 1.0 { return 255 as byte }
+    return (level * 255.0 + 0.5) as int as byte
 }
 
 // Each block its own mean.

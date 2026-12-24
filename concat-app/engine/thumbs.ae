@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// thumbs.ae: small pictures out of files, for the bin and along a clip. A
+// picture costs a seek, so what is wanted is noted as it is drawn and made one
+// at a time afterwards; and the loudness of a file's sound along its length.
+
+exports ( Thumbs, new_thumbs, thumb, work, wanting, peaks_of, forget, TH, PEAKS_A_SECOND )
+
+import engine.picture
+import engine.picture (Picture)
+import soundkit.wav (Sound)
+
+const TH: int = 54                  // how tall they are; as wide as their file is
+const PEAKS_A_SECOND: int = 50
+const MOST: int = 600
+
+struct Thumb { path: string  ms: int  pic: Picture }
+struct Want { path: string  ms: int  w: int }
+struct Wave { path: string  peaks: float[] }
+
+struct Thumbs {
+    made: Thumb[]
+    wants: Want[]
+    waves: Wave[]
+    source: fn           // |path, ms, w, h| -> Picture
+}
+
+new_thumbs(source: @keep fn) -> *Thumbs {
+    t = heap.new(Thumbs)
+    t.source = source
+    return t
+}
+
+// The file's picture at `ms`; until it is made the nearest there is of that
+// file, and 0 wide when there is none.
+thumb(t: *Thumbs, path: string, ms: int, mw: int, mh: int) -> Picture {
+    best = -1
+    far = 0
+    for (i = 0; i < t.made.len; i++) {
+        if t.made[i].path == path {
+            d = t.made[i].ms - ms
+            if d < 0 { d = -d }
+            if d == 0 { return t.made[i].pic }
+            if best < 0 || d < far { best = i  far = d }
+        }
+    }
+    asked = false
+    for k in t.wants { if k.path == path && k.ms == ms { asked = true } }
+    if !asked && mw > 0 && mh > 0 { t.wants.push(Want { path: path, ms: ms, w: (TH * mw / mh + 1) / 2 * 2 }) }
+    if best >= 0 { return t.made[best].pic }
+    return picture.new_picture(0, 0)
+}
+
+wanting(t: *Thumbs) -> bool { return t.wants.len > 0 }
+
+// Make one that was wanted; the last asked for first, as it is what is on show.
+work(t: *Thumbs) {
+    n = t.wants.len
+    if n == 0 { return }
+    want = t.wants[n - 1]
+    Want[] left = []
+    for (i = 0; i < n - 1; i++) { left.push(t.wants[i]) }
+    t.wants = left
+    f = t.source
+    Picture p = call(f, want.path, want.ms, want.w, TH)
+    own = picture.new_picture(p.w, p.h)
+    if p.w > 0 { picture.blend_all(own, p, 1.0) }
+    if t.made.len >= MOST { _forget_half(t) }
+    t.made.push(Thumb { path: want.path, ms: want.ms, pic: own })
+}
+
+_forget_half(t: *Thumbs) {
+    Thumb[] kept = []
+    for (i = MOST / 2; i < t.made.len; i++) { kept.push(t.made[i]) }
+    t.made = kept
+}
+
+// A project left: nothing it wanted is wanted now.
+forget(t: *Thumbs) { Want[] none_ = []  t.wants = none_ }
+
+// The loudest sample, 0 to 1, of each fiftieth of a second of `s`, reckoned once.
+peaks_of(t: *Thumbs, path: string, s: Sound) -> float[] {
+    for w in t.waves { if w.path == path { return w.peaks } }
+    step = s.rate / PEAKS_A_SECOND
+    n = 0
+    if step > 0 { n = s.frames / step }
+    out = make([]float, n)
+    xs = s.samples
+    for (i = 0; i < n; i++) {
+        most = 0.0
+        from = i * step * s.channels
+        to = from + step * s.channels
+        for (k = from; k < to; k++) {
+            v = xs[k]
+            if v < 0.0 { v = -v }
+            if v > most { most = v }
+        }
+        if most > 1.0 { most = 1.0 }
+        out[i] = most
+    }
+    t.waves.push(Wave { path: path, peaks: out })
+    return t.waves[t.waves.len - 1].peaks
+}

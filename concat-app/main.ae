@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// main.ae: the window. A surface to each pane (title bar, bin, preview,
+// inspector, timeline), a layer over them for menus, the start screen and the
+// export dialog, and the keys.
+//
+//   concat                 the start screen
+//   concat Film.concat     opens a project
+
+import core.demo
+import core.model
+import engine.compose
+import engine.thumbs
+import scenekit.menu
+import scenekit.menu (menu_layer, Skin)
+import scenekit.question
+import scenekit.scene
+import scenekit.scene (Surface, surface, surface_widget)
+import scenekit.watchers
+import soundkit.speaker
+import std.os
+import std.string
+import std.os (os_getenv)
+import ui
+import ui (window, zstack, vstack, hstack, margin, weight, bg_color, enable_test_server)
+import ui.editor
+import ui.editor (Editor)
+import ui.export_dialog (export_dialog)
+import ui.host
+import ui.inspector (inspector)
+import ui.media_pane (media_pane)
+import ui.preview_pane (preview_pane)
+import ui.start_screen (start_screen)
+import ui.timeline_pane (timeline_pane)
+import ui.title_bar (title_bar)
+import ui.tokens
+
+const TICK_MS: int = 25
+const BIN_W: int = 440
+const INSPECTOR_W: int = 300
+const TIMELINE_H: int = 392
+
+main() {
+    out, no_sound = speaker.sound_card(editor.RATE)
+    ed = editor.new_editor(model.new_project(1920, 1080, 30, 1), host.desktop(), compose.open_fonts(_fonts()), out)
+    ed.notice = no_sound
+    if os.args_count() > 1 { editor.open_named(ed, os.args_get(1)) }
+
+    window("Video editor, a port of Concat to Aether", 1500, 920) {
+        whole = zstack() {
+            bg_color(0.082, 0.082, 0.09, 1.0)
+            vstack(0) {
+                top = surface(1200, tokens.TITLE_H as int) callback |root: ptr| { title_bar(root, ed) }
+                ui.style_height(surface_widget(top), tokens.TITLE_H as int)
+                ui.fill_width(surface_widget(top))
+                watchers.live(ed.watchers, top, 1.0, false)
+                vstack(5) {
+                    margin(5, 8, 8, 8)
+                    weight(1)
+                    hstack(5) {
+                        weight(1)
+                        bin = surface(BIN_W, 380) callback |root: ptr| { media_pane(root, ed) }
+                        ui.set_width(surface_widget(bin), BIN_W)
+                        watchers.live(ed.watchers, bin, 1.0, false)
+                        stage = surface(600, 380) callback |root: ptr| { preview_pane(root, ed) }
+                        ui.style_weight(surface_widget(stage), 1)
+                        watchers.live(ed.watchers, stage, 1.0, true)
+                        side = surface(INSPECTOR_W, 380) callback |root: ptr| { inspector(root, ed) }
+                        ui.set_width(surface_widget(side), INSPECTOR_W)
+                        watchers.live(ed.watchers, side, 1.0, false)
+                    }
+                    lanes = surface(1200, TIMELINE_H) callback |root: ptr| { timeline_pane(root, ed) }
+                    ui.style_height(surface_widget(lanes), TIMELINE_H)
+                    ui.fill_width(surface_widget(lanes))
+                    ed.lanes = lanes
+                    watchers.live(ed.watchers, lanes, 1.0, true)
+                }
+            }
+            over = surface(1200, 800) callback |root: ptr| { _over(root, ed) }
+            watchers.live(ed.watchers, over, 1.0, false)
+            shown = surface_widget(over)
+            ui.set_hidden(shown, _is(ed.started))
+            editor.watch(ed, || { ui.set_hidden(shown, _is(ed.started && !ed.export_open && !menu.is_shown(ed.menu))) }, false)
+        }
+        ed.menu.window = whole
+        editor.watch(ed, || { question.show_asked(ed.asking, |s: string| { editor.answer(ed, s) }, || { editor.cancel_ask(ed) }) }, false)
+        _keys(ed)
+        ui.on_file_drop() callback |paths: ptr, n: int| {
+            if ed.started { for (i = 0; i < n; i++) { editor.add_file(ed, string.copy(string.string_array_get(paths, i))) } }
+        }
+        ui.timer(TICK_MS) callback {
+            editor.tick(ed)
+            editor.export_step(ed, 80)
+            _thumbs(ed)
+        }
+        if os_getenv("AETHER_UI_TEST_PORT") != null { enable_test_server(9222)  editor.changed(ed) }
+    }
+}
+
+// The start screen, the export dialog, and a menu over either.
+_over(_ctx: ptr, ed: @keep *Editor) {
+    if !ed.started { start_screen(_ctx, ed) callback { editor.adopt(ed, demo.demo_project(), "") } }
+    if ed.export_open { export_dialog(_ctx, ed) }
+    menu_layer(_ctx, ed.menu, Skin { ground: tokens.RAISED, line: 0x4a4a4e, ink: tokens.FG, dim: tokens.DIM, hot: tokens.FIELD_ACTIVE, hot_ink: tokens.WHITE, width: 232.0, size: 12.0, row: 26.0 }) callback { editor.changed(ed) }
+}
+
+// A few of the pictures wanted by the bin and the film strips, while it is quiet.
+_thumbs(ed: *Editor) {
+    if editor.is_playing(ed) || editor.is_exporting(ed) || !thumbs.wanting(ed.thumbs) { return }
+    long until = editor.now(ed) + 12
+    while thumbs.wanting(ed.thumbs) && editor.now(ed) < until { thumbs.work(ed.thumbs) }
+    editor.changed(ed)
+}
+
+// Beside the program when it is installed; in the source tree when it is run there.
+_fonts() -> string {
+    set = os_getenv("APP_ASSETS")
+    if set != null { return "${set}/fonts" }
+    return "assets/fonts"
+}
+
+_is(v: bool) -> int { if v { return 1 } return 0 }
+
+_keys(ed: *Editor) {
+    ui.shortcut("Primary+N", || { editor.leave(ed) })
+    ui.shortcut("Primary+O", || { editor.open_project(ed) })
+    // The rest are for a project that is open.
+    on = || { return _is(ed.started && !ed.export_open) }
+    ui.shortcut_when("Primary+S", on, || { editor.save_project(ed) })
+    ui.shortcut_when("Primary+Shift+S", on, || { editor.save_as(ed) })
+    ui.shortcut_when("Primary+I", on, || { editor.import_media(ed) })
+    ui.shortcut_when("Primary+E", on, || { editor.open_export(ed) })
+    ui.shortcut_when("Primary+D", on, || { editor.duplicate_selected(ed) })
+    // And plain keys the film's, unless something is being typed.
+    free = || { return _is(ed.started && !ed.export_open && !ed.asking.typing) }
+    ui.shortcut_when("Primary+Z", free, || { editor.undo(ed) })
+    ui.shortcut_when("Primary+Shift+Z", free, || { editor.redo(ed) })
+    ui.shortcut_when("Space", free, || { editor.toggle_play(ed) })
+    ui.shortcut_when("Home", free, || { editor.to_start(ed) })
+    ui.shortcut_when("End", free, || { editor.to_end(ed) })
+    ui.shortcut_when("Left", free, || { editor.step_frames(ed, -1) })
+    ui.shortcut_when("Right", free, || { editor.step_frames(ed, 1) })
+    ui.shortcut_when("Delete", free, || { editor.delete_selected(ed) })
+    ui.shortcut_when("BackSpace", free, || { editor.delete_selected(ed) })
+    ui.shortcut_when("S", free, || { editor.split_at_playhead(ed) })
+    ui.shortcut_when("B", free, || { ed.razor = !ed.razor  editor.changed(ed) })
+    ui.shortcut_when("N", free, || { ed.snapping = !ed.snapping  editor.changed(ed) })
+    ui.shortcut_when("F", free, || { editor.fit(ed) })
+    ui.shortcut_when("plus", free, || { editor.zoom_by(ed, 1.4) })
+    ui.shortcut_when("minus", free, || { editor.zoom_by(ed, 1.0 / 1.4) })
+    ui.shortcut_when("Escape", free, || { editor.close_menu(ed)  editor.select_none(ed) })
+}

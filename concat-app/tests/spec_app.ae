@@ -1,0 +1,111 @@
+// The running app, driven as a person would and read back off the screen. The
+// panes are tested by themselves in test_ui.ae; this is the few journeys that
+// need the window, its clock, real files and the real FFmpeg.
+import contrib.avcodec
+import std.fs
+import std.list
+import std.os
+import std.spec
+import std.string
+import testing.surfaces
+import testing.surfaces (press, press_double, press_right, drag, has, shows, wait_shows, count_like, text_inside)
+import uidriver
+
+// Two seconds of a test card with a tone, made by ffmpeg.
+make_film(path: string) -> bool {
+    argv = list.new()
+    defer list.free(argv)
+    for a in ["-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=320x180:rate=25:duration=2", "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+              "-pix_fmt", "yuv420p", path] { list.add(argv, a) }
+    _out, code, _err = os.run_capture("ffmpeg", argv, null)
+    return code == 0
+}
+
+// The whole name of the clip whose area's begins so.
+clip_like(start: string) -> string {
+    for (i = 1; i < 60; i++) { if has("${start} ${i}") { return "${start} ${i}" } }
+    return ""
+}
+
+main() {
+    fw = spec.init()
+    surfaces.ready()
+    out = os.getenv("SPEC_OUT")
+
+    spec.describe(fw, "the app") {
+        spec.it("opens on the start screen, and into the demo") callback {
+            spec.assert_true(wait_shows("Welcome", 50), "welcome")
+            spec.assert_true(press("Open the demo"), "the demo")
+            spec.assert_true(wait_shows("Before the light", 20), "its titles")
+            spec.assert_true(shows("1920 × 1080 · 30 fps"), "its frame")
+            spec.assert_eq(count_like("Clip "), 8, "its clips")
+        }
+        spec.it("keeps time while it plays, and stops where it is") callback {
+            spec.assert_true(press("Play"), "play")
+            sleep(1500)
+            spec.assert_true(press("Pause"), "pause")
+            at = text_inside("Timecode")
+            spec.assert_true(at >= "00:00:01:00" && at < "00:00:02:20", "a second and a half later: ${at}")
+            sleep(200)
+            spec.assert_str_eq(text_inside("Timecode"), at, "and stays there")
+            press("To the start")
+            spec.assert_str_eq(text_inside("Timecode"), "00:00:00:00", "back")
+        }
+        spec.it("renames the timeline through the dialog") callback {
+            press_double("Tab Core")
+            surfaces.type_into("Dawn")
+            surfaces.press_button("OK")
+            spec.assert_true(wait_shows("Dawn", 20), "in its tab")
+            uidriver.window_key("Primary+Z")
+            spec.assert_true(wait_shows("Core", 20), "Ctrl+Z")
+        }
+        spec.it("takes a choice from a menu over the window") callback {
+            press("Preview quality")
+            spec.assert_true(has("Menu Full"), "it is up")
+            press("Menu Full")
+            spec.assert_true(shows("Full"), "chosen")
+            spec.assert_false(has("Menu Full"), "and away")
+        }
+        spec.it("imports a film through the platform's dialog, and drags it onto a lane") callback {
+            spec.assert_true(make_film("${out}/card.mp4"), "ffmpeg made one")
+            uidriver.answer_prompt("open", "${out}/card.mp4")
+            press("Import")
+            spec.assert_true(wait_shows("card.mp4", 50), "in the bin")
+            spec.assert_true(drag("File card.mp4", 300, 480), "dragged across the window")
+            spec.assert_true(clip_like("Clip card.mp4") != "", "on a lane")
+            press_right(clip_like("Clip card.mp4"))
+            press("Menu Detach audio")
+            // On a lane that may be out of view: the Edit menu says it was done.
+            press("Edit")
+            spec.assert_true(has("Menu Undo “Detach audio”"), "its sound on a lane of its own")
+            press("Close menu")
+        }
+        spec.it("exports a film that reads back, and saves the project") callback {
+            press("New timeline")
+            press("Add card.mp4")
+            press_double("File card.mp4")
+            sleep(300)
+            uidriver.answer_prompt("save", "${out}/film.mp4")
+            press("Export")
+            press("Destination")
+            press("Resolution")
+            press("Menu 480p")
+            press("Start export")
+            spec.assert_true(wait_shows("Exported to ${out}/film.mp4", 300), "done")
+            film, err = avcodec.open("${out}/film.mp4", 0, 0)
+            spec.assert_ok(err, "a film")
+            spec.assert_eq(avcodec.height(film), 480, "of the lines asked")
+            ms = avcodec.duration_ms(film)
+            spec.assert_true(ms >= 1900 && ms <= 2100, "two seconds: ${ms}")
+            avcodec.close(film)
+            press("Close export")
+            uidriver.answer_prompt("save", "${out}/Dawn.concat")
+            uidriver.window_key("Primary+S")
+            spec.assert_true(wait_shows("saved", 30), "saved")
+            text, bad = fs.read("${out}/Dawn.concat")
+            spec.assert_ok(bad, "the file is there")
+            spec.assert_contains(text, "card.mp4", "with its media")
+        }
+    }
+    return spec.run_summary(fw)
+}
