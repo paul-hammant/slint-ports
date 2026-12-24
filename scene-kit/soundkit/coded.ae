@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// coded.ae: sound files of other sorts than WAV, by way of the ffmpeg program, which
+// has to be installed for them.
+
+exports ( read, write_mp3, is_sound, bare_name, ffmpeg )
+
+import soundkit.wav
+import soundkit.wav (Sound)
+import std.fs
+import std.list
+import std.os
+import std.string
+
+const SORTS[] = [".wav", ".aif", ".aiff", ".aifc", ".flac", ".ogg", ".oga", ".mp3"]
+
+_ending(name: string) -> string {
+    low = string.to_lower(name)
+    for s in SORTS { if string.ends_with(low, s) == 1 { return s } }
+    return ""
+}
+// By its name alone.
+is_sound(name: string) -> bool { return _ending(name) != "" }
+// Without what says that it is a sound.
+bare_name(name: string) -> string { return string.substring(name, 0, string.length(name) - string.length(_ending(name))) }
+
+read(path: string) -> Sound! {
+    if _ending(path) == ".wav" { s, err = wav.read(path)  return s, err }
+    Sound none_ = Sound { rate: 0 }
+    dir, bad = fs.make_temp_dir("", "sound-")
+    if bad != "" { return none_, bad }
+    plain = "${dir}/plain.wav"
+    why = ffmpeg(["-i", path, "-vn", "-c:a", "pcm_f32le", plain])
+    if why == "" { s, err = wav.read(plain)  fs.delete(plain)  fs.delete_dir(dir)  return s, err }
+    fs.delete(plain)
+    fs.delete_dir(dir)
+    return none_, why
+}
+
+// At a steady `kbps`. "", or why not.
+write_mp3(path: string, left: float[], right: float[], frames: int, rate: int, kbps: int) -> string {
+    dir, bad = fs.make_temp_dir("", "sound-")
+    if bad != "" { return bad }
+    plain = "${dir}/plain.wav"
+    why = wav.write(plain, left, right, frames, rate, 24)
+    if why == "" { why = ffmpeg(["-i", plain, "-c:a", "libmp3lame", "-b:a", "${kbps}k", "-compression_level", "2", "-f", "mp3", path]) }
+    fs.delete(plain)
+    fs.delete_dir(dir)
+    return why
+}
+
+// Runs ffmpeg with those words: "", or what it had against them.
+ffmpeg(words: string[]) -> string {
+    if os.os_which("ffmpeg") == null { return "this needs the ffmpeg program, and it is not installed" }
+    argv = list.new()
+    defer list.free(argv)
+    for a in ["-y", "-nostdin", "-loglevel", "error"] { list.add(argv, a) }
+    for a in words { list.add(argv, a) }
+    _out, code, err = os.run_capture("ffmpeg", argv, null)
+    if code == 0 { return "" }
+    if err != "" { return string.trim(err) }
+    return "ffmpeg could not do it"
+}

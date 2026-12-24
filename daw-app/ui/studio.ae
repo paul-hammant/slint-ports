@@ -15,7 +15,7 @@ exports (
     place_clip, split_at, split_at_playhead, duplicate_selected, add_midi_clip, set_send_level, add_return, group_selected, ungroup_selected, set_output, move_track, row_shown, is_folded, toggle_fold, add_device,
     set_param, set_param_norm, set_params, link, unlink, set_link, link_new, said_by, load_preset, step_preset, listen_to, may_listen, page_of, turn_page, band_of, turn_band, laid_out, Laid, layer_of, turn_layer, read_file, make_halves, transients_found, tempo_found, hunt_on, modifiers, Pull, Pulling, view_of, open_device, move_window, measured, toggle_play, rewind, seek, playhead, tap_tempo, tempo_drag, toggle_loop,
     open_menu, close_menu, ask, answer, cancel_ask, rename_track, edit_tempo,
-    new_song, open_song, open_from, save_song, save_as, import_audio, import_at, export_mix, export_stems, export_midi, adopt, title,
+    new_song, open_song, open_from, save_song, save_as, import_audio, import_at, export_mix, export_stems, wav_of, mp3_of, export_midi, adopt, title,
     track_now, master_now, bpm_now,  is_automated, put_lane, automate, power_lane, toggle_arm_lanes, toggle_lanes, keep_writing, master_h, open_extras, EXTRA_H,
     snap_ticks, snap_text, snap_to, SNAP_COUNT, tick_to_x, x_to_tick, zoom_by, set_hzoom, set_vzoom, fit_song,
     row_height, row_top, tracks_height, row_at, scroll_rows, asset_sound, hold_sound, note_tool, set_notes, song_folder, now, follow
@@ -60,6 +60,7 @@ import engine.onsets (Hunt)
 import engine.voices
 import soundkit.keyboard (Port)
 import soundkit.microphone (Input)
+import soundkit.coded
 import soundkit.wav
 import soundkit.wav (Sound)
 import std.path
@@ -79,7 +80,8 @@ struct Host {
     choose_file: fn      // |title| -> string
     choose_save: fn      // |title, name| -> string
     read_sound: fn       // |path| -> Sound, 0 frames when it cannot be read
-    write_sound: fn      // |path, left, right, frames, rate, bits| -> string, "" or why not
+    write_sound: fn      // |path, left, right, frames, rate, bits| -> string, "" or why not: a WAV
+    write_mp3: fn        // the same, with kbps for the bits: an MP3
     modifiers: fn        // || -> int: 1 Shift, 2 Ctrl, 4 Alt, that are down
     write_bytes: fn      // |path, int[]| -> string, "" or why not
     new_folder: fn       // |dir, name| -> string: one that was not there, "" when it cannot be
@@ -1172,8 +1174,7 @@ read_file(st: *Studio, from: string) -> (Sound, string) {
     Sound s = call(f, from)
     name = path.basename(from)
     if s.frames == 0 { say(st, "${name} is not a sound file this reads")  changed(st)  return s, "" }
-    if string.ends_with(string.to_lower(name), ".wav") == 1 { name = string.substring(name, 0, string.length(name) - 4) }
-    return s, name
+    return s, coded.bare_name(name)
 }
 
 // The halves of each sound that an instrument plays, where they are not made yet: a
@@ -1246,9 +1247,21 @@ _renderer(st: *Studio) -> *Renderer {
     return r
 }
 
-// Each track by itself, dry of any return, as a WAV in a new folder: those that are
-// heard and have something to play.
-export_stems(st: *Studio) {
+// What a song is exported as: a WAV of so many bits, or an MP3 of so many kbps.
+struct Sort { mp3: bool  much: int }
+wav_of(bits: int) -> Sort { return Sort { mp3: false, much: bits } }
+mp3_of(kbps: int) -> Sort { return Sort { mp3: true, much: kbps } }
+_ending(s: Sort) -> string { if s.mp3 { return ".mp3" } return ".wav" }
+_put_out(st: *Studio, to: string, l: float[], b: float[], rate: int, s: Sort) -> string {
+    w = st.host.write_sound
+    if s.mp3 { w = st.host.write_mp3 }
+    string err = call(w, to, l, b, l.len, rate, s.much)
+    return err
+}
+
+// Each track by itself, dry of any return, in a new folder: those that are heard and
+// have something to play.
+export_stems(st: *Studio, s: Sort) {
     p = st.doc.project
     long to = model.project_end(p)
     those = stems.stem_tracks(p)
@@ -1260,13 +1273,12 @@ export_stems(st: *Studio) {
     string dir = call(g, under, "${p.name} Stems")
     if dir == "" { say(st, "Not exported: no folder could be made in ${under}")  changed(st)  return }
     r = _renderer(st)
-    w = st.host.write_sound
     for (n = 0; n < those.len; n++) {
         q = stems.alone(p, those[n])
         l, b = render.render_song(r, q, 0, to)
         number = "${n + 1}"
         if n < 9 { number = "0${number}" }
-        string err = call(w, "${dir}/${number} ${stems.file_safe(p.tracks[those[n]].name)}.wav", l, b, l.len, r.rate, 24)
+        err = _put_out(st, "${dir}/${number} ${stems.file_safe(p.tracks[those[n]].name)}${_ending(s)}", l, b, r.rate, s)
         heap.free(q)
         if err != "" { say(st, "Not exported: ${err}")  changed(st)  return }
     }
@@ -1291,20 +1303,19 @@ export_midi(st: *Studio, clip: long) {
     changed(st)
 }
 
-// The whole song, or its loop, as a WAV.
-export_mix(st: *Studio, bits: int, loop_only: bool) {
+// The whole song, or its loop.
+export_mix(st: *Studio, s: Sort, loop_only: bool) {
     p = st.doc.project
     long from = 0
     long to = model.project_end(p)
     if loop_only { from = p.loop_start  to = p.loop_end }
     if to <= from { say(st, "There is nothing to export yet")  changed(st)  return }
     f = st.host.choose_save
-    string out = call(f, "Export mix", "${p.name}.wav")
+    string out = call(f, "Export mix", "${p.name}${_ending(s)}")
     if out == "" { return }
     r = _renderer(st)
     l, b = render.render_song(r, p, from, to)
-    w = st.host.write_sound
-    string err = call(w, out, l, b, l.len, r.rate, bits)
+    err = _put_out(st, out, l, b, r.rate, s)
     if err == "" { say(st, "Exported ${path.basename(out)}") } else { say(st, "Not exported: ${err}") }
     changed(st)
 }

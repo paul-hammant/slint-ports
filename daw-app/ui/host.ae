@@ -11,6 +11,7 @@ import core.model (Project)
 import core.persist
 import engine.recorder
 import engine.recorder (Recorder)
+import soundkit.coded
 import soundkit.microphone
 import soundkit.tape
 import soundkit.tape (Tape)
@@ -81,8 +82,9 @@ desktop(rate: int) -> Host {
         choose_folder: |title: string| { return ui.pick_folder(title, "") },
         choose_file: |title: string| { return ui.open_file(title, "") },
         choose_save: |title: string, name: string| { return ui.save_file(title, name) },
-        read_sound: |from: string| { s, _e = wav.read(from)  return s },
+        read_sound: |from: string| { s, _e = coded.read(from)  return s },
         write_sound: |to: string, l: float[], r: float[], n: int, rate: int, bits: int| { return wav.write(to, l, r, n, rate, bits) },
+        write_mp3: |to: string, l: float[], r: float[], n: int, rate: int, kbps: int| { return coded.write_mp3(to, l, r, n, rate, kbps) },
         modifiers: || { return ui.modifiers() & 7 },
         write_bytes: |to: string, data: int[]| {
             out = make([]byte, data.len)
@@ -113,7 +115,7 @@ desktop(rate: int) -> Host {
     }
 }
 
-// The folders and the WAV files in `dir`, folders first, and the way back up.
+// The folders and the sound files in `dir`, folders first, and the way back up.
 sound_files(dir: string) -> FileRow[] {
     FileRow[] out = []
     up = path.dirname(dir)
@@ -128,7 +130,7 @@ sound_files(dir: string) -> FileRow[] {
             is_dir = fs.dir_exists(full) == 1
             if string.starts_with(name, ".") == 0 {
                 if pass == 0 && is_dir { out.push(FileRow { name: name, path: full, folder: true }) }
-                if pass == 1 && !is_dir && string.ends_with(string.to_lower(name), ".wav") == 1 { out.push(FileRow { name: name, path: full, folder: false }) }
+                if pass == 1 && !is_dir && coded.is_sound(name) { out.push(FileRow { name: name, path: full, folder: false }) }
             }
         }
     }

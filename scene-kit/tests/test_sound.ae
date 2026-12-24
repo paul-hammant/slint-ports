@@ -1,5 +1,6 @@
 // What was heard when, by the transport against a card that is only a clock; and
 // a take on its way to the disk.
+import soundkit.coded
 import soundkit.speaker (Output)
 import soundkit.tape
 import soundkit.transport
@@ -103,6 +104,30 @@ main() {
         spec.it("says when it cannot be begun") callback {
             _t, err = tape.start("/no/such/place/a.wav", 1, RATE)
             spec.assert_true(err != "", "why")
+        }
+    }
+    spec.describe(fw, "sound that is coded") {
+        spec.it("is known by its name") callback {
+            spec.assert_true(coded.is_sound("a/Kick.WAV") && coded.is_sound("b.flac") && coded.is_sound("c.mp3"), "these")
+            spec.assert_false(coded.is_sound("notes.txt") || coded.is_sound("mp3"), "not these")
+            spec.assert_str_eq(coded.bare_name("Kick 1.Mp3"), "Kick 1", "without its ending")
+        }
+        spec.it_when(os.os_which("ffmpeg") != null, "comes back from an MP3 as long and as loud", "there is no ffmpeg") callback {
+            dir, _e = fs.make_temp_dir("", "coded-")
+            n = RATE
+            l = make([]float, n)
+            for (i = 0; i < n; i++) { l[i] = 0.5 * math.sin(6.283185307 * 440.0 * i / RATE) }
+            spec.assert_str_eq(coded.write_mp3("${dir}/a.mp3", l, l, n, RATE, 192), "", "written")
+            s, err = coded.read("${dir}/a.mp3")
+            spec.assert_str_eq(err, "", "and read")
+            spec.assert_true(s.rate == RATE && s.channels == 2 && s.frames == n, "as long: ${s.frames}")
+            top = 0.0
+            for (i = s.samples.len / 4; i < s.samples.len / 2; i++) { top = math.max_float(top, math.abs_float(s.samples[i])) }
+            spec.assert_true(top > 0.45 && top < 0.55, "as loud: ${top}")
+            fs.delete("${dir}/a.mp3")
+            _none, why = coded.read("${dir}/a.mp3")
+            spec.assert_true(why != "", "and one that is not there is not read")
+            fs.delete_dir(dir)
         }
     }
     return spec.run_summary(fw)

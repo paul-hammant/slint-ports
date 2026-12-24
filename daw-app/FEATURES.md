@@ -88,6 +88,8 @@ And how, where it is not plain from the window. Back to [the README](README.md).
   levels, a spectrum behind an EQ.
 - A light theme, in the menu under the gear: every colour is written for the dark, and turned
   as it is drawn, by the original's own rule.
+- MP3 out, at 192 or 320 kbps, the mix or its stems; and AIFF, FLAC, Ogg and MP3 in. Both by
+  way of the `ffmpeg` program, which has to be installed for them.
 - WAV import, and export of the mix or the loop as 16 or 24-bit WAV; of each track by
   itself, dry of any return, into a new folder (File menu); and of a MIDI clip as a
   Standard MIDI File, at the song's tempo as it changes (the clip's menu).
@@ -95,7 +97,7 @@ And how, where it is not plain from the window. Back to [the README](README.md).
 ## Not ported
 
 MIDI on other than Linux; AU, VST3 and CLAP plugins; Smart Fill, the assistant and MCP;
-MP3 and Ableton export; the settings panel, for which there is the menu under the gear.
+Ableton export; the settings panel, for which there is the menu under the gear.
 
 ## Sound and time
 
