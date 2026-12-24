@@ -7316,10 +7316,6 @@ int is_empty_slice_value(const ASTNode* e) {
 void generate_expression_as_slice(CodeGenerator* gen, ASTNode* expr) {
     if (expr && type_is_sized_array(expr->node_type) && expr->node_type->array_size > 0) {
         fprintf(gen->output, "aether_slice_borrowed(aether_slice_make((void*)(");
-        /* An array literal is C's compound literal, as AST_SLICE_FROM_ARRAY
-         * makes it: bare, `f([1, 2][..])` was `(void*)({1, 2})`. */
-        if (expr->type == AST_ARRAY_LITERAL)
-            fprintf(gen->output, "(%s[])", slice_elem_c_type(expr->node_type));
         generate_expression(gen, expr);
         fprintf(gen->output, "), %d))", expr->node_type->array_size);
         return;
@@ -8857,12 +8853,6 @@ static void emit_composite_arg_temp(CodeGenerator* gen, ASTNode* arg, Type* t) {
         fprintf(gen->output, "(aether_unwind_track((const void*)&%s, %s), %s(&%s), %s = ", tv,
                 own_fn(gen, t, "drop_unwind"), own_fn(gen, t, "drop"), tv, tv);
     emit_composite_take(gen, arg, t);
-    /* A struct a call returns, wrapped here as its sum's variant or as an
-     * optional's payload, may be held by a temporary of the statement too
-     * (`_ae_stmpN = call`, collect_stmt_struct_temps), which destroys it when
-     * the statement is done, as this one does: each needs a reference. */
-    if (stmt_struct_temp_of(arg))
-        fprintf(gen->output, ", %s(&%s)", own_fn(gen, t, "retain"), tv);
     fprintf(gen->output, ", %s)", tv);
     push_own_drop_carrier(gen, tv, t, 0, 0);
 }
@@ -9736,16 +9726,16 @@ static int emit_slice_own_intrinsic(CodeGenerator* gen, ASTNode* expr) {
             fprintf(o, "aether_slice_retain(*%s)", p);
             seq_next(gen, &s);
         }
-        fprintf(o, "*%s = aether_slice_grow1(*%s, sizeof(%s), %s, %d, ", p, p, ect,
+        const char* e = seq_let(gen, &s, cg_internf("%s*", ect), "_ae_pue");
+        fprintf(o, "(%s*)aether_slice_push_at(%s, sizeof(%s), %s, %d, ", ect, p, ect,
                 own_slice_ops(gen, st), copy);
         emit_slice_diag_file(gen, expr);
         fprintf(o, ", %d)", expr->line);
         seq_next(gen, &s);
-        fprintf(o, "((%s*)%s->ptr)[%s->len - 1] = %s", ect, p, p, v);
+        fprintf(o, "*%s = %s", e, v);
         /* #3568: a store into the slice's element publishes what it stores
          * (shared_place in slice_own.c, store_publishes for a string). */
-        const char* pub = own_publish_call(gen, et, cg_internf("((%s*)%s->ptr)[%s->len - 1]",
-                                                               ect, p, p));
+        const char* pub = own_publish_call(gen, et, cg_internf("(*%s)", e));
         if (pub) {
             seq_next(gen, &s);
             fprintf(o, "%s", pub);

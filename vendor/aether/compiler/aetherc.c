@@ -6,6 +6,7 @@
  * Licensed under the MIT License. See LICENSE file in the project root.
  */
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -30,6 +31,7 @@
 #include "codegen/optimizer.h"
 #include "codegen/codegen.h"
 #include "codegen/codegen_layout.h"
+#include "codegen/c_units.h"
 #include "aether_defines.h"
 #include "aether_compile_stack.h"
 #include "aether_error.h"
@@ -37,6 +39,8 @@
 #include "aether_source_text.h"
 #include "aether_toolchain_asan.h"  // leak checks are the sweep's programs', not ours (#3539)
 
+/* #4174: --units=N, how many units the C is divided into. */
+static int g_c_units = 1;
 /* #2297: --shared-runtime (with --emit=lib): recorded in the catalog. */
 static int g_lib_shared_runtime = 0;
 /* #2297: --lib-actors: a binary library this build imports runs actors. */
@@ -441,6 +445,58 @@ static int in_binimport_stub_dir(const char* file) {
             return 1;
     }
     return 0;
+}
+
+/* Whether the program declares a type called `name`: a struct of its own, of
+ * a module it imports or of a stub, a header's (`@c_import`) included. */
+static int program_declares_type(const ASTNode* program, const char* name) {
+    for (int i = 0; i < program->child_count; i++) {
+        const ASTNode* c = program->children[i];
+        if (c && c->type == AST_EXPORT_STATEMENT && c->child_count > 0) c = c->children[0];
+        if (c && c->value && c->type != AST_FUNCTION_DEFINITION &&
+            c->type != AST_EXTERN_FUNCTION && strcmp(c->value, name) == 0) return 1;
+    }
+    return 0;
+}
+
+static void plain_unknown_struct_ptrs(const ASTNode* program, Type* t) {
+    if (!t) return;
+    if (t->kind == TYPE_PTR && t->element_type && t->element_type->kind == TYPE_STRUCT &&
+        t->element_type->struct_name &&
+        !program_declares_type(program, t->element_type->struct_name)) {
+        free_type(t->element_type);
+        t->element_type = NULL;
+    }
+    plain_unknown_struct_ptrs(program, t->element_type);
+    plain_unknown_struct_ptrs(program, t->return_type);
+    for (int i = 0; i < t->tuple_count; i++) plain_unknown_struct_ptrs(program, t->tuple_types[i]);
+    for (int i = 0; i < t->param_count; i++) plain_unknown_struct_ptrs(program, t->param_types[i]);
+}
+
+static void plain_unknown_struct_ptrs_in(const ASTNode* program, ASTNode* n) {
+    if (!n) return;
+    plain_unknown_struct_ptrs(program, n->node_type);
+    for (int i = 0; i < n->child_count; i++) plain_unknown_struct_ptrs_in(program, n->children[i]);
+}
+
+/* #4196: a library's catalog leaves out a struct a C header defines, having no
+ * layout to carry, and a signature still names it, `*VkMemoryRequirements`.
+ * An importer that has the header's module keeps the typed pointer. In one
+ * that has not, nothing declares the name, and the C named a type with no
+ * definition though the program never called the function: there it is `ptr`,
+ * which is what the catalog's own signature says it is. Both copies of a
+ * declaration are settled: the one merged into the program and the module's
+ * own, whose externs codegen declares. */
+static void settle_stub_pointer_types(ASTNode* program) {
+    if (binimport_stub_dir_count == 0) return;
+    for (int i = 0; i < program->child_count; i++) {
+        ASTNode* c = program->children[i];
+        if (c && in_binimport_stub_dir(c->source_file)) plain_unknown_struct_ptrs_in(program, c);
+    }
+    for (int i = 0; global_module_registry && i < global_module_registry->module_count; i++) {
+        AetherModule* m = global_module_registry->modules[i];
+        if (m && in_binimport_stub_dir(m->file_path)) plain_unknown_struct_ptrs_in(program, m->ast);
+    }
 }
 
 // The first `extern` declared at the top level of `node`'s children that is
@@ -1869,6 +1925,7 @@ int compile_source(const char* input_path, const char* output_path) {
     /* #2976: --emit=short-names lists the calls that name their module
      * twice, and --check warns on them (W1006). */
     if (emit_short_names_mode || check_only_mode) typecheck_report_short_names(input_path);
+    settle_stub_pointer_types(program);
     if (!typecheck_program(program)) {
         report_compilation_failure(input_path);
         // Cleanup
@@ -2173,6 +2230,19 @@ int compile_source(const char* input_path, const char* output_path) {
         free_code_generator(codegen);
         free(source);
         return 0;
+    }
+
+    if (g_c_units > 1 && !check_only_mode && output_path) {
+        int line = 0;
+        if (!c_units_divide(output_path, g_c_units, &line)) {
+            if (line)
+                fprintf(stderr, "note: --units=%d: the C is compiled as one unit "
+                                "(its line %d cannot be divided)\n", g_c_units, line);
+            else
+                fprintf(stderr, "note: --units=%d: the C is compiled as one unit "
+                                "(no memory, or '%s' could not be rewritten)\n", g_c_units, output_path);
+        }
+        phase_mark("units");
     }
 
     /* --emit=layout: the report reads the generator's decisions, so it is
@@ -2495,6 +2565,8 @@ void print_help(const char* program_name) {
     printf("                                   the scheduler, a library's catalog says so (#2297)\n");
     printf("  --lib-package=<pkg>              With --emit=lib: export every <pkg>.* module the build\n");
     printf("                                   imports, as one package library (#2297)\n");
+    printf("  --units=<n>                      Write C that compiles as <n> units in parallel, each\n");
+    printf("                                   with -DAETHER_UNIT=0..<n>-1, linked together (#4174)\n");
     printf("  --lib-id=<name>                  With --emit=lib: the library's name, which names the\n");
     printf("                                   release its exports' strings go back through (#2931)\n");
     printf("  --emit-main=<func>               With --emit=lib: also emit a thin main(argc,argv) shim\n");
@@ -2891,6 +2963,19 @@ static int aetherc_main(int argc, char *argv[]) {
                 return 1;
             }
             module_set_lib_package(val);
+            arg_offset++;
+        } else if (strncmp(argv[arg_offset], "--units=", 8) == 0) {
+            // #4174: --units=N: C that N compiles, each with its own
+            // -DAETHER_UNIT=k, build in parallel (codegen/c_units.c).
+            const char* val = argv[arg_offset] + 8;
+            char* end = NULL;
+            long n = strtol(val, &end, 10);
+            if (!isdigit((unsigned char)*val) || *end || n < 1 || n > C_UNITS_MAX) {
+                fprintf(stderr, "Error: --units= takes a number from 1 to %d (got '%s')\n",
+                        C_UNITS_MAX, val);
+                return 1;
+            }
+            g_c_units = (int)n;
             arg_offset++;
         } else if (strncmp(argv[arg_offset], "--lib-id=", 9) == 0) {
             g_lib_id = argv[arg_offset] + 9;
