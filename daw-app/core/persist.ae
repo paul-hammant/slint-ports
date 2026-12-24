@@ -14,6 +14,8 @@ import core.model
 import core.model (Project, Track, TrackKind, Clip, MidiClip, Note, Device, Param, Send, Section, Asset, Synth, Lane, Target, Point, What)
 import core.automation
 import core.devices
+import core.tempo
+import core.tempo (TempoPoint)
 import std.fs
 import std.json
 import std.path
@@ -222,12 +224,26 @@ _track(t: Track) -> ptr {
 to_json(p: *Project) -> string {
     env = json.obj()
     json.set(env, "format", json.str(FORMAT))
-    json.set(env, "schema_version", json.from_int(1))
+    // As the original does it: one that has no tempo changes older builds still open.
+    version = 1
+    if p.tempo.len > 0 { version = 2 }
+    json.set(env, "schema_version", json.from_int(version))
     json.set(env, "saved_with", json.str("daw-app (Aether)"))
     o = json.obj()
     json.set(o, "name", json.str(p.name))
     t = json.obj()
     json.set(t, "bpm", json.num(p.bpm))
+    if p.tempo.len > 0 {
+        ps = json.arr()
+        for q in p.tempo {
+            o2 = json.obj()
+            json.set(o2, "time", json.from_int(q.at))
+            json.set(o2, "bpm", json.num(q.bpm))
+            if q.ramp { json.set(o2, "ramp", _b(true)) }
+            json.push(ps, o2)
+        }
+        json.set(t, "tempo", ps)
+    }
     sig = json.obj()
     json.set(sig, "numerator", json.from_int(p.sig_num))
     json.set(sig, "denominator", json.from_int(p.sig_den))
@@ -432,6 +448,11 @@ from_json(text: string) -> *Project! {
     t = _get(o, "transport")
     if t != null {
         p.bpm = _num(t, "bpm", 120.0)
+        qs = _get(t, "tempo")
+        TempoPoint[] ps = []
+        for (i = 0; i < _len(qs); i++) { q = _at(qs, i)  ps.push(TempoPoint { at: _long(q, "time", 0), bpm: _num(q, "bpm", p.bpm), ramp: _bool(q, "ramp"), seconds: 0.0 }) }
+        p.tempo = tempo.timed(tempo.repair(ps))
+        if p.tempo.len > 0 { p.bpm = p.tempo[0].bpm }
         sig = _get(t, "time_signature")
         if sig != null { p.sig_num = _int(sig, "numerator", 4)  p.sig_den = _int(sig, "denominator", 4) }
         p.loop_on = _bool(t, "loop_enabled")
@@ -536,8 +557,6 @@ left_out(text: string) -> string {
     if o == null { return "" }
     out = _unknown(o, "")
     out = _lost_lanes(_get(o, "master_automation"), out)
-    t = _get(o, "transport")
-    if t != null { tempo = _get(t, "tempo")  if _len(tempo) > 0 { out = _note(out, "tempo changes") } }
     ts = _get(o, "tracks")
     for (i = 0; i < _len(ts); i++) {
         k = _at(ts, i)

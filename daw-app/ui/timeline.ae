@@ -21,7 +21,10 @@ import core.model
 import core.model (Project, Track, TrackKind, Clip, MidiClip, Section, What)
 import core.taper
 import engine.desk
+import core.tempo
 import soundkit.wav
+import soundkit.wav (Sound)
+import std.string
 import ui
 import ui.auto
 import ui.icons
@@ -39,6 +42,8 @@ const LANES: float = 66.5         // under the ruler and the markers
 const MARKERS: float = 25.0       // the markers' band, from the ruler's top
 const CLIP_HEAD: float = 13.6
 const EDGE: float = 5.0           // how near a clip's end takes hold of it
+
+const TEMPO_INK: int = 0x8f9cc4
 
 const SECTION_COLORS[] = [0x72b5d7, 0x5ee68f, 0xec5c9f, 0xe3aa4b, 0x9b88f6]
 
@@ -290,9 +295,32 @@ _ruler(_ctx: ptr, st: *Studio, w: float) {
             scrolled() callback |dx: float, dy: float| { _wheel(st, dx, dy) }
         }
     }
+    _tempo_marks(_ctx, st, w, step)
     _loop_bar(_ctx, st, w)
     tint(_ctx, 0.0, LANES - TOP - 0.5, w, 0.5, tokens.SEPARATOR, 1.0)
     _markers(_ctx, st, w)
+}
+
+// Each tempo change by the bar numbers, clear of the one before it (`step` ticks
+// from one number to the next). One pressed shows the tempo's lane.
+const DIGIT: float = 4.4
+_tempo_marks(_ctx: ptr, st: *Studio, w: float, step: long) {
+    p = st.doc.project
+    long bar = model.ticks_per_bar(p)
+    for (i = 0; i < p.tempo.len; i++) {
+        x = studio.tick_to_x(st, p.tempo[i].at)
+        if x > -80.0 && x < w {
+            by = 3.0
+            long numbered = p.tempo[i].at / step * step
+            clear = studio.tick_to_x(st, numbered) + 8.5 + DIGIT * string.length("${numbered / bar + 1}")
+            if x + by < clear { by = clear - x }
+            tint(_ctx, x, 0.0, 1.0, 16.0, TEMPO_INK, 0.8)
+            element(_ctx, x + by, 0.0, 44.0, 16.0) {
+                text_at(0.0, 7.0, tempo.mark_text(p.tempo, i), 7.75, paint.BOLD, TEMPO_INK)
+                touch_area("Tempo change ${i + 1}") { clicked() callback { studio.automate(st, 0, automation.tempo_target(st.doc.project)) } }
+            }
+        }
+    }
 }
 
 _loop_bar(_ctx: ptr, st: *Studio, w: float) {
@@ -492,14 +520,14 @@ _trim(st: *Studio, c: Clip, head: long, tail: long, phase: int) {
     a = model.asset_of(p, c.asset)
     if a < 0 || phase == scene.DRAG_START { return }
     rate = p.assets[a].rate
-    long skip = (model.ticks_to_seconds(p, 1) * head * rate) as long
-    long more = (model.ticks_to_seconds(p, 1) * tail * rate) as long
+    long end = c.start + model.clip_length(p, c)
+    long skip = (model.seconds_between(p, c.start, c.start + head) * rate) as long
+    long more = (model.seconds_between(p, end, end + tail) * rate) as long
     if c.source_offset + skip < 0 { skip = -c.source_offset }
     long off = c.source_offset + skip
     long len = c.source_length - skip + more
     if off + len > p.assets[a].frames { len = p.assets[a].frames - off }
-    long start = c.start + model.seconds_to_ticks(p, skip / rate)
-    if skip < 0 { start = c.start - model.seconds_to_ticks(p, -skip / rate) }
+    long start = model.seconds_to_ticks(p, model.ticks_to_seconds(p, c.start) + skip / rate)
     if len > 0 && start >= 0 { studio.run(st, TrimClip { clip: c.id, start: start, source_offset: off, source_length: len }) }
     if phase == scene.DRAG_END { studio.end_gesture(st) }
 }
@@ -541,12 +569,29 @@ _wave(_ctx: ptr, st: *Studio, c: Clip, w: float, hex: int) {
     long from = c.source_offset + c.source_length * a / n
     long count = c.source_length * (b - a) / n
     pk = wav.peaks(s, from, count, b - a)
+    if st.doc.project.tempo.len > 0 { pk = _stretched(st, c, s, a, b) }
     ink = paint.darker(hex, 4.5)
     for (i = 0; i < b - a; i++) {
         v = pk[i] * h
         if v < 0.6 { v = 0.6 }
         tint(_ctx, (a + i) * 1.0, top + (h - v) / 2.0, 0.8, v, ink, 0.9)
     }
+}
+
+// The same where the tempo changes, and so how much of the file goes to a unit.
+_stretched(st: *Studio, c: Clip, s: Sound, a: int, b: int) -> float[] {
+    p = st.doc.project
+    rate = s.rate * 1.0
+    out = make([]float, b - a)
+    from = model.ticks_to_seconds(p, c.start)
+    long f = c.source_offset + ((model.seconds_of(p, c.start + a / st.px_per_tick) - from) * rate) as long
+    for (i = a; i < b; i++) {
+        long g = c.source_offset + ((model.seconds_of(p, c.start + (i + 1) / st.px_per_tick) - from) * rate) as long
+        one = wav.peaks(s, f, g - f, 1)
+        out[i - a] = one[0]
+        f = g
+    }
+    return out
 }
 
 // A MIDI clip's notes in miniature.
@@ -740,7 +785,7 @@ _master_row(_ctx: ptr, st: *Studio) {
     wash(_ctx, 0.0, 5.0, 5.1, studio.master_h(st) - 10.0, 2.0, tokens.MASTER, 1.0)
     path_icon(_ctx, icons.MASTER, 24.0, 8.5, 13.6, 1.2, tokens.TERTIARY)
     text_at(_ctx, 43.4, 15.3, "Master", 9.35, paint.BOLD, tokens.TEXT)
-    if st.auto.shown { lane_pill(_ctx, st, 40.8, 38.0, tokens.LANE_X - 47.6, 0, automation.target(What.Volume), -1) }
+    if st.auto.shown { lane_pill(_ctx, st, 40.8, 38.0, tokens.LANE_X - 47.6, 0, lanes.master_target(st), -1) }
     l, r = desk.level_of(st.desk, 0)
     volume = volume_slider(_ctx, 112.0, 8.5, 70.0, taper.slider_from_gain(studio.master_now(st)), taper.header_meter(l), taper.header_meter(r), 0xabfcb6, _handle(st, 0), "Master level",
         |v: float, phase: int| {

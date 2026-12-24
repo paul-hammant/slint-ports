@@ -12,13 +12,15 @@ exports (
     SetMasterGain, SetMasterMute, AddSection, RemoveSection, SetSection, AddAsset, RemoveAsset,
     AddClip, RemoveClip, MoveClip, TrimClip, SetClipEnabled, SetClipGain, SetClipTake,
     AddMidiClip, RemoveMidiClip, MoveMidiClip, ResizeMidiClip, SetMidiNotes,
-    SetTempo, SetTimeSignature, SetLoop, SetProjectKey, SetSynth,
+    SetTempo, SetTempoMap, SetTimeSignature, SetLoop, SetProjectKey, SetSynth,
     AddDevice, RemoveDevice, MoveDevice, SetDeviceEnabled, SetDeviceParam, SetSend, ClearSend, SetLane, Batch,
     Flag, apply, label, coalesce_key, split_clip, duplicate_track, delete_clip, move_clip, MIN_CLIP
 )
 
 import core.automation
 import core.model
+import core.tempo
+import core.tempo (TempoPoint)
 import core.model (Project, Track, TrackKind, Clip, MidiClip, Note, Device, Param, Send, Section, Asset, Synth, Lane, Target)
 import std.string
 
@@ -58,7 +60,8 @@ struct RemoveMidiClip { clip: long }
 struct MoveMidiClip { clip: long  track: long  start: long }
 struct ResizeMidiClip { clip: long  start: long  length: long }
 struct SetMidiNotes { clip: long  notes: Note[] }
-struct SetTempo { bpm: float }
+struct SetTempo { bpm: float  at: long }                // of the change in effect at a tick, when there are any
+struct SetTempoMap { points: TempoPoint[]  bpm: float } // the changes; with none, the one tempo, 0 for the one at bar 1
 struct SetTimeSignature { num: int  den: int }
 struct SetLoop { on: bool  start: long  end: long }
 struct SetProjectKey { root: int  minor: bool }
@@ -81,7 +84,7 @@ type Command = AddTrack | RemoveTrack | RenameTrack | MoveTrack | SetTrackColor
     | AddSection | RemoveSection | SetSection | AddAsset | RemoveAsset
     | AddClip | RemoveClip | MoveClip | TrimClip | SetClipEnabled | SetClipGain | SetClipTake
     | AddMidiClip | RemoveMidiClip | MoveMidiClip | ResizeMidiClip | SetMidiNotes
-    | SetTempo | SetTimeSignature | SetLoop | SetProjectKey | SetSynth
+    | SetTempo | SetTempoMap | SetTimeSignature | SetLoop | SetProjectKey | SetSynth
     | AddDevice | RemoveDevice | MoveDevice | SetDeviceEnabled | SetDeviceParam
     | SetSend | ClearSend | SetLane | Batch
 
@@ -120,6 +123,7 @@ label(c: Command) -> string {
         ResizeMidiClip -> "Resize Clip"
         SetMidiNotes -> "Edit Notes"
         SetTempo -> "Tempo Change"
+        SetTempoMap -> _tempo_label(c.points.len)
         SetTimeSignature -> "Time Signature Change"
         SetLoop -> "Loop Change"
         SetProjectKey -> "Key Change"
@@ -143,6 +147,8 @@ _flag_label(f: Flag, on: bool) -> string {
     return "Input Monitoring Change"
 }
 
+_tempo_label(n: int) -> string { if n == 0 { return "Delete Tempo Automation" } return "Edit Tempo Automation" }
+
 _lane_label(c: SetLane) -> string {
     if c.written { return "Write Automation" }
     if !c.there { return "Delete ${automation.name_of(c.target)} Automation" }
@@ -164,6 +170,7 @@ coalesce_key(c: Command) -> string {
         SetTrackWidth -> "width:${c.track}"
         SetMasterGain -> "master-gain"
         SetTempo -> "tempo"
+        SetTempoMap -> "tempo-map"
         SetLoop -> "loop"
         SetSynth -> "synth:${c.track}"
         SetDeviceParam -> "param:${c.device}:${c.param}"
@@ -216,6 +223,7 @@ apply(p: *Project, c: Command) -> Command! {
         ResizeMidiClip -> { return _resize_midi_clip(p, c) }
         SetMidiNotes -> { return _set_midi_notes(p, c) }
         SetTempo -> { return _set_tempo(p, c) }
+        SetTempoMap -> { return _set_tempo_map(p, c) }
         SetTimeSignature -> { return _set_time_signature(p, c) }
         SetLoop -> { return _set_loop(p, c) }
         SetProjectKey -> { return _set_project_key(p, c) }
@@ -585,9 +593,29 @@ _set_midi_notes(p: *Project, c: SetMidiNotes) -> Command! {
 
 _set_tempo(p: *Project, c: SetTempo) -> Command! {
     if !_within(c.bpm, 20.0, 999.0) { return _refused("a tempo is 20 to 999 BPM") }
-    was = p.bpm
-    p.bpm = c.bpm
-    return _done(SetTempo { bpm: was })
+    if p.tempo.len == 0 {
+        was = p.bpm
+        p.bpm = c.bpm
+        return _done(SetTempo { bpm: was, at: c.at })
+    }
+    i = tempo.in_effect(p.tempo, c.at)
+    old = p.tempo[i].bpm
+    TempoPoint[] ps = []
+    for q in p.tempo { ps.push(q) }
+    ps[i].bpm = c.bpm
+    p.tempo = tempo.timed(ps)
+    p.bpm = p.tempo[0].bpm
+    return _done(SetTempo { bpm: old, at: c.at })
+}
+
+_set_tempo_map(p: *Project, c: SetTempoMap) -> Command! {
+    why = tempo.fault(c.points)
+    if why != "" { return _refused(why) }
+    if c.points.len == 0 && c.bpm != 0.0 && !_within(c.bpm, 20.0, 999.0) { return _refused("a tempo is 20 to 999 BPM") }
+    back = SetTempoMap { points: p.tempo, bpm: p.bpm }
+    p.tempo = tempo.timed(c.points)
+    if c.points.len > 0 { p.bpm = c.points[0].bpm } else if c.bpm != 0.0 { p.bpm = c.bpm }
+    return _done(back)
 }
 
 _set_time_signature(p: *Project, c: SetTimeSignature) -> Command! {
@@ -863,6 +891,7 @@ split_clip(p: *Project, clip: long, at: long) -> Command! {
         length = model.clip_length(p, k)
         if at <= k.start || at >= k.start + length { return _refused("split inside the clip") }
         frames = k.source_length * (at - k.start) / length
+        if p.tempo.len > 0 { frames = (k.source_length * model.seconds_between(p, k.start, at) / model.seconds_between(p, k.start, k.start + length)) as long }
         if frames <= 0 || frames >= k.source_length { return _refused("the clip is too short to split there") }
         parts.push(TrimClip { clip: k.id, start: k.start, source_offset: k.source_offset, source_length: frames })
         right = Clip {

@@ -6,7 +6,7 @@
 // its other parameters under it, and one for the master; the drags that move
 // points, bend a line, box points and draw; and the pill that names a row.
 
-exports ( track_rows, master_row, lane_pill, extra_headers, offer, draw_row )
+exports ( master_target, track_rows, master_row, lane_pill, extra_headers, offer, draw_row )
 
 import core.automation
 import core.command (SetLane)
@@ -49,6 +49,7 @@ _value(st: *Studio, row: Row, l: Lane, at: float) -> float {
 
 _name(st: *Studio, row: Row) -> string {
     what = automation.name_of(row.target)
+    if row.target.what == What.Tempo { return "Automation of the tempo" }
     if row.track == 0 { return "Automation of the master" }
     return "Automation of ${row.track} ${automation.category_of(row.target)} ${what}"
 }
@@ -71,8 +72,18 @@ track_rows(_ctx: ptr, st: *Studio, w: float) {
     }
 }
 
+// What the master's row shows. The tempo's is fitted to its changes, but holds
+// still under a drag.
+master_target(st: *Studio) -> Target {
+    a = st.auto
+    t = auto.shown_on(a, 0)
+    if t.what != What.Tempo { return t }
+    if a.doing != Doing.Nothing && a.row.target.what == What.Tempo { return a.row.target }
+    return automation.tempo_target(st.doc.project)
+}
+
 master_row(_ctx: ptr, st: *Studio, y: float, w: float) {
-    draw_row(_ctx, st, Row { track: 0, target: automation.target(What.Volume), y: y, h: studio.master_h(st) - 1.0, extra: -1 }, w)
+    draw_row(_ctx, st, Row { track: 0, target: master_target(st), y: y, h: studio.master_h(st) - 1.0, extra: -1 }, w)
 }
 
 draw_row(_ctx: ptr, st: *Studio, row: Row, w: float) {
@@ -113,9 +124,11 @@ draw_row(_ctx: ptr, st: *Studio, row: Row, w: float) {
             tint(bx, by, bw, bh, tokens.WHITE, 0.06)
             bordered(bx, by, bw, bh, 0.0, 1.0, tokens.WHITE, 0.35)
         }
+        mx, my = menu.window_xy(0.0, 0.0)
         touch_area(_name(st, row)) {
             dragged() callback |phase: int, x: float, y: float| { _gesture(st, row, phase, x, y) }
             double_clicked() callback { _double(st, row) }
+            right_clicked() callback |x: float, y: float| { if row.target.what == What.Tempo { _tempo_menu(st, row, x, y, mx + x, my + y) } }
         }
     }
 }
@@ -149,12 +162,12 @@ _line(_ctx: ptr, st: *Studio, row: Row, l: Lane, w: float, ink: int) {
         xb = studio.tick_to_x(st, b.at)
         yb = _point_y(row, b.value)
         if xb >= 0.0 && xa <= w {
-            if automation.is_stepped(row.target) {
+            if automation.holds(row.target, a) {
                 line_at(_ctx, _high(xa, 0.0), ya, _low(xb, w), ya, 1.4, ink, 1.0)
                 line_at(_ctx, xb, ya, xb, yb, 1.4, ink, 1.0)
             } else {
                 step = w + xb - xa
-                if a.curve != 0.0 || row.target.what == What.Volume { step = 3.0 }
+                if (a.curve != 0.0 && row.target.what != What.Tempo) || row.target.what == What.Volume { step = 3.0 }
                 x = _high(xa, 0.0)
                 y = ya
                 if xa < 0.0 { y = _on(st, row, a, b, xa, xb, 0.0) }
@@ -229,7 +242,11 @@ _press(st: *Studio, row: Row, x: float, y: float) {
     a.free = (mods & 4) != 0
     a.made = false
     a.doing = Doing.Nothing
+    // The first change of tempo is from where it is made: bar 1 keeps the song's.
+    whole = l
+    if row.target.what == What.Tempo && l.points.len == 0 { whole.points = automation.with_point(l.points, Point { at: 0, value: st.doc.project.bpm, curve: 0.0 }) }
     if a.draw {
+        a.base = whole
         auto.clear_selection(a)
         Point[] drawn = []
         drawn.push(Point { at: _tick_at(st, x, !a.free), value: automation.value_of(row.target, _norm_at(row, y)), curve: 0.0 })
@@ -254,7 +271,7 @@ _press(st: *Studio, row: Row, x: float, y: float) {
     long t = _tick_at(st, x, false)
     line = _point_y(row, _value(st, row, l, t * 1.0))
     on_line = y - line <= HIT && line - y <= HIT
-    if on_line && shift && !automation.is_stepped(row.target) {
+    if on_line && shift && !automation.is_stepped(row.target) && row.target.what != What.Tempo {
         for (i = 1; i < l.points.len; i++) {
             if l.points[i - 1].at <= t && t < l.points[i].at {
                 a.segment = i - 1
@@ -271,16 +288,17 @@ _press(st: *Studio, row: Row, x: float, y: float) {
         // A new point, on the line at that beat.
         t = _tick_at(st, x, !a.free)
         fresh = Point { at: t, value: automation.within(row.target, _value(st, row, l, t * 1.0)), curve: 0.0 }
-        k = 0
-        for q in l.points { if q.at <= t { k = k + 1 } }
-        l.points = automation.with_point(l.points, fresh)
+        l.points = automation.with_point(whole.points, fresh)
         l.on = l.on || a.base.points.len == 0
-        a.base = l
         a.grab_at = t
         a.made = true
         a.doing = Doing.Moving
-        _select(a, row, _one(k))
         studio.put_lane(st, row.track, l)
+        // As it now is: a tempo has one to a place.
+        a.base = automation.lane_of(st.doc.project, row.track, row.target)
+        k = -1
+        for q in a.base.points { if q.at <= t { k = k + 1 } }
+        _select(a, row, _one(k))
         return
     }
     int[] had = []
@@ -355,9 +373,34 @@ _move_points(st: *Studio, x: float, y: float) {
     l = model.copy_lane(a.base)
     for i in a.sel {
         l.points[i].at = ps[i].at + by
-        if up != 0.0 { l.points[i].value = automation.value_of(l.target, automation.norm_of(l.target, ps[i].value) + up) }
+        if up != 0.0 {
+            v = automation.value_of(l.target, automation.norm_of(l.target, ps[i].value) + up)
+            // Whole BPM, unless Alt frees it.
+            if l.target.what == What.Tempo && !a.free { v = automation.within(l.target, ((v + 0.5) as int) * 1.0) }
+            l.points[i].value = v
+        }
     }
     _put(st, l)
+}
+
+// A tempo's point: whether it holds to the next or goes evenly to it.
+_tempo_menu(st: *Studio, row: Row, x: float, y: float, wx: float, wy: float) {
+    l = automation.lane_of(st.doc.project, 0, row.target)
+    hit = _point_near(st, row, l, x, y)
+    if hit < 0 { return }
+    _select(st.auto, row, _one(hit))
+    words = "Ramp to next point"
+    to = 1.0
+    if l.points[hit].curve != 0.0 { words = "Hold until next point"  to = 0.0 }
+    MenuItem[] items = []
+    if hit + 1 < l.points.len || to == 0.0 { items.push(menu.item(0, words, "", false)) }
+    items.push(menu.item(1, "Delete point", "", false))
+    studio.open_menu(st, items, wx, wy) callback |i: int| {
+        if i == 1 { studio.delete_selected(st)  return }
+        l.points[hit].curve = to
+        studio.put_lane(st, 0, l)
+        studio.end_gesture(st)
+    }
 }
 
 // Unless that is how it is: a drag that comes to nothing is no step of undo.
@@ -412,7 +455,7 @@ lane_pill(_ctx: ptr, st: *Studio, x: float, y: float, w: float, track: long, t: 
     if live { alpha = 1.0 }
     bright, _dim = automation.hue_of(t)
     from = automation.category_of(t)
-    if track == 0 { from = "Master" }
+    if track == 0 && t.what != What.Tempo { from = "Master" }
     out = scene.faded(_ctx, alpha)
     rectangle(out, x, y, w, 17.0, 8.5, tokens.CONTROL) {
         bordered(0.0, 0.0, w, 17.0, 8.5, 0.5, tokens.WHITE, 0.15)
@@ -437,8 +480,14 @@ lane_pill(_ctx: ptr, st: *Studio, x: float, y: float, w: float, track: long, t: 
 // First whose parameter, then which: the track's own, the synth's, each device's.
 _pick_group(st: *Studio, track: long, extra: int, x: float, y: float) {
     ts = automation.targets_of(st.doc.project, track)
-    if track == 0 { return }
     MenuItem[] items = []
+    if track == 0 {
+        now = auto.shown_on(st.auto, 0)
+        items.push(menu.item(0, "Song › Tempo", "", now.what == What.Tempo))
+        items.push(menu.item(1, "Master › Volume", "", now.what == What.Volume))
+        studio.open_menu(st, items, x, y) callback |i: int| { studio.automate(st, 0, ts[i]) }
+        return
+    }
     last = ""
     for (i = 0; i < ts.len; i++) {
         group = "${automation.category_of(ts[i])} ${ts[i].device}"

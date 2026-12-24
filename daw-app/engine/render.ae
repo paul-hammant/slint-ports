@@ -215,7 +215,7 @@ _play_midi(p: *Project, r: *Renderer, t: Track, from: long, l: float[], b: float
                 if end > m.length { end = m.length }
                 if o.start < m.length {
                     on = model.ticks_to_seconds(p, m.start + o.start)
-                    held = model.ticks_to_seconds(p, end - o.start)
+                    held = model.ticks_to_seconds(p, m.start + end) - on
                     if on < t1 && on + held + s.release > t0 {
                         sounded = true
                         _note(s, o.pitch, o.velocity, t0 - on, held, rate, l, n)
@@ -461,7 +461,7 @@ const PIECE: int = 64
 
 // A frame of the song in ticks, whole or not; a hair late, so that the frame a
 // point falls on is not before it.
-_tick(p: *Project, r: *Renderer, frame: long) -> float { return frame * p.bpm * model.PPQ / (60.0 * r.rate) + 0.000001 }
+_tick(p: *Project, r: *Renderer, frame: long) -> float { return model.ticks_of(p, frame / (r.rate * 1.0)) + 0.000001 }
 
 // The stretch of the grid that a frame is in, [a, b), cut at the points in it.
 // Automation is read at its two ends only, so that where a block begins or ends
@@ -596,14 +596,18 @@ _send(p: *Project, ti: int, pre: bool, l: float[], b: float[], ls: float[][], rs
 
 // A short tick on each beat, higher on the first of the bar.
 _metronome(r: *Renderer, p: *Project, from: long, l: float[], b: float[], n: int) {
-    beat = model.ticks_to_seconds(p, model.ticks_per_beat(p))
+    rate = r.rate * 1.0
+    long beat = model.ticks_per_beat(p)
+    long k = math.floor(_tick(p, r, from) / beat) as long
+    now = model.ticks_to_seconds(p, k * beat)
+    next = model.ticks_to_seconds(p, (k + 1) * beat)
     for (i = 0; i < n; i++) {
-        t = (from + i) / (r.rate * 1.0)
-        k = math.floor(t / beat)
-        since = t - k * beat
+        t = (from + i) / rate
+        while t >= next - 0.000000001 { k = k + 1  now = next  next = model.ticks_to_seconds(p, (k + 1) * beat) }
+        since = t - now
         if since < 0.03 {
             hz = 1000.0
-            if (k as long) % p.sig_num == 0 { hz = 1500.0 }
+            if k % p.sig_num == 0 { hz = 1500.0 }
             v = 0.3 * math.sin(TAU * hz * since) * (1.0 - since / 0.03)
             l[i] = l[i] + v
             b[i] = b[i] + v

@@ -16,7 +16,7 @@ exports (
     set_param, set_param_norm, toggle_play, rewind, seek, playhead, tap_tempo, tempo_drag, toggle_loop,
     open_menu, close_menu, ask, answer, cancel_ask, rename_track, edit_tempo,
     new_song, open_song, save_song, save_as, import_audio, import_at, export_mix, adopt, title,
-    track_now, master_now, is_automated, put_lane, automate, power_lane, toggle_arm_lanes, toggle_lanes, keep_writing, master_h, open_extras, EXTRA_H,
+    track_now, master_now, bpm_now,  is_automated, put_lane, automate, power_lane, toggle_arm_lanes, toggle_lanes, keep_writing, master_h, open_extras, EXTRA_H,
     snap_ticks, snap_text, snap_to, SNAP_COUNT, tick_to_x, x_to_tick, zoom_by, set_hzoom, set_vzoom, fit_song,
     row_height, row_top, tracks_height, row_at, scroll_rows, asset_sound, hold_sound, note_tool, set_notes, song_folder, now, follow
 )
@@ -24,7 +24,7 @@ exports (
 import core.automation
 import core.command
 import core.command (Command, AddTrack, RemoveTrack, RenameTrack, SetTrackGain, SetTrackPan, SetTrackFlag, SetMasterGain,
-    AddAsset, AddClip, AddMidiClip, SetMidiNotes, ResizeMidiClip, SetTempo, SetLoop, AddDevice, SetDeviceParam, SetSend, Batch, Flag, SetLane, SetTrackTrim, SetTrackWidth, SetTrackMono, SetDeviceEnabled, SetSynth)
+    AddAsset, AddClip, AddMidiClip, SetMidiNotes, ResizeMidiClip, SetTempo, SetTempoMap, SetLoop, AddDevice, SetDeviceParam, SetSend, Batch, Flag, SetLane, SetTrackTrim, SetTrackWidth, SetTrackMono, SetDeviceEnabled, SetSynth)
 import core.devices
 import core.document
 import core.document (Document)
@@ -33,6 +33,7 @@ import core.model (Project, TrackKind, Clip, MidiClip, Note, Asset, Param, Lane,
 import core.notes
 import core.persist
 import core.taper
+import core.tempo
 import engine.desk
 import ui.auto
 import ui.auto (Auto, Doing)
@@ -132,6 +133,7 @@ struct Studio {
     lanes_surface: *Surface
     taps: long[]
     tempo_from: float
+    tempo_at: long       // and where the playhead was: the change in effect there
     auto: *Auto          // see auto.ae and lanes.ae
     // Recording: see session.ae
     prefs: *Prefs
@@ -221,7 +223,10 @@ master_now(st: *Studio) -> float { return automation.master_at(st.doc.project, _
 is_automated(st: *Studio, track: long, t: Target) -> bool { return automation.is_active(automation.lane_of(st.doc.project, track, t)) }
 
 // A lane as it is to be, and undone as one step with what the drag did before.
-put_lane(st: *Studio, track: long, l: Lane) -> bool { return _do(st, SetLane { track: track, target: l.target, there: true, lane: l, index: -1, written: false }) }
+put_lane(st: *Studio, track: long, l: Lane) -> bool {
+    if l.target.what == What.Tempo { return _do(st, SetTempoMap { points: automation.tempo_points(l), bpm: 0.0 }) }
+    return _do(st, SetLane { track: track, target: l.target, there: true, lane: l, index: -1, written: false })
+}
 
 // Show the lanes, and on this track's row that parameter's.
 automate(st: *Studio, track: long, t: Target) {
@@ -240,6 +245,7 @@ toggle_arm_lanes(st: *Studio) {
 
 // A lane off, its points kept, or on again.
 power_lane(st: *Studio, track: long, t: Target) {
+    if t.what == What.Tempo { say(st, "The song always has a tempo: delete its points to keep one")  changed(st)  return }
     l = automation.lane_of(st.doc.project, track, t)
     if l.points.len == 0 { say(st, "No ${automation.name_of(t)} automation yet: click the line to add a point")  changed(st)  return }
     end_gesture(st)
@@ -369,6 +375,7 @@ _delete_points(st: *Studio) -> bool {
     a = st.auto
     if !a.shown || a.sel.len == 0 { return false }
     l = automation.lane_of(st.doc.project, a.sel_track, a.sel_target)
+    if l.points.len == 0 { auto.clear_selection(a)  return false }
     l.points = automation.without(l.points, a.sel)
     auto.clear_selection(a)
     end_gesture(st)
@@ -602,21 +609,31 @@ tap_tempo(st: *Studio) {
     n = st.taps.len
     if n < 2 { return }
     gap = (st.taps[n - 1] - st.taps[0]) / ((n - 1) * 1.0)
-    if gap > 0.0 { run(st, SetTempo { bpm: ((60000.0 / gap * 10.0 + 0.5) as int) / 10.0 }) }
+    if gap > 0.0 { run(st, SetTempo { bpm: ((60000.0 / gap * 10.0 + 0.5) as int) / 10.0, at: _here(st) }) }
+}
+
+// The tempo at the playhead, that the transport shows; and the one that is set
+// there, which a ramp has left behind.
+bpm_now(st: *Studio) -> float { return model.bpm_at(st.doc.project, _here(st)) }
+tempo_set(st: *Studio, at: long) -> float {
+    p = st.doc.project
+    if p.tempo.len == 0 { return p.bpm }
+    return p.tempo[tempo.in_effect(p.tempo, at)].bpm
 }
 
 // Right or up is faster, a BPM to a unit.
 tempo_drag(st: *Studio, phase: int, by: float) {
-    if phase == 0 { st.tempo_from = st.doc.project.bpm  return }
-    if by != 0.0 || st.doc.project.bpm != st.tempo_from { run(st, SetTempo { bpm: ((st.tempo_from + by) * 100.0) as int / 100.0 }) }
+    if phase == 0 { st.tempo_at = _here(st)  st.tempo_from = tempo_set(st, st.tempo_at)  return }
+    if by != 0.0 || tempo_set(st, st.tempo_at) != st.tempo_from { run(st, SetTempo { bpm: ((st.tempo_from + by) * 100.0) as int / 100.0, at: st.tempo_at }) }
     if phase == 2 { end_gesture(st) }
 }
 
 edit_tempo(st: *Studio) {
-    ask(st, "Tempo (BPM)", taper.fixed(st.doc.project.bpm, 2)) callback |t: string| {
+    long at = _here(st)
+    ask(st, "Tempo (BPM)", taper.fixed(tempo_set(st, at), 2)) callback |t: string| {
         v, err = string.to_float(t)
         if err != "" { say(st, "not a tempo: ${t}")  changed(st)  return }
-        run(st, SetTempo { bpm: v })
+        run(st, SetTempo { bpm: v, at: at })
     }
 }
 

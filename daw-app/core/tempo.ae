@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// tempo.ae: the tempo along the song. Each point holds its tempo to the next, or
+// ramps to the next's, evenly in BPM over beats; before the first the first's
+// holds; with no points the song has its one tempo. Bars and beats stay where
+// they are and time stretches around them, so whatever turns ticks to seconds or
+// back does it here. A ramp is integrated, not sampled: `x` quarters into one from
+// tempo a that rises k BPM a quarter, 60/k * ln(1 + k x / a) seconds have gone.
+
+exports ( TempoPoint, PPQ, LOWEST, HIGHEST, timed, seconds_at, ticks_at, bpm_at, in_effect, fault, repair, mark_text )
+
+import core.taper
+import std.math
+
+const PPQ: long = 960
+const LOWEST: float = 20.0
+const HIGHEST: float = 999.0
+const MOST_POINTS: int = 4096
+const MOST_TICKS: long = 1000000000000
+
+// `seconds` is when it comes, from bar 1: worked out by `timed`, and right only in
+// a list that has been through it.
+struct TempoPoint { at: long  bpm: float  ramp: bool  seconds: float }
+
+// How much a stretch from `a` rises in a quarter; 0 for one that holds.
+_rise(a: TempoPoint, b: TempoPoint) -> float {
+    if !a.ramp || a.bpm == b.bpm { return 0.0 }
+    return (b.bpm - a.bpm) / ((b.at - a.at) / (PPQ * 1.0))
+}
+_seconds_in(bpm: float, k: float, x: float) -> float {
+    if k == 0.0 { return x * 60.0 / bpm }
+    return 60.0 / k * math.log(1.0 + k * x / bpm)
+}
+_quarters_in(bpm: float, k: float, s: float) -> float {
+    if k == 0.0 { return s * bpm / 60.0 }
+    return bpm / k * (math.exp(k * s / 60.0) - 1.0)
+}
+
+// The points again, each with its time.
+timed(ps: TempoPoint[]) -> TempoPoint[] {
+    TempoPoint[] out = []
+    for (i = 0; i < ps.len; i++) {
+        q = ps[i]
+        if i == 0 { q.seconds = _seconds_in(q.bpm, 0.0, q.at / (PPQ * 1.0)) }
+        else { q.seconds = out[i - 1].seconds + _seconds_in(ps[i - 1].bpm, _rise(ps[i - 1], q), (q.at - ps[i - 1].at) / (PPQ * 1.0)) }
+        out.push(q)
+    }
+    return out
+}
+
+// The last point at or before a tick, or a time; -1 before the first.
+_at_tick(ps: TempoPoint[], t: float) -> int {
+    lo = 0
+    hi = ps.len
+    while lo < hi { mid = (lo + hi) / 2  if ps[mid].at <= t { lo = mid + 1 } else { hi = mid } }
+    return lo - 1
+}
+_at_time(ps: TempoPoint[], s: float) -> int {
+    lo = 0
+    hi = ps.len
+    while lo < hi { mid = (lo + hi) / 2  if ps[mid].seconds <= s { lo = mid + 1 } else { hi = mid } }
+    return lo - 1
+}
+_rise_from(ps: TempoPoint[], i: int) -> float { if i + 1 < ps.len { return _rise(ps[i], ps[i + 1]) } return 0.0 }
+
+// `bpm` is the song's one tempo, for when there are no points. Ticks may be parts
+// of one, and before bar 1.
+seconds_at(bpm: float, ps: TempoPoint[], t: float) -> float {
+    if ps.len == 0 { return t * 60.0 / (bpm * PPQ) }
+    i = _at_tick(ps, t)
+    if i < 0 { return t * 60.0 / (ps[0].bpm * PPQ) }
+    return ps[i].seconds + _seconds_in(ps[i].bpm, _rise_from(ps, i), (t - ps[i].at) / PPQ)
+}
+
+ticks_at(bpm: float, ps: TempoPoint[], s: float) -> float {
+    if ps.len == 0 { return s * bpm * PPQ / 60.0 }
+    i = _at_time(ps, s)
+    if i < 0 { return s * ps[0].bpm * PPQ / 60.0 }
+    return ps[i].at + _quarters_in(ps[i].bpm, _rise_from(ps, i), s - ps[i].seconds) * PPQ
+}
+
+bpm_at(bpm: float, ps: TempoPoint[], t: float) -> float {
+    if ps.len == 0 { return bpm }
+    i = _at_tick(ps, t)
+    if i < 0 { return ps[0].bpm }
+    return ps[i].bpm + _rise_from(ps, i) * (t - ps[i].at) / PPQ
+}
+
+// The point whose tempo is the one at a tick: before the first, the first.
+in_effect(ps: TempoPoint[], t: long) -> int { i = _at_tick(ps, t * 1.0)  if i < 0 { return 0 } return i }
+
+fault(ps: TempoPoint[]) -> string {
+    if ps.len > MOST_POINTS { return "at most ${MOST_POINTS} tempo changes" }
+    for (i = 0; i < ps.len; i++) {
+        if ps[i].at < 0 || ps[i].at > MOST_TICKS { return "a tempo change is at bar 1 or later" }
+        if i > 0 { if ps[i].at <= ps[i - 1].at { return "tempo changes are in order, one to a place" } }
+        if !(ps[i].bpm >= LOWEST && ps[i].bpm <= HIGHEST) { return "a tempo is 20 to 999 BPM" }
+    }
+    return ""
+}
+
+// Points from a file or a drag, put right: in order, within reach, and of two at
+// one place the later.
+repair(ps: TempoPoint[]) -> TempoPoint[] {
+    TempoPoint[] out = []
+    for p in ps {
+        q = p
+        if q.at < 0 { q.at = 0 }
+        if q.at > MOST_TICKS { q.at = MOST_TICKS }
+        if !(q.bpm >= LOWEST) { q.bpm = LOWEST }
+        if q.bpm > HIGHEST { q.bpm = HIGHEST }
+        TempoPoint[] next = []
+        placed = false
+        for o in out {
+            if !placed && o.at >= q.at { next.push(q)  placed = true }
+            if o.at != q.at { next.push(o) }
+        }
+        if !placed { next.push(q) }
+        out = next
+    }
+    return out
+}
+
+// What the ruler says of a point: its tempo, and which way it ramps.
+mark_text(ps: TempoPoint[], i: int) -> string {
+    k = _rise_from(ps, i)
+    n = taper.fixed(ps[i].bpm, 2)
+    if k > 0.0 { return "↗ ${n}" }
+    if k < 0.0 { return "↘ ${n}" }
+    return n
+}

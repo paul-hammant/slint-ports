@@ -7,7 +7,7 @@
 // keyboards and into the microphone, comes in here: to be heard, whether or not
 // the song is playing, and to be recorded when it is.
 
-exports ( Player, new_player, play, stop, toggle, locate, pump, position_ticks, is_playing,
+exports ( Player, new_player, retime, play, stop, toggle, locate, pump, position_ticks, is_playing,
     listening, heard_live, set_microphone, swap_microphone, has_microphone, record, stop_recording, count_from, frames_of, ticks_of )
 
 import core.model
@@ -21,6 +21,7 @@ import soundkit.microphone (Input)
 import soundkit.speaker (Output)
 import soundkit.transport
 import soundkit.transport (Transport)
+import std.math
 
 struct Player {
     at: *Transport
@@ -61,7 +62,7 @@ new_player(r: @keep *Renderer, out: @keep Output, keys: @keep Keyboards, rec: @k
 
 is_playing(pl: *Player) -> bool { return pl.at.playing }
 
-_frames(pl: *Player, p: *Project, tick: long) -> long { return (model.ticks_to_seconds(p, tick) * pl.r.rate + 0.5) as long }
+_frames(pl: *Player, p: *Project, tick: long) -> long { return math.floor(model.ticks_to_seconds(p, tick) * pl.r.rate + 0.5) as long }
 
 // From silence: no tail of the last time is heard.
 play(pl: *Player) { if !pl.at.playing { render.reset(pl.r)  transport.play(pl.at) } }
@@ -205,16 +206,23 @@ pump(pl: *Player, p: @keep *Project, ns: long) {
 // ── Recording ──────────────────────────────────────────────────────────────
 
 frames_of(pl: *Player, p: *Project, tick: long) -> long {
-    if tick < 0 { return -_frames(pl, p, -tick) }
     return _frames(pl, p, tick)
 }
 ticks_of(pl: *Player, p: *Project, frame: long) -> long {
-    if frame < 0 { return -model.seconds_to_ticks(p, -frame / (pl.r.rate * 1.0)) }
     return model.seconds_to_ticks(p, frame / (pl.r.rate * 1.0))
 }
 
 // To begin at a tick that may be before the song's first.
 count_from(pl: *Player, p: *Project, tick: long) { transport.locate(pl.at, frames_of(pl, p, tick)) }
+
+// The tempo of `was` is `now`'s from here on: the playhead stays at its bar and
+// beat. Not while recording, whose takes are placed by the frames as they were.
+retime(pl: *Player, was: *Project, now: *Project) {
+    if was.bpm == now.bpm && was.tempo.len == 0 && now.tempo.len == 0 { return }
+    if recorder.is_on(pl.rec) { return }
+    tick = model.ticks_of(was, pl.at.next / (pl.r.rate * 1.0))
+    transport.shift(pl.at, math.floor(model.seconds_of(now, tick) * pl.r.rate + 0.5) as long - pl.at.next)
+}
 
 // Play, and record it: to `reels`, and the notes for `tracks`. What came in
 // before is not of it.

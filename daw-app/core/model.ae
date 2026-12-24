@@ -11,9 +11,13 @@ exports (
     PPQ, TrackKind, Send, Param, Device, Note, MidiClip, Clip, Synth, What, Target, Point, Lane, Track, Section, Asset, Project,
     new_track, new_synth, new_project, default_project, copy_project, alloc_id,
     copy_midi, copy_device, track_index, find_clip, find_midi, find_device, find_section, asset_of,
-    clip_length, ticks_to_seconds, seconds_to_ticks, ticks_per_bar, ticks_per_beat, project_end,
+    clip_length, ticks_to_seconds, seconds_to_ticks, seconds_of, ticks_of, bpm_at, seconds_between, ticks_per_bar, ticks_per_beat, project_end,
     track_color, next_track_color, PALETTE_LEN, MAX_SEND, MAX_TRIM, section_start, param_value, is_audible, passes_solo, copy_lane
 )
+
+import core.tempo
+import core.tempo (TempoPoint)
+import std.math
 
 const PPQ: long = 960
 const MAX_SEND: float = 1.9952623           // +6 dB
@@ -73,8 +77,10 @@ struct Synth {
 // What a lane of automation moves: one of the track's own controls, or a
 // parameter `param` of the synth or of the device `device`, of a kind `kind`. A
 // device's switch keeps the name the device had.
-enum What { Volume, Pan, Mute, Trim, Width, Mono, DeviceOn, Synth, Builtin }
-struct Target { what: What  device: long  kind: string  param: string  name: string }
+// Tempo is no lane of the project's: it is how the tempo map is shown as one, and
+// `lo` and `hi` are the BPM at its row's bottom and top.
+enum What { Volume, Pan, Mute, Trim, Width, Mono, DeviceOn, Synth, Builtin, Tempo }
+struct Target { what: What  device: long  kind: string  param: string  name: string  lo: float  hi: float }
 // `curve` bends the way to the next point: 0 straight, to -1 or 1.
 struct Point { at: long  value: float  curve: float }
 struct Lane { target: Target  on: bool  points: Point[] }
@@ -111,7 +117,8 @@ struct Asset { id: long  path: string  relative: string  rate: float  channels: 
 
 struct Project {
     name: string
-    bpm: float
+    bpm: float               // at bar 1
+    tempo: TempoPoint[]      // its changes, none for one tempo throughout; see tempo.ae
     sig_num: int
     sig_den: int
     loop_on: bool
@@ -184,6 +191,7 @@ copy_project(p: *Project) -> *Project {
     q = new_project()
     q.name = p.name
     q.bpm = p.bpm
+    for t in p.tempo { q.tempo.push(t) }
     q.sig_num = p.sig_num
     q.sig_den = p.sig_den
     q.loop_on = p.loop_on
@@ -291,21 +299,29 @@ param_value(d: Device, id: string, fallback: float) -> float {
 
 // ── Time ───────────────────────────────────────────────────────────────────
 
-ticks_to_seconds(p: *Project, t: long) -> float { return t * 60.0 / (p.bpm * PPQ) }
+seconds_of(p: *Project, t: float) -> float { return tempo.seconds_at(p.bpm, p.tempo, t) }
+ticks_of(p: *Project, s: float) -> float { return tempo.ticks_at(p.bpm, p.tempo, s) }
+bpm_at(p: *Project, t: long) -> float { return tempo.bpm_at(p.bpm, p.tempo, t * 1.0) }
 
-seconds_to_ticks(p: *Project, s: float) -> long { return (s * p.bpm * PPQ / 60.0 + 0.5) as long }
+ticks_to_seconds(p: *Project, t: long) -> float { return seconds_of(p, t * 1.0) }
+
+// How long it is from one place in the song to another.
+seconds_between(p: *Project, a: long, b: long) -> float { return ticks_to_seconds(p, b) - ticks_to_seconds(p, a) }
+
+seconds_to_ticks(p: *Project, s: float) -> long { return math.floor(ticks_of(p, s) + 0.5) as long }
 
 ticks_per_beat(p: *Project) -> long { return PPQ * 4 / p.sig_den }
 
 ticks_per_bar(p: *Project) -> long { return ticks_per_beat(p) * p.sig_num }
 
 // An audio clip plays its file at its own speed, so how many ticks it covers
-// follows the tempo.
+// follows the tempo under it.
 clip_length(p: *Project, c: Clip) -> long {
     a = asset_of(p, c.asset)
     rate = 48000.0
     if a >= 0 { rate = p.assets[a].rate }
-    return seconds_to_ticks(p, c.source_length / rate)
+    if p.tempo.len == 0 { return seconds_to_ticks(p, c.source_length / rate) }
+    return seconds_to_ticks(p, ticks_to_seconds(p, c.start) + c.source_length / rate) - c.start
 }
 
 // Where the last clip ends, or a section past it.

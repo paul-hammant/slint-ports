@@ -1,5 +1,7 @@
 // The engine, by what comes out of it, and the player against a mock Output.
 import core.model
+import core.tempo
+import core.tempo (TempoPoint)
 import core.model (Project, Track, TrackKind, Clip, MidiClip, Note, Asset, Send, Param, Lane, Target, Point, What)
 import core.automation
 import core.devices
@@ -81,6 +83,23 @@ lane(p: *Project, on: int, t: Target, a: long, va: float, b: long, vb: float) {
     ps.push(Point { at: b, value: vb, curve: 0.0 })
     l = Lane { target: t, on: true, points: ps }
     if on == 0 { p.master_lanes.push(l) } else { p.tracks[on - 1].lanes.push(l) }
+}
+
+// 120 BPM, then from beat 3 up to `to` by beat 5, or at once.
+changing(p: *Project, to: float, ramp: bool) {
+    TempoPoint[] ps = []
+    ps.push(TempoPoint { at: 1920, bpm: 120.0, ramp: ramp, seconds: 0.0 })
+    if ramp { ps.push(TempoPoint { at: 3840, bpm: to, ramp: false, seconds: 0.0 }) } else { ps[0].bpm = to  ps.push(TempoPoint { at: 0, bpm: 120.0, ramp: false, seconds: 0.0 }) }
+    p.tempo = tempo.timed(tempo.repair(ps))
+}
+// Where the sound begins again after each silence.
+onsets(xs: float[]) -> int[] {
+    int[] out = []
+    quiet = 10000
+    for (i = 0; i < xs.len; i++) {
+        if math.abs_float(xs[i]) > 0.0001 { if quiet > 2000 { out.push(i) }  quiet = 0 } else { quiet = quiet + 1 }
+    }
+    return out
 }
 
 main() {
@@ -357,6 +376,54 @@ main() {
             spec.assert_true(peak(l) > 0.01, "at the start")
             render.render_block(r, p, 30000, 2048, l, b)
             spec.assert_true(peak(l) == 0.0, "past the mute")
+        }
+    }
+    spec.describe(fw, "a changing tempo") {
+        spec.it("puts each click where its beat is") callback {
+            for ramp in [false, true] {
+                p = model.default_project()
+                changing(p, 60.0, ramp)
+                r = render.new_renderer(RATE)
+                r.click = true
+                l = make([]float, 240000)
+                b = make([]float, 240000)
+                for (i = 0; i < 240000; i = i + 480) { render.render_block(r, p, i, 480, l[i..i + 480], b[i..i + 480]) }
+                on = onsets(l)
+                spec.assert_true(on.len >= 6, "clicks: ${on.len}")
+                for (k = 0; k < on.len; k++) { near(on[k] * 1.0, model.ticks_to_seconds(p, k * 960) * RATE, 2.0, "beat ${k + 1}") }
+            }
+        }
+        spec.it("holds a note for its beats, slower or faster") callback {
+            p = a_note(64)
+            p.tracks[1].midi[0].start = 1920
+            p.tracks[1].synth.release = 0.005
+            r = render.new_renderer(RATE)
+            changing(p, 60.0, false)
+            l, _b = render.render_song(r, p, 0, 7680)
+            on = onsets(l)
+            near(on[0] * 1.0, 48000.0, 4.0, "at beat 3, a second in")
+            last = 0
+            for (i = 0; i < l.len; i++) { if math.abs_float(l[i]) > 0.001 { last = i } }
+            near(last * 1.0, 96000.0, 1000.0, "a beat of 60 is a second")
+        }
+        spec.it("exports as long as it lasts") callback {
+            p, r = steady(0.5)
+            changing(p, 60.0, false)
+            l, _b = render.render_song(r, p, 0, 3840)
+            spec.assert_eq(l.len, 144000, "a second and two")
+        }
+        spec.it("leaves the playhead on its beat when the tempo is changed") callback {
+            p, r = steady(0.5)
+            sink_ = Output { push: |_l: float[], _r: float[], n: int| { return n }, queued: || { return 0 }, flush: || { return }, heard_at: |_ns: long| { long z = 0  return z } }
+            pl = player.new_player(r, sink_, silent_keys(), no_tape())
+            player.locate(pl, p, 5000)
+            q = model.copy_project(p)
+            q.bpm = 77.0
+            player.retime(pl, p, q)
+            spec.assert_eq_long(player.position_ticks(pl, q), 5000, "one tempo to another")
+            changing(p, 200.0, true)
+            player.retime(pl, q, p)
+            spec.assert_eq_long(player.position_ticks(pl, p), 5000, "and to a map")
         }
     }
     spec.describe(fw, "the player") {

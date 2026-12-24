@@ -188,6 +188,14 @@ lane_at(st: *Studio, track: long, w: Target, beat: float) -> float { return auto
 points_in(st: *Studio, track: long, w: Target) -> int { l = automation.lane_of(st.doc.project, track, w)  return l.points.len }
 pan() -> Target { return automation.target(What.Pan) }
 volume() -> Target { return automation.target(What.Volume) }
+// One tempo, and another from beat 9.
+tempos(st: *Studio, a: float, b: float) {
+    Point[] ps = []
+    ps.push(Point { at: 0, value: a, curve: 0.0 })
+    ps.push(Point { at: 7680, value: b, curve: 0.0 })
+    studio.put_lane(st, 0, Lane { target: automation.tempo_target(st.doc.project), on: true, points: ps })
+    studio.end_gesture(st)
+}
 // A click on a row, or a drag from one place on it to another.
 click_at(st: *Studio, t: *Surface, row: string, beat: float, norm: float) { x, y = spot(st, t, row, beat, norm)  pointer_down(t, x, y)  pointer_up(t, x, y) }
 drag_on(st: *Studio, t: *Surface, row: string, b1: float, n1: float, b2: float, n2: float) {
@@ -1080,6 +1088,69 @@ main() {
             studio.automate(st, 1, pan())
             studio.new_song(st)
             spec.assert_true(st.auto.shown && has_touch(t, VOLUME_1), "still shown, from the beginning")
+        }
+    }
+    spec.describe(fw, "the tempo") {
+        spec.it("is a lane of the master's row, its first change from where it is made") callback {
+            st = fresh()
+            t = with_lanes(st)
+            m = show_menu(st)
+            press(t, "Automation parameter 0")
+            press(m, "Menu Song › Tempo")
+            spec.assert_true(has_touch(t, "Automation of the tempo") && shows(t, "120.00 BPM"), "shown")
+            press(t, "Automation power 0")
+            spec.assert_contains(st.status, "always has a tempo", "with no switch")
+            steps = st.doc.done.len
+            drag_on(st, t, "Automation of the tempo", 8.0, 0.5, 8.0, 0.8)
+            p = st.doc.project
+            spec.assert_true(p.tempo.len == 2 && p.tempo[0].at == 0 && p.tempo[0].bpm == 120.0 && p.tempo[1].at == 7680, "bar 1 keeps the song's")
+            spec.assert_true(p.tempo[1].bpm > 128.0 && p.tempo[1].bpm == (p.tempo[1].bpm as int) * 1.0, "whole BPM: ${p.tempo[1].bpm}")
+            spec.assert_true(st.doc.done.len == steps + 1 && st.doc.done[steps].label == "Edit Tempo Automation", "one step")
+            studio.undo(st)
+            spec.assert_true(p.tempo.len == 0 && p.bpm == 120.0, "undone")
+        }
+        spec.it("ramps or holds from a point's menu, and says so on the ruler") callback {
+            st = fresh()
+            tempos(st, 120.0, 90.0)
+            t = with_lanes(st)
+            spec.assert_true(has_touch(t, "Tempo change 2") && shows(t, "90.00"), "on the ruler")
+            press(t, "Tempo change 1")
+            spec.assert_true(has_touch(t, "Automation of the tempo"), "pressed, its lane")
+            m = show_menu(st)
+            row = automation.tempo_target(st.doc.project)
+            x, y = spot(st, t, "Automation of the tempo", 0.0, automation.norm_of(row, 120.0))
+            bx, by, _bw, _bh = touch_box(t, "Automation of the tempo")
+            press_right_at(t, "Automation of the tempo", x - bx, y - by)
+            press(m, "Menu Ramp to next point")
+            spec.assert_true(st.doc.project.tempo[0].ramp && shows(t, "↘ 120.00"), "down to the next")
+            press_right_at(t, "Automation of the tempo", x - bx, y - by)
+            press(m, "Menu Hold until next point")
+            spec.assert_false(st.doc.project.tempo[0].ramp, "and held again")
+        }
+        spec.it("goes back to one with the last of its points") callback {
+            st = fresh()
+            tempos(st, 100.0, 90.0)
+            t = with_lanes(st)
+            studio.automate(st, 0, automation.tempo_target(st.doc.project))
+            drag_on(st, t, "Automation of the tempo", 9.0, 0.0, -0.05, 1.0)
+            spec.assert_eq(st.auto.sel.len, 2, "both")
+            studio.delete_selected(st)
+            spec.assert_true(st.doc.project.tempo.len == 0 && st.doc.project.bpm == 100.0, "at bar 1's")
+            spec.assert_false(has_touch(t, "Tempo change 1"), "off the ruler")
+        }
+        spec.it("in the transport is the one at the playhead, to see and to set") callback {
+            st = fresh()
+            tempos(st, 120.0, 90.0)
+            h = show_header(st)
+            spec.assert_true(shows(h, "120.0"), "at the start")
+            studio.seek(st, 9000)
+            spec.assert_true(shows(h, "90.0"), "past the change")
+            drag_to(h, "Tempo", 10.0, 0.0)
+            spec.assert_true(st.doc.project.tempo[1].bpm > 90.0 && st.doc.project.tempo[0].bpm == 120.0, "that one is set")
+            studio.edit_tempo(st)
+            studio.answer(st, "80")
+            spec.assert_true(st.doc.project.tempo[1].bpm == 80.0, "or typed")
+            spec.assert_eq_long(studio.playhead(st), 9000, "and the playhead is where it was")
         }
     }
     return spec.run_summary(fw)

@@ -8,8 +8,8 @@
 // lane draws all come from `value_at`, so they agree.
 
 exports (
-    VOLUME_MIN, VOLUME_MAX, target, on_target, synth_target, param_target, same, key_of, category_of, name_of,
-    range_of, is_stepped, is_log, shape, between, value_at, is_active, find_lane, lane_of, db_of, within, fault, repair, points_fault,
+    VOLUME_MIN, VOLUME_MAX, target, tempo_target, tempo_points, on_target, synth_target, param_target, same, key_of, category_of, name_of,
+    range_of, is_stepped, is_log, shape, holds, between, value_at, is_active, find_lane, lane_of, db_of, within, fault, repair, points_fault,
     norm_of, value_of, text_of, hue_of, GREY, value_now, static_value, track_at, master_at, any_active,
     thin, touch_merge, freehand, with_point, without, targets_of, MOST_TICKS
 )
@@ -19,6 +19,8 @@ import core.devices (ParamDef, Taper, Format)
 import core.model
 import core.model (Project, Track, TrackKind, Device, Param, Synth, Lane, Target, Point, What)
 import core.taper
+import core.tempo
+import core.tempo (TempoPoint)
 import std.math
 import std.string
 
@@ -29,11 +31,42 @@ const MOST_TICKS: long = 1000000000000
 // ── Targets ────────────────────────────────────────────────────────────────
 
 // One of the track's own: volume, pan, mute, trim, width or mono.
-target(what: What) -> Target { return Target { what: what, device: 0, kind: "", param: "", name: "" } }
-on_target(d: Device) -> Target { return Target { what: What.DeviceOn, device: d.id, kind: "", param: "", name: d.name } }
-param_target(d: Device, param: string) -> Target { return Target { what: What.Builtin, device: d.id, kind: d.kind, param: param, name: "" } }
+target(what: What) -> Target { return Target { what: what, device: 0, kind: "", param: "", name: "", lo: 0.0, hi: 0.0 } }
+
+// The song's tempo as a lane of the master's, for editing: a point there bends or
+// does not, and here that is a ramp or a tempo held. Its row fits the changes, with
+// some room, and is 40 BPM from bottom to top at the least.
+const RAMP: float = 1.0
+const SPAN: float = 40.0
+tempo_target(p: *Project) -> Target {
+    lo = p.bpm
+    hi = p.bpm
+    for q in p.tempo { if q.bpm < lo { lo = q.bpm }  if q.bpm > hi { hi = q.bpm } }
+    room = (hi - lo) * 0.15
+    if room < 5.0 { room = 5.0 }
+    lo = lo - room
+    hi = hi + room
+    if hi - lo < SPAN { mid = (lo + hi) / 2.0  lo = mid - SPAN / 2.0  hi = mid + SPAN / 2.0 }
+    if lo < tempo.LOWEST { hi = hi + tempo.LOWEST - lo  lo = tempo.LOWEST }
+    if hi > tempo.HIGHEST { lo = lo - (hi - tempo.HIGHEST)  hi = tempo.HIGHEST  if lo < tempo.LOWEST { lo = tempo.LOWEST } }
+    return Target { what: What.Tempo, device: 0, kind: "", param: "", name: "", lo: lo, hi: hi }
+}
+_tempo_lane(p: *Project, t: Target) -> Lane {
+    Point[] ps = []
+    for q in p.tempo { c = 0.0  if q.ramp { c = RAMP }  ps.push(Point { at: q.at, value: q.bpm, curve: c }) }
+    return Lane { target: t, on: true, points: ps }
+}
+// The changes that such a lane stands for.
+tempo_points(l: Lane) -> TempoPoint[] {
+    TempoPoint[] out = []
+    for q in l.points { out.push(TempoPoint { at: q.at, bpm: _round(q.value, 100.0), ramp: q.curve != 0.0, seconds: 0.0 }) }
+    return tempo.repair(out)
+}
+
+on_target(d: Device) -> Target { return Target { what: What.DeviceOn, device: d.id, kind: "", param: "", name: d.name, lo: 0.0, hi: 0.0 } }
+param_target(d: Device, param: string) -> Target { return Target { what: What.Builtin, device: d.id, kind: d.kind, param: param, name: "", lo: 0.0, hi: 0.0 } }
 // Of the synth, by the original's names. It moves these and not the envelope.
-synth_target(param: string) -> Target { return Target { what: What.Synth, device: 0, kind: "", param: param, name: "" } }
+synth_target(param: string) -> Target { return Target { what: What.Synth, device: 0, kind: "", param: param, name: "", lo: 0.0, hi: 0.0 } }
 
 const SYNTH_IDS[] = ["filter_cutoff", "filter_resonance", "output"]
 const SYNTH_NAMES[] = ["Cutoff", "Resonance", "Output"]
@@ -65,6 +98,7 @@ category_of(t: Target) -> string {
         if d >= 0 { return devices.name_of(d) }
         return "Device"
     }
+    if t.what == What.Tempo { return "Song" }
     return "Track"
 }
 
@@ -79,6 +113,7 @@ name_of(t: Target) -> string {
         What.DeviceOn -> "On"
         What.Synth -> _synth_name(t.param)
         What.Builtin -> _param_name(t)
+        What.Tempo -> "Tempo"
     }
 }
 _synth_name(param: string) -> string { i = _synth_index(param)  if i < 0 { return param } return SYNTH_NAMES[i] }
@@ -91,6 +126,7 @@ range_of(t: Target) -> (float, float) {
     if t.what == What.Width { return 0.0, 2.0 }
     if t.what == What.Synth { i = _synth_index(t.param)  if i >= 0 { return SYNTH_LO[i], SYNTH_HI[i] } }
     if t.what == What.Builtin { r, ok = _def(t)  if ok { return r.lo, r.hi } }
+    if t.what == What.Tempo { return tempo.LOWEST, tempo.HIGHEST }
     return 0.0, 1.0
 }
 
@@ -119,10 +155,14 @@ shape(t: float, curve: float) -> float {
     return t
 }
 
+// Whether a point's value stays as it is until the next point.
+holds(t: Target, a: Point) -> bool { return is_stepped(t) || (t.what == What.Tempo && a.curve == 0.0) }
+
 // The value `at` ticks, from point `a` to the one after it.
 between(t: Target, a: Point, b: Point, at: float) -> float {
-    if is_stepped(t) { return a.value }
+    if holds(t, a) { return a.value }
     if b.at <= a.at { return b.value }
+    if t.what == What.Tempo { return a.value + (b.value - a.value) * (at - a.at) / (b.at - a.at) }
     s = shape((at - a.at) / (b.at - a.at), a.curve)
     if is_log(t) && a.value > 0.0 && b.value > 0.0 { return math.exp(math.log(a.value) + (math.log(b.value) - math.log(a.value)) * s) }
     return a.value + (b.value - a.value) * s
@@ -169,6 +209,7 @@ find_lane(p: *Project, track: long, t: Target) -> int {
 
 // The lane there is, or a new one with no points.
 lane_of(p: *Project, track: long, t: Target) -> Lane {
+    if t.what == What.Tempo { return _tempo_lane(p, t) }
     ls = _lanes(p, track)
     i = find_lane(p, track, t)
     if i >= 0 { return ls[i] }
@@ -244,6 +285,7 @@ _with_device(ds: Device[], t: Target, v: float) -> Device[] {
 
 // The control's own value, that plays when no lane does.
 static_value(p: *Project, track: long, t: Target) -> float {
+    if t.what == What.Tempo { return p.bpm }
     if track == 0 { return db_of(p.master_gain) }
     i = model.track_index(p, track)
     if i < 0 { return 0.0 }
@@ -282,13 +324,20 @@ value_now(p: *Project, track: long, t: Target, at: float) -> (float, bool) {
 _unit(v: float) -> float { if v < 0.0 { return 0.0 } if v > 1.0 { return 1.0 } return v }
 _round(v: float, by: float) -> float { return math.floor(v * by + 0.5) / by }
 
+// From the bottom of its row to the top.
+_row_range(t: Target) -> (float, float) {
+    if t.what == What.Tempo { return t.lo, t.hi }
+    lo, hi = range_of(t)
+    return lo, hi
+}
+
 // A value's height on its row, 0 to 1: loudness by amplitude, frequencies by ratio.
 norm_of(t: Target, v: float) -> float {
     if t.what == What.Volume {
         if v <= VOLUME_MIN { return 0.0 }
         return _unit(taper.db_to_gain(v) / taper.db_to_gain(VOLUME_MAX))
     }
-    lo, hi = range_of(t)
+    lo, hi = _row_range(t)
     if is_log(t) { x = v  if x < lo { x = lo }  return _unit(math.log(x / lo) / math.log(hi / lo)) }
     return _unit((v - lo) / (hi - lo))
 }
@@ -304,7 +353,8 @@ value_of(t: Target, norm: float) -> float {
     if t.what == What.Pan { return _round(n * 2.0 - 1.0, 1000.0) }
     if t.what == What.Trim { return _round(n * 48.0 - 24.0, 10.0) }
     if t.what == What.Width { return _round(n * 2.0, 100.0) }
-    lo, hi = range_of(t)
+    lo, hi = _row_range(t)
+    if t.what == What.Tempo { return within(t, _round(lo + (hi - lo) * n, 100.0)) }
     if is_stepped(t) { return within(t, _round(lo + (hi - lo) * n, 1.0)) }
     if is_log(t) { return within(t, lo * math.pow(hi / lo, n)) }
     return within(t, lo + (hi - lo) * n)
@@ -327,6 +377,7 @@ _signed(v: float) -> string {
 // A value as its control would say it.
 text_of(t: Target, v: float) -> string {
     if t.what == What.Volume { if v <= VOLUME_MIN + 0.001 { return "−∞" } return _signed(v) }
+    if t.what == What.Tempo { return "${taper.fixed(v, 2)} BPM" }
     if t.what == What.Pan { return taper.pan_text(v) }
     if t.what == What.Mute { if v >= 0.5 { return "Muted" } return "Unmuted" }
     if t.what == What.Mono || t.what == What.DeviceOn { if v >= 0.5 { return "On" } return "Off" }
@@ -366,10 +417,11 @@ hue_of(t: Target) -> (int, int) {
     return BRIGHTS[i], DIMS[i]
 }
 
-// Every target a track has, in the order they are offered; the master's is its
-// volume.
+// Every target a track has, in the order they are offered; the master's are the
+// song's tempo and its own volume.
 targets_of(p: *Project, track: long) -> Target[] {
     Target[] out = []
+    if track == 0 { out.push(tempo_target(p)) }
     out.push(target(What.Volume))
     i = model.track_index(p, track)
     if track == 0 || i < 0 { return out }
