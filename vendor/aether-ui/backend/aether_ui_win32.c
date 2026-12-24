@@ -298,6 +298,7 @@ typedef struct {
     AeClosure* on_click;
     AeClosure* on_drag;   // on_drag: press, drag, release
     AeClosure* on_hover;
+    int hover_in;         // on_hover was told 1 last
     AeClosure* on_double_click;
     AeClosure* on_change; // text/value change for input widgets
     AeClosure* on_submit; // Return in a text/secure field: on_submit(text)
@@ -309,6 +310,8 @@ typedef struct {
     int text_anchor;      // WK_TEXT: 0=start 1=middle 2=end
     int text_truncate;    // WK_TEXT: EFFECTIVE ellipsis 0=none 2=middle 3=tail
     int image_fill;       // WK_IMAGE: EFFECTIVE fill 0=original 3=stretch
+    int image_fit_w, image_fit_h;   // WK_IMAGE: the box its scaled bitmap was made for, 0 none
+    int image_rgn;        // WK_IMAGE: its window region is the picture's shape
     int drag_armed;       // draggable(): the drag-source subclass is installed
     int uia_armed;        // a11y_grid*: the UI Automation provider subclass is installed
     char* cursor_name;    // pointer_cursor's name, or NULL
@@ -426,7 +429,12 @@ static int widget_capacity = 0;
 // The message loop stays alive while ≥1 window is live; WM_DESTROY quits only
 // when the last one closes (was: quit on ANY window destroy).
 // ---------------------------------------------------------------------------
-typedef struct { HWND hwnd; char* title; int live; } W32Window;
+typedef struct {
+    HWND hwnd; char* title; int live;
+    int full;                 // full screen now: what it was before is below
+    LONG_PTR full_style;
+    WINDOWPLACEMENT full_was;
+} W32Window;
 static W32Window* w32_windows = NULL;
 static int w32_window_count = 0, w32_window_capacity = 0;
 
@@ -439,8 +447,17 @@ static int w32_window_register(HWND hwnd, const char* title) {
     e->hwnd = hwnd;
     e->title = _strdup(title ? title : "");
     e->live = 1;
+    e->full = 0;
     return w32_window_count;  // 1-based
 }
+// The live window's handle, 0 for one that is not (Windows uses HWNDs again).
+static int w32_window_id(HWND hwnd) {
+    for (int i = 0; i < w32_window_count; i++)
+        if (w32_windows[i].hwnd == hwnd && w32_windows[i].live) return i + 1;
+    return 0;
+}
+static void w32_window_report(HWND hwnd);
+static SIZE w32_window_min_frame(HWND hwnd);
 static int w32_live_window_count(void) {
     int n = 0;
     for (int i = 0; i < w32_window_count; i++) if (w32_windows[i].live) n++;
@@ -545,6 +562,10 @@ static void w32_settle_owed_opacity(HWND top);
 static void w32_forget_system_dark(void);
 static int  w32_own_visible(HWND hwnd);
 static void w32_request_layout(HWND stack_hwnd);
+static HWND w32_child_at(HWND parent, POINT at);
+static void w32_static_set_bitmap(HWND hwnd, HBITMAP bmp);
+static void w32_image_apply_fill(int handle);
+static void w32_image_release(int handle);
 static int w32_click_through(HWND hwnd);   // the pointer passes through it (set_click_through)
 static void w32_relayout_parent(Widget* w);
 static void w32_flush_layout(void);
@@ -1312,7 +1333,12 @@ static int w32_subtree_greedy(Widget* w, int orientation) {
             return 1;
     }
     if (w->kind == WK_SPLITVIEW || w->kind == WK_SCROLLVIEW) return 1;
-    if (w->kind == WK_SCROLLBAR) return (orientation == 1) == (w->u.slider.vertical != 0);
+    // Along its run, unless the app chose its length: a grid's scrollbar is as
+    // long as its rows, and asking for more made a grid ten rows high share
+    // the window's spare height (datagrid_set_height: 256 for 240).
+    if (w->kind == WK_SCROLLBAR)
+        return (orientation == 1) == (w->u.slider.vertical != 0)
+            && (orientation == 1 ? w->pref_height : w->pref_width) <= 0;
     if (w->kind == WK_CANVAS || w->kind == WK_NATIVE_VIEW) return 1;
                                           // GTK4 canvases hexpand/vexpand
                                           // regardless of their initial dims
@@ -3077,6 +3103,7 @@ static LRESULT CALLBACK app_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                                  SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
                 }
             }
+            w32_window_report(hwnd);
             return 0;
         }
         case WM_GETMINMAXINFO: {
@@ -3089,6 +3116,9 @@ static LRESULT CALLBACK app_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             MINMAXINFO* mmi = (MINMAXINFO*)lp;
             mmi->ptMaxTrackSize.x = 32000;
             mmi->ptMaxTrackSize.y = 32000;
+            SIZE least = w32_window_min_frame(hwnd);
+            if (least.cx > mmi->ptMinTrackSize.x) mmi->ptMinTrackSize.x = least.cx;
+            if (least.cy > mmi->ptMinTrackSize.y) mmi->ptMinTrackSize.y = least.cy;
             return 0;
         }
         case WM_DPICHANGED: {
@@ -3120,8 +3150,13 @@ static LRESULT CALLBACK app_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             mark_subtree_dead(hwnd);
             // Multi-window: mark this window dead; quit the loop only when the
             // last live window is gone.
-            for (int i = 0; i < w32_window_count; i++)
-                if (w32_windows[i].hwnd == hwnd) { w32_windows[i].live = 0; break; }
+            {
+                int id = w32_window_id(hwnd);
+                if (id) {
+                    w32_windows[id - 1].live = 0;
+                    aether_ui_window_closed(id);   // may open another
+                }
+            }
             if (w32_live_window_count() == 0) PostQuitMessage(0);
             return 0;
         case WM_COMMAND: {
@@ -3629,6 +3664,10 @@ void aether_ui_app_quit_impl(void) {
     }
 }
 
+// on_hover for the message loop below (defined with the other events).
+static int w32_hover_used = 0;
+static void w32_hover_follow(HWND moved_in);
+
 void aether_ui_app_run_raw(int app_handle) {
     aeui_loop_thread = GetCurrentThreadId();
     if (app_handle < 1 || app_handle > app_count) return;
@@ -3689,6 +3728,8 @@ void aether_ui_app_run_raw(int app_handle) {
     w32_flush_layout();   // everything built so far is placed before it is seen
     ShowWindow(e->hwnd, show_mode);
     if (show_mode == SW_SHOW) UpdateWindow(e->hwnd);
+    aether_ui_window_apply_impl(1, AEUI_WINDOW_WANT_ALL);   // asked before it was made
+    w32_window_report(e->hwnd);
 
     // A canvas that registered on_key wants the initial keyboard focus so
     // arrow keys work before the user clicks anything (gp/falling_blocks).
@@ -3735,6 +3776,8 @@ void aether_ui_app_run_raw(int app_handle) {
             if (under && GetWindowThreadProcessId(under, NULL) == GetCurrentThreadId())
                 msg.hwnd = under;
         }
+        if (w32_hover_used && (msg.message == WM_MOUSEMOVE || msg.message == WM_MOUSELEAVE))
+            w32_hover_follow(msg.message == WM_MOUSEMOVE ? msg.hwnd : NULL);
         // When a key-registered canvas has focus, route keystrokes straight
         // to it — IsDialogMessage would otherwise eat Return (default button)
         // and Escape (cancel) before the canvas's WM_KEYDOWN sees them, and
@@ -4922,6 +4965,12 @@ void aether_ui_widget_set_hidden(int handle, int hidden) {
     // ends here, so the change below is the app's and stays the app's.
     w32_release_redraw(w);
     if (((GetWindowLongPtrW(w->hwnd, GWL_STYLE) & WS_VISIBLE) == 0) == (hidden != 0)) return;
+    // Windows leaves the keyboard in a control that is hidden, and what is
+    // typed goes on into it unseen. The window takes it, as on GTK4 and AppKit.
+    if (hidden) {
+        HWND f = GetFocus();
+        if (f && (f == w->hwnd || IsChild(w->hwnd, f))) SetFocus(GetAncestor(w->hwnd, GA_ROOT));
+    }
     ShowWindow(w->hwnd, hidden ? SW_HIDE : SW_SHOW);
     // The stack it sits in closes the gap, or opens one, and the view the
     // stack scrolls in learns its new height. In a stack that is a layout
@@ -5028,7 +5077,17 @@ void aether_ui_textfield_insert_impl(int handle, const char* text) {
 
 void aether_ui_textfield_set_text(int handle, const char* text) {
     Widget* w = widget_at(handle);
-    if (w) w32_set_text(w, text);
+    if (!w) return;
+    w32_set_text(w, text);
+    // A bound field's state follows it here as on GTK4 and AppKit: the
+    // EN_CHANGE of the app's own write is not passed on, so the state kept
+    // the old text and the next push of it undid this. Compared first, so a
+    // push from the state ends here.
+    if (w->bound_state > 0 && (w->kind == WK_TEXTFIELD || w->kind == WK_SECUREFIELD)) {
+        StateCell* sc = state_cell(w->bound_state);
+        if (sc && sc->type == AEUI_STATE_STRING && strcmp(sc->str ? sc->str : "", text ? text : "") != 0)
+            aether_ui_state_set_s(w->bound_state, text ? text : "");
+    }
 }
 
 /* Returns a buffer the CALLER owns, matching its textarea sibling and every
@@ -6085,6 +6144,9 @@ static LRESULT CALLBACK w32_ta_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
             if (w->ta == ta && !ta->quiet) { w32_ta_sync(w, 1); w32_ta_poll(w); }
             return 0;
         }
+        case WM_PRINTCLIENT:   // the driver's picture of a window never painted
+            w32_ta_restyle(w);
+            break;
         case WM_PAINT: {
             w32_ta_restyle(w);
             LRESULT r = DefSubclassProc(hwnd, msg, wp, lp);
@@ -6642,6 +6704,25 @@ static int w32_click_through(HWND hwnd) {
     return 0;
 }
 
+// The child of `parent` a press at `at` (its client coordinates) is for, NULL
+// when that is parent itself: the topmost there, or, where that one lets the
+// pointer through, the next one under it that does not.
+static HWND w32_child_at(HWND parent, POINT at) {
+    HWND c = ChildWindowFromPointEx(parent, at, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED);
+    if (!c || c == parent) return NULL;
+    Widget* w = widget_at(handle_for_hwnd(c));
+    if (!w || !w->click_through) return c;
+    POINT sp = at;
+    ClientToScreen(parent, &sp);
+    while ((c = GetWindow(c, GW_HWNDNEXT)) != NULL) {
+        RECT r;
+        w = widget_at(handle_for_hwnd(c));
+        if (!w32_own_visible(c) || !IsWindowEnabled(c) || (w && w->click_through)) continue;
+        if (GetWindowRect(c, &r) && PtInRect(&r, sp)) return c;
+    }
+    return NULL;
+}
+
 void aether_ui_set_click_through(int handle, int on) {
     Widget* w = widget_at(handle);
     if (!w) return;
@@ -6660,6 +6741,20 @@ void aether_ui_zstack_place(int handle, int x, int y) {
     w->place_x = x;
     w->place_y = y;
     w32_request_layout(parent);
+}
+
+// zstack_raise: the top of the parent's z-order, which is also where a child
+// goes when it is added.
+void aether_ui_zstack_raise(int handle) {
+    Widget* w = widget_at(handle);
+    if (!w || !w->hwnd) return;
+    HWND parent = GetAncestor(w->hwnd, GA_PARENT);
+    Widget* pw = widget_at(handle_for_hwnd(parent));
+    if (!pw || pw->kind != WK_ZSTACK) return;
+    if (!GetWindow(w->hwnd, GW_HWNDPREV)) return;
+    SetWindowPos(w->hwnd, HWND_TOP, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    RedrawWindow(w->hwnd, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
 }
 
 void aether_ui_set_width_impl(int handle, int px) {
@@ -7209,6 +7304,7 @@ void aether_ui_set_bg_color(int handle, double r, double g, double b, double a) 
     if (!w) return;
     w->bg.has_value = 1;
     w->bg.color = rgb_from_doubles(r, g, b);
+    if (w->image_rgn) w32_image_apply_fill(handle);   // a ground of its own shows all round it
     w32_ensure_owner_draw(w);
     w32_repaint_with_children(w);
 }
@@ -8860,8 +8956,8 @@ static int w32_drag_begin(HWND hwnd, LPARAM lp) {
     POINT local = at;
     HWND deepest = hwnd;
     for (;;) {
-        HWND child = ChildWindowFromPointEx(deepest, local, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED);
-        if (!child || child == deepest) break;
+        HWND child = w32_child_at(deepest, local);
+        if (!child) break;
         MapWindowPoints(deepest, child, &local, 1);
         deepest = child;
     }
@@ -8963,8 +9059,8 @@ static int w32_set_cursor_under(HWND hwnd) {
     HWND deepest = hwnd;
     POINT local = at;
     for (;;) {
-        HWND child = ChildWindowFromPointEx(deepest, local, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED);
-        if (!child || child == deepest) break;
+        HWND child = w32_child_at(deepest, local);
+        if (!child) break;
         MapWindowPoints(deepest, child, &local, 1);
         deepest = child;
     }
@@ -9024,8 +9120,8 @@ static int w32_click_target_at(HWND hwnd, LPARAM lp) {
     POINT at = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
     HWND deepest = hwnd;
     for (;;) {
-        HWND child = ChildWindowFromPointEx(deepest, at, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED);
-        if (!child || child == deepest) break;
+        HWND child = w32_child_at(deepest, at);
+        if (!child) break;
         MapWindowPoints(deepest, child, &at, 1);
         deepest = child;
     }
@@ -9057,6 +9153,47 @@ void aether_ui_on_click_impl(int handle, void* boxed_closure) {
 void aether_ui_on_hover_impl(int handle, void* boxed_closure) {
     Widget* w = widget_at(handle);
     if (w) w->on_hover = (AeClosure*)boxed_closure;
+    w32_hover_used = 1;
+}
+
+void aether_ui_hover_tell_impl(int handle, int inside) {
+    Widget* w = widget_at(handle);
+    if (!w) return;
+    w->hover_in = inside != 0;
+    if (w->on_hover && w->on_hover->fn)
+        ((void(*)(void*, intptr_t))w->on_hover->fn)(w->on_hover->env, (intptr_t)(inside != 0));
+}
+
+// Whether the screen point, whose top window is `under`, is over `hwnd`: over
+// it or a window in it, or over a parent at a place where the control lets
+// the pointer through (a label). Only the part its parents show counts.
+static int w32_pointer_over(HWND hwnd, HWND under, POINT at) {
+    if (!under || !hwnd || !IsWindowVisible(hwnd)) return 0;
+    if (under != hwnd && !IsChild(hwnd, under) && !IsChild(under, hwnd)) return 0;
+    for (HWND h = hwnd; h; h = GetAncestor(h, GA_PARENT)) {
+        RECT r;
+        if (!GetWindowRect(h, &r) || !PtInRect(&r, at)) return 0;
+        if (GetAncestor(h, GA_ROOT) == h) break;
+    }
+    return 1;
+}
+
+// After the pointer has moved or left a window: who has it now. Windows has
+// no enter message, and a container's leave comes as soon as the pointer is
+// over a control in it, so on_hover is told from here, for every widget kind.
+static void w32_hover_follow(HWND moved_in) {
+    if (moved_in) {
+        TRACKMOUSEEVENT t = { sizeof(t), TME_LEAVE, moved_in, 0 };
+        TrackMouseEvent(&t);
+    }
+    POINT at;
+    HWND under = GetCursorPos(&at) ? WindowFromPoint(at) : NULL;
+    for (int pass = 0; pass < 2; pass++)            // the left ones hear first
+        for (int i = 1; i <= widget_count; i++) {
+            Widget* w = widget_at(i);
+            if (!w || !w->on_hover || w->hover_in != !pass) continue;
+            if (w32_pointer_over(w->hwnd, under, at) == pass) aether_ui_hover_tell_impl(i, pass);
+        }
 }
 
 void aether_ui_on_double_click_impl(int handle, void* boxed_closure) {
@@ -9409,26 +9546,102 @@ static int CALLBACK w32_browse_init_cb(HWND hwnd, UINT msg, LPARAM lp, LPARAM da
     return 0;
 }
 
+// The dialogs' filter: name NUL patterns NUL, a pair for each group of
+// `types`, then one more NUL. "All Files" when there are none.
+#define AEUI_FILTER_CAP 4096
+static void w32_file_filter(const char* types, wchar_t* out) {
+    char name[256], exts[1024];
+    int n = 0;
+    for (int i = 0; aether_ui_file_type_at(types, i, name, sizeof(name), exts, sizeof(exts)); i++) {
+        wchar_t* wname = utf8_to_wide(name);
+        wchar_t* wexts = utf8_to_wide(exts);
+        if (n + (int)wcslen(wname) + 4 * (int)wcslen(wexts) + 8 > AEUI_FILTER_CAP) break;
+        wcscpy(out + n, wname);
+        n += (int)wcslen(wname) + 1;
+        if (!wexts[0]) { wcscpy(out + n, L"*.*"); n += 3; }
+        else {
+            out[n++] = L'*'; out[n++] = L'.';
+            for (; *wexts; wexts++) {
+                if (*wexts != L' ') { out[n++] = *wexts; continue; }
+                out[n++] = L';'; out[n++] = L'*'; out[n++] = L'.';
+            }
+        }
+        out[n++] = L'\0';
+    }
+    if (n == 0) { memcpy(out, L"All Files\0*.*", 14 * sizeof(wchar_t)); n = 14; }
+    out[n] = L'\0';
+}
+
+// The first extension of the group the person has chosen (1 is the first),
+// for a name typed without one.
+static int w32_type_ext(const char* types, int chosen, char* exts, int cap) {
+    char name[256];
+    if (!aether_ui_file_type_at(types, chosen > 0 ? chosen - 1 : 0, name, sizeof(name), exts, cap)) return 0;
+    exts[strcspn(exts, " ")] = '\0';
+    return exts[0] != '\0';
+}
+
+// These dialogs leave the process in the folder the person looked at last, so
+// an app's own relative paths would stop working after one. (The flag against
+// it, OFN_NOCHANGEDIR, does nothing for GetOpenFileName.)
+static BOOL w32_file_dialog(BOOL (WINAPI *ask)(LPOPENFILENAMEW), OPENFILENAMEW* ofn) {
+    wchar_t was[1024];
+    DWORD n = GetCurrentDirectoryW(1024, was);
+    BOOL ok = ask(ofn);
+    if (n > 0 && n < 1024) SetCurrentDirectoryW(was);
+    return ok;
+}
+
 char* aether_ui_file_open(const char* title, const char* start_dir) {
+    return aether_ui_file_open_types(title, start_dir, "", 0);
+}
+
+char* aether_ui_file_open_types(const char* title, const char* start_dir,
+                                const char* types, int several) {
     // A modal would block on CI: the shared queue answers instead (a
     // POST /prompts/answer script, else "").
-    if (aeui_is_headless())
-        return aether_ui_prompt_headless(AEUI_PROMPT_OPEN, title, start_dir);
+    if (aether_ui_prompt_unattended(AEUI_PROMPT_OPEN, aeui_is_headless()))
+        return aether_ui_prompt_headless_files(AEUI_PROMPT_OPEN, title, start_dir,
+                                               types, several);
     ensure_win_init();
-    wchar_t file[1024] = L"";
+    // Several files come back in the one buffer: the folder, then each name.
+    int cap = several ? 65536 : 1024;
+    wchar_t* file = (wchar_t*)calloc((size_t)cap, sizeof(wchar_t));
+    if (!file) return strdup("");
+    wchar_t filter[AEUI_FILTER_CAP + 2];
+    w32_file_filter(types, filter);
     OPENFILENAMEW ofn;
     memset(&ofn, 0, sizeof(ofn));
     ofn.lStructSize = sizeof(ofn);
-    ofn.lpstrFilter = L"All Files\0*.*\0\0";
+    ofn.lpstrFilter = filter;
+    ofn.nFilterIndex = 1;
     ofn.lpstrFile = file;
-    ofn.nMaxFile = 1024;
+    ofn.nMaxFile = (DWORD)cap;
     ofn.lpstrTitle = utf8_to_wide(title ? title : "Open File");
     if (start_dir && *start_dir) ofn.lpstrInitialDir = utf8_to_wide(start_dir);
     ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
-    if (GetOpenFileNameW(&ofn)) {
-        return strdup(wide_to_utf8(file));
+    if (several) ofn.Flags |= OFN_ALLOWMULTISELECT;
+    char* out = NULL;
+    if (w32_file_dialog(GetOpenFileNameW, &ofn)) {
+        wchar_t* next = file + wcslen(file) + 1;
+        if (!several || !*next) {
+            out = strdup(wide_to_utf8(file));
+        } else {
+            size_t folder = wcslen(file), len = 0;
+            for (wchar_t* p = next; *p; p += wcslen(p) + 1)
+                len += (folder + wcslen(p) + 2) * 3;
+            out = (char*)calloc(len + 1, 1);
+            int slash = folder > 0 && file[folder - 1] == L'\\';   // "C:\"
+            for (wchar_t* p = next; out && *p; p += wcslen(p) + 1) {
+                if (out[0]) strcat(out, "\n");
+                strcat(out, wide_to_utf8(file));
+                if (!slash) strcat(out, "\\");
+                strcat(out, wide_to_utf8(p));
+            }
+        }
     }
-    return strdup("");
+    free(file);
+    return out ? out : strdup("");
 }
 
 // Folder picker. SHBrowseForFolderW rather than IFileDialog/FOS_PICKFOLDERS:
@@ -9437,7 +9650,7 @@ char* aether_ui_file_open(const char* title, const char* start_dir) {
 // needs no COM vtable plumbing to stay readable in C. BIF_NEWDIALOGSTYLE is
 // what gives it the resizable modern chooser with a New Folder button.
 char* aether_ui_file_pick_folder(const char* title, const char* start_dir) {
-    if (aeui_is_headless())
+    if (aether_ui_prompt_unattended(AEUI_PROMPT_FOLDER, aeui_is_headless()))
         return aether_ui_prompt_headless(AEUI_PROMPT_FOLDER, title, start_dir);
     ensure_win_init();
     BROWSEINFOW bi;
@@ -9462,32 +9675,49 @@ char* aether_ui_file_pick_folder(const char* title, const char* start_dir) {
 }
 
 char* aether_ui_file_save(const char* title, const char* default_name) {
-    if (aeui_is_headless())
-        return aether_ui_prompt_headless(AEUI_PROMPT_SAVE, title, default_name);
+    return aether_ui_file_save_types(title, default_name, "");
+}
+
+char* aether_ui_file_save_types(const char* title, const char* default_name,
+                                const char* types) {
+    if (aether_ui_prompt_unattended(AEUI_PROMPT_SAVE, aeui_is_headless()))
+        return aether_ui_prompt_headless_files(AEUI_PROMPT_SAVE, title, default_name,
+                                               types, 0);
     ensure_win_init();
     wchar_t file[1024] = L"";
     if (default_name && *default_name) {
         wchar_t* wn = utf8_to_wide(default_name);
         wcsncpy(file, wn, 1023);
     }
+    wchar_t filter[AEUI_FILTER_CAP + 2];
+    w32_file_filter(types, filter);
+    char ext[1024];
     OPENFILENAMEW ofn;
     memset(&ofn, 0, sizeof(ofn));
     ofn.lStructSize = sizeof(ofn);
-    ofn.lpstrFilter = L"All Files\0*.*\0\0";
+    ofn.lpstrFilter = filter;
+    ofn.nFilterIndex = 1;
     ofn.lpstrFile = file;
     ofn.nMaxFile = 1024;
     ofn.lpstrTitle = utf8_to_wide(title ? title : "Save File");
     ofn.Flags = OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
-    if (GetSaveFileNameW(&ofn)) {
+    // With this set the dialog adds the chosen group's extension itself, and
+    // asks before replacing a file of that name.
+    if (w32_type_ext(types, 1, ext, sizeof(ext))) ofn.lpstrDefExt = utf8_to_wide(ext);
+    if (w32_file_dialog(GetSaveFileNameW, &ofn)) {
         return strdup(wide_to_utf8(file));
     }
     return strdup("");
 }
 
-void aether_ui_clipboard_write_impl(const char* text) {
-    if (aether_ui_clipboard_is_headless()) { aether_ui_clipboard_headless_write(text); return; }
-    if (!text) return;
-    if (!OpenClipboard(NULL)) return;
+int aether_ui_clipboard_write_impl(const char* text) {
+    if (aether_ui_clipboard_is_headless()) { aether_ui_clipboard_headless_write(text); return 1; }
+    if (!text) text = "";
+    // One program at a time has it open: a clipboard manager reading the last
+    // copy is done in a moment.
+    int open = 0, taken = 0;
+    for (int i = 0; i < 10 && !(open = OpenClipboard(NULL)); i++) Sleep(10);
+    if (!open) return 0;
     EmptyClipboard();
     wchar_t* wide = utf8_to_wide(text);
     size_t len = wcslen(wide) + 1;
@@ -9496,9 +9726,11 @@ void aether_ui_clipboard_write_impl(const char* text) {
         wchar_t* ptr = (wchar_t*)GlobalLock(mem);
         memcpy(ptr, wide, len * sizeof(wchar_t));
         GlobalUnlock(mem);
-        SetClipboardData(CF_UNICODETEXT, mem);
+        taken = SetClipboardData(CF_UNICODETEXT, mem) != NULL;
+        if (!taken) GlobalFree(mem);
     }
     CloseClipboard();
+    return taken;
 }
 
 char* aether_ui_clipboard_read_impl(void) {
@@ -9801,6 +10033,24 @@ int aether_ui_frame_clock_hz_impl(void) {
     return 60;
 }
 
+// The display kept on, for as long as the thread that asked (the UI's) runs.
+static int g_keep_on = 0;
+void aether_ui_keep_screen_on_impl(int on) {
+    EXECUTION_STATE was = SetThreadExecutionState(on ? ES_CONTINUOUS | ES_DISPLAY_REQUIRED : ES_CONTINUOUS);
+    g_keep_on = on && was != 0;
+}
+int aether_ui_screen_kept_on_impl(void) { return g_keep_on; }
+
+int aether_ui_battery_impl(int* plugged_in) {
+    SYSTEM_POWER_STATUS st;
+    *plugged_in = 1;
+    if (!GetSystemPowerStatus(&st)) return -1;
+    if (st.ACLineStatus == 0) *plugged_in = 0;
+    if ((st.BatteryFlag & 128) || st.BatteryLifePercent > 100) return -1;   // none, or not known
+    return st.BatteryLifePercent;
+}
+int aether_ui_haptic_impl(int kind) { (void)kind; return 0; }   // no desktop has them
+
 void aether_ui_open_url_impl(const char* url) {
     if (!url) return;
     // Headless: record, never launch. A spec that clicks a link must not open
@@ -9895,6 +10145,100 @@ int aether_ui_window_mapped_impl(int win_handle) {
     W32Window* e = &w32_windows[win_handle - 1];
     return (e->live && e->hwnd && IsWindowVisible(e->hwnd)) ? 1 : 0;
 }
+
+// ---- A window's events and state (aether_ui_backend.h) ---------------------
+
+int aether_ui_window_ref_impl(int win) {   // window_create gives a widget handle here
+    if (win == 0) return w32_window_count == 0 || w32_windows[0].live ? 1 : 0;
+    Widget* w = widget_at(win);
+    return w && w->hwnd ? w32_window_id(w->hwnd) : 0;
+}
+
+static void w32_window_report(HWND hwnd) {
+    int id = w32_window_id(hwnd);
+    RECT r;
+    if (!id || IsIconic(hwnd) || !GetClientRect(hwnd, &r)) return;
+    int dpi = (int)GetDpiForWindow(hwnd);
+    aether_ui_window_resized(id, MulDiv(r.right, 96, dpi), MulDiv(r.bottom, 96, dpi));
+}
+
+// The least size asked for its content, as the size of the whole window.
+static SIZE w32_window_min_frame(HWND hwnd) {
+    SIZE out = { 0, 0 };
+    int id = w32_window_id(hwnd);
+    int mw = aether_ui_window_wants(id, 0), mh = aether_ui_window_wants(id, 1);
+    if ((!mw && !mh) || w32_windows[id - 1].full) return out;
+    UINT dpi = GetDpiForWindow(hwnd);
+    RECT rc = { 0, 0, MulDiv(mw, (int)dpi, 96), MulDiv(mh, (int)dpi, 96) };
+    AdjustWindowRectExForDpi(&rc, (DWORD)GetWindowLongPtrW(hwnd, GWL_STYLE), GetMenu(hwnd) != NULL,
+                             (DWORD)GetWindowLongPtrW(hwnd, GWL_EXSTYLE), dpi);
+    if (mw) out.cx = rc.right - rc.left;
+    if (mh) out.cy = rc.bottom - rc.top;
+    return out;
+}
+
+static void w32_window_full(W32Window* e, int on) {
+    if (e->full == on) return;
+    if (on) {
+        e->full_was.length = sizeof(e->full_was);
+        GetWindowPlacement(e->hwnd, &e->full_was);
+        e->full_style = GetWindowLongPtrW(e->hwnd, GWL_STYLE);
+        MONITORINFO mi = { .cbSize = sizeof(mi) };
+        if (!GetMonitorInfoW(MonitorFromWindow(e->hwnd, MONITOR_DEFAULTTONEAREST), &mi)) return;
+        e->full = 1;
+        SetWindowLongPtrW(e->hwnd, GWL_STYLE, e->full_style & ~(LONG_PTR)WS_OVERLAPPEDWINDOW);
+        SetWindowPos(e->hwnd, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top,
+                     mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top,
+                     SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+    } else {
+        e->full = 0;
+        SetWindowLongPtrW(e->hwnd, GWL_STYLE, e->full_style | WS_VISIBLE);
+        SetWindowPlacement(e->hwnd, &e->full_was);
+        SetWindowPos(e->hwnd, NULL, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+    }
+}
+
+void aether_ui_window_apply_impl(int id, int what) {
+    if (id < 1 || id > w32_window_count || !w32_windows[id - 1].live) return;
+    HWND hwnd = w32_windows[id - 1].hwnd;
+    if (what & AEUI_WINDOW_WANT_MIN_SIZE) {
+        SIZE least = w32_window_min_frame(hwnd);
+        RECT r;
+        GetWindowRect(hwnd, &r);
+        int w = r.right - r.left, h = r.bottom - r.top;
+        if (!IsIconic(hwnd) && (w < least.cx || h < least.cy))
+            SetWindowPos(hwnd, NULL, 0, 0, w < least.cx ? least.cx : w, h < least.cy ? least.cy : h,
+                         SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    if (what & AEUI_WINDOW_WANT_ON_TOP) {
+        int on = aether_ui_window_wants(id, 3);
+        if (on != aether_ui_window_on_top_now_impl(id))
+            SetWindowPos(hwnd, on ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+    int now = aether_ui_window_state_now_impl(id), want = aether_ui_window_wants(id, 2);
+    if (!(what & AEUI_WINDOW_WANT_STATE) || now < 0 || now == want) return;
+    if (want == AEUI_WINDOW_MINIMIZED) { ShowWindow(hwnd, SW_MINIMIZE); return; }
+    if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);   // to what it was, maximised say
+    w32_window_full(&w32_windows[id - 1], want == AEUI_WINDOW_FULLSCREEN);
+    if (want == AEUI_WINDOW_MAXIMIZED) ShowWindow(hwnd, SW_MAXIMIZE);
+    if (want == AEUI_WINDOW_NORMAL && IsZoomed(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+}
+
+int aether_ui_window_state_now_impl(int id) {
+    if (id < 1 || id > w32_window_count || !w32_windows[id - 1].live) return -1;
+    HWND hwnd = w32_windows[id - 1].hwnd;
+    if (!IsWindowVisible(hwnd)) return -1;
+    if (IsIconic(hwnd)) return AEUI_WINDOW_MINIMIZED;
+    if (w32_windows[id - 1].full) return AEUI_WINDOW_FULLSCREEN;
+    return IsZoomed(hwnd) ? AEUI_WINDOW_MAXIMIZED : AEUI_WINDOW_NORMAL;
+}
+int aether_ui_window_on_top_now_impl(int id) {
+    if (id < 1 || id > w32_window_count || !w32_windows[id - 1].live) return -1;
+    return GetWindowLongPtrW(w32_windows[id - 1].hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST ? 1 : 0;
+}
+
 int aether_ui_widget_window_impl(int widget_handle) {
     Widget* w = widget_at(widget_handle);
     if (!w || !w->hwnd) return 0;
@@ -10717,14 +11061,20 @@ int aether_ui_vg_tooltip_drawn_impl(void) {
 void aether_ui_window_show_impl(int win_handle) {
     Widget* w = widget_at(win_handle);
     if (!w) return;
-    if (aeui_is_headless()) return;   // realized but not shown, like the primary
+    if (aeui_is_headless()) {   // realized but not shown, like the primary
+        w32_window_report(w->hwnd);
+        return;
+    }
+    int first = !IsWindowVisible(w->hwnd);
     ShowWindow(w->hwnd, SW_SHOW);
     UpdateWindow(w->hwnd);
+    if (first) aether_ui_window_apply_impl(w32_window_id(w->hwnd), AEUI_WINDOW_WANT_ALL);
+    w32_window_report(w->hwnd);
 }
 
 void aether_ui_window_close_impl(int win_handle) {
     Widget* w = widget_at(win_handle);
-    if (w) DestroyWindow(w->hwnd);
+    if (w && w32_window_id(w->hwnd)) DestroyWindow(w->hwnd);   // not closed already
 }
 
 int aether_ui_sheet_create_impl(const char* title, int width, int height) {
@@ -10771,6 +11121,14 @@ static HBITMAP load_image_any_format(const wchar_t* filename) {
     return (HBITMAP)LoadImageW(NULL, filename, IMAGE_BITMAP, 0, 0, LR_LOADFROMFILE);
 }
 
+// Gives a STATIC a bitmap that is its alone from here on. Common Controls 6
+// shows a COPY of one that has any transparency and leaves the one it was
+// handed to the caller, who has no use for it.
+static void w32_static_set_bitmap(HWND hwnd, HBITMAP bmp) {
+    SendMessageW(hwnd, STM_SETIMAGE, IMAGE_BITMAP, (LPARAM)bmp);
+    if ((HBITMAP)SendMessageW(hwnd, STM_GETIMAGE, IMAGE_BITMAP, 0) != bmp) DeleteObject(bmp);
+}
+
 int aether_ui_image_create(const char* filepath) {
     ensure_win_init();
     HWND h = CreateWindowExW(0, L"STATIC", L"",
@@ -10778,7 +11136,7 @@ int aether_ui_image_create(const char* filepath) {
         0, 0, 0, 0, widget_holder, NULL, GetModuleHandleW(NULL), NULL);
     if (!h) return 0;
     HBITMAP bmp = load_image_any_format(utf8_to_wide(filepath));
-    if (bmp) SendMessageW(h, STM_SETIMAGE, IMAGE_BITMAP, (LPARAM)bmp);
+    if (bmp) w32_static_set_bitmap(h, bmp);
     return register_widget_typed(h, WK_IMAGE);
 }
 
@@ -10809,7 +11167,7 @@ int aether_ui_image_from_bytes(const char* data, int length) {
                     HBITMAP hbm = NULL;
                     GdipCreateHBITMAPFromBitmap(gdi_bitmap, &hbm, 0);
                     GdipDisposeImage(gdi_bitmap);
-                    if (hbm) SendMessageW(h, STM_SETIMAGE, IMAGE_BITMAP, (LPARAM)hbm);
+                    if (hbm) w32_static_set_bitmap(h, hbm);
                 }
                 stream->lpVtbl->Release(stream);
             }
@@ -11080,8 +11438,6 @@ void aether_ui_file_icon_set(int handle, const char* path) {
     InvalidateRect(w->hwnd, NULL, TRUE);
 }
 
-static void w32_image_apply_fill(int handle);  /* defined with the GDI+ decls below */
-
 void aether_ui_image_set_fill(int handle, int mode) {
     Widget* w = widget_at(handle);
     if (!w || w->kind != WK_IMAGE || !w->hwnd) return;
@@ -11104,6 +11460,8 @@ void aether_ui_image_set_size(int handle, int width, int height) {
     Widget* w = widget_at(handle);
     if (w) {
         w->pref_width = width; w->pref_height = height;
+        // The size it is already scaled to: a grid says it at every redraw.
+        if (width > 0 && height > 0 && w->image_fit_w == width && w->image_fit_h == height) return;
         if (w->kind == WK_IMAGE && w->image_fill != 3)
             w32_image_apply_fill(handle);   /* original/contain/cover derive at box size */
     }
@@ -11756,6 +12114,7 @@ typedef struct {
     AeClosure* on_pointer_delta; // relative motion (dx,dy) from WM_MOUSEMOVE
     int delta_x, delta_y, delta_known, tracking_leave;
     int captured;          // the pointer's capture: 0 none, 1 held
+    int waits_focus;       // doesn't take the keyboard when shown
     // Last-paint metrics for the compositor instrumentation
     // (GET /canvas/{id}/debug). `last_paint_area` is the pixel area the
     // last paint covered: the summed clip-rect area when the paint was
@@ -12211,7 +12570,12 @@ void aether_ui_canvas_on_key_impl(int canvas_id, void* boxed_closure) {
     // parented to the hidden holder, so SetFocus wouldn't stick (mirrors the
     // GTK "focus on map" lesson). The window-show path grabs it once the
     // window is up; clicking the canvas also focuses it (WM_LBUTTONDOWN).
-    pending_key_canvas = canvas_id;
+    if (!cv->waits_focus) pending_key_canvas = canvas_id;
+}
+
+void aether_ui_canvas_waits_for_focus_impl(int canvas_id) {
+    if (canvas_id < 1 || canvas_id > canvas_count) return;
+    canvases[canvas_id - 1].waits_focus = 1;
 }
 
 // Key-up hook: WM_KEYUP → same GDK-style name into the closure. Focus/tab-stop
@@ -12234,7 +12598,7 @@ void aether_ui_canvas_on_text_impl(int canvas_id, void* boxed_closure) {
     cv->text_high = 0;
     LONG_PTR st = GetWindowLongPtrW(cv->hwnd, GWL_STYLE);
     SetWindowLongPtrW(cv->hwnd, GWL_STYLE, st | WS_TABSTOP);
-    if (!pending_key_canvas) pending_key_canvas = canvas_id;
+    if (!pending_key_canvas && !cv->waits_focus) pending_key_canvas = canvas_id;
 }
 
 // One WM_CHAR code unit for a canvas: surrogate pairs joined, control
@@ -12331,7 +12695,7 @@ void aether_ui_canvas_line_to_impl(int canvas_id, double x, double y) {
    cairo_push_group all along. See CV_GROUP_BEGIN/END in the GDI+ replay. */
 void aether_ui_canvas_image_smoothing_impl(int canvas_id, int on) {
     CanvasCmd c = {0};
-    c.k = CV_IMAGE_SMOOTHING; c.p0 = on ? 1.0 : 0.0;
+    c.k = CV_IMAGE_SMOOTHING; c.p0 = on;
     canvas_add_cmd(canvas_id, c);
 }
 
@@ -13325,6 +13689,7 @@ __declspec(dllimport) int __stdcall GdipCreateBitmapFromScan0(int width, int hei
 __declspec(dllimport) int __stdcall GdipDrawImageRectI(GpGraphics* g, void* image,
     int x, int y, int width, int height);
 #define GDIP_FMT_32BPP_ARGB 0x0026200A
+#define GDIP_FMT_32BPP_PARGB 0x000E200B
 /* Offscreen group layers (CV_GROUP_BEGIN/END). A bitmap gets its own
    GpGraphics to draw into, then is composited back through an ImageAttributes
    colour matrix whose alpha row scales by the group alpha -- GDI+'s
@@ -13364,9 +13729,111 @@ static void w32_imgfill_slots(int handle) {
     w32_imgfill_len = want;
 }
 
+/* A bitmap's pixels as 32bpp rows from the top (malloc'd), and whether any
+   has an alpha: a bitmap without the channel reads 0 in every one. */
+static unsigned char* w32_bitmap_pixels(HBITMAP bmp, int* w, int* h, int* has_alpha) {
+    BITMAP bm;
+    if (!bmp || !GetObject(bmp, sizeof(bm), &bm) || bm.bmWidth <= 0 || bm.bmHeight <= 0) return NULL;
+    *w = bm.bmWidth;
+    *h = bm.bmHeight;
+    BITMAPINFO bi;
+    memset(&bi, 0, sizeof(bi));
+    bi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth       = *w;
+    bi.bmiHeader.biHeight      = -*h;
+    bi.bmiHeader.biPlanes      = 1;
+    bi.bmiHeader.biBitCount    = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    size_t n = (size_t)*w * (size_t)*h;
+    unsigned char* px = (unsigned char*)malloc(n * 4);
+    HDC dc = px ? GetDC(NULL) : NULL;
+    if (!dc) { free(px); return NULL; }
+    int got = GetDIBits(dc, bmp, 0, (UINT)*h, px, &bi, DIB_RGB_COLORS);
+    ReleaseDC(NULL, dc);
+    if (!got) { free(px); return NULL; }
+    *has_alpha = 0;
+    for (size_t i = 0; i < n && !*has_alpha; i++) *has_alpha = px[i * 4 + 3] != 0;
+    return px;
+}
+
+/* A picture laid over other widgets (a zstack's child) covers what it draws
+   and no more, as on GTK and AppKit: its window is the shape of its pixels.
+   A STATIC fills what it does not draw with the ground behind it, so the room
+   beside a grid cell's picture hid the cell's words. One with a ground or
+   rounded corners of its own keeps the window it has. `shown` is the bitmap
+   at the window's size, NULL for the whole window. */
+static void w32_image_shape(Widget* w, HBITMAP shown) {
+    COLORREF own;
+    if (w->corner_radius > 0) { w->image_rgn = 0; return; }
+    Widget* pw = widget_at(handle_for_hwnd(GetAncestor(w->hwnd, GA_PARENT)));
+    HRGN rgn = NULL;
+    int iw = 0, ih = 0, has_alpha = 0;
+    unsigned char* px = NULL;
+    if (shown && pw && pw->kind == WK_ZSTACK && !w32_own_ground(w, &own))
+        px = w32_bitmap_pixels(shown, &iw, &ih, &has_alpha);
+    if (px && has_alpha) {
+        /* Each row's runs of drawn pixels, a run the same as the row above's
+           lengthening that one. */
+        DWORD cap = 64, n = 0;
+        RGNDATA* rd = (RGNDATA*)malloc(sizeof(RGNDATAHEADER) + cap * sizeof(RECT));
+        for (int y = 0; rd && y < ih; y++) {
+            for (int x = 0; rd && x < iw; ) {
+                const unsigned char* a = px + ((size_t)y * iw) * 4 + 3;
+                while (x < iw && a[x * 4] == 0) x++;
+                int from = x;
+                while (x < iw && a[x * 4] != 0) x++;
+                if (x == from) break;
+                RECT* rs = (RECT*)rd->Buffer;
+                if (n && rs[n - 1].bottom == y && rs[n - 1].left == from && rs[n - 1].right == x) {
+                    rs[n - 1].bottom = y + 1;
+                    continue;
+                }
+                if (n == cap) {
+                    RGNDATA* more = (RGNDATA*)realloc(rd, sizeof(RGNDATAHEADER) + cap * 2 * sizeof(RECT));
+                    if (!more) { free(rd); rd = NULL; break; }
+                    rd = more;
+                    cap *= 2;
+                    rs = (RECT*)rd->Buffer;
+                }
+                SetRect(&rs[n++], from, y, x, y + 1);
+            }
+        }
+        if (rd) {
+            memset(&rd->rdh, 0, sizeof(rd->rdh));
+            rd->rdh.dwSize = sizeof(RGNDATAHEADER);
+            rd->rdh.iType = RDH_RECTANGLES;
+            rd->rdh.nCount = n;
+            SetRect(&rd->rdh.rcBound, 0, 0, iw, ih);
+            rgn = n ? ExtCreateRegion(NULL, (DWORD)(sizeof(RGNDATAHEADER) + n * sizeof(RECT)), rd)
+                    : CreateRectRgn(0, 0, 0, 0);
+            free(rd);
+        }
+    }
+    free(px);
+    if (rgn || w->image_rgn) SetWindowRgn(w->hwnd, rgn, TRUE);   /* the window owns rgn now */
+    w->image_rgn = rgn != NULL;
+}
+
+/* A picture going away: the bitmap it shows and the original kept beside it.
+   A STATIC frees neither. (A tinted one's are w32_release_handle_state's.) */
+static void w32_image_release(int handle) {
+    Widget* w = widget_at(handle);
+    if (!w || w->kind != WK_IMAGE || !w->hwnd) return;
+    HBITMAP orig = handle <= w32_imgfill_len ? w32_imgfill_orig[handle - 1] : NULL;
+    if ((GetWindowLongPtrW(w->hwnd, GWL_STYLE) & SS_TYPEMASK) == SS_BITMAP) {
+        HBITMAP shown = (HBITMAP)SendMessageW(w->hwnd, STM_SETIMAGE, IMAGE_BITMAP, 0);
+        if (shown && shown != orig) DeleteObject(shown);
+    }
+    if (orig) {
+        DeleteObject(orig);
+        w32_imgfill_orig[handle - 1] = NULL;
+    }
+}
+
 static void w32_image_apply_fill(int handle) {
     Widget* w = widget_at(handle);
     if (!w || w->kind != WK_IMAGE || !w->hwnd) return;
+    w->image_fit_w = w->image_fit_h = 0;
     w32_imgfill_slots(handle);
     LONG_PTR st = GetWindowLongPtrW(w->hwnd, GWL_STYLE);
     if ((st & SS_TYPEMASK) == SS_ICON) return;   /* file icons: no fill modes */
@@ -13397,20 +13864,31 @@ static void w32_image_apply_fill(int handle) {
         HBITMAP shown = (HBITMAP)SendMessageW(w->hwnd, STM_SETIMAGE,
                                               IMAGE_BITMAP, (LPARAM)orig);
         if (shown && shown != orig) DeleteObject(shown);
+        w32_image_shape(w, NULL);
         return;
     }
 
     ensure_gdiplus();
     void* src = NULL;
-    if (GdipCreateBitmapFromHBITMAP(orig, NULL, &src) != 0 || !src) return;
+    /* GdipCreateBitmapFromHBITMAP leaves the alpha out, and a see-through
+       pixel came out black: the pixels are handed over as they are (their
+       colours already multiplied by it) where there is one. GDI+ reads them
+       from px until src is disposed of. */
+    int pw = 0, ph = 0, has_alpha = 0;
+    unsigned char* px = w32_bitmap_pixels(orig, &pw, &ph, &has_alpha);
+    if (!(px && has_alpha
+          && GdipCreateBitmapFromScan0(pw, ph, pw * 4, GDIP_FMT_32BPP_PARGB, px, &src) == 0 && src)) {
+        src = NULL;
+        if (GdipCreateBitmapFromHBITMAP(orig, NULL, &src) != 0 || !src) { free(px); return; }
+    }
     UINT iw = 0, ih = 0;
     GdipGetImageWidth(src, &iw);
     GdipGetImageHeight(src, &ih);
-    if (iw == 0 || ih == 0) { GdipDisposeImage(src); return; }
+    if (iw == 0 || ih == 0) { GdipDisposeImage(src); free(px); return; }
 
     void* dstbmp = NULL;
     if (GdipCreateBitmapFromScan0(bw, bh, 0, GDIP_FMT_32BPP_ARGB, NULL, &dstbmp) != 0
-        || !dstbmp) { GdipDisposeImage(src); return; }
+        || !dstbmp) { GdipDisposeImage(src); free(px); return; }
     GpGraphics* g = NULL;
     if (GdipGetImageGraphicsContext(dstbmp, &g) == 0 && g) {
         double sx = (double)bw / iw, sy = (double)bh / ih;
@@ -13441,12 +13919,16 @@ static void w32_image_apply_fill(int handle) {
     GdipCreateHBITMAPFromBitmap(dstbmp, &derived, 0);
     GdipDisposeImage(dstbmp);
     GdipDisposeImage(src);
+    free(px);
     if (!derived) return;
     st &= ~SS_REALSIZECONTROL;
     SetWindowLongPtrW(w->hwnd, GWL_STYLE, st);
-    HBITMAP shown = (HBITMAP)SendMessageW(w->hwnd, STM_SETIMAGE,
-                                          IMAGE_BITMAP, (LPARAM)derived);
+    w32_image_shape(w, derived);
+    HBITMAP shown = (HBITMAP)SendMessageW(w->hwnd, STM_GETIMAGE, IMAGE_BITMAP, 0);
+    w32_static_set_bitmap(w->hwnd, derived);
     if (shown && shown != orig) DeleteObject(shown);
+    w->image_fit_w = w->pref_width;
+    w->image_fit_h = w->pref_height;
 }
 /* Path construction + clipping: what turns a gradient from "fill the bounding
    box" into "fill the actual shape". */
@@ -13682,6 +14164,13 @@ static void w32_gdip_cap_dot(GpGraphics* g, CanvasCmd* cmd, int x, int y, float 
     GdipDeleteBrush(br);
 }
 
+__declspec(dllimport) int __stdcall GdipFlush(GpGraphics* g, int intention);
+__declspec(dllimport) int __stdcall GdipTranslateWorldTransform(GpGraphics* g,
+    float dx, float dy, int order);
+static void canvas_replay_gdiplus(Canvas* cv, GpGraphics* base, int start, int end,
+                                  double ox, double oy, int width, int height,
+                                  unsigned int wash_argb);
+
 static void canvas_replay_to_dc_gdiplus(Canvas* cv, HDC mem, int width, int height, COLORREF backdrop) {
     if (!cv) return;
     ensure_gdiplus();
@@ -13690,6 +14179,21 @@ static void canvas_replay_to_dc_gdiplus(Canvas* cv, HDC mem, int width, int heig
         canvas_replay_to_dc_gdi(cv, mem, width, height, backdrop);
         return;
     }
+    canvas_replay_gdiplus(cv, g, 0, cv->cmd_count, 0.0, 0.0, width, height,
+                          0xFF000000u | ((unsigned)GetRValue(backdrop) << 16)
+                          | ((unsigned)GetGValue(backdrop) << 8) | (unsigned)GetBValue(backdrop));
+    GdipDeleteGraphics(g);
+}
+
+/* Commands [start, end) onto `base`, a surface of width x height whose
+   top-left is the canvas's (ox, oy), over `wash_argb` (0: over nothing, so
+   the surface keeps the alpha of what is drawn). */
+static void canvas_replay_gdiplus(Canvas* cv, GpGraphics* base, int start, int end,
+                                  double ox, double oy, int width, int height,
+                                  unsigned int wash_argb) {
+    GpGraphics* g = base;
+    if (start < 0) start = 0;
+    if (end > cv->cmd_count) end = cv->cmd_count;
     /* Match GDI's opening white wash so a partially-ported renderer differs
        only where a PORTED command draws -- otherwise every unported scene
        would score a huge MAE for the background alone and the comparison
@@ -13701,9 +14205,7 @@ static void canvas_replay_to_dc_gdiplus(Canvas* cv, HDC mem, int width, int heig
        24 of 24 samples, while row 1 matched legacy. Fill opaque, then
        enable AA for the drawing that follows. */
     GpBrush* wash = NULL;
-    unsigned int wash_argb = 0xFF000000u | ((unsigned)GetRValue(backdrop) << 16)
-                           | ((unsigned)GetGValue(backdrop) << 8) | (unsigned)GetBValue(backdrop);
-    if (GdipCreateSolidFill(wash_argb, &wash) == 0) {
+    if (wash_argb && GdipCreateSolidFill(wash_argb, &wash) == 0) {
         GdipFillRectangleI(g, (GpBrush*)wash, 0, 0, width, height);
         GdipDeleteBrush((GpBrush*)wash);
     }
@@ -13715,6 +14217,8 @@ static void canvas_replay_to_dc_gdiplus(Canvas* cv, HDC mem, int width, int heig
        calls, so a clip left by the previous replay would intersect with this
        one and shrink the visible area a little more every frame. */
     GdipResetClip(g);
+    int moved = ox != 0.0 || oy != 0.0;
+    if (moved) GdipTranslateWorldTransform(g, (float)-ox, (float)-oy, 0);
 
     GpPen* cur_pen = NULL;
     /* Group-layer stack. `g` is redirected at CV_GROUP_BEGIN to draw into an
@@ -13727,11 +14231,13 @@ static void canvas_replay_to_dc_gdiplus(Canvas* cv, HDC mem, int width, int heig
     void*       grp_bmp[GRP_MAX];
     int grp_depth = 0;
     int smooth = 1;   /* CV_IMAGE_SMOOTHING: image_rendering "pixelated" */
-    for (int i = 0; i < cv->cmd_count; i++) {
+    for (int i = start - 1; i >= 0; i--)
+        if (cv->cmds[i].k == CV_IMAGE_SMOOTHING) { smooth = (int)cv->cmds[i].p0; break; }
+    for (int i = start; i < end; i++) {
         CanvasCmd* cmd = &cv->cmds[i];
         switch (cmd->k) {
             case CV_IMAGE_SMOOTHING:
-                smooth = cmd->p0 != 0.0;
+                smooth = (int)cmd->p0;
                 break;
             case CV_GROUP_BEGIN: {
                 if (grp_depth >= GRP_MAX) break;
@@ -13749,6 +14255,7 @@ static void canvas_replay_to_dc_gdiplus(Canvas* cv, HDC mem, int width, int heig
                    alpha into the composite, so the backdrop shows through
                    where the group is empty. */
                 GdipSetSmoothingMode(lg, GDIP_SMOOTHING_AA);
+                if (moved) GdipTranslateWorldTransform(lg, (float)-ox, (float)-oy, 0);
                 grp_saved[grp_depth] = g;
                 grp_bmp[grp_depth] = bmp;
                 grp_depth++;
@@ -13764,6 +14271,8 @@ static void canvas_replay_to_dc_gdiplus(Canvas* cv, HDC mem, int width, int heig
                 float a = (float)cmd->calpha;
                 if (a < 0.0f) a = 0.0f;
                 if (a > 1.0f) a = 1.0f;
+                /* The layer is the surface's size, so it goes back unmoved. */
+                if (moved) GdipTranslateWorldTransform(g, (float)ox, (float)oy, 0);
                 /* Identity colour matrix with the alpha row scaled -- the
                    GDI+ spelling of cairo_paint_with_alpha. */
                 float cm[5][5] = {
@@ -13780,6 +14289,7 @@ static void canvas_replay_to_dc_gdiplus(Canvas* cv, HDC mem, int width, int heig
                 } else {
                     GdipDrawImageRectI(g, bmp, 0, 0, width, height);
                 }
+                if (moved) GdipTranslateWorldTransform(g, (float)-ox, (float)-oy, 0);
                 GdipDeleteGraphics(lg);
                 GdipDisposeImage(bmp);
                 break;
@@ -13802,7 +14312,7 @@ static void canvas_replay_to_dc_gdiplus(Canvas* cv, HDC mem, int width, int heig
                 break;
             case CV_CLEAR: {
                 GpBrush* br = NULL;
-                if (GdipCreateSolidFill(wash_argb, &br) == 0) {
+                if (wash_argb && GdipCreateSolidFill(wash_argb, &br) == 0) {
                     GdipFillRectangleI(g, (GpBrush*)br, 0, 0, width, height);
                     GdipDeleteBrush((GpBrush*)br);
                 }
@@ -14964,7 +15474,9 @@ static void canvas_replay_to_dc_gdiplus(Canvas* cv, HDC mem, int width, int heig
                        unsmoothed -- stated in README's vg.image section. */
                     int enlarging = (ddw > cmd->iw || ddh > cmd->ih);
                     /* image_rendering "pixelated": nearest when shrinking too. */
-                    GdipSetInterpolationMode(g, (enlarging || !smooth) ? 5 /* NearestNeighbor */
+                    /* smooth 2 (a blurred backdrop): smoothed when enlarging too. */
+                    GdipSetInterpolationMode(g, smooth == 2 ? 3 /* Bilinear */
+                                                : (enlarging || !smooth) ? 5 /* NearestNeighbor */
                                                                        : 6 /* HighQualityBilinear */);
                     GdipSetPixelOffsetMode(g, 4 /* PixelOffsetModeHalf */);
                     void* ia = NULL;
@@ -15036,7 +15548,8 @@ static void canvas_replay_to_dc_gdiplus(Canvas* cv, HDC mem, int width, int heig
         }
     }
     if (cur_pen) GdipDeletePen(cur_pen);
-    /* A group left open by a malformed command stream would otherwise leak
+    /* A group left open -- by a malformed command stream, or a range that stops
+       inside one, as a backdrop taken in a group does -- would otherwise leak
        its layer AND silently swallow everything drawn inside it (the layer is
        never composited back). Unwind: paint each pending layer at full alpha,
        innermost first, so the drawing still lands. */
@@ -15044,12 +15557,13 @@ static void canvas_replay_to_dc_gdiplus(Canvas* cv, HDC mem, int width, int heig
         grp_depth--;
         GpGraphics* lg = g;
         g = grp_saved[grp_depth];
+        if (moved) GdipTranslateWorldTransform(g, (float)ox, (float)oy, 0);
         GdipDrawImageRectI(g, grp_bmp[grp_depth], 0, 0, width, height);
+        if (moved) GdipTranslateWorldTransform(g, (float)-ox, (float)-oy, 0);
         GdipDeleteGraphics(lg);
         GdipDisposeImage(grp_bmp[grp_depth]);
     }
     #undef GRP_MAX
-    GdipDeleteGraphics(g);
 }
 
 static void canvas_paint(HWND hwnd, HDC hdc, int width, int height) {
@@ -15570,6 +16084,7 @@ static void w32_drain_graveyard(void) {
 // rows. A tinted list that repopulates often would eventually stop drawing.
 static void w32_release_handle_state(int h) {
     if (h < 1) return;
+    w32_image_release(h);
     if (h <= w32_tint_len) {
         if (w32_tint_base[h - 1]) { DeleteObject(w32_tint_base[h - 1]);
                                     w32_tint_base[h - 1] = NULL; }
@@ -15956,9 +16471,12 @@ int aether_ui_widget_rect_impl(int handle, int part) {
     HWND top = GetAncestor(w->hwnd, GA_ROOT);
     if (!top) return 0;
     if (part > 3) {
-        if (!IsWindowVisible(w->hwnd)) return 0;
+        // Hidden in its window, itself or by what it is in. Not IsWindowVisible,
+        // which asks about the window too and found nothing showing in a
+        // headless one (see w32_own_visible).
         // A child window is clipped to its parent's client area, all the way up.
         for (HWND a = w->hwnd; a != top; ) {
+            if (!w32_own_visible(a)) return 0;
             a = GetAncestor(a, GA_PARENT);
             if (!a) return 0;
             RECT c;
@@ -16529,6 +17047,7 @@ static LRESULT CALLBACK driver_host_proc(HWND hwnd, UINT msg,
                         InvalidateRect(pw->hwnd, NULL, TRUE);
                     }
                 }
+                aether_ui_driver_hover_to(0);
                 ctx->retval = 1; ctx->result = 0; ctx->done = 1; return 0;
             }
             ctx->result = 3; ctx->done = 1; return 0;
@@ -16565,6 +17084,7 @@ static LRESULT CALLBACK driver_host_proc(HWND hwnd, UINT msg,
                     InvalidateRect(w->hwnd, NULL, TRUE);
                     UpdateWindow(w->hwnd);
                 }
+                aether_ui_driver_hover_to(ctx->handle);
                 ctx->retval = 1;
                 break;
             }
@@ -16837,6 +17357,54 @@ static int hook_widget_pressed(int handle) {
     return (SendMessageW(w->hwnd, BM_GETSTATE, 0, 0) & BST_PUSHED) ? 1 : 0;
 }
 
+// Draws the registered widgets under `parent` into `mem`, whose origin is
+// `root`'s client: the bottom of the Z order first, and each before what is in
+// it, so what is on top on the screen is on top here. They used to be drawn in
+// the order they were made, and a datagrid_float was lost under any row the
+// grid made after it. `clip` (screen coordinates) is what the parents leave
+// visible, as the screen clips a child window to them: a row scrolled out of a
+// scrollview is not in the capture either.
+static void w32_print_children(HDC mem, HWND root, HWND parent, RECT clip) {
+    HWND c = GetWindow(parent, GW_CHILD);
+    if (c) c = GetWindow(c, GW_HWNDLAST);
+    for (HWND above; c; c = above) {
+        above = GetWindow(c, GW_HWNDPREV);
+        RECT cr, vis;
+        if (!w32_own_visible(c) || !GetWindowRect(c, &cr) || !IntersectRect(&vis, &cr, &clip)) continue;
+        Widget* cw = widget_at(handle_for_hwnd(c));
+        if (cw && !cw->dead) {
+            POINT tl = { cr.left, cr.top };
+            ScreenToClient(root, &tl);
+            SaveDC(mem);
+            SetViewportOrgEx(mem, tl.x, tl.y, NULL);
+            IntersectClipRect(mem, vis.left - cr.left, vis.top - cr.top,
+                              vis.right - cr.left, vis.bottom - cr.top);
+            // Its shape, where it has one (rounded corners, a picture's).
+            HRGN shape = CreateRectRgn(0, 0, 0, 0);
+            if (GetWindowRgn(c, shape) != ERROR) {
+                OffsetRgn(shape, tl.x, tl.y);
+                ExtSelectClipRgn(mem, shape, RGN_AND);
+            }
+            DeleteObject(shape);
+            // WM_PRINT, not WM_PRINTCLIENT: the flags are WM_PRINT's, which
+            // DefWindowProc turns into the erase (a stack's ground, a
+            // spacer's), the frame (a field's edge) and then WM_PRINTCLIENT
+            // for the content. Sent as WM_PRINTCLIENT the flags meant
+            // nothing, and a capture of an unmapped window had no grounds
+            // and no rules.
+            SendMessageW(c, WM_PRINT, (WPARAM)mem,
+                         PRF_CLIENT | PRF_ERASEBKGND | PRF_NONCLIENT);
+            RestoreDC(mem, -1);
+        }
+        RECT inner;
+        POINT o = { 0, 0 };
+        GetClientRect(c, &inner);
+        ClientToScreen(c, &o);
+        OffsetRect(&inner, o.x, o.y);
+        if (IntersectRect(&inner, &inner, &clip)) w32_print_children(mem, root, c, inner);
+    }
+}
+
 static int hook_screenshot_png(unsigned char** out_data, size_t* out_len) {
     if (app_count == 0) return -1;
     // A layout still owed is a tree not yet placed, and a held stack is one
@@ -16950,49 +17518,14 @@ static int hook_screenshot_png(unsigned char** out_data, size_t* out_len) {
     //    bit and their ancestors' up to the app window (a widget on the
     //    hidden page of a tab view is not drawn), not by IsWindowVisible,
     //    which is false of everything under a top-level that is not shown
-    //    -- every widget, headless -- and drew nothing.
-    int mapped = printed && on_screen;
-    for (int wi = 1; wi <= widget_count && !mapped; wi++) {
-        Widget* cw = widget_at(wi);
-        if (!cw || cw->dead || !cw->hwnd || !IsWindow(cw->hwnd)) continue;
-        int shown = 1;
-        for (HWND a = cw->hwnd; a && a != hwnd; a = GetAncestor(a, GA_PARENT)) {
-            if (!w32_own_visible(a)) { shown = 0; break; }
-            if (!GetAncestor(a, GA_PARENT)) shown = 0;   // not under the app window
-        }
-        if (!shown) continue;
-        RECT cr;
-        if (!GetWindowRect(cw->hwnd, &cr)) continue;
-        POINT tl = { cr.left, cr.top };
-        ScreenToClient(hwnd, &tl);
-        int cwid = cr.right - cr.left, chgt = cr.bottom - cr.top;
-        if (cwid <= 0 || chgt <= 0) continue;
-        // Clipped to every ancestor's client, as the screen clips a child
-        // window: what a parent cuts off (a row scrolled out of a
-        // scrollview's viewport, the overflow of a container) is not in
-        // the capture either.
-        RECT vis = cr;
-        for (HWND a = GetAncestor(cw->hwnd, GA_PARENT); a && a != hwnd; a = GetAncestor(a, GA_PARENT)) {
-            RECT ar;
-            POINT ao = { 0, 0 };
-            GetClientRect(a, &ar);
-            ClientToScreen(a, &ao);
-            OffsetRect(&ar, ao.x, ao.y);
-            IntersectRect(&vis, &vis, &ar);
-        }
-        if (vis.right <= vis.left || vis.bottom <= vis.top) continue;
-        SaveDC(mem);
-        SetViewportOrgEx(mem, tl.x, tl.y, NULL);
-        IntersectClipRect(mem, vis.left - cr.left, vis.top - cr.top,
-                          vis.right - cr.left, vis.bottom - cr.top);
-        // WM_PRINT, not WM_PRINTCLIENT: the flags are WM_PRINT's, which
-        // DefWindowProc turns into the erase (a stack's ground, a spacer's),
-        // the frame (a field's edge) and then WM_PRINTCLIENT for the
-        // content. Sent as WM_PRINTCLIENT the flags meant nothing, and a
-        // capture of an unmapped window had no grounds and no rules.
-        SendMessageW(cw->hwnd, WM_PRINT, (WPARAM)mem,
-                     PRF_CLIENT | PRF_ERASEBKGND | PRF_NONCLIENT);
-        RestoreDC(mem, -1);
+    //    -- every widget, headless -- and drew nothing. Bottom to top, as
+    //    the screen stacks them (w32_print_children).
+    if (!(printed && on_screen)) {
+        RECT all = { 0, 0, w, h };
+        POINT o = { 0, 0 };
+        ClientToScreen(hwnd, &o);
+        OffsetRect(&all, o.x, o.y);
+        w32_print_children(mem, hwnd, hwnd, all);
     }
     SelectObject(mem, old);
 
@@ -17317,15 +17850,36 @@ int aether_ui_canvas_painted_pixels_impl(int canvas_id) {
 }
 
 int aether_ui_canvas_cmd_count_impl(int canvas_id) {
-    (void)canvas_id;
-    return -1;
+    if (canvas_id < 1 || canvas_id > canvas_count) return -1;
+    return canvases[canvas_id - 1].cmd_count;
 }
 
+/* The plain GDI renderer keeps no alpha, so with it chosen there is no
+   picture to give and this answers 0, which callers take as "cannot". */
 int aether_ui_canvas_render_range_rgba_impl(int canvas_id, int start, int end,
                                             double ox, double oy,
                                             int width, int height,
                                             unsigned char* out, int out_len) {
-    (void)canvas_id; (void)start; (void)end; (void)ox; (void)oy;
-    (void)width; (void)height; (void)out; (void)out_len;
-    return 0;
+    if (canvas_id < 1 || canvas_id > canvas_count) return 0;
+    if (!out || width <= 0 || height <= 0 || !win32_use_gdiplus()) return 0;
+    int need = width * height * 4;
+    if (out_len < need) return 0;
+    ensure_gdiplus();
+    memset(out, 0, (size_t)need);
+    void* bmp = NULL;
+    GpGraphics* g = NULL;
+    if (GdipCreateBitmapFromScan0(width, height, width * 4, GDIP_FMT_32BPP_ARGB, out, &bmp) != 0 || !bmp)
+        return 0;
+    if (GdipGetImageGraphicsContext(bmp, &g) != 0 || !g) { GdipDisposeImage(bmp); return 0; }
+    canvas_replay_gdiplus(&canvases[canvas_id - 1], g, start, end, ox, oy, width, height, 0);
+    GdipFlush(g, 1 /* FlushIntentionSync */);
+    GdipDeleteGraphics(g);
+    GdipDisposeImage(bmp);
+    /* ARGB is BGRA in memory, and straight already. */
+    for (int i = 0; i < need; i += 4) {
+        unsigned char b = out[i];
+        out[i] = out[i + 2];
+        out[i + 2] = b;
+    }
+    return need;
 }
