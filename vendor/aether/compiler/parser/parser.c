@@ -4685,6 +4685,7 @@ ASTNode* parse_for_loop(Parser* parser) {
 
     // Check if init is a variable declaration (int i = 1) or expression (i = 1)
     if (token && (token->type == TOKEN_INT || token->type == TOKEN_STRING ||
+                  token->type == TOKEN_INT64 || token->type == TOKEN_UINT64 ||
                   token->type == TOKEN_FLOAT || token->type == TOKEN_BOOL ||
                   token->type == TOKEN_BYTE)) {
         init = parse_variable_declaration_with_semicolon(parser, false);
