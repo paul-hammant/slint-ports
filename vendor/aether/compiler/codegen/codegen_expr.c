@@ -8853,6 +8853,12 @@ static void emit_composite_arg_temp(CodeGenerator* gen, ASTNode* arg, Type* t) {
         fprintf(gen->output, "(aether_unwind_track((const void*)&%s, %s), %s(&%s), %s = ", tv,
                 own_fn(gen, t, "drop_unwind"), own_fn(gen, t, "drop"), tv, tv);
     emit_composite_take(gen, arg, t);
+    /* A struct a call returns, wrapped here as its sum's variant or as an
+     * optional's payload, may be held by a temporary of the statement too
+     * (`_ae_stmpN = call`, collect_stmt_struct_temps), which destroys it when
+     * the statement is done, as this one does: each needs a reference. */
+    if (stmt_struct_temp_of(arg))
+        fprintf(gen->output, ", %s(&%s)", own_fn(gen, t, "retain"), tv);
     fprintf(gen->output, ", %s)", tv);
     push_own_drop_carrier(gen, tv, t, 0, 0);
 }
