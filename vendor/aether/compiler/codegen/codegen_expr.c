@@ -3841,7 +3841,9 @@ static int is_written_through(ASTNode* node, const char* name) {
     ASTNode* target = NULL;
     if ((node->type == AST_BINARY_EXPRESSION && is_assignment_op(node->value)) ||
         node->type == AST_ASSIGNMENT) {
-        target = node->child_count >= 1 ? node->children[0] : NULL;
+        /* A struct literal's field is an AST_ASSIGNMENT of one child, its
+         * value: `Out { v: k.a }` reads `k` and writes nothing. */
+        target = node->child_count >= 2 ? node->children[0] : NULL;
     } else if (node->type == AST_UNARY_EXPRESSION && node->value && node->child_count == 1 &&
                (strcmp(node->value, "++") == 0 || strcmp(node->value, "--") == 0)) {
         target = node->children[0];
@@ -4554,6 +4556,46 @@ static void quote_add_closure_captures(CodeGenerator* gen) {
     }
 }
 
+/* The other way from promote_up_from: a name in a cell, because a closure
+ * writes it, is in that cell in a sibling closure too, and in every closure
+ * within that. One that captures it only to hand it on to a closure of its own
+ * holds a `T*`, and has to tell that one so: told nothing, it gave a `T*` to an
+ * environment with a slot for a `T`, which did not compile. */
+static void promote_down(CodeGenerator* gen) {
+    int changed = 1;
+    while (changed) {
+        changed = 0;
+        for (int ci = 0; ci < gen->closure_count; ci++) {
+            const char* parent = gen->closures[ci].parent_func;
+            if (!parent || strncmp(parent, "__closure_", 10) != 0) continue;
+            ASTNode* pnode = find_closure_by_name(gen->program, parent);
+            if (!pnode) continue;
+            const char* up = find_enclosing_scope_name(gen->program, NULL, pnode);
+            char** above = NULL;
+            char** here = NULL;
+            int above_count = 0, here_count = 0;
+            get_promoted_names_for_func(gen, up, &above, &above_count);
+            if (above_count == 0) continue;
+            for (int j = 0; j < gen->closures[ci].capture_count; j++) {
+                const char* cap = gen->closures[ci].captures[j];
+                if (!cap || is_closure_param(pnode, cap) ||
+                    subtree_declares(last_block_child(pnode), cap)) continue;
+                int in_cell = 0, known = 0;
+                get_promoted_names_for_func(gen, up, &above, &above_count);
+                for (int p = 0; p < above_count; p++)
+                    if (strcmp(above[p], cap) == 0) in_cell = 1;
+                if (!in_cell) continue;
+                get_promoted_names_for_func(gen, parent, &here, &here_count);
+                for (int p = 0; p < here_count; p++)
+                    if (strcmp(here[p], cap) == 0) known = 1;
+                if (known) continue;
+                add_promoted_name(gen, parent, cap);
+                changed = 1;
+            }
+        }
+    }
+}
+
 static void quote_promote_captures(CodeGenerator* gen) {
     for (int qi = 0; qi < quote_count(); qi++) {
         QuoteInfo* q = quote_at(qi);
@@ -4578,6 +4620,7 @@ void discover_closures(CodeGenerator* gen, ASTNode* node) {
     quote_promote_captures(gen);
     // Fourth pass: compute which captures need heap promotion per function.
     compute_promoted_captures(gen);
+    promote_down(gen);
 }
 
 // Find the enclosing AST_ACTOR_DEFINITION that contains `arm_node`.
