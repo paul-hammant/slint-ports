@@ -2,8 +2,8 @@
 
 | Directory | From | Commit | Licence |
 |---|---|---|---|
-| `aether/` | https://github.com/aether-lang-dev/aether | `c6a9f5b0b7a49c61175120d6d19dc24e17e26745` (0.1025.0, by its tag, before its release) | MIT, `aether/LICENSE` |
-| `aether-ui/` | https://github.com/aether-lang-dev/aether-ui | `a9cab6f743818620aa87af03d5f66cafda54d83c` | MIT, stated in `aether-ui/README.md` |
+| `aether/` | https://github.com/aether-lang-dev/aether | `c6a9f5b0b7a49c61175120d6d19dc24e17e26745` (0.1025.0) | MIT, `aether/LICENSE` |
+| `aether-ui/` | https://github.com/aether-lang-dev/aether-ui | `6ab7fbe0f04a6b9641c8a06aef290039371014b5` | MIT, stated in `aether-ui/README.md` |
 
 The first commit of each, and of each later version, is upstream's files, unchanged. What was left out is
 whole directories a build does not read: Aether's `tests`, `docs` (but for
@@ -41,10 +41,7 @@ back to the last "unchanged" shows what differs from upstream and can be sent ba
 - **aether, `std/sync`**: `mutex_new`, `mutex_lock`, `mutex_unlock`, `mutex_free`.
 - **aether, `contrib/midi`** (new): MIDI inputs by the ALSA sequencer, each message
   with the time it came. `fake_seq.c` is a keyboard for tests.
-- **aether-ui, `backend/aether_ui_gtk4.c`**: a file dialog takes the answer a driver has
-  queued (`POST /prompts/answer`) in a window on screen, not only headless, where GTK
-  lays nothing out for a spec to read.
-- **aether-ui, `vg/module.ae`**: `nodes_wanted` and `nodes_publish`, so a canvas drawn
-  without a scene can answer `GET /canvas/{id}/nodes`.
+
+Nothing of aether-ui is changed: it has taken in what was changed here before.
 
 ae3d is not vendored: neither app draws in 3D.
