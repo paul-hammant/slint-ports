@@ -9,12 +9,12 @@
 // Everything outside the window (files, dialogs, the clock) is behind Host.
 
 exports (
-    Studio, Host, MenuItem, new_studio, watch, changed, moved,
+    Studio, Host, new_studio, watch, changed, moved,
     run, undo, redo, end_gesture, say,
     select_track, select_clip, selected_track, set_gain, set_flag, toggle_flag, add_track, delete_selected,
     place_clip, split_at, split_at_playhead, duplicate_selected, add_midi_clip, set_send_level, add_return, add_device,
     set_param, set_param_norm, toggle_play, rewind, seek, playhead, tap_tempo, tempo_drag, toggle_loop,
-    open_menu, close_menu, pick_menu, item, rule, ask, answer, cancel_ask, rename_track, edit_tempo,
+    open_menu, close_menu, ask, answer, cancel_ask, rename_track, edit_tempo,
     new_song, open_song, save_song, save_as, import_audio, import_at, export_mix, adopt, title,
     snap_ticks, snap_text, snap_to, SNAP_COUNT, tick_to_x, x_to_tick, zoom_by, set_hzoom, set_vzoom, fit_song,
     row_height, row_top, tracks_height, row_at, scroll_rows, asset_sound, note_tool, set_notes, song_folder, now
@@ -35,10 +35,12 @@ import engine.player
 import engine.player (Player)
 import engine.render
 import engine.render (Renderer)
-import engine.wav
-import engine.wav (Sound)
+import soundkit.wav
+import soundkit.wav (Sound)
 import std.path
 import std.string
+import scenekit.menu
+import scenekit.menu (Menu, MenuItem)
 import scenekit.scene (Surface)
 
 struct Host {
@@ -51,8 +53,6 @@ struct Host {
     load: fn             // |dir| -> string, the project file's text, "" when there is none
     save: fn             // |project: ptr, dir| -> string, "" or why not
 }
-
-struct MenuItem { label: string  keys: string  on: bool  rule: bool  id: int }
 
 struct Studio {
     doc: *Document
@@ -97,11 +97,7 @@ struct Studio {
     files_y: float
     quantize: float
     // A menu, and a question, over the window
-    menu: MenuItem[]
-    menu_x: float
-    menu_y: float
-    window: Widget       // what menus are placed in
-    menu_pick: fn        // |id: int| { }
+    menu: *Menu
     ask_title: string
     ask_text: string
     ask_done: fn         // |text: string| { }
@@ -141,7 +137,7 @@ new_studio(p: @keep *Project, pl: @keep *Player, mix: @keep *Renderer, host: @ke
     st.lanes_h = 300.0
     st.quantize = 1.0
     st.roll_scroll = 48.0
-    st.menu_pick = |_i: int| { return }
+    st.menu = menu.new_menu()
     st.ask_done = |_t: string| { return }
     if p.tracks.len > 0 { st.track = p.tracks[0].id }
     return st
@@ -526,31 +522,13 @@ note_tool(st: *Studio, what: string) {
 
 // ── A menu, and a question ─────────────────────────────────────────────────
 
-item(id: int, label: string, keys: string, on: bool) -> MenuItem {
-    return MenuItem { label: label, keys: keys, on: on, rule: false, id: id }
-}
-rule() -> MenuItem { return MenuItem { label: "", keys: "", on: false, rule: true, id: -1 } }
-
 // Put up `items` with their corner at (x, y) of the window.
 open_menu(st: *Studio, items: @keep MenuItem[], x: float, y: float, pick: @keep fn) {
-    st.menu = items
-    st.menu_x = x
-    st.menu_y = y
-    st.menu_pick = pick
+    menu.show(st.menu, items, x, y, pick)
     changed(st)
 }
 
-close_menu(st: *Studio) {
-    MenuItem[] none_ = []
-    st.menu = none_
-    changed(st)
-}
-
-pick_menu(st: *Studio, id: int) {
-    f = st.menu_pick
-    close_menu(st)
-    call(f, id)
-}
+close_menu(st: *Studio) { menu.put_away(st.menu)  changed(st) }
 
 ask(st: *Studio, title: string, text: string, done: @keep fn) {
     st.ask_title = title

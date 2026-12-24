@@ -7,6 +7,8 @@
 
 exports ( timeline )
 
+import scenekit.menu
+import scenekit.menu (MenuItem)
 import scenekit.paint
 import scenekit.scene
 import scenekit.scene (within, element, rectangle, bordered, clipped, faded, text_at, text_in, text_elided, path_icon,
@@ -18,11 +20,11 @@ import core.model
 import core.model (Project, Track, TrackKind, Clip, MidiClip, Section)
 import core.taper
 import engine.render
-import engine.wav
+import soundkit.wav
 import ui
 import ui.icons
 import ui.studio
-import ui.studio (Studio, MenuItem)
+import ui.studio (Studio)
 import ui.tokens
 import ui.widgets
 import ui.widgets (panel, icon_button, pill, knob, track_button, volume_slider, zoom_slider)
@@ -49,9 +51,8 @@ timeline(_ctx: ptr, st: *Studio) {
             if hovering("Add track") { ink = 0xbababc }
             path_icon(icons.PLUS, 8.0, 13.5, 12.0, 1.6, ink)
             text_at(25.5, 19.5, "Add track", 10.2, paint.BOLD, ink)
-            mx, my = widgets.window_xy(8.0, 30.0)
-            ox, oy = scene.offset_of()
-            touch_area("Add track") { clicked() callback { _add_menu(st, mx + ox, my + oy) } }
+            mx, my = menu.window_xy(8.0, 30.0)
+            touch_area("Add track") { clicked() callback { _add_menu(st, mx, my) } }
         }
         tint(0.0, 66.0, tokens.LANE_X, 0.5, tokens.SEPARATOR, 1.0)
         clipped(0.0, LANES, tokens.LANE_X, st.lanes_h) callback |box: ptr| { _headers(box, st) }
@@ -84,9 +85,8 @@ _header_row(_ctx: ptr, st: *Studio, w: float) {
         if st.snap == studio.SNAP_COUNT - 1 { ink = 0x8e8f93 }
         text_at(2.0, 10.0, studio.snap_text(st), 9.0, paint.BOLD, ink)
         path_icon(icons.CHEVRON_DOWN, 30.0, 4.0, 12.0, 1.3, 0xc9c9cc)
-        mx, my = widgets.window_xy(0.0, 22.0)
-        ox, oy = scene.offset_of()
-        touch_area("Snap") { clicked() callback { _snap_menu(st, mx + ox, my + oy) } }
+        mx, my = menu.window_xy(0.0, 22.0)
+        touch_area("Snap") { clicked() callback { _snap_menu(st, mx, my) } }
     }
 }
 
@@ -98,7 +98,7 @@ _snap_menu(st: *Studio, x: float, y: float) {
     was = st.snap
     for (i = 0; i < studio.SNAP_COUNT; i++) {
         st.snap = i
-        items.push(studio.item(i, studio.snap_text(st), "", i == was))
+        items.push(menu.item(i, studio.snap_text(st), "", i == was))
     }
     st.snap = was
     studio.open_menu(st, items, x, y) callback |i: int| { st.snap = i  studio.changed(st) }
@@ -106,9 +106,9 @@ _snap_menu(st: *Studio, x: float, y: float) {
 
 _add_menu(st: *Studio, x: float, y: float) {
     MenuItem[] items = []
-    items.push(studio.item(0, "Audio track", "", false))
-    items.push(studio.item(1, "Instrument track", "Shift+Ctrl+T", false))
-    items.push(studio.item(2, "Return track", "", false))
+    items.push(menu.item(0, "Audio track", "", false))
+    items.push(menu.item(1, "Instrument track", "Shift+Ctrl+T", false))
+    items.push(menu.item(2, "Return track", "", false))
     studio.open_menu(st, items, x, y) callback |i: int| {
         if i == 0 { studio.add_track(st, TrackKind.Audio) }
         if i == 1 { studio.add_track(st, TrackKind.Instrument) }
@@ -200,7 +200,7 @@ _lane(_ctx: ptr, st: *Studio, i: int, w: float) {
     element(_ctx, 0.0, y, w, st.row_h) {
         if id == st.track { tint(0.0, 0.0, w, st.row_h, tokens.WHITE, 0.025) }
         tint(0.0, st.row_h - 0.5, w, 0.5, tokens.SEPARATOR, 1.0)
-        mx, my = widgets.window_xy(0.0, 0.0)
+        mx, my = menu.window_xy(0.0, 0.0)
         touch_area("Lane ${id}") {
             clicked() callback { studio.select_track(st, id) }
             double_clicked() callback { if kind == TrackKind.Instrument { _new_clip(st, id) } }
@@ -222,10 +222,10 @@ _new_clip(st: *Studio, track: long) { studio.add_midi_clip(st, track, _tick_here
 _lane_menu(st: *Studio, track: long, kind: TrackKind, x: float, y: float) {
     long at = _tick_here(st)
     MenuItem[] items = []
-    if kind == TrackKind.Instrument { items.push(studio.item(0, "Insert empty MIDI clip", "", false)) }
-    if kind == TrackKind.Audio { items.push(studio.item(1, "Import audio…", "Ctrl+I", false)) }
-    items.push(studio.item(2, "Add marker here", "", false))
-    items.push(studio.item(3, "Move the playhead here", "", false))
+    if kind == TrackKind.Instrument { items.push(menu.item(0, "Insert empty MIDI clip", "", false)) }
+    if kind == TrackKind.Audio { items.push(menu.item(1, "Import audio…", "Ctrl+I", false)) }
+    items.push(menu.item(2, "Add marker here", "", false))
+    items.push(menu.item(3, "Move the playhead here", "", false))
     studio.open_menu(st, items, x, y) callback |i: int| {
         if i == 0 { studio.add_midi_clip(st, track, at) }
         if i == 1 { studio.select_track(st, track)  studio.import_audio(st) }
@@ -313,7 +313,7 @@ _markers(_ctx: ptr, st: *Studio, w: float) {
         if x < w && x + sw > 0.0 {
             rectangle(_ctx, x, MARKERS, sw - 0.5, 13.0, 1.0, s.color) {
                 text_elided(5.0, 6.5, sw - 10.0, s.name, 8.5, paint.BOLD, paint.darker(s.color, 4.5))
-                mx, my = widgets.window_xy(0.0, 0.0)
+                mx, my = menu.window_xy(0.0, 0.0)
                 touch_area("Marker ${s.name}") {
                     clicked() callback { return }
                     double_clicked() callback { _rename_section(st, s) }
@@ -354,10 +354,10 @@ _rename_section(st: *Studio, s: Section) {
 
 _section_menu(st: *Studio, s: Section, x: float, y: float) {
     MenuItem[] items = []
-    items.push(studio.item(0, "Rename…", "", false))
-    items.push(studio.item(1, "Next colour", "", false))
-    items.push(studio.rule())
-    items.push(studio.item(2, "Delete marker", "", false))
+    items.push(menu.item(0, "Rename…", "", false))
+    items.push(menu.item(1, "Next colour", "", false))
+    items.push(menu.rule())
+    items.push(menu.item(2, "Delete marker", "", false))
     studio.open_menu(st, items, x, y) callback |i: int| {
         if i == 0 { _rename_section(st, s) }
         if i == 1 {
@@ -414,7 +414,7 @@ _clip_box(_ctx: ptr, st: *Studio, x: float, y: float, w: float, id: long, name: 
     if chosen { rectangle(out, x, y, w - 0.5, CLIP_HEAD, 2.5, hex) }
     text_elided(out, x + 5.0, y + 7.2, w - 8.0, name, 7.75, paint.REGULAR, 0x15161a)
     element(out, x, y, w, h) {
-        mx, my = widgets.window_xy(0.0, 0.0)
+        mx, my = menu.window_xy(0.0, 0.0)
         touch_area("Clip ${name} ${id}") {
             dragged() callback |phase: int, px: float, py: float| { _drag_clip(st, id, track, start, phase, px, py) }
             double_clicked() callback { st.tab = 0  studio.select_clip(st, id) }
@@ -560,11 +560,11 @@ _dots(_ctx: ptr, st: *Studio, m: MidiClip, w: float, hex: int) {
 _clip_menu(st: *Studio, id: long, disabled: bool, x: float, y: float) {
     studio.select_clip(st, id)
     MenuItem[] items = []
-    items.push(studio.item(0, "Split at the playhead", "S", false))
-    items.push(studio.item(1, "Duplicate", "Ctrl+D", false))
-    if disabled { items.push(studio.item(2, "Enable", "0", false)) } else { items.push(studio.item(2, "Disable", "0", false)) }
-    items.push(studio.rule())
-    items.push(studio.item(3, "Delete", "Del", false))
+    items.push(menu.item(0, "Split at the playhead", "S", false))
+    items.push(menu.item(1, "Duplicate", "Ctrl+D", false))
+    if disabled { items.push(menu.item(2, "Enable", "0", false)) } else { items.push(menu.item(2, "Disable", "0", false)) }
+    items.push(menu.rule())
+    items.push(menu.item(3, "Delete", "Del", false))
     studio.open_menu(st, items, x, y) callback |i: int| {
         if i == 0 { studio.split_at_playhead(st) }
         if i == 1 { studio.duplicate_selected(st) }
@@ -594,7 +594,7 @@ _header(_ctx: ptr, st: *Studio, i: int, number: string) {
     hex = model.track_color(t.color)
     if id == st.track { tint(_ctx, 0.0, 0.0, tokens.LANE_X, h, tokens.HEADER_SELECTED, 1.0) }
     tint(_ctx, 0.0, h - 0.5, tokens.LANE_X, 0.5, tokens.SEPARATOR, 1.0)
-    mx, my = widgets.window_xy(_ctx, 0.0, 0.0)
+    mx, my = menu.window_xy(_ctx, 0.0, 0.0)
     touch_area(_ctx, "Track ${id}") {
         dragged() callback |phase: int, _x: float, py: float| {
             if phase == scene.DRAG_START { studio.select_track(st, id) }
@@ -647,11 +647,11 @@ _reorder(st: *Studio, from: int, py: float) {
 _track_menu(st: *Studio, id: long, x: float, y: float) {
     studio.select_track(st, id)
     MenuItem[] items = []
-    items.push(studio.item(0, "Rename…", "", false))
-    items.push(studio.item(1, "Next colour", "", false))
-    items.push(studio.item(2, "Duplicate track", "Ctrl+D", false))
-    items.push(studio.rule())
-    items.push(studio.item(3, "Delete track", "Del", false))
+    items.push(menu.item(0, "Rename…", "", false))
+    items.push(menu.item(1, "Next colour", "", false))
+    items.push(menu.item(2, "Duplicate track", "Ctrl+D", false))
+    items.push(menu.rule())
+    items.push(menu.item(3, "Delete track", "Del", false))
     studio.open_menu(st, items, x, y) callback |i: int| {
         k = model.track_index(st.doc.project, id)
         if k < 0 { return }

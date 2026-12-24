@@ -15,8 +15,11 @@ import core.model (TrackKind)
 import core.persist
 import engine.player
 import engine.render
+import scenekit.menu
+import scenekit.menu (menu_layer, Skin)
 import scenekit.scene
 import scenekit.scene (Surface, surface, refresh, set_zoom, surface_widget)
+import soundkit.speaker
 import std.os
 import std.os (os_getenv)
 import ui
@@ -26,7 +29,6 @@ import ui.bottom (bottom_panel)
 import ui.browser (browser)
 import ui.header (header)
 import ui.host
-import ui.popups (menu_layer)
 import ui.studio
 import ui.studio (Studio)
 import ui.timeline (timeline)
@@ -37,7 +39,7 @@ const TICK_MS: int = 25
 
 main() {
     mix = render.new_renderer(RATE)
-    out, no_sound = player.sound_card(RATE)
+    out, no_sound = speaker.sound_card(RATE)
     st = studio.new_studio(demo.demo_song(), player.new_player(mix, out), mix, host.desktop())
     home = os_getenv("HOME")
     st.files_dir = "/"
@@ -74,13 +76,13 @@ main() {
                 ui.style_font_size(status, 8.5)
                 studio.watch(st, || { ui.set_text(status, st.status) }, false)
             }
-            over = surface(1200, 700) callback |root: ptr| { menu_layer(root, st) }
+            over = surface(1200, 700) callback |root: ptr| { menu_layer(root, st.menu, _skin(), || { studio.changed(st) }) }
             _live(st, over, z, false)
             shown = surface_widget(over)
             ui.set_hidden(shown, 1)
-            studio.watch(st, || { ui.set_hidden(shown, _is(st.menu.len == 0)) }, false)
+            studio.watch(st, || { ui.set_hidden(shown, _is(!menu.is_shown(st.menu))) }, false)
         }
-        st.window = whole
+        st.menu.window = whole
         studio.watch(st, || { _ask_if_asked(st) }, false)
 
         _menus(st)
@@ -119,6 +121,10 @@ _browser(_ctx: ptr, st: *Studio, z: float) {
 // Plain keys belong to the song except while a field has them.
 _watch_typing(st: *Studio, field: Widget) {
     ui.on_focus_change(field) callback |on: int| { st.typing = on == 1 }
+}
+
+_skin() -> Skin {
+    return Skin { ground: tokens.POPUP, line: tokens.POPUP_LINE, ink: tokens.WHITE, dim: 0x9a9ba0, hot: tokens.ACCENT, hot_ink: tokens.WHITE, width: 178.0, size: 10.0 }
 }
 
 _px(units: int, z: float) -> int { return (units * z + 0.5) as int }

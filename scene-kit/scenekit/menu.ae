@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// menu.ae: a menu drawn over the window, and behind it a floor that takes the
+// click that puts it away. The app owns a Menu, shows one by giving it items and
+// a place, and keeps a surface over its window whose elements are `menu_layer`.
+
+exports ( Menu, MenuItem, Skin, new_menu, item, rule, show, put_away, is_shown, menu_layer, window_xy )
+
+import scenekit.paint
+import scenekit.scene
+import scenekit.scene (element, rectangle, bordered, text_at, text_in, path_icon, tint, wash, touch_area, clicked, right_clicked, width_of, height_of, hovering)
+import ui
+
+struct MenuItem { label: string  keys: string  on: bool  rule: bool  id: int }
+
+struct Menu {
+    items: MenuItem[]
+    x: float             // units from the window's corner
+    y: float
+    pick: fn             // |id: int| { }
+    window: Widget       // what the layer fills
+}
+
+struct Skin { ground: int  line: int  ink: int  dim: int  hot: int  hot_ink: int  width: float  size: float }
+
+const ROW: float = 19.5
+const RULE: float = 7.0
+const TICK: string = "M3.5 8.5l3 3 6-7"
+
+new_menu() -> *Menu {
+    m = heap.new(Menu)
+    m.pick = |_i: int| { return }
+    return m
+}
+
+item(id: int, label: string, keys: string, on: bool) -> MenuItem {
+    return MenuItem { label: label, keys: keys, on: on, rule: false, id: id }
+}
+rule() -> MenuItem { return MenuItem { label: "", keys: "", on: false, rule: true, id: -1 } }
+
+show(m: *Menu, items: @keep MenuItem[], x: float, y: float, pick: @keep fn) {
+    m.items = items
+    m.x = x
+    m.y = y
+    m.pick = pick
+}
+
+put_away(m: *Menu) {
+    MenuItem[] none_ = []
+    m.items = none_
+}
+
+is_shown(m: *Menu) -> bool { return m.items.len > 0 }
+
+// Where a point of an element is in the window, for a menu to open at.
+window_xy(_ctx: ptr, x: float, y: float) -> (float, float) {
+    ox, oy = scene.offset_of(_ctx)
+    c, _ex, _ey, z = scene.canvas_of(_ctx)
+    if c <= 0 { return x + ox, y + oy }
+    wx, wy, _w, _h = ui.widget_rect(ui.canvas_widget(c))
+    return x + ox + wx / z, y + oy + wy / z
+}
+
+// `changed` is || { }, called once the menu is away and before what was picked
+// is told, so that what is picked may show another.
+menu_layer(_ctx: ptr, m: @keep *Menu, k: Skin, changed: @keep fn) {
+    if m.items.len == 0 { return }
+    w = width_of(_ctx)
+    h = height_of(_ctx)
+    touch_area(_ctx, "Close menu") {
+        clicked() callback { put_away(m)  call(changed) }
+        right_clicked() callback |_x: float, _y: float| { put_away(m)  call(changed) }
+    }
+    tall = 8.0
+    for i in m.items { if i.rule { tall = tall + RULE } else { tall = tall + ROW } }
+    // This layer starts under the menu bar, the window's corner above it.
+    ox, oy, _ow, _oh = ui.widget_rect(m.window)
+    _c, _lx, _ly, z = scene.canvas_of(_ctx)
+    x = m.x - ox / z
+    y = m.y - oy / z
+    if x + k.width > w - 4.0 { x = w - 4.0 - k.width }
+    if y + tall > h - 4.0 { y = h - 4.0 - tall }
+    if x < 4.0 { x = 4.0 }
+    if y < 4.0 { y = 4.0 }
+    wash(_ctx, x + 1.0, y + 3.0, k.width, tall, 7.0, 0x000000, 0.35)
+    rectangle(_ctx, x, y, k.width, tall, 7.0, k.ground) {
+        bordered(0.0, 0.0, k.width, tall, 7.0, 0.7, k.line, 1.0)
+        touch_area("Menu") { clicked() callback { return } }
+        at = 4.0
+        for i in m.items {
+            if i.rule {
+                tint(8.0, at + RULE / 2.0, k.width - 16.0, 0.5, k.ink, 0.12)
+                at = at + RULE
+            } else {
+                element(4.0, at, k.width - 8.0, ROW) {
+                    ink = k.ink
+                    if hovering("Menu ${i.label}") { wash(0.0, 0.0, k.width - 8.0, ROW, 4.0, k.hot, 1.0)  ink = k.hot_ink }
+                    if i.on { path_icon(TICK, 5.0, 4.5, 10.0, 1.6, ink) }
+                    text_at(20.0, ROW / 2.0, i.label, k.size, paint.BOLD, ink)
+                    if i.keys != "" { element(0.0, 0.0, k.width - 16.0, ROW) { text_in(i.keys, k.size - 1.2, paint.REGULAR, paint.RIGHT, k.dim) } }
+                    id = i.id
+                    touch_area("Menu ${i.label}") {
+                        clicked() callback {
+                            f = m.pick
+                            put_away(m)
+                            call(changed)
+                            call(f, id)
+                        }
+                    }
+                }
+                at = at + ROW
+            }
+        }
+    }
+}
