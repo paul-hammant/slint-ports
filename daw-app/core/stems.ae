@@ -4,11 +4,11 @@
 //
 // stems.ae: a song as its tracks one by one: which there are, and the song with one alone.
 
-exports ( stem_tracks, alone, file_safe )
+exports ( stem_tracks, alone, bare, wet, feeds, file_safe )
 
 import core.groups
 import core.model
-import core.model (Project, Lane, Send, What)
+import core.model (Project, Track, Device, Lane, Send, What)
 import std.string
 
 // Those that are heard and have something to play.
@@ -24,7 +24,7 @@ stem_tracks(p: *Project) -> int[] {
     return out
 }
 
-// Dry of any return. A lane of another's mute would bring it back, and so goes too.
+// Dry of any return.
 alone(p: *Project, index: int) -> *Project {
     q = model.copy_project(p)
     for (i = 0; i < q.tracks.len; i++) {
@@ -33,12 +33,53 @@ alone(p: *Project, index: int) -> *Project {
         q.tracks[i].sends = none_
         q.tracks[i].output = 0
         if i == index { q.tracks[i].mute = false  continue }
-        q.tracks[i].mute = true
-        Lane[] lanes = []
-        for l in q.tracks[i].lanes { if l.target.what != What.Mute { lanes.push(l) } }
-        q.tracks[i].lanes = lanes
+        _silence(q, i)
     }
     return q
+}
+
+// The same before its effects, its fader and its pan.
+bare(p: *Project, index: int) -> *Project {
+    q = alone(p, index)
+    Device[] none_ = []
+    q.tracks[index].devices = none_
+    q.tracks[index].gain = 1.0
+    q.tracks[index].pan = 0.0
+    return q
+}
+
+// A return by itself, with all that comes to it as it does in the mix, by way of others
+// too: soloed, and those that do not lead to it muted.
+wet(p: *Project, index: int) -> *Project {
+    q = model.copy_project(p)
+    leads = make([]bool, q.tracks.len)
+    leads[index] = true
+    more = true
+    while more {
+        more = false
+        for (i = 0; i < q.tracks.len; i++) {
+            if leads[i] || !model.is_bus(q.tracks[i]) { continue }
+            for (k = 0; k < q.tracks.len; k++) { if leads[k] && feeds(q.tracks[i], q.tracks[k].id) { leads[i] = true  more = true } }
+        }
+    }
+    for (i = 0; i < q.tracks.len; i++) {
+        q.tracks[i].solo = i == index
+        if i == index { q.tracks[i].mute = false } else if model.is_bus(q.tracks[i]) && !leads[i] { _silence(q, i) }
+    }
+    return q
+}
+// Whether a track plays, or sends anything, into another.
+feeds(t: Track, to: long) -> bool {
+    if t.output == to { return true }
+    for s in t.sends { if s.target == to && s.level > 0.0 { return true } }
+    return false
+}
+// A lane of its mute would bring it back, and so goes too.
+_silence(q: *Project, i: int) {
+    q.tracks[i].mute = true
+    Lane[] lanes = []
+    for l in q.tracks[i].lanes { if l.target.what != What.Mute { lanes.push(l) } }
+    q.tracks[i].lanes = lanes
 }
 
 // A name as a file may have it.

@@ -1,0 +1,62 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// live_parts.ae: what the mixer, the sequencers and the devices of an Ableton Live set are
+// all made of. The names, their order and the values of what is not set here are as Live
+// saves them.
+
+exports ( target, on_off, float_param, chosen, wrapper, device_head )
+
+import core.node (tag, attr, value, whole, real, flag, next_id)
+
+// Something that can be automated, or modulated, by a number of its own: which it is.
+target(_ctx: ptr, name: string) -> long {
+    id = next_id(_ctx)
+    _numbered(_ctx, name, id)
+    return id
+}
+_numbered(_ctx: ptr, name: string, id: long) { tag(_ctx, name) { attr("Id", "${id}")  whole("LockEnvelope", 0) } }
+
+on_off(_ctx: ptr, name: string, on: bool) {
+    tag(_ctx, name) {
+        whole("LomId", 0)
+        flag("Manual", on)
+        target("AutomationTarget")
+        tag("MidiCCOnOffThresholds") { whole("Min", 64)  whole("Max", 127) }
+    }
+}
+// `moves` when it can be modulated as well: one of a few numbered choices cannot.
+float_param(_ctx: ptr, name: string, v: float, lo: float, hi: float, moves: bool) {
+    tag(_ctx, name) {
+        whole("LomId", 0)
+        real("Manual", v)
+        tag("MidiControllerRange") { real("Min", lo)  real("Max", hi) }
+        target("AutomationTarget")
+        if moves { target("ModulationTarget") }
+    }
+}
+chosen(_ctx: ptr, name: string, v: int) { tag(_ctx, name) { whole("LomId", 0)  whole("Manual", v)  target("AutomationTarget") } }
+
+wrapper(_ctx: ptr, name: string) { t = tag(_ctx, name)  attr(t, "LomId", "0") }
+
+// What every part that is like a device begins with.
+device_head(_ctx: ptr, names_preset: bool) {
+    whole(_ctx, "LomId", 0)
+    whole(_ctx, "LomIdView", 0)
+    flag(_ctx, "IsExpanded", true)
+    on_off(_ctx, "On", true)
+    whole(_ctx, "ModulationSourceCount", 0)
+    wrapper(_ctx, "ParametersListWrapper")
+    p = tag(_ctx, "Pointee")
+    attr(p, "Id", "${next_id(_ctx)}")
+    whole(_ctx, "LastSelectedTimeableIndex", 0)
+    whole(_ctx, "LastSelectedClipEnvelopeIndex", 0)
+    tag(_ctx, "LastPresetRef") { tag("Value") }
+    tag(_ctx, "LockedScripts")
+    flag(_ctx, "IsFolded", false)
+    flag(_ctx, "ShouldShowPresetName", names_preset)
+    value(_ctx, "UserName", "")
+    value(_ctx, "Annotation", "")
+    tag(_ctx, "SourceContext") { tag("Value") }
+}

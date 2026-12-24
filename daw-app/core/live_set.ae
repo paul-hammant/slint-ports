@@ -1,0 +1,689 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// live_set.ae: an Ableton Live set, as the document that Live 11 and later open: every
+// element that Live itself saves, in its order. What a song comes to in one is
+// live_plan.ae's to say, and whether one is sound live_check.ae's.
+
+exports (
+    LiveSet, SetTrack, SetReturn, SetAudio, SetMidi, SetNote, Beat, document, signature_value,
+    MAJOR, MINOR, SCENES, LONG_BEFORE, LEAST_SEND, INFO_DIR
+)
+
+import core.live_devices
+import core.live_parts (target, on_off, float_param, chosen, wrapper, device_head)
+import core.model (Device)
+import core.node
+import core.node (tag, attr, value, whole, real, flag, next_id)
+import std.math
+import std.string
+
+const MAJOR: string = "5"
+const MINOR: string = "11.0_11300"
+const SCENES: int = 8
+const LONG_BEFORE: float = -63072000.0   // when an envelope that stands still has its one event
+const CONTROLLERS: int = 131
+const LEAST_SEND: float = 0.0003162277571          // -70 dB, which Live shows as none; the most is 1
+const LOUDEST: float = 1.99526238
+const NO_RECT: long = -2147483648
+
+// Live looks for a set's sounds beside it only in a folder that has this one in it.
+const INFO_DIR: string = "Ableton Project Info"
+
+// A tempo from a beat on, or a place in a file: `at` in seconds, or in beats, by its use.
+struct Beat { at: float  v: float }
+// Beats from the clip's start.
+struct SetNote { pitch: int  at: float  length: float  velocity: int }
+struct SetMidi { name: string  start: float  length: float  notes: SetNote[] }
+// A file played from its start: `marks` are seconds into it and the beat each comes at,
+// none for one that plays as it is at the one tempo.
+struct SetAudio { name: string  start: float  length: float  relative: string  path: string  size: long  frames: long  rate: int  marks: Beat[] }
+
+struct SetTrack {
+    name: string
+    color: int               // 0 to 69
+    on: bool
+    volume: float            // 1 is 0 dB
+    pan: float               // -1 to 1
+    sends: float[]           // to each of the returns, in order; those that are missing are off
+    sends_only: bool         // heard by way of its sends alone
+    midi: bool               // which of these two it has
+    audio_clips: SetAudio[]
+    midi_clips: SetMidi[]
+    devices: Device[]        // as Live's: see live_devices.ae
+}
+struct SetReturn { name: string  color: int  on: bool  volume: float  pan: float  sends: float[] }
+
+struct LiveSet {
+    bpm: float               // at the start
+    tempo: Beat[]            // its changes: two at one beat for a step
+    sig_num: int
+    sig_den: int
+    loop_on: bool
+    loop_start: float        // beats
+    loop_length: float
+    tracks: SetTrack[]
+    returns: SetReturn[]
+}
+
+// 4/4 is 201.
+signature_value(num: int, den: int) -> int {
+    power = 0
+    while 1 << (power + 1) <= den { power = power + 1 }
+    return math.max_int(1, math.min_int(99, num)) - 1 + 99 * power
+}
+
+// The whole of it. The tree is the caller's to let go of.
+document(s: LiveSet) -> ptr {
+    top = node.root("Ableton")
+    attr(top, "MajorVersion", MAJOR)
+    attr(top, "MinorVersion", MINOR)
+    attr(top, "SchemaChangeCount", "3")
+    attr(top, "Creator", "Device")
+    attr(top, "Revision", "")
+    set = tag(top, "LiveSet")
+    next = tag(set, "NextPointeeId")
+    whole(set, "OverwriteProtectionNumber", 2819)
+    whole(set, "LomId", 0)
+    whole(set, "LomIdView", 0)
+    tag(set, "Tracks") {
+        for (i = 0; i < s.tracks.len; i++) { _track(s, 10 + i, s.tracks[i]) }
+        for (i = 0; i < s.returns.len; i++) { _return(s, 10 + s.tracks.len + i, s.returns[i]) }
+    }
+    _main(set, s)
+    _prehear(set)
+    tag(set, "SendsPre") { for (i = 0; i < s.returns.len; i++) { tag("SendPreBool") { attr("Id", "${i}")  attr("Value", "false") } } }
+    _scenes(set, s)
+    _transport(set, s)
+    _view(set)
+    attr(next, "Value", "${node.last_id(top) + 1}")
+    return top
+}
+
+// ── What tracks and clips share ────────────────────────────────────────────
+
+_routing(_ctx: ptr, name: string, to: string, upper: string, lower: string) {
+    tag(_ctx, name) {
+        value("Target", to)
+        value("UpperDisplayString", upper)
+        value("LowerDisplayString", lower)
+        tag("MpeSettings") { whole("ZoneType", 0)  whole("FirstNoteChannel", 1)  whole("LastNoteChannel", 15) }
+    }
+}
+_grid(_ctx: ptr, name: string, snap: bool) {
+    tag(_ctx, name) {
+        whole("FixedNumerator", 1)
+        whole("FixedDenominator", 16)
+        whole("GridIntervalPixel", 20)
+        whole("Ntoles", 2)
+        flag("SnapToGrid", snap)
+        flag("Fixed", false)
+    }
+}
+_follow(_ctx: ptr, jump: int) {
+    tag(_ctx, "FollowAction") {
+        whole("FollowTime", 4)
+        flag("IsLinked", true)
+        whole("LoopIterations", 1)
+        whole("FollowActionA", 4)
+        whole("FollowActionB", 0)
+        whole("FollowChanceA", 100)
+        whole("FollowChanceB", 0)
+        whole("JumpIndexA", jump)
+        whole("JumpIndexB", jump)
+        flag("FollowActionEnabled", false)
+    }
+}
+_transforms(_ctx: ptr) {
+    tag(_ctx, "AutomationTransformViewState") { flag("IsTransformPending", false)  tag("TimeAndValueTransforms") }
+}
+_scale(_ctx: ptr) { tag(_ctx, "ScaleInformation") { whole("RootNote", 0)  value("Name", "Major") } }
+_none_selected(_ctx: ptr) { tag(_ctx, "TimeSelection") { whole("AnchorTime", 0)  whole("OtherTime", 0) } }
+
+_slots(_ctx: ptr, n: int) {
+    tag(_ctx, "ClipSlotList") {
+        for (i = 0; i < n; i++) {
+            tag("ClipSlot") {
+                attr("Id", "${i}")
+                whole("LomId", 0)
+                tag("ClipSlot") { tag("Value") }
+                flag("HasStop", true)
+                flag("NeedRefreeze", true)
+            }
+        }
+    }
+}
+
+// ── Clips ──────────────────────────────────────────────────────────────────
+
+_clip_head(_ctx: ptr, s: LiveSet, name: string, color: int, start: float, length: float) {
+    whole(_ctx, "LomId", 0)
+    whole(_ctx, "LomIdView", 0)
+    real(_ctx, "CurrentStart", start)
+    real(_ctx, "CurrentEnd", start + length)
+    tag(_ctx, "Loop") {
+        whole("LoopStart", 0)
+        real("LoopEnd", length)
+        whole("StartRelative", 0)
+        flag("LoopOn", false)
+        real("OutMarker", length)
+        whole("HiddenLoopStart", 0)
+        real("HiddenLoopEnd", length)
+    }
+    value(_ctx, "Name", name)
+    value(_ctx, "Annotation", "")
+    whole(_ctx, "Color", color)
+    whole(_ctx, "LaunchMode", 0)
+    whole(_ctx, "LaunchQuantisation", 0)
+    tag(_ctx, "TimeSignature") {
+        tag("TimeSignatures") {
+            tag("RemoteableTimeSignature") {
+                attr("Id", "0")
+                whole("Numerator", s.sig_num)
+                whole("Denominator", s.sig_den)
+                whole("Time", 0)
+            }
+        }
+    }
+    tag(_ctx, "Envelopes") { tag("Envelopes") }
+    tag(_ctx, "ScrollerTimePreserver") { whole("LeftTime", 0)  real("RightTime", length) }
+    _none_selected(_ctx)
+    flag(_ctx, "Legato", false)
+    flag(_ctx, "Ram", false)
+    tag(_ctx, "GrooveSettings") { whole("GrooveId", -1) }
+    flag(_ctx, "Disabled", false)
+    whole(_ctx, "VelocityAmount", 0)
+    _follow(_ctx, 1)
+    _grid(_ctx, "Grid", true)
+    whole(_ctx, "FreezeStart", 0)
+    whole(_ctx, "FreezeEnd", 0)
+    flag(_ctx, "IsWarped", true)
+    whole(_ctx, "TakeId", 1)
+}
+
+_audio_clip(_ctx: ptr, s: LiveSet, id: int, color: int, c: SetAudio) {
+    tag(_ctx, "AudioClip") {
+        attr("Id", "${id}")
+        attr("Time", node.figure(c.start))
+        _clip_head(s, c.name, color, c.start, c.length)
+        tag("SampleRef") {
+            tag("FileRef") {
+                whole("RelativePathType", 3)
+                value("RelativePath", c.relative)
+                value("Path", c.path)
+                whole("Type", 2)
+                value("LivePackName", "")
+                value("LivePackId", "")
+                whole("OriginalFileSize", c.size)
+                whole("OriginalCrc", 0)
+            }
+            whole("LastModDate", 0)
+            tag("SourceContext")
+            whole("SampleUsageHint", 0)
+            whole("DefaultDuration", c.frames)
+            whole("DefaultSampleRate", c.rate)
+        }
+        tag("Onsets") { tag("UserOnsets")  flag("HasUserOnsets", false) }
+        whole("WarpMode", 0)
+        whole("GranularityTones", 30)
+        whole("GranularityTexture", 65)
+        whole("FluctuationTexture", 25)
+        whole("TransientResolution", 6)
+        whole("TransientLoopMode", 2)
+        whole("TransientEnvelope", 100)
+        whole("ComplexProFormants", 100)
+        whole("ComplexProEnvelope", 128)
+        flag("Sync", true)
+        flag("HiQ", true)
+        flag("Fade", false)
+        tag("Fades") {
+            whole("FadeInLength", 0)
+            whole("FadeOutLength", 0)
+            flag("ClipFadesAreInitialized", true)
+            whole("CrossfadeInState", 0)
+            whole("FadeInCurveSkew", 0)
+            whole("FadeInCurveSlope", 0)
+            whole("FadeOutCurveSkew", 0)
+            whole("FadeOutCurveSlope", 0)
+            flag("IsDefaultFadeIn", true)
+            flag("IsDefaultFadeOut", true)
+        }
+        whole("PitchCoarse", 0)
+        whole("PitchFine", 0)
+        whole("SampleVolume", 1)
+        tag("WarpMarkers") {
+            // Two hold the file to the set's one tempo, so that it plays as it is.
+            if c.marks.len == 0 { _mark(0.0, 0.0)  _mark(0.03125 * 60.0 / s.bpm, 0.03125) }
+            for m in c.marks { _mark(m.at, m.v) }
+        }
+        tag("SavedWarpMarkersForStretched")
+        flag("MarkersGenerated", false)
+        flag("IsSongTempoMaster", false)
+    }
+}
+_mark(_ctx: ptr, seconds: float, beat: float) {
+    tag(_ctx, "WarpMarker") {
+        attr("Id", "${next_id()}")
+        attr("SecTime", node.figure(seconds))
+        attr("BeatTime", node.figure(beat))
+    }
+}
+
+_midi_clip(_ctx: ptr, s: LiveSet, id: int, color: int, c: SetMidi) {
+    tag(_ctx, "MidiClip") {
+        attr("Id", "${id}")
+        attr("Time", node.figure(c.start))
+        _clip_head(s, c.name, color, c.start, c.length)
+        tag("Notes") {
+            tag("KeyTracks") { _keys(c.notes) }
+            tag("PerNoteEventStore") { tag("EventLists") }
+            tag("NoteIdGenerator") { whole("NextId", c.notes.len + 1) }
+        }
+        whole("BankSelectCoarse", -1)
+        whole("BankSelectFine", -1)
+        whole("ProgramChange", -1)
+        whole("NoteEditorFoldInZoom", -1)
+        whole("NoteEditorFoldInScroll", 0)
+        whole("NoteEditorFoldOutZoom", -1)
+        whole("NoteEditorFoldOutScroll", 0)
+        whole("NoteEditorFoldScaleZoom", -1)
+        whole("NoteEditorFoldScaleScroll", 0)
+        _scale()
+        flag("IsInKey", false)
+        whole("NoteSpellingPreference", 3)
+        flag("PreferFlatRootNote", false)
+        _grid("ExpressionGrid", false)
+    }
+}
+// Live keeps a clip's notes key by key, each key's in order of time.
+_keys(_ctx: ptr, ns: SetNote[]) {
+    keys = 0
+    said = 0
+    for (pitch = 0; pitch < 128; pitch++) {
+        SetNote[] mine = []
+        for n in ns {
+            if n.pitch != pitch { continue }
+            at = mine.len
+            mine.push(n)
+            while at > 0 { if mine[at - 1].at <= n.at { break }  mine[at] = mine[at - 1]  at = at - 1 }
+            mine[at] = n
+        }
+        if mine.len == 0 { continue }
+        tag(_ctx, "KeyTrack") {
+            attr("Id", "${keys}")
+            tag("Notes") {
+                for (i = 0; i < mine.len; i++) {
+                    tag("MidiNoteEvent") {
+                        attr("Time", node.figure(mine[i].at))
+                        attr("Duration", node.figure(mine[i].length))
+                        attr("Velocity", "${mine[i].velocity}")
+                        attr("VelocityDeviation", "0")
+                        attr("OffVelocity", "64")
+                        attr("Probability", "1")
+                        attr("IsEnabled", "true")
+                        attr("NoteId", "${said + i + 1}")
+                    }
+                }
+            }
+            whole("MidiKey", pitch)
+        }
+        keys = keys + 1
+        said = said + mine.len
+    }
+}
+
+// ── Tracks ─────────────────────────────────────────────────────────────────
+
+_track_head(_ctx: ptr, name: string, user_name: string, color: int) {
+    _track_top(_ctx, name, user_name, color)
+    tag(_ctx, "AutomationEnvelopes") { tag("Envelopes") }
+    _track_rest(_ctx)
+}
+_track_top(_ctx: ptr, name: string, user_name: string, color: int) {
+    whole(_ctx, "LomId", 0)
+    whole(_ctx, "LomIdView", 0)
+    flag(_ctx, "IsContentSelectedInDocument", false)
+    whole(_ctx, "PreferredContentViewMode", 0)
+    tag(_ctx, "TrackDelay") { whole("Value", 0)  flag("IsValueSampleBased", false) }
+    tag(_ctx, "Name") {
+        value("EffectiveName", name)
+        value("UserName", user_name)
+        value("Annotation", "")
+        value("MemorizedFirstClipName", "")
+    }
+    whole(_ctx, "Color", color)
+}
+_track_rest(_ctx: ptr) {
+    whole(_ctx, "TrackGroupId", -1)
+    flag(_ctx, "TrackUnfolded", true)
+    wrapper(_ctx, "DevicesListWrapper")
+    wrapper(_ctx, "ClipSlotsListWrapper")
+    value(_ctx, "ViewData", "{}")
+    tag(_ctx, "TakeLanes") { tag("TakeLanes")  flag("AreTakeLanesFolded", true) }
+    whole(_ctx, "LinkedTrackGroupId", -1)
+}
+
+_chain_head(_ctx: ptr, to: string, upper: string, lower: string) {
+    tag(_ctx, "AutomationLanes") {
+        tag("AutomationLanes") {
+            tag("AutomationLane") {
+                attr("Id", "0")
+                whole("SelectedDevice", 0)
+                whole("SelectedEnvelope", 0)
+                flag("IsContentSelectedInDocument", false)
+                whole("LaneHeight", 68)
+            }
+        }
+        flag("AreAdditionalAutomationLanesFolded", false)
+    }
+    tag(_ctx, "ClipEnvelopeChooserViewState") {
+        whole("SelectedDevice", 0)
+        whole("SelectedEnvelope", 0)
+        flag("PreferModulationVisible", false)
+    }
+    _routing(_ctx, "AudioInputRouting", "AudioIn/External/S0", "Ext. In", "1/2")
+    _routing(_ctx, "MidiInputRouting", "MidiIn/External.All/-1", "Ext: All Ins", "")
+    _routing(_ctx, "AudioOutputRouting", to, upper, lower)
+    _routing(_ctx, "MidiOutputRouting", "MidiOut/None", "None", "")
+}
+
+// `returns` sends, each at its level; `all` of them switched on, or only those with one.
+_mixer(_ctx: ptr, on: bool, volume: float, pan: float, sends: float[], returns: int, all: bool) {
+    device_head(_ctx, false)
+    tag(_ctx, "Sends") {
+        for (i = 0; i < returns; i++) {
+            level = 0.0
+            if i < sends.len { level = sends[i] }
+            tag("TrackSendHolder") {
+                attr("Id", "${i}")
+                float_param("Send", math.max_float(LEAST_SEND, math.min_float(1.0, level)), LEAST_SEND, 1.0, true)
+                flag("Active", all || level > 0.0)
+            }
+        }
+    }
+    on_off(_ctx, "Speaker", on)
+    flag(_ctx, "SoloSink", false)
+    whole(_ctx, "PanMode", 0)
+    float_param(_ctx, "Pan", math.max_float(-1.0, math.min_float(1.0, pan)), -1.0, 1.0, true)
+    float_param(_ctx, "SplitStereoPanL", -1.0, -1.0, 1.0, true)
+    float_param(_ctx, "SplitStereoPanR", 1.0, -1.0, 1.0, true)
+    float_param(_ctx, "Volume", math.max_float(LEAST_SEND, math.min_float(LOUDEST, volume)), LEAST_SEND, LOUDEST, true)
+    whole(_ctx, "ViewStateSesstionTrackWidth", 93)       // Live's own spelling
+    chosen(_ctx, "CrossFadeState", 1)
+    wrapper(_ctx, "SendsListWrapper")
+}
+
+const MODULATED[] = ["VolumeModulationTarget", "TranspositionModulationTarget", "GrainSizeModulationTarget", "FluxModulationTarget", "SampleOffsetModulationTarget"]
+
+_recorder(_ctx: ptr) { tag(_ctx, "Recorder") { flag("IsArmed", false)  whole("TakeCounter", 1) } }
+
+_sampler(_ctx: ptr, s: LiveSet, color: int, slots: int, clips: SetAudio[]) {
+    device_head(_ctx, true)
+    _slots(_ctx, slots)
+    whole(_ctx, "MonitoringEnum", 1)
+    tag(_ctx, "Sample") {
+        tag("ArrangerAutomation") {
+            tag("Events") { for (i = 0; i < clips.len; i++) { _audio_clip(s, i, color, clips[i]) } }
+            _transforms()
+        }
+    }
+    for m in MODULATED { target(_ctx, m) }
+    whole(_ctx, "PitchViewScrollPosition", -1073741824)
+    whole(_ctx, "SampleOffsetModulationScrollPosition", -1073741824)
+    _recorder(_ctx)
+}
+_notes(_ctx: ptr, s: LiveSet, color: int, clips: SetMidi[]) {
+    device_head(_ctx, true)
+    _slots(_ctx, SCENES)
+    whole(_ctx, "MonitoringEnum", 1)
+    tag(_ctx, "ClipTimeable") {
+        tag("ArrangerAutomation") {
+            tag("Events") { for (i = 0; i < clips.len; i++) { _midi_clip(s, i, color, clips[i]) } }
+            _transforms()
+        }
+    }
+    _recorder(_ctx)
+    tag(_ctx, "MidiControllers") { for (i = 0; i < CONTROLLERS; i++) { target("ControllerTargets.${i}") } }
+}
+_inner(_ctx: ptr, ds: Device[]) {
+    tag(_ctx, "DeviceChain") {
+        tag("Devices") { for d in ds { live_devices.put_device(d) } }
+        tag("SignalModulations")
+    }
+}
+
+_track(_ctx: ptr, s: LiveSet, id: int, t: SetTrack) {
+    SetAudio[] nothing = []
+    kind = "AudioTrack"
+    if t.midi { kind = "MidiTrack" }
+    tag(_ctx, kind) {
+        attr("Id", "${id}")
+        _track_head(t.name, t.name, t.color)
+        whole("SavedPlayingSlot", -1)
+        whole("SavedPlayingOffset", 0)
+        flag("Freeze", false)
+        whole("VelocityDetail", 0)
+        flag("NeedArrangerRefreeze", true)
+        whole("PostProcessFreezeClips", 0)
+        tag("DeviceChain") {
+            if t.sends_only { _chain_head("AudioOut/None", "Sends Only", "") } else { _chain_head("AudioOut/Master", "Master", "") }
+            tag("Mixer") { _mixer(t.on, t.volume, t.pan, t.sends, s.returns.len, true) }
+            tag("MainSequencer") { if t.midi { _notes(s, t.color, t.midi_clips) } else { _sampler(s, t.color, SCENES, t.audio_clips) } }
+            tag("FreezeSequencer") { _sampler(s, t.color, SCENES, nothing) }
+            _inner(t.devices)
+        }
+        if t.midi { whole("ReWireSlaveMidiTargetId", next_id())  whole("PitchbendRange", 96) }
+    }
+}
+
+_frozen(_ctx: ptr, s: LiveSet, color: int) {
+    SetAudio[] nothing = []
+    tag(_ctx, "FreezeSequencer") { tag("AudioSequencer") { attr("Id", "0")  _sampler(s, color, 0, nothing) } }
+}
+_return(_ctx: ptr, s: LiveSet, id: int, r: SetReturn) {
+    Device[] none_ = []
+    tag(_ctx, "ReturnTrack") {
+        attr("Id", "${id}")
+        _track_head(r.name, r.name, r.color)
+        tag("DeviceChain") {
+            _chain_head("AudioOut/Master", "Master", "")
+            tag("Mixer") { _mixer(r.on, r.volume, r.pan, r.sends, s.returns.len, false) }
+            _frozen(s, r.color)
+            _inner(none_)
+        }
+    }
+}
+
+_envelope(_ctx: ptr, id: int, of: long, kind: string, first: float, rest: Beat[]) {
+    tag(_ctx, "AutomationEnvelope") {
+        attr("Id", "${id}")
+        tag("EnvelopeTarget") { whole("PointeeId", of) }
+        tag("Automation") {
+            tag("Events") {
+                _event(kind, 0, LONG_BEFORE, first)
+                for (i = 0; i < rest.len; i++) { _event(kind, i + 1, rest[i].at, rest[i].v) }
+            }
+            _transforms()
+        }
+    }
+}
+_event(_ctx: ptr, kind: string, id: int, at: float, v: float) {
+    tag(_ctx, kind) { attr("Id", "${id}")  attr("Time", node.figure(at))  attr("Value", node.figure(v)) }
+}
+
+// The main track, which has the tempo and the time signature. Their envelopes come before
+// what they move, and so the numbers of those are taken first.
+_main(_ctx: ptr, s: LiveSet) {
+    Device[] none_ = []
+    Beat[] still = []
+    float[] no_sends = []
+    tempo_id = next_id(_ctx)
+    sig_id = next_id(_ctx)
+    sig = signature_value(s.sig_num, s.sig_den)
+    tag(_ctx, "MasterTrack") {
+        _track_top("Master", "", 69)
+        tag("AutomationEnvelopes") {
+            tag("Envelopes") {
+                _envelope(0, tempo_id, "FloatEvent", s.bpm, s.tempo)
+                _envelope(1, sig_id, "EnumEvent", sig * 1.0, still)
+            }
+        }
+        _track_rest()
+        tag("DeviceChain") {
+            _chain_head("AudioOut/External/S0", "Ext. Out", "1/2")
+            tag("Mixer") {
+                _mixer(true, 1.0, 0.0, no_sends, 0, true)
+                tag("Tempo") {
+                    whole("LomId", 0)
+                    real("Manual", s.bpm)
+                    tag("MidiControllerRange") { whole("Min", 60)  whole("Max", 200) }
+                    _pointee(tempo_id)
+                    target("ModulationTarget")
+                }
+                tag("TimeSignature") { whole("LomId", 0)  whole("Manual", sig)  _pointee(sig_id) }
+                float_param("GlobalGrooveAmount", 100.0, 0.0, 131.25, true)
+                float_param("CrossFade", 0.0, -1.0, 1.0, true)
+                whole("TempoAutomationViewBottom", 60)
+                whole("TempoAutomationViewTop", 200)
+            }
+            _frozen(s, 69)
+            _inner(none_)
+        }
+    }
+}
+_pointee(_ctx: ptr, id: long) { tag(_ctx, "AutomationTarget") { attr("Id", "${id}")  whole("LockEnvelope", 0) } }
+
+_prehear(_ctx: ptr) {
+    Device[] none_ = []
+    float[] no_sends = []
+    tag(_ctx, "PreHearTrack") {
+        _track_head("Master", "", 0)
+        tag("DeviceChain") {
+            _chain_head("AudioOut/External/S0", "Ext. Out", "1/2")
+            tag("Mixer") { _mixer(true, 1.0, 0.0, no_sends, 0, true) }
+            _inner(none_)
+        }
+    }
+}
+
+// ── The set's own ──────────────────────────────────────────────────────────
+
+_scenes(_ctx: ptr, s: LiveSet) {
+    tag(_ctx, "Scenes") {
+        for (i = 0; i < SCENES; i++) {
+            tag("Scene") {
+                attr("Id", "${i}")
+                _follow(0)
+                value("Name", "")
+                value("Annotation", "")
+                whole("Color", -1)
+                real("Tempo", s.bpm)
+                flag("IsTempoEnabled", false)
+                whole("TimeSignatureId", signature_value(s.sig_num, s.sig_den))
+                flag("IsTimeSignatureEnabled", false)
+                whole("LomId", 0)
+                wrapper("ClipSlotsListWrapper")
+            }
+        }
+    }
+}
+
+_transport(_ctx: ptr, s: LiveSet) {
+    length = s.loop_length
+    if length <= 0.0 { length = 1.0 }
+    tag(_ctx, "Transport") {
+        whole("PhaseNudgeTempo", 10)
+        flag("LoopOn", s.loop_on)
+        real("LoopStart", s.loop_start)
+        real("LoopLength", length)
+        flag("LoopIsSongStart", false)
+        whole("CurrentTime", 0)
+        flag("PunchIn", false)
+        flag("PunchOut", false)
+        whole("MetronomeTickDuration", 0)
+        flag("DrawMode", false)
+    }
+}
+
+// Which of its lists Live has open, 1 for those that are.
+const SHOWN[] = [
+    "SessionIO 1", "SessionSends 1", "SessionReturns 1", "SessionMixer 1", "SessionTrackDelay 0",
+    "SessionCrossFade 0", "SessionShowOverView 0", "ArrangerIO 1", "ArrangerReturns 1",
+    "ArrangerMixer 1", "ArrangerTrackDelay 0", "ArrangerShowOverView 1"
+]
+const LISTS[] = ["TracksListWrapper", "VisibleTracksListWrapper", "ReturnTracksListWrapper", "ScenesListWrapper", "CuePointsListWrapper"]
+
+_lanes(_ctx: ptr, name: string, from: int, to: int) {
+    tag(_ctx, name) {
+        for (kind = from; kind < to; kind++) {
+            tag("ExpressionLane") {
+                attr("Id", "${kind - from}")
+                whole("Type", kind)
+                whole("Size", 41)
+                flag("IsMinimized", kind < 4)
+            }
+        }
+    }
+}
+_xy(_ctx: ptr, name: string, x: int, y: int) { tag(_ctx, name) { attr("X", "${x}")  attr("Y", "${y}") } }
+
+_view(_ctx: ptr) {
+    tag(_ctx, "SongMasterValues") { _xy("SessionScrollerPos", 0, 0) }
+    tag(_ctx, "SignalModulations")
+    whole(_ctx, "GlobalQuantisation", 4)
+    whole(_ctx, "AutoQuantisation", 0)
+    _grid(_ctx, "Grid", true)
+    _scale(_ctx)
+    flag(_ctx, "InKey", false)
+    whole(_ctx, "SmpteFormat", 0)
+    _none_selected(_ctx)
+    tag(_ctx, "SequencerNavigator") {
+        tag("BeatTimeHelper") { real("CurrentZoom", 0.25) }
+        _xy("ScrollerPos", 0, 0)
+        _xy("ClientSize", 800, 500)
+    }
+    flag(_ctx, "IsContentSplitterOpen", true)
+    flag(_ctx, "IsExpressionSplitterOpen", false)
+    _lanes(_ctx, "ExpressionLanes", 0, 4)
+    _lanes(_ctx, "ContentLanes", 4, 6)
+    whole(_ctx, "ViewStateFxSlotCount", 4)
+    whole(_ctx, "ViewStateSessionMixerHeight", 120)
+    tag(_ctx, "Locators") { tag("Locators") }
+    tag(_ctx, "DetailClipKeyMidis")
+    for l in LISTS { wrapper(_ctx, l) }
+    whole(_ctx, "ChooserBar", 0)
+    value(_ctx, "Annotation", "")
+    flag(_ctx, "SoloOrPflSavedValue", true)
+    flag(_ctx, "SoloInPlace", true)
+    whole(_ctx, "CrossfadeCurve", 2)
+    whole(_ctx, "LatencyCompensation", 2)
+    whole(_ctx, "HighlightedTrackIndex", 0)
+    tag(_ctx, "GroovePool") { whole("LomId", 0)  tag("Grooves") }
+    flag(_ctx, "AutomationMode", false)
+    flag(_ctx, "SnapAutomationToGrid", true)
+    flag(_ctx, "ArrangementOverdub", false)
+    whole(_ctx, "ColorSequenceIndex", 0)
+    tag(_ctx, "AutoColorPickerForPlayerAndGroupTracks") { whole("NextColorIndex", 0) }
+    tag(_ctx, "AutoColorPickerForReturnAndMasterTracks") { whole("NextColorIndex", 0) }
+    value(_ctx, "ViewData", "{}")
+    flag(_ctx, "ResetNonautomatedMidiControllersOnClipStarts", true)
+    flag(_ctx, "MidiFoldIn", false)
+    whole(_ctx, "MidiFoldMode", 0)
+    flag(_ctx, "MultiClipFocusMode", false)
+    whole(_ctx, "MultiClipLoopBarHeight", 0)
+    flag(_ctx, "MidiPrelisten", false)
+    tag(_ctx, "LinkedTrackGroups")
+    whole(_ctx, "AccidentalSpellingPreference", 3)
+    flag(_ctx, "PreferFlatRootNote", false)
+    flag(_ctx, "UseWarperLegacyHiQMode", false)
+    tag(_ctx, "VideoWindowRect") { for side in ["Top", "Left", "Bottom", "Right"] { attr(side, "${NO_RECT}") } }
+    flag(_ctx, "ShowVideoWindow", true)
+    whole(_ctx, "TrackHeaderWidth", 93)
+    flag(_ctx, "ViewStateArrangerHasDetail", true)
+    flag(_ctx, "ViewStateSessionHasDetail", true)
+    flag(_ctx, "ViewStateDetailIsSample", false)
+    tag(_ctx, "ViewStates") {
+        for v in SHOWN { gap = string.index_of(v, " ")  value(string.substring(v, 0, gap), string.substring(v, gap + 1, string.length(v))) }
+    }
+}

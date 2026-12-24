@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// live_devices.ae: the effects that Ableton Live has one like, as that device with the same
+// settings: the compressor, the utility and the channel EQ. What Live has besides stays as a
+// new one of its own has it.
+
+exports ( refusal, live_name, put_device, cut_short )
+
+import core.devices
+import core.live_parts (target, on_off, float_param, device_head)
+import core.model
+import core.model (Device)
+import core.node (tag, attr, value, whole, real, flag, next_id)
+import core.taper
+import std.math
+import std.string
+
+const QUIETEST: float = 0.0003162277571          // -70 dB
+const MOST_RATIO: float = 340282326356119256160033759537265639424.0
+
+_val(d: Device, id: string) -> float {
+    def = devices.find(d.kind)
+    r = devices.param_at(def, devices.param_index(def, id))
+    return model.param_value(d, id, r.start)
+}
+_on(d: Device, id: string) -> bool { return _val(d, id) > 0.5 }
+_round(v: float) -> int { return math.floor(v + 0.5) as int }
+_within(v: float, lo: float, hi: float) -> float { return math.max_float(lo, math.min_float(hi, v)) }
+
+// Why it cannot be one of Live's, "" when it can.
+refusal(d: Device) -> string {
+    if d.kind == "compressor" {
+        if _on(d, "sidechainEnable") || d.key != 0 { return "${d.name} (its sidechain)" }
+        return ""
+    }
+    if d.kind == "utility" || d.kind == "channeleq" { return "" }
+    return "${d.name} has no Live device"
+}
+// What it is called there.
+live_name(d: Device) -> string {
+    if d.kind == "channeleq" { return "EQ Eight" }
+    if d.kind == "utility" { return "Utility" }
+    return "Compressor"
+}
+
+put_device(_ctx: ptr, d: Device) {
+    if d.kind == "compressor" { _compressor(_ctx, d) }
+    if d.kind == "utility" { _utility(_ctx, d) }
+    if d.kind == "channeleq" { _eq(_ctx, d) }
+}
+
+// ── What goes further here than there ──────────────────────────────────────
+
+_gain(d: Device) -> float { return _val(d, "makeup_gain") + _val(d, "output_gain") }
+
+_short(what: string, v: float, lo: float, hi: float, places: int, unit: string) -> string {
+    c = _within(v, lo, hi)
+    if math.abs_float(c - v) < 0.000000001 { return "" }
+    return "${what} ${taper.fixed(v, places)}${unit} (Live's limit ${taper.fixed(c, places)}${unit})"
+}
+// The settings that Live's own limit cut short.
+cut_short(d: Device) -> string[] {
+    string[] all = []
+    if d.kind == "compressor" {
+        all.push(_short("Compressor threshold", _val(d, "threshold"), -70.0, 6.0, 1, " dB"))
+        all.push(_short("Compressor gain", _gain(d), -36.0, 36.0, 1, " dB"))
+        all.push(_short("Compressor knee", _val(d, "knee"), 0.0, 18.0, 1, " dB"))
+    }
+    if d.kind == "channeleq" {
+        for (b = 0; b < 8; b++) {
+            all.push(_short("Channel EQ band ${b + 1} gain", _val(d, "band${b}_gain2"), -15.0, 15.0, 1, " dB"))
+            all.push(_short("Channel EQ band ${b + 1} Q", _val(d, "band${b}_q"), 0.1, 18.0, 2, ""))
+        }
+        all.push(_short("Channel EQ output gain", _val(d, "output_gain"), -12.0, 12.0, 1, " dB"))
+    }
+    string[] out = []
+    for s in all { if s != "" { out.push(s) } }
+    return out
+}
+
+// ── Each of them ───────────────────────────────────────────────────────────
+
+_compressor(_ctx: ptr, d: Device) {
+    // Live's hears peaks as the clean and punchy ones here do, and the average as the others.
+    hears = 0.0
+    style = _round(_val(d, "style"))
+    if style == 1 || style == 3 { hears = 1.0 }
+    tag(_ctx, "Compressor2") {
+        attr("Id", "${next_id()}")
+        device_head(false)
+        float_param("Threshold", taper.db_to_gain(_within(_val(d, "threshold"), -70.0, 6.0)), QUIETEST, 1.99526238, true)
+        float_param("Ratio", _val(d, "ratio"), 1.0, MOST_RATIO, true)
+        float_param("ExpansionRatio", 1.15, 1.0, 2.0, true)
+        float_param("Attack", _val(d, "attack"), 0.01, 1000.0, true)
+        float_param("Release", _val(d, "release"), 1.0, 3000.0, true)
+        on_off("AutoReleaseControlOnOff", false)
+        float_param("Gain", _within(_gain(d), -36.0, 36.0), -36.0, 36.0, true)
+        on_off("GainCompensation", false)
+        float_param("DryWet", _val(d, "mix") / 100.0, 0.0, 1.0, true)
+        float_param("Model", hears, 0.0, 2.0, false)
+        float_param("LegacyModel", 1.0, 0.0, 2.0, false)
+        on_off("LogEnvelope", true)
+        float_param("LegacyEnvFollowerMode", 0.0, 0.0, 2.0, false)
+        float_param("Knee", _within(_val(d, "knee"), 0.0, 18.0), 0.0, 18.0, true)
+        float_param("LookAhead", 0.0, 0.0, 2.0, false)
+        on_off("SideListen", false)
+        tag("SideChain") {
+            on_off("OnOff", false)
+            tag("RoutedInput") {
+                tag("Routable") {
+                    value("Target", "AudioIn/None")
+                    value("UpperDisplayString", "No Output")
+                    value("LowerDisplayString", "")
+                    tag("MpeSettings") { whole("ZoneType", 0)  whole("FirstNoteChannel", 1)  whole("LastNoteChannel", 15) }
+                }
+                float_param("Volume", 1.0, QUIETEST, 15.8489332, true)
+            }
+            float_param("DryWet", 1.0, 0.0, 1.0, true)
+        }
+        tag("SideChainEq") {
+            on_off("On", false)
+            float_param("Mode", 4.0, 0.0, 5.0, false)
+            float_param("Freq", 800.0, 30.0, 15000.0, true)
+            float_param("Q", 0.7071067691, 0.1, 12.0, true)
+            float_param("Gain", 0.0, -15.0, 15.0, true)
+        }
+        flag("Live8LegacyMode", false)
+        whole("ViewMode", 2)
+        flag("IsOutputCurveVisible", false)
+        whole("RmsTimeShort", 8)
+        whole("RmsTimeLong", 250)
+        whole("ReleaseTimeShort", 15)
+        whole("ReleaseTimeLong", 1500)
+        whole("CrossfaderSmoothingTime", 10)
+    }
+}
+
+// Here they are stereo, left, right and swapped; there left, stereo, right and swapped.
+const CHANNELS[] = [1.0, 0.0, 2.0, 3.0]
+
+_utility(_ctx: ptr, d: Device) {
+    tag(_ctx, "StereoGain") {
+        attr("Id", "${next_id()}")
+        device_head(false)
+        on_off("PhaseInvertL", _on(d, "phase_l"))
+        on_off("PhaseInvertR", _on(d, "phase_r"))
+        float_param("ChannelMode", CHANNELS[_round(_val(d, "channel_mode"))], 0.0, 3.0, false)
+        float_param("StereoWidth", _val(d, "width") / 100.0, 0.0, 4.0, true)
+        float_param("MidSideBalance", 1.0, 0.0, 2.0, true)
+        flag("MidSideBalanceOn", false)
+        on_off("Mono", _on(d, "mono"))
+        on_off("BassMono", _on(d, "bass_mono"))
+        flag("BassMonoAudition", _on(d, "bass_mono_audition"))
+        float_param("BassMonoFrequency", _val(d, "bass_mono_freq"), 50.0, 500.0, true)
+        float_param("Balance", _val(d, "balance") / 50.0, -1.0, 1.0, true)
+        float_param("Gain", taper.db_to_gain(_val(d, "gain")), 0.0, 56.2341309, true)
+        float_param("LegacyGain", 0.0, -35.0, 35.0, true)
+        on_off("Mute", _on(d, "mute"))
+        on_off("DcFilter", _on(d, "dc_filter"))
+        flag("LegacyMode", false)
+    }
+}
+
+// EQ Eight's: a cut of 48 or 12 dB, low and high; the shelves; a bell; a notch.
+_shape(kind: int, low_steep: bool, high_steep: bool) -> float {
+    if kind == 1 { return 2.0 }
+    if kind == 2 { return 5.0 }
+    if kind == 3 { return 4.0 }
+    if kind == 4 { if low_steep { return 0.0 } return 1.0 }
+    if kind == 5 { if high_steep { return 7.0 } return 6.0 }
+    return 3.0
+}
+_eq(_ctx: ptr, d: Device) {
+    low = _round(_val(d, "hp_slope")) >= 1
+    high = _round(_val(d, "lp_slope")) >= 1
+    tag(_ctx, "Eq8") {
+        attr("Id", "${next_id()}")
+        device_head(false)
+        for (b = 0; b < 8; b++) {
+            tag("Bands.${b}") {
+                // The second is for the sides alone, and out of use: Live keeps it like the first.
+                for side in ["ParameterA", "ParameterB"] {
+                    tag(side) {
+                        on_off("IsOn", _on(d, "band${b}_enabled"))
+                        float_param("Mode", _shape(_round(_val(d, "band${b}_type")), low, high), 0.0, 7.0, false)
+                        float_param("Freq", _val(d, "band${b}_freq"), 10.0, 22000.0, true)
+                        float_param("Gain", _within(_val(d, "band${b}_gain2"), -15.0, 15.0), -15.0, 15.0, true)
+                        float_param("Q", _within(_val(d, "band${b}_q"), 0.1, 18.0), 0.1, 18.0, true)
+                    }
+                }
+            }
+        }
+        whole("Precision", 0)
+        whole("Mode", 0)
+        flag("EditMode", false)
+        whole("SelectedBand", 0)
+        float_param("GlobalGain", _within(_val(d, "output_gain"), -12.0, 12.0), -12.0, 12.0, true)
+        float_param("Scale", 1.0, -2.0, 2.0, true)
+        on_off("AdaptiveQ", false)
+    }
+}

@@ -1,0 +1,329 @@
+// Ableton Live sets: the tree they are built as, the devices in them, the whole of one read
+// back, and what a song comes to in one.
+import core.devices
+import core.live_devices
+import core.live_check
+import core.live_check (Summary)
+import core.live_plan
+import core.live_plan (Plan)
+import core.live_set
+import core.live_set (LiveSet, SetTrack, SetReturn, SetAudio, SetMidi, SetNote, Beat)
+import core.model
+import core.model (Project, Track, TrackKind, Device, Send, MidiClip, Note)
+import core.tempo
+import core.tempo (TempoPoint)
+import core.node
+import core.node (tag, attr, value, whole, real, flag, next_id)
+import std.math
+import std.spec
+import std.string
+
+near(a: float, b: float, by: float, what: string) { spec.assert_true(math.abs_float(a - b) <= by, "${what}: ${a} is about ${b}") }
+number_at(n: ptr, way: string) -> float { v, _bad = string.to_float(node.value_at(n, way))  return v }
+
+with(kind: string, id: string, v: float, id2: string, v2: float) -> Device {
+    d = devices.new_device(5, devices.find(kind))
+    for (i = 0; i < d.params.len; i++) { if d.params[i].id == id { d.params[i].value = v }  if d.params[i].id == id2 { d.params[i].value = v2 } }
+    return d
+}
+// As it is in a set, and that set's tree to be let go of.
+in_live(d: Device) -> (ptr, ptr) {
+    top = node.root("Devices")
+    live_devices.put_device(top, d)
+    kids = top as *node.Node
+    return kids.kids[0], top
+}
+
+// A sound on one track, sent to the first of two returns; notes on another, turned off.
+a_set() -> LiveSet {
+    LiveSet s = LiveSet { bpm: 120.0, sig_num: 4, sig_den: 4, loop_on: true, loop_start: 0.0, loop_length: 16.0 }
+    SetAudio[] sounds = []
+    sounds.push(SetAudio { name: "Drums", start: 0.0, length: 8.0, relative: "Samples/a.wav", path: "/x/Samples/a.wav", size: 44, frames: 192000, rate: 48000 })
+    SetTrack a = SetTrack { name: "Drums & co", color: 3, on: true, volume: 1.0, audio_clips: sounds }
+    a.sends.push(0.5)
+    s.tracks.push(a)
+    SetNote[] ns = []
+    ns.push(SetNote { pitch: 64, at: 1.5, length: 0.5, velocity: 90 })
+    ns.push(SetNote { pitch: 60, at: 2.0, length: 1.0, velocity: 100 })
+    ns.push(SetNote { pitch: 60, at: 0.0, length: 1.0, velocity: 100 })
+    SetMidi[] clips = []
+    clips.push(SetMidi { name: "Bass", start: 4.0, length: 4.0, notes: ns })
+    s.tracks.push(SetTrack { name: "Bass (MIDI)", on: false, volume: 0.5, pan: -0.25, midi: true, midi_clips: clips })
+    SetReturn r = SetReturn { name: "Room", on: true, volume: 1.0 }
+    r.sends.push(0.0)
+    r.sends.push(0.25)
+    s.returns.push(r)
+    s.returns.push(SetReturn { name: "Hall", on: true, volume: 0.8 })
+    return s
+}
+text_of(s: LiveSet) -> string { d = live_set.document(s)  t = node.written(d)  node.let_go(d)  return t }
+fault_of(s: LiveSet) -> string { _sum, wrong = live_check.check(text_of(s), |_f: string| { return true })  return wrong }
+
+// A song of tracks with a note each, by kind and name: 1, 2, 3 …
+song(kinds: TrackKind[]) -> *Project {
+    p = heap.new(Project)
+    p.name = "Song"
+    p.bpm = 120.0
+    p.sig_num = 4
+    p.sig_den = 4
+    p.key_root = -1
+    p.master_gain = 1.0
+    for (i = 0; i < kinds.len; i++) {
+        t = model.new_track(i + 1, kinds[i], "T${i + 1}", i)
+        if kinds[i] == TrackKind.Instrument { t.midi.push(a_clip(100 + i, 0, 960)) }
+        p.tracks.push(t)
+    }
+    p.next_id = 1000
+    return p
+}
+a_clip(id: long, start: long, length: long) -> MidiClip {
+    MidiClip m = MidiClip { id: id, name: "C", start: start, length: length }
+    m.notes.push(Note { id: 1, pitch: 60, start: 0, length: 960, velocity: 100 })
+    return m
+}
+effect(p: *Project, track: int, kind: string, id: long) { p.tracks[track].devices.push(devices.new_device(id, devices.find(kind))) }
+// Its set, for files of a bar, and found sound.
+set_of(p: *Project, g: Plan) -> LiveSet {
+    s = live_plan.live_set_of(p, g, 96000, 48000, 576044, "/out/Song Project")
+    spec.assert_str_eq(fault_of(s), "", "sound")
+    return s
+}
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "a document") {
+        spec.it("comes back as it was built") callback {
+            top = node.root("Set")
+            built = tag(top, "Loop") {
+                attr("Id", "${next_id()}")
+                real("Start", 0.5)
+                flag("On", true)
+                value("Name", "Kick & \"Snare\" <2>")
+            }
+            spec.assert_true(built != null, "made")
+            t, err = node.read(node.written(top))
+            spec.assert_str_eq(err, "", "it is XML")
+            spec.assert_str_eq(node.value_at(t, "Set/Loop/Start"), "0.5", "a number")
+            spec.assert_str_eq(node.value_at(t, "Set/Loop/On"), "true", "a yes")
+            spec.assert_str_eq(node.value_at(t, "Set/Loop/Name"), "Kick & \"Snare\" <2>", "and words with marks in them")
+            spec.assert_str_eq(node.attr_of(node.find(t, "Set/Loop"), "Id"), "1", "the first number")
+            spec.assert_true(node.find(t, "Set/Nothing/Start") == null, "what is not there is not found")
+            node.let_go(t)
+            node.let_go(top)
+        }
+        spec.it("writes numbers with all their places, and whole ones with none") callback {
+            spec.assert_str_eq(node.figure(0.0003162277571), "0.0003162277571", "all of it")
+            spec.assert_str_eq(node.figure(-63072000.0), "-63072000", "whole")
+            spec.assert_str_eq(node.figure(1.99526238), "1.99526238", "and no more")
+        }
+        spec.it("says why, of what is none") callback {
+            t, err = node.read("<a><b></a>")
+            spec.assert_true(t == null && err != "", "not closed")
+        }
+    }
+    spec.describe(fw, "an effect as one of Live's") {
+        spec.it("is a compressor in Live's units") callback {
+            d = with("compressor", "threshold", -20.0, "knee", 30.0)
+            for (i = 0; i < d.params.len; i++) {
+                if d.params[i].id == "makeup_gain" { d.params[i].value = 4.0 }
+                if d.params[i].id == "output_gain" { d.params[i].value = -1.0 }
+                if d.params[i].id == "mix" { d.params[i].value = 50.0 }
+                if d.params[i].id == "style" { d.params[i].value = 1.0 }
+            }
+            n, top = in_live(d)
+            spec.assert_str_eq(node.name_of(n), "Compressor2", "its name there")
+            near(number_at(n, "Threshold/Manual"), 0.1, 0.000001, "-20 dB")
+            near(number_at(n, "Gain/Manual"), 3.0, 0.000001, "make-up and output")
+            near(number_at(n, "DryWet/Manual"), 0.5, 0.000001, "half")
+            near(number_at(n, "Model/Manual"), 1.0, 0.000001, "opto hears the average")
+            near(number_at(n, "Knee/Manual"), 18.0, 0.000001, "as wide as Live's goes")
+            cut = live_devices.cut_short(d)
+            spec.assert_eq(cut.len, 1, "and that is said")
+            spec.assert_str_eq(cut[0], "Compressor knee 30.0 dB (Live's limit 18.0 dB)", "so")
+            node.let_go(top)
+        }
+        spec.it("is a utility, its channels in Live's order") callback {
+            n, top = in_live(with("utility", "gain", -6.0, "channel_mode", 1.0))
+            near(number_at(n, "Gain/Manual"), 0.501187, 0.00001, "-6 dB")
+            near(number_at(n, "ChannelMode/Manual"), 0.0, 0.0, "left is the first")
+            node.let_go(top)
+        }
+        spec.it("is an EQ of eight bands") callback {
+            d = with("channeleq", "band2_gain2", 20.0, "band2_freq", 1000.0)
+            n, top = in_live(d)
+            near(number_at(n, "Bands.2/ParameterA/Freq/Manual"), 1000.0, 0.0, "where")
+            near(number_at(n, "Bands.2/ParameterB/Gain/Manual"), 15.0, 0.0, "as far as it goes, on both sides")
+            cut = live_devices.cut_short(d)
+            spec.assert_eq(cut.len, 1, "the gain is cut short")
+            node.let_go(top)
+        }
+        spec.it("is none, with a sidechain or of another sort") callback {
+            spec.assert_contains(live_devices.refusal(with("compressor", "sidechainEnable", 1.0, "", 0.0)), "sidechain", "Live's would not hear it")
+            spec.assert_contains(live_devices.refusal(devices.new_device(1, devices.find("reverb"))), "no Live device", "a reverb")
+            spec.assert_str_eq(live_devices.refusal(devices.new_device(1, devices.find("utility"))), "", "a utility is")
+        }
+    }
+    spec.describe(fw, "a Live set") {
+        spec.it("is found sound, with all that was put in it") callback {
+            sum, wrong = live_check.check(text_of(a_set()), |f: string| { return f == "Samples/a.wav" })
+            spec.assert_str_eq(wrong, "", "sound")
+            spec.assert_true(sum.audio_tracks == 1 && sum.midi_tracks == 1 && sum.returns == 2, "its tracks")
+            spec.assert_true(sum.audio_clips == 1 && sum.midi_clips == 1 && sum.notes == 3, "its clips")
+            spec.assert_true(sum.sends == 1 && sum.return_sends == 1, "its sends: ${sum.sends} and ${sum.return_sends}")
+            spec.assert_eq(sum.tempo_events, 1, "one tempo")
+        }
+        spec.it("has its notes key by key, each key's in time") callback {
+            t, _e = node.read(text_of(a_set()))
+            keys = node.find(t, "Ableton/LiveSet/Tracks/MidiTrack/DeviceChain/MainSequencer/ClipTimeable/ArrangerAutomation/Events/MidiClip/Notes/KeyTracks")
+            spec.assert_eq(node.count_of(keys, "KeyTrack"), 2, "two keys")
+            first = node.find(keys, "KeyTrack")
+            spec.assert_str_eq(node.value_at(first, "MidiKey"), "60", "the lower first")
+            spec.assert_str_eq(node.attr_of(node.find(first, "Notes/MidiNoteEvent"), "Time"), "0", "and its first note")
+            node.let_go(t)
+        }
+        spec.it("has its tempo's changes after the one it begins with") callback {
+            s = a_set()
+            s.tempo.push(Beat { at: 8.0, v: 120.0 })
+            s.tempo.push(Beat { at: 8.0, v: 90.0 })
+            sum, wrong = live_check.check(text_of(s), |_f: string| { return true })
+            spec.assert_str_eq(wrong, "", "sound")
+            spec.assert_eq(sum.tempo_events, 3, "three")
+        }
+        spec.it("has a time signature as Live counts them") callback {
+            spec.assert_eq(live_set.signature_value(4, 4), 201, "4/4")
+            spec.assert_eq(live_set.signature_value(6, 8), 302, "6/8")
+        }
+    }
+    spec.describe(fw, "a Live set that is not sound") {
+        spec.it("has a sound that is not there") callback {
+            _s, wrong = live_check.check(text_of(a_set()), |_f: string| { return false })
+            spec.assert_contains(wrong, "there is no Samples/a.wav", "said")
+        }
+        spec.it("has clips over each other, or notes outside theirs") callback {
+            s = a_set()
+            s.tracks[0].audio_clips.push(SetAudio { name: "Again", start: 4.0, length: 8.0, relative: "a", frames: 1, rate: 1 })
+            spec.assert_contains(fault_of(s), "after one that ends at 8", "two at once")
+            s = a_set()
+            s.tracks[1].midi_clips[0].notes[0].at = 9.0
+            spec.assert_contains(fault_of(s), "a note at 9", "past the end")
+        }
+        spec.it("has a return that sends back") callback {
+            s = a_set()
+            s.returns[1].sends.push(0.5)
+            spec.assert_contains(fault_of(s), "not after it", "into the first")
+        }
+        spec.it("has a number used twice, or something missing") callback {
+            text = text_of(a_set())
+            t, _e = node.read(text)
+            mine = node.attr_of(node.find(t, "Ableton/LiveSet/MasterTrack/DeviceChain/Mixer/Pointee"), "Id")
+            node.let_go(t)
+            _a, twice = live_check.check(string.replace_all(text, "<Pointee Id=\"${mine}\"", "<Pointee Id=\"1\""), |_f: string| { return true })
+            spec.assert_str_eq(twice, "two things are number 1", "twice")
+            _b, less = live_check.check(string.replace_all(text, "TakeId", "Mistake"), |_f: string| { return true })
+            _c, other = live_check.check("<Song/>", |_f: string| { return true })
+            spec.assert_true(less == "AudioTrack 10, AudioClip 0 has no TakeId", less)
+            spec.assert_contains(other, "no Ableton set", "something else")
+        }
+    }
+    spec.describe(fw, "a song as a Live set") {
+        spec.it("is each track in a file, and its notes beside it, turned off") callback {
+            p = song([TrackKind.Instrument, TrackKind.Audio])
+            p.tracks[0].gain = 0.5
+            p.tracks[0].midi.push(a_clip(8, 480, 960))
+            g = live_plan.plan(p, false)
+            spec.assert_eq(g.renders.len, 1, "the one that has something")
+            spec.assert_str_eq(g.renders[0].file, "01 T1.wav", "its file")
+            s = set_of(p, g)
+            spec.assert_eq(s.tracks.len, 4, "two for the notes, that lie over each other")
+            spec.assert_true(s.tracks[0].on && s.tracks[0].volume == 1.0, "the file has its fader in it")
+            spec.assert_true(!s.tracks[1].on && s.tracks[1].midi && s.tracks[1].volume == 0.5, "the notes are off")
+            spec.assert_str_eq(s.tracks[2].name, "T1 (MIDI 2)", "the second of them")
+            spec.assert_true(s.tracks[3].audio_clips.len == 0, "and the other is empty")
+        }
+        spec.it("has effects that Live has as Live's, when that is asked for") callback {
+            p = song([TrackKind.Instrument, TrackKind.Instrument])
+            p.tracks[0].gain = 0.5
+            effect(p, 0, "utility", 50)
+            effect(p, 1, "reverb", 51)
+            g = live_plan.plan(p, true)
+            spec.assert_true(g.renders[0].bare && !g.renders[1].bare, "the first before its effects")
+            s = set_of(p, g)
+            spec.assert_true(s.tracks[0].devices.len == 1 && s.tracks[0].volume == 0.5, "which Live has, with the fader")
+            told = live_plan.notes_of(p, g)
+            spec.assert_contains(told, "T1 (Utility)", "said")
+            spec.assert_contains(told, "T2 (Reverb has no Live device)", "and why not the other")
+            q = live_plan.render_of(p, g.renders[0])
+            spec.assert_true(q.tracks[0].devices.len == 0 && q.tracks[0].gain == 1.0 && q.tracks[1].mute, "as it is played")
+            p.tracks[0].trim = 3.0
+            g = live_plan.plan(p, true)
+            spec.assert_false(g.renders[0].bare, "Live has no trim")
+        }
+        spec.it("plays a return's effects into a file, and turns Live's off") callback {
+            p = song([TrackKind.Instrument, TrackKind.Return, TrackKind.Return])
+            effect(p, 1, "reverb", 50)
+            p.tracks[0].sends.push(Send { target: 2, level: 0.5, pre: false })
+            g = live_plan.plan(p, false)
+            spec.assert_eq(g.renders.len, 2, "the track and the return")
+            s = set_of(p, g)
+            spec.assert_true(!s.returns[0].on && s.returns[1].on, "that one is off, and the plain one on")
+            spec.assert_str_eq(s.tracks[2].name, "T2 (rendered)", "what it sounds like")
+            q = live_plan.render_of(p, g.renders[1])
+            spec.assert_true(q.tracks[1].solo && !q.tracks[0].mute && q.tracks[2].mute, "with what comes to it")
+            p.tracks[0].mute = true
+            g = live_plan.plan(p, false)
+            spec.assert_eq(g.renders.len, 1, "nothing comes to it from one that is muted")
+        }
+        spec.it("sends as much as was sent") callback {
+            p = song([TrackKind.Instrument, TrackKind.Return, TrackKind.Return])
+            p.tracks[0].gain = 0.5
+            p.tracks[0].sends.push(Send { target: 2, level: 0.25, pre: true })
+            p.tracks[0].output = 3
+            p.tracks[1].sends.push(Send { target: 3, level: 0.5, pre: false })
+            g = live_plan.plan(p, false)
+            s = set_of(p, g)
+            near(s.tracks[0].sends[0], 0.5, 0.000001, "from before a fader that is in the file")
+            near(s.tracks[0].sends[1], 1.0, 0.000001, "all of it, to the return it plays into")
+            spec.assert_true(s.tracks[0].sends_only, "and nowhere else")
+            near(s.returns[0].sends[1], 0.5, 0.000001, "one return into the next")
+            told = live_plan.notes_of(p, g)
+            for one in ["T1 to T3", "Pre-fader sends became", "Sends between return tracks"] { spec.assert_contains(told, one, "said") }
+        }
+        spec.it("says what a group did, and hushes those in a muted one") callback {
+            p = song([TrackKind.Group, TrackKind.Instrument, TrackKind.Group, TrackKind.Instrument])
+            p.tracks[0].gain = 0.5
+            effect(p, 0, "utility", 50)
+            p.tracks[1].output = 1
+            p.tracks[2].mute = true
+            p.tracks[3].output = 3
+            g = live_plan.plan(p, false)
+            s = set_of(p, g)
+            spec.assert_true(!s.tracks[1].sends_only && s.tracks[4].sends_only, "in the muted one")
+            told = live_plan.notes_of(p, g)
+            spec.assert_contains(told, "T1 (effects, volume)", "what is lost")
+            spec.assert_true(string.contains(told, "The set sounds like") == 0, "so it does not sound the same")
+        }
+        spec.it("keeps to the song's time as its tempo changes") callback {
+            p = song([TrackKind.Instrument])
+            p.tempo.push(TempoPoint { at: 0, bpm: 120.0 })
+            p.tempo.push(TempoPoint { at: 1920, bpm: 60.0, ramp: true })
+            p.tempo.push(TempoPoint { at: 2880, bpm: 120.0 })
+            p.tempo = tempo.timed(p.tempo)
+            g = live_plan.plan(p, false)
+            s = set_of(p, g)
+            c = s.tracks[0].audio_clips[0]
+            near(s.tempo[1].v, 120.0, 0.000001, "it holds up to the step")
+            near(s.tempo[2].v, 60.0, 0.000001, "and is slower after it")
+            near(s.tempo[3].at, 2.25, 0.000001, "a sixteenth into the ramp")
+            near(c.marks[1].at, 1.0, 0.000001, "beat 2 is a second in")
+            near(c.marks[1].v, 2.0, 0.000001, "by its mark")
+            near(c.marks[c.marks.len - 1].at, 2.0, 0.000001, "and the last is its end")
+        }
+        spec.it("is a bar at the least") callback {
+            spec.assert_true(live_plan.bars_end(song([TrackKind.Audio])) == 3840, "of nothing")
+            p = song([TrackKind.Instrument])
+            p.tracks[0].midi.push(a_clip(8, 3840, 960))
+            spec.assert_true(live_plan.bars_end(p) == 7680, "to the end of the bar")
+        }
+    }
+    return spec.run_summary(fw)
+}

@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// live_check.ae: whether a written Live set is one that Live would open: read back, and
+// looked over for what every track and clip must have, for numbers used twice, for clips
+// and notes that are where they cannot be.
+
+exports ( Summary, check )
+
+import core.live_set (MAJOR, INFO_DIR, LEAST_SEND, LONG_BEFORE)
+import core.node
+import core.node (Node, find, value_at, attr_of, count_of, name_of)
+import std.math
+import std.string
+
+// What there is in one that is sound.
+struct Summary { audio_tracks: int  midi_tracks: int  returns: int  audio_clips: int  midi_clips: int  notes: int  sends: int  return_sends: int  tempo_events: int }
+
+const TRACK[] = [
+    "Name/EffectiveName", "Name/UserName", "Color", "AutomationEnvelopes/Envelopes", "TrackGroupId",
+    "DeviceChain/AutomationLanes/AutomationLanes", "DeviceChain/AudioInputRouting/Target",
+    "DeviceChain/MidiInputRouting/Target", "DeviceChain/AudioOutputRouting/Target",
+    "DeviceChain/MidiOutputRouting/Target", "DeviceChain/Mixer/On/Manual", "DeviceChain/Mixer/Speaker/Manual",
+    "DeviceChain/Mixer/Pan/Manual", "DeviceChain/Mixer/Volume/Manual", "DeviceChain/Mixer/CrossFadeState/Manual",
+    "DeviceChain/DeviceChain/Devices"
+]
+const PLAYER[] = [
+    "DeviceChain/FreezeSequencer", "SavedPlayingSlot", "Freeze", "DeviceChain/MainSequencer/ClipSlotList",
+    "DeviceChain/MainSequencer/Recorder/IsArmed", "DeviceChain/FreezeSequencer/ClipSlotList"
+]
+const AUDIO[] = ["DeviceChain/MainSequencer/Sample/ArrangerAutomation/Events", "DeviceChain/MainSequencer/VolumeModulationTarget"]
+const MIDI[] = ["DeviceChain/MainSequencer/ClipTimeable/ArrangerAutomation/Events", "DeviceChain/MainSequencer/MidiControllers", "PitchbendRange"]
+const MAIN[] = [
+    "DeviceChain/Mixer/Tempo/Manual", "DeviceChain/Mixer/TimeSignature/Manual", "DeviceChain/Mixer/GlobalGrooveAmount",
+    "DeviceChain/FreezeSequencer/AudioSequencer/Sample"
+]
+const CLIP[] = [
+    "CurrentStart", "CurrentEnd", "Loop/LoopStart", "Loop/LoopEnd", "Loop/OutMarker", "Name", "Color",
+    "TimeSignature/TimeSignatures/RemoteableTimeSignature/Numerator", "Envelopes/Envelopes",
+    "FollowAction/FollowActionA", "Grid/FixedDenominator", "IsWarped", "TakeId"
+]
+const AUDIO_CLIP[] = [
+    "SampleRef/FileRef/RelativePathType", "SampleRef/FileRef/RelativePath", "SampleRef/FileRef/Path",
+    "SampleRef/DefaultDuration", "SampleRef/DefaultSampleRate", "WarpMode", "Fades/FadeInLength", "SampleVolume", "WarpMarkers"
+]
+const MIDI_CLIP[] = ["Notes/KeyTracks", "Notes/PerNoteEventStore", "Notes/NoteIdGenerator/NextId", "ScaleInformation/RootNote", "ExpressionGrid"]
+const SET[] = [
+    "NextPointeeId", "OverwriteProtectionNumber", "Tracks", "MasterTrack", "PreHearTrack", "SendsPre", "Scenes",
+    "Transport/LoopOn", "Transport/LoopStart", "Transport/LoopLength", "Grid", "Locators/Locators", "GroovePool/Grooves", "ViewStates"
+]
+
+// What it has found so far: the first thing that is `wrong`, "" while nothing is.
+struct Look { wrong: string  sum: Summary  files: fn  scenes: int  returns: int }
+
+_say(k: *Look, what: string) { if k.wrong == "" { k.wrong = what } }
+_has(k: *Look, n: ptr, ways: string[], what: string) {
+    for w in ways { if find(n, w) == null { _say(k, "${what} has no ${w}")  return } }
+}
+_number(k: *Look, s: string, what: string) -> float {
+    v, bad = string.to_float(s)
+    if bad != "" { _say(k, "${what} is “${s}”, which is no number")  return 0.0 }
+    return v
+}
+_at(k: *Look, n: ptr, way: string, what: string) -> float { return _number(k, value_at(n, way), "${what}'s ${way}") }
+
+// `is_file` is |relative: string| -> bool, for the sounds it plays. "", or what is wrong.
+check(text: string, is_file: @keep fn) -> (Summary, string) {
+    k = heap.new(Look)
+    k.files = is_file
+    doc, bad = node.read(text)
+    if bad != "" { return k.sum, "not XML: ${bad}" }
+    _document(k, find(doc, "Ableton"))
+    node.let_go(doc)
+    sum = k.sum
+    wrong = k.wrong
+    heap.free(k)
+    return sum, wrong
+}
+
+_document(k: *Look, top: ptr) {
+    if top == null || attr_of(top, "MajorVersion") != MAJOR { _say(k, "it is no Ableton set of version ${MAJOR}")  return }
+    set = find(top, "LiveSet")
+    if set == null { _say(k, "there is no LiveSet")  return }
+    _has(k, set, SET, "the set")
+    if k.wrong != "" { return }
+    k.scenes = count_of(find(set, "Scenes"), "Scene")
+    if k.scenes == 0 { _say(k, "it has no scenes") }
+    tracks = find(set, "Tracks")
+    k.returns = count_of(tracks, "ReturnTrack")
+    pre = count_of(find(set, "SendsPre"), "SendPreBool")
+    if pre != k.returns { _say(k, "${pre} SendPreBool for ${k.returns} returns") }
+    all = tracks as *Node
+    string[] seen = []
+    for t in all.kids {
+        id = attr_of(t, "Id")
+        for s in seen { if s == id { _say(k, "two tracks are ${id}") } }
+        seen.push(id)
+        _track(k, t)
+    }
+    _main(k, find(set, "MasterTrack"))
+    _has(k, find(set, "PreHearTrack"), TRACK, "PreHearTrack")
+    _numbers(k, set)
+}
+
+_track(k: *Look, t: ptr) {
+    kind = name_of(t)
+    what = "${kind} ${attr_of(t, "Id")}"
+    _has(k, t, TRACK, what)
+    if k.wrong != "" { return }
+    _sends(k, t, kind, what)
+    if kind == "ReturnTrack" {
+        k.sum.returns = k.sum.returns + 1
+        if find(t, "DeviceChain/MainSequencer") != null { _say(k, "${what} has clips, and is a return") }
+        return
+    }
+    if k.sum.returns > 0 { _say(k, "${what} comes after a return") }
+    _has(k, t, PLAYER, what)
+    midi = kind == "MidiTrack"
+    if !midi && kind != "AudioTrack" { _say(k, "${what} is no sort of track")  return }
+    if midi { k.sum.midi_tracks = k.sum.midi_tracks + 1  _has(k, t, MIDI, what) } else { k.sum.audio_tracks = k.sum.audio_tracks + 1  _has(k, t, AUDIO, what) }
+    if k.wrong != "" { return }
+    for one in ["MainSequencer", "FreezeSequencer"] {
+        slots = count_of(find(t, "DeviceChain/${one}/ClipSlotList"), "ClipSlot")
+        if slots != k.scenes { _say(k, "${what}: ${slots} slots in ${one} for ${k.scenes} scenes") }
+    }
+    events = find(t, AUDIO[0])
+    if midi { events = find(t, MIDI[0]) }
+    last = -1.0e30
+    cs = events as *Node
+    for c in cs.kids { last = _clip(k, c, midi, last, what) }
+}
+
+// One to each return on every track; and from a return only into a later one.
+_sends(k: *Look, t: ptr, kind: string, what: string) {
+    holders = find(t, "DeviceChain/Mixer/Sends")
+    n = count_of(holders, "TrackSendHolder")
+    if n != k.returns { _say(k, "${what}: ${n} sends for ${k.returns} returns")  return }
+    if n == 0 { return }
+    all = holders as *Node
+    for (i = 0; i < all.kids.len; i++) {
+        h = all.kids[i]
+        level = _at(k, h, "Send/Manual", what)
+        if attr_of(h, "Id") != "${i}" || level < LEAST_SEND || level > 1.0 { _say(k, "${what}: its send ${i} is ${level}") }
+        if value_at(h, "Active") != "true" || level <= LEAST_SEND { continue }
+        if kind != "ReturnTrack" { k.sum.sends = k.sum.sends + 1 }
+        else if i > k.sum.returns { k.sum.return_sends = k.sum.return_sends + 1 }
+        else { _say(k, "${what} sends into return ${i}, which is not after it") }
+    }
+}
+
+// Where it ends, which is where the next may begin.
+_clip(k: *Look, c: ptr, midi: bool, last: float, track: string) -> float {
+    kind = "AudioClip"
+    if midi { kind = "MidiClip" }
+    if name_of(c) != kind { _say(k, "${track}: a ${name_of(c)} on it")  return last }
+    what = "${track}, ${kind} ${attr_of(c, "Id")}"
+    _has(k, c, CLIP, what)
+    if midi { _has(k, c, MIDI_CLIP, what) } else { _has(k, c, AUDIO_CLIP, what) }
+    if k.wrong != "" { return last }
+    start = _at(k, c, "CurrentStart", what)
+    till = _at(k, c, "CurrentEnd", what)
+    if till <= start || start < last - 0.000000001 || math.abs_float(_number(k, attr_of(c, "Time"), what) - start) > 0.000000001 {
+        _say(k, "${what}: from ${start} to ${till}, after one that ends at ${last}")
+    }
+    if math.abs_float(_at(k, c, "Loop/LoopEnd", what) - _at(k, c, "Loop/LoopStart", what) - (till - start)) > 0.000001 { _say(k, "${what}: its loop is not as long as it is") }
+    if midi { k.sum.midi_clips = k.sum.midi_clips + 1  _played(k, c, till - start, what)  return till }
+    k.sum.audio_clips = k.sum.audio_clips + 1
+    if value_at(c, "SampleRef/FileRef/RelativePathType") != "3" { _say(k, "${what}: its sound is not looked for beside the set") }
+    if count_of(find(c, "WarpMarkers"), "WarpMarker") < 2 { _say(k, "${what}: fewer than two warp markers") }
+    if _at(k, c, "SampleRef/DefaultDuration", what) <= 0.0 || _at(k, c, "SampleRef/DefaultSampleRate", what) <= 0.0 { _say(k, "${what}: its sound is empty") }
+    file = value_at(c, "SampleRef/FileRef/RelativePath")
+    f = k.files
+    bool there = call(f, file)
+    if !there { _say(k, "${what}: there is no ${file}") }
+    return till
+}
+
+_played(k: *Look, c: ptr, length: float, what: string) {
+    keys = find(c, "Notes/KeyTracks") as *Node
+    int[] seen = []
+    most = 0
+    for t in keys.kids {
+        key = _at(k, t, "MidiKey", what)
+        if key < 0.0 || key > 127.0 { _say(k, "${what}: a key ${key}") }
+        ns = find(t, "Notes") as *Node
+        if ns == null { _say(k, "${what}: a key with no notes")  return }
+        for n in ns.kids {
+            at = _number(k, attr_of(n, "Time"), what)
+            long_ = _number(k, attr_of(n, "Duration"), what)
+            hard = _number(k, attr_of(n, "Velocity"), what)
+            id = _number(k, attr_of(n, "NoteId"), what) as int
+            for s in seen { if s == id { _say(k, "${what}: two notes are ${id}") } }
+            seen.push(id)
+            most = math.max_int(most, id)
+            if at < 0.0 || long_ <= 0.0 || at >= length + 0.000000001 || hard < 1.0 || hard > 127.0 { _say(k, "${what}: a note at ${at}, ${long_} long, played ${hard}") }
+            k.sum.notes = k.sum.notes + 1
+        }
+    }
+    if _at(k, c, "Notes/NoteIdGenerator/NextId", what) as int <= most { _say(k, "${what}: its next note's number is taken") }
+}
+
+_main(k: *Look, m: ptr) {
+    _has(k, m, TRACK, "MasterTrack")
+    _has(k, m, MAIN, "MasterTrack")
+    if k.wrong != "" { return }
+    tempo = _at(k, m, "DeviceChain/Mixer/Tempo/Manual", "the main track")
+    if tempo < 20.0 || tempo > 999.0 { _say(k, "a tempo of ${tempo}") }
+    tempo_id = attr_of(find(m, "DeviceChain/Mixer/Tempo/AutomationTarget"), "Id")
+    sig_id = attr_of(find(m, "DeviceChain/Mixer/TimeSignature/AutomationTarget"), "Id")
+    all = find(m, "AutomationEnvelopes/Envelopes") as *Node
+    ptr events = null
+    signed = false
+    for e in all.kids {
+        of = value_at(e, "EnvelopeTarget/PointeeId")
+        if of == tempo_id { events = find(e, "Automation/Events") }
+        if of == sig_id { signed = true }
+    }
+    if events == null || !signed { _say(k, "the tempo and the time signature have no envelopes")  return }
+    es = events as *Node
+    last = -1.0e30
+    for (i = 0; i < es.kids.len; i++) {
+        at = _number(k, attr_of(es.kids[i], "Time"), "a tempo's time")
+        bpm = _number(k, attr_of(es.kids[i], "Value"), "a tempo")
+        if bpm < 20.0 || bpm > 999.0 { _say(k, "a tempo of ${bpm}") }
+        if at < last { _say(k, "a tempo at ${at} after one at ${last}") }
+        if i == 0 && (at != LONG_BEFORE || math.abs_float(bpm - tempo) > 0.000001) { _say(k, "the tempo does not begin as the song's") }
+        last = at
+    }
+    k.sum.tempo_events = es.kids.len
+}
+
+// What can be pointed at has a number that nothing else has, and the next is not taken.
+_numbers(k: *Look, set: ptr) {
+    next = _at(k, set, "NextPointeeId", "the set") as int
+    if next < 1 || next > 10000000 { _say(k, "a next number of ${next}")  return }
+    seen = make([]bool, next)
+    _count(k, set as *Node, seen)
+}
+_count(k: *Look, n: *Node, seen: bool[]) {
+    if string.ends_with(n.name, "AutomationTarget") == 1 || string.ends_with(n.name, "ModulationTarget") == 1 || n.name == "Pointee" || string.starts_with(n.name, "ControllerTargets.") == 1 {
+        id = _number(k, attr_of(n as ptr, "Id"), n.name) as int
+        if id < 1 || id >= seen.len { _say(k, "${n.name} is number ${id}, past the next")  return }
+        if seen[id] { _say(k, "two things are number ${id}") }
+        seen[id] = true
+    }
+    for c in n.kids { _count(k, c as *Node, seen) }
+}

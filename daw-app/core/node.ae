@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// node.ae: an XML document as a tree: built by blocks inside blocks, written out, and read
+// back to be looked into.
+//
+//     tag("Loop") { real("LoopStart", 0.0)  flag("LoopOn", false) }
+
+exports ( Node, root, tag, attr, name_of, value, whole, real, flag, next_id, last_id, written, read, let_go, child, find, value_at, attr_of, count_of, figure )
+
+import std.math
+import std.strbuilder
+import std.string
+import std.xml
+
+// `keys` and `values` are its attributes, `kids` the *Nodes in it. `ids` is shared by a
+// whole tree: the last number given out.
+struct Counter { last: long }
+struct Node { name: string  keys: string[]  values: string[]  kids: ptr[]  ids: *Counter }
+
+root(name: string) -> ptr { n = heap.new(Node)  n.name = name  n.ids = heap.new(Counter)  return n as ptr }
+
+tag(_ctx: ptr, name: string) -> ptr {
+    p = _ctx as *Node
+    n = heap.new(Node)
+    n.name = name
+    n.ids = p.ids
+    p.kids.push(n as ptr)
+    return n as ptr
+}
+attr(_ctx: ptr, key: string, v: string) { n = _ctx as *Node  n.keys.push(key)  n.values.push(v) }
+
+// <Name Value="…" />, as most of a Live set is: of a text, a whole number, any number, a yes or no.
+value(_ctx: ptr, name: string, v: string) { t = tag(_ctx, name)  attr(t, "Value", v) }
+whole(_ctx: ptr, name: string, v: long) { value(_ctx, name, "${v}") }
+real(_ctx: ptr, name: string, v: float) { value(_ctx, name, figure(v)) }
+flag(_ctx: ptr, name: string, v: bool) { value(_ctx, name, "${v}") }
+
+// A number of its own, and the last there was.
+next_id(_ctx: ptr) -> long { n = _ctx as *Node  n.ids.last = n.ids.last + 1  return n.ids.last }
+last_id(_ctx: ptr) -> long { n = _ctx as *Node  return n.ids.last }
+
+// All of its places, and none of a whole number.
+figure(v: float) -> string {
+    if math.floor(v) == v && math.abs_float(v) < 1000000000000000.0 { return "${v as long}" }
+    b = strbuilder.new(32)
+    strbuilder.append_format(b, "%.15g", v)
+    return strbuilder.finish(b)
+}
+
+// XML has no way to write most of what is below a space.
+_clean(s: string) -> string {
+    out = s
+    for (c = 1; c < 32; c++) { if c != 9 { one = string.from_char(c)  if string.contains(out, one) == 1 { out = string.replace_all(out, one, " ") } } }
+    return out
+}
+
+written(of: ptr) -> string {
+    b = xml.writer_pretty(1)
+    defer xml.free_builder(b)
+    xml.declaration(b)
+    _write(b, of as *Node)
+    return xml.finish(b)
+}
+_write(b: ptr, n: *Node) {
+    xml.start(b, n.name)
+    for (i = 0; i < n.keys.len; i++) { xml.attribute(b, n.keys[i], _clean(n.values[i])) }
+    for k in n.kids { _write(b, k as *Node) }
+    xml.end(b, n.name)
+}
+
+let_go(of: ptr) { n = of as *Node  heap.free(n.ids)  _free(n) }
+_free(n: *Node) { for k in n.kids { _free(k as *Node) }  heap.free(n) }
+
+// null, and why, of what is not XML. Text between the tags is passed over.
+read(s: string) -> (ptr, string) {
+    p = xml.parser(s)
+    defer xml.free(p)
+    top = root("")
+    if _fill(p, top) { return top, "" }
+    why = string.copy(xml.error(p))
+    let_go(top)
+    return null, why
+}
+// What comes up to the end of the one it is in; whether it was all XML.
+_fill(p: ptr, of: ptr) -> bool {
+    while true {
+        what = xml.next(p)
+        if what == xml.EVENT_ERROR { return false }
+        if what == xml.EVENT_EOF || what == xml.EVENT_END { return true }
+        if what != xml.EVENT_START { continue }
+        n = tag(of, string.copy(xml.name(p)))
+        for (i = 0; i < xml.attr_count(p); i++) { attr(n, string.copy(xml.attr_name(p, i)), string.copy(xml.attr_value(p, i))) }
+        if !_fill(p, n) { return false }
+    }
+    return true
+}
+
+// ── Looking into one ───────────────────────────────────────────────────────
+
+name_of(of: ptr) -> string { n = of as *Node  return n.name }
+
+child(of: @into ptr, name: string) -> ptr {
+    n = of as *Node
+    for k in n.kids { q = k as *Node  if q.name == name { return k } }
+    return null
+}
+// By the names on the way down, "/" between them; null when there is none.
+find(of: @into ptr, way: string) -> ptr {
+    at = of
+    rest = way
+    while rest != "" && at != null {
+        cut = string.index_of(rest, "/")
+        one = rest
+        rest = ""
+        if cut >= 0 { rest = string.substring(one, cut + 1, string.length(one))  one = string.substring(one, 0, cut) }
+        at = child(at, one)
+    }
+    return at
+}
+attr_of(of: ptr, key: string) -> string {
+    if of == null { return "" }
+    n = of as *Node
+    for (i = 0; i < n.keys.len; i++) { if n.keys[i] == key { return n.values[i] } }
+    return ""
+}
+// The Value of the one down there, "" for none.
+value_at(of: ptr, way: string) -> string { return attr_of(find(of, way), "Value") }
+count_of(of: ptr, name: string) -> int {
+    if of == null { return 0 }
+    c = 0
+    n = of as *Node
+    for k in n.kids { q = k as *Node  if q.name == name { c = c + 1 } }
+    return c
+}

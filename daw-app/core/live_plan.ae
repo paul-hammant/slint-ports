@@ -1,0 +1,373 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// live_plan.ae: what a song comes to as an Ableton Live set. Live cannot load the devices
+// here, and so each track is played into a file, after its devices, for an audio track; its
+// notes go on a track beside that, turned off. What is lost on the way is told in notes.
+
+exports ( Render, Plan, plan, render_of, live_set_of, notes_of, RENDERS, NOTES_FILE, bars_end )
+
+import core.live_devices
+import core.live_set (LiveSet, SetTrack, SetReturn, SetAudio, SetMidi, SetNote, Beat, LEAST_SEND)
+import core.links
+import core.model
+import core.model (Project, Track, TrackKind, Device, MidiClip)
+import core.stems
+import core.tempo
+import std.math
+import std.string
+
+const RENDERS: string = "Samples/Processed/Device"
+const NOTES_FILE: string = "Device Export Notes.txt"
+const PALETTE: int = 70
+const SIXTEENTH: long = 240              // ticks
+
+// A track, by where it is, that is played into a file; `bare` of its effects and its fader.
+struct Render { track: int  file: string  bare: bool }
+// `kept` are those whose effects have none like them in Live, each with why.
+struct Plan { convert: bool  renders: Render[]  kept: string[] }
+
+_has_clips(t: Track) -> bool { return t.clips.len > 0 || t.midi.len > 0 }
+
+// Which returns something that plays comes to, straight or by way of another.
+_fed(p: *Project) -> bool[] {
+    fed = make([]bool, p.tracks.len)
+    more = true
+    while more {
+        more = false
+        for (r = 0; r < p.tracks.len; r++) {
+            if fed[r] || p.tracks[r].kind != TrackKind.Return { continue }
+            for (i = 0; i < p.tracks.len; i++) {
+                t = p.tracks[i]
+                if !t.mute && (_has_clips(t) || fed[i]) && stems.feeds(t, p.tracks[r].id) { fed[r] = true  more = true  break }
+            }
+        }
+    }
+    return fed
+}
+
+// Why a track's effects cannot be Live's, "" when they all can. One that is off is left out.
+_refusal(t: Track) -> string {
+    if t.trim != 0.0 || t.width != 1.0 || t.mono { return "its trim, width or mono" }
+    if t.lanes.len > 0 { return "its automation" }
+    any = false
+    for d in t.devices {
+        if !d.enabled { continue }
+        if d.chain != 0 || links.is_head(d) || d.kind == "lfo" { return "a chain or LFO" }
+        for m in t.devices { for l in m.links { if l.target == d.id { return "${d.name} is modulated" } } }
+        why = live_devices.refusal(d)
+        if why != "" { return why }
+        any = true
+    }
+    if !any { return "every effect is bypassed" }
+    return ""
+}
+
+plan(p: *Project, convert: bool) -> Plan {
+    Plan out = Plan { convert: convert }
+    fed = _fed(p)
+    for (i = 0; i < p.tracks.len; i++) {
+        t = p.tracks[i]
+        wanted = _has_clips(t)
+        if t.kind == TrackKind.Return { wanted = t.devices.len > 0 && fed[i] }
+        if !wanted { continue }
+        bare = false
+        if convert && t.kind != TrackKind.Return && t.devices.len > 0 {
+            why = _refusal(t)
+            bare = why == ""
+            if !bare { out.kept.push("${t.name} (${why})") }
+        }
+        number = "${out.renders.len + 1}"
+        if out.renders.len < 9 { number = "0${number}" }
+        out.renders.push(Render { track: i, file: "${number} ${stems.file_safe(t.name)}.wav", bare: bare })
+    }
+    return out
+}
+// The song as it is played for one of them.
+render_of(p: *Project, r: Render) -> *Project {
+    if p.tracks[r.track].kind == TrackKind.Return { return stems.wet(p, r.track) }
+    if r.bare { return stems.bare(p, r.track) }
+    return stems.alone(p, r.track)
+}
+_rendered(g: Plan, track: int) -> int {
+    for (i = 0; i < g.renders.len; i++) { if g.renders[i].track == track { return i } }
+    return -1
+}
+
+// To the end of the bar that the last clip ends in, and one bar at the least.
+bars_end(p: *Project) -> long {
+    long end = 0
+    for t in p.tracks {
+        for c in t.clips { end = _later(end, c.start + model.clip_length(p, c)) }
+        for m in t.midi { end = _later(end, m.start + m.length) }
+    }
+    long bar = model.ticks_per_bar(p)
+    long bars = (end + bar - 1) / bar
+    if bars < 1 { bars = 1 }
+    return bars * bar
+}
+_later(a: long, b: long) -> long { if b > a { return b } return a }
+_beats(ticks: long) -> float { return ticks / 960.0 }
+
+// ── Tempo ──────────────────────────────────────────────────────────────────
+
+// Each change where it comes; a tempo that holds, again where it ends, so that the step is
+// upright; and along a ramp one to each sixteenth, whatever way Live goes between two.
+_tempo(p: *Project) -> Beat[] {
+    Beat[] out = []
+    ps = p.tempo
+    for (i = 0; i < ps.len; i++) {
+        out.push(Beat { at: _beats(ps[i].at), v: ps[i].bpm })
+        if i + 1 == ps.len { break }
+        long to = ps[i + 1].at
+        ends = ps[i].bpm
+        if ps[i].ramp {
+            ends = ps[i + 1].bpm
+            for (long t = (ps[i].at / SIXTEENTH + 1) * SIXTEENTH; t < to; t = t + SIXTEENTH) { out.push(Beat { at: _beats(t), v: model.bpm_at(p, t) }) }
+        }
+        out.push(Beat { at: _beats(to), v: ends })
+    }
+    return out
+}
+// What holds a file from the song's start, `seconds` long, to the song's own time: none
+// where there is one tempo throughout.
+_marks(p: *Project, seconds: float) -> Beat[] {
+    Beat[] out = []
+    if p.tempo.len == 0 { return out }
+    end = tempo.ticks_at(p.bpm, p.tempo, seconds) / 960.0
+    out.push(Beat { at: 0.0, v: 0.0 })
+    last = 0.0
+    for b in _tempo(p) { if b.at > last && b.at < end { out.push(Beat { at: tempo.seconds_at(p.bpm, p.tempo, b.at * 960.0), v: b.at })  last = b.at } }
+    out.push(Beat { at: seconds, v: end })
+    return out
+}
+
+// ── Notes ──────────────────────────────────────────────────────────────────
+
+// Clips may lie over each other here, and in Live may not: each goes on the first track
+// that is free where it begins.
+_lanes(ms: MidiClip[]) -> MidiClip[][] {
+    MidiClip[] order = []
+    for m in ms {
+        if m.disabled { continue }
+        at = order.len
+        order.push(m)
+        while at > 0 { if order[at - 1].start <= m.start { break }  order[at] = order[at - 1]  at = at - 1 }
+        order[at] = m
+    }
+    MidiClip[][] out = []
+    for m in order {
+        placed = false
+        for (k = 0; k < out.len && !placed; k++) {
+            last = out[k][out[k].len - 1]
+            if last.start + last.length <= m.start { out[k].push(m)  placed = true }
+        }
+        if !placed { MidiClip[] fresh = []  fresh.push(m)  out.push(fresh) }
+    }
+    return out
+}
+_midi(m: MidiClip) -> SetMidi {
+    SetNote[] ns = []
+    for n in m.notes {
+        if n.start < 0 || n.start >= m.length || n.length <= 0 { continue }
+        long long_ = n.length
+        if n.start + long_ > m.length { long_ = m.length - n.start }
+        ns.push(SetNote { pitch: math.max_int(0, math.min_int(127, n.pitch)), at: _beats(n.start), length: _beats(long_), velocity: math.max_int(1, math.min_int(127, n.velocity)) })
+    }
+    return SetMidi { name: m.name, start: _beats(m.start), length: _beats(m.length), notes: ns }
+}
+
+// ── The set ────────────────────────────────────────────────────────────────
+
+// The returns, by where they are.
+_returns(p: *Project) -> int[] {
+    int[] out = []
+    for (i = 0; i < p.tracks.len; i++) { if p.tracks[i].kind == TrackKind.Return { out.push(i) } }
+    return out
+}
+_plays_into(p: *Project, t: Track, kind: TrackKind) -> int {
+    if t.output == 0 { return -1 }
+    i = model.track_index(p, t.output)
+    if i < 0 { return -1 }
+    if p.tracks[i].kind != kind { return -1 }
+    return i
+}
+
+// How much of a track goes to a return. What was played into a file has its fader in it
+// already, and so what is sent from before that is less by as much. A track that plays into
+// a return is wholly sent to it.
+_send(p: *Project, g: Plan, i: int, to: int, baked: bool) -> float {
+    t = p.tracks[i]
+    if t.kind == TrackKind.Return && _rendered(g, to) >= 0 { return 0.0 }      // its file has it
+    level = 0.0
+    for s in t.sends {
+        if s.target != p.tracks[to].id { continue }
+        if s.pre && baked { if t.gain > 0.0 { level = level + s.level / t.gain } } else { level = level + s.level }
+    }
+    if t.output == p.tracks[to].id { level = level + 1.0 }
+    return level
+}
+_sends(p: *Project, g: Plan, i: int, baked: bool) -> float[] {
+    float[] out = []
+    for r in _returns(p) { out.push(math.min_float(1.0, _send(p, g, i, r, baked))) }
+    return out
+}
+
+// Whether a track's file holds its fader and its pan.
+_baked(g: Plan, i: int) -> bool {
+    k = _rendered(g, i)
+    if k < 0 { return false }
+    return !g.renders[k].bare
+}
+
+// Every file is `frames` long, of `size` bytes, in `folder`.
+live_set_of(p: *Project, g: Plan, frames: long, rate: int, size: long, folder: string) -> LiveSet {
+    seconds = frames * 1.0 / rate
+    LiveSet out = LiveSet {
+        bpm: model.bpm_at(p, 0), tempo: _tempo(p), sig_num: p.sig_num, sig_den: p.sig_den,
+        loop_on: p.loop_on, loop_start: _beats(p.loop_start), loop_length: _beats(p.loop_end - p.loop_start)
+    }
+    for (i = 0; i < p.tracks.len; i++) {
+        t = p.tracks[i]
+        color = t.color % PALETTE
+        k = _rendered(g, i)
+        SetAudio[] sounds = []
+        if k >= 0 {
+            file = "${RENDERS}/${g.renders[k].file}"
+            sounds.push(SetAudio {
+                name: t.name, start: 0.0, length: tempo.ticks_at(p.bpm, p.tempo, seconds) / 960.0, relative: file, path: "${folder}/${file}",
+                size: size, frames: frames, rate: rate, marks: _marks(p, seconds)
+            })
+        }
+        if t.kind == TrackKind.Return {
+            // What it sounds like goes beside Live's own return, which is then off.
+            if k >= 0 { out.tracks.push(SetTrack { name: "${t.name} (rendered)", color: color, on: !t.mute, volume: 1.0, sends: _sends(p, g, i, true), audio_clips: sounds }) }
+            float[] back = []
+            if k < 0 { back = _sends(p, g, i, false) }
+            out.returns.push(SetReturn { name: t.name, color: color, on: !t.mute && k < 0, volume: t.gain, pan: t.pan, sends: back })
+            continue
+        }
+        baked = _baked(g, i)
+        volume = t.gain
+        pan = t.pan
+        if baked { volume = 1.0  pan = 0.0 }
+        Device[] theirs = []
+        if k >= 0 && !baked { for d in t.devices { if d.enabled { theirs.push(d) } } }
+        out.tracks.push(SetTrack {
+            name: t.name, color: color, on: !t.mute, volume: volume, pan: pan, sends: _sends(p, g, i, baked),
+            sends_only: _plays_into(p, t, TrackKind.Return) >= 0 || _hushed(p, t), midi: k < 0 && t.kind == TrackKind.Instrument,
+            audio_clips: sounds, devices: theirs
+        })
+        if k < 0 { continue }
+        lanes = _lanes(t.midi)
+        for (n = 0; n < lanes.len; n++) {
+            SetMidi[] clips = []
+            for m in lanes[n] { clips.push(_midi(m)) }
+            name = "${t.name} (MIDI)"
+            if n > 0 { name = "${t.name} (MIDI ${n + 1})" }
+            out.tracks.push(SetTrack { name: name, color: color, on: false, volume: t.gain, pan: t.pan, midi: true, midi_clips: clips })
+        }
+    }
+    return out
+}
+// A muted group silences what is played into it, and not what its tracks send.
+_hushed(p: *Project, t: Track) -> bool {
+    g = _plays_into(p, t, TrackKind.Group)
+    if g < 0 { return false }
+    return p.tracks[g].mute
+}
+
+// ── What is told beside it ─────────────────────────────────────────────────
+
+_joined(xs: string[], by: string) -> string {
+    out = ""
+    for (i = 0; i < xs.len; i++) { if i > 0 { out = "${out}${by}" }  out = "${out}${xs[i]}" }
+    return out
+}
+// What a group does to its tracks, "" for nothing.
+_group_loss(t: Track) -> string {
+    string[] lost = []
+    effects = false
+    for d in t.devices { if d.enabled { effects = true } }
+    sends = false
+    for s in t.sends { if s.level > 0.0 { sends = true } }
+    if effects { lost.push("effects") }
+    if t.gain != 1.0 { lost.push("volume") }
+    if t.pan != 0.0 { lost.push("pan") }
+    if t.trim != 0.0 || t.width != 1.0 || t.mono { lost.push("trim, width or mono") }
+    if t.lanes.len > 0 { lost.push("automation") }
+    if sends { lost.push("sends") }
+    return _joined(lost, ", ")
+}
+
+notes_of(p: *Project, g: Plan) -> string {
+    string[] off = []
+    string[] groups = []
+    string[] losses = []
+    string[] hushed = []
+    string[] converted = []
+    string[] cut = []
+    string[] returns = []
+    string[] wet = []
+    string[] into = []
+    string[] between = []
+    string[] early = []
+    string[] loud = []
+    for (i = 0; i < p.tracks.len; i++) {
+        t = p.tracks[i]
+        k = _rendered(g, i)
+        if t.kind == TrackKind.Return { returns.push(t.name)  if k >= 0 { wet.push(t.name) } }
+        else if t.mute { off.push(t.name) }
+        if t.kind == TrackKind.Group { groups.push(t.name)  loss = _group_loss(t)  if loss != "" { losses.push("${t.name} (${loss})") } }
+        if _hushed(p, t) { hushed.push(t.name) }
+        baked = _baked(g, i)
+        if k >= 0 && !baked {
+            string[] ds = []
+            for d in t.devices { if d.enabled { ds.push(live_devices.live_name(d))  for c in live_devices.cut_short(d) { cut.push(c) } } }
+            converted.push("${t.name} (${_joined(ds, ", ")})")
+        }
+        for r in _returns(p) {
+            pair = "${t.name} to ${p.tracks[r].name}"
+            if t.output == p.tracks[r].id { into.push(pair) }
+            for s in t.sends {
+                if s.target != p.tracks[r].id || s.level <= 0.0 { continue }
+                if t.kind == TrackKind.Return { between.push(pair) } else if s.pre && baked { early.push(pair) }
+            }
+            if _send(p, g, i, r, baked) > 1.0001 { loud.push(pair) }
+        }
+    }
+    string[] out = []
+    out.push("Exported from Device for Ableton Live 11 or later.\n")
+    if g.renders.len == 0 { out.push("No track has clips, so the set has empty tracks only.") } else {
+        what = "${g.renders.len} tracks were rendered as audio after their devices"
+        if g.renders.len == 1 { what = "1 track was rendered as audio after its devices" }
+        same = ""
+        if losses.len == 0 { same = " The set sounds like the Device project." }
+        out.push("Live can't load Device's instruments and effects, so ${what}, into ${RENDERS}.${same}")
+        out.push("Instrument tracks keep their MIDI clips on a second track next to the audio, turned off.")
+    }
+    if g.convert {
+        if converted.len == 0 { out.push("\nConvert to Live devices: no track's effects all have a Live device, so every track was rendered after its effects.") }
+        else { out.push("\nThese tracks were rendered before their effects, which are Live devices with the same settings on the track, and Live's mixer has their volume and pan: ${_joined(converted, "; ")}.") }
+        if g.kept.len > 0 { out.push("Rendered after their effects instead: ${_joined(g.kept, "; ")}.") }
+        if cut.len > 0 { out.push("Settings outside Live's range were set to its limit: ${_joined(cut, "; ")}.") }
+    }
+    if off.len > 0 { out.push("\nMuted in Device, so turned off in the set: ${_joined(off, ", ")}.") }
+    if groups.len > 0 {
+        out.push("\nGroup tracks (${_joined(groups, ", ")}) are empty audio tracks in the set, and their tracks play straight into the main track.")
+        if losses.len > 0 { out.push("What these groups did to their tracks is missing, so the set sounds different: ${_joined(losses, "; ")}.") }
+        if hushed.len > 0 { out.push("In a muted group, so set to Sends Only: ${_joined(hushed, ", ")}.") }
+    }
+    if converted.len == 0 { out.push("\nNot carried over: automation and device settings. Track colours are not matched to Live's palette.") }
+    else { out.push("\nNot carried over: automation, and the settings of rendered devices. Track colours are not matched to Live's palette.") }
+    if returns.len > 0 {
+        out.push("\nReturn tracks (${_joined(returns, ", ")}) are Live return tracks with their volume and pan, and every track keeps its sends. Tracks are rendered dry, so the returns are fed inside Live.")
+        if wet.len > 0 { out.push("Returns with devices (${_joined(wet, ", ")}) were also rendered as audio, on a track named \"<return> (rendered)\", and their Live return track is turned off so nothing sounds twice. To use your own effect instead, put it on the return, turn the return on and delete the rendered track.") }
+        if into.len > 0 { out.push("Out set to a return, so set to Sends Only with a full send in Live: ${_joined(into, ", ")}.") }
+        if between.len > 0 { out.push("Sends between return tracks are Live return sends at the same level (a rendered return's audio track carries them, and none goes into a rendered return): ${_joined(between, ", ")}.") }
+        if early.len > 0 { out.push("Pre-fader sends became post-fader sends with the level raised or lowered by the track's volume (the render already carries it), and follow the track's pan: ${_joined(early, ", ")}.") }
+        if loud.len > 0 { out.push("Sends above 0 dB were set to 0 dB, Live's maximum: ${_joined(loud, ", ")}.") }
+    }
+    return "${_joined(out, "\n")}\n"
+}
