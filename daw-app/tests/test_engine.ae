@@ -1,5 +1,6 @@
 // The engine, by what comes out of it, and the player against a mock Output.
 import core.model
+import core.stems
 import core.tempo
 import core.tempo (TempoPoint)
 import core.model (Project, Track, TrackKind, Clip, MidiClip, Note, Asset, Send, Param, Lane, Target, Point, What)
@@ -59,6 +60,20 @@ a_note(pitch: int) -> *Project {
     p.tracks[1].synth.wave = 3
     p.tracks[1].synth.cutoff = 18000.0
     return p
+}
+
+// Half a second as it is played, not exported.
+_live(r: *Renderer, p: *Project) -> float[] {
+    render.reset(r)
+    l = make([]float, 24000)
+    b = make([]float, 24000)
+    for (i = 0; i < 24000; i = i + 480) { render.render_block(r, p, i, 480, l[i..i + 480], b[i..i + 480]) }
+    return l
+}
+_apart(a: float[], b: float[]) -> float {
+    far = 0.0
+    for (i = 0; i < a.len; i++) { far = math.max_float(far, math.abs_float(a[i] - b[i])) }
+    return far
 }
 
 // The sample halfway through the first beat, left and right.
@@ -543,6 +558,83 @@ main() {
             spec.assert_true(peak(l) > 0.01, "at the start")
             render.render_block(r, p, 30000, 2048, l, b)
             spec.assert_true(peak(l) == 0.0, "past the mute")
+        }
+    }
+    spec.describe(fw, "stems") {
+        spec.it("add up to the mix when nothing is shared, and leave the song as it was") callback {
+            p, r = two_clicks()
+            Note[] ns = []
+            ns.push(Note { id: 1, pitch: 69, start: 0, length: 900, velocity: 100 })
+            p.tracks[1].midi.push(MidiClip { id: 77, name: "", start: 0, length: 960, disabled: false, notes: ns })
+            those = stems.stem_tracks(p)
+            spec.assert_eq(those.len, 3, "three that play")
+            mix, _b = render.render_song(r, p, 0, 960)
+            sum = make([]float, mix.len)
+            for i in those {
+                l, _b = render.render_song(r, stems.alone(p, i), 0, 960)
+                spec.assert_true(peak(l) > 0.01, "track ${i} by itself")
+                for (k = 0; k < l.len; k++) { sum[k] = sum[k] + l[k] }
+            }
+            far = 0.0
+            for (k = 0; k < mix.len; k++) { far = math.max_float(far, math.abs_float(mix[k] - sum[k])) }
+            spec.assert_true(far < 0.00001, "${far} apart")
+            for t in p.tracks { spec.assert_true(!t.mute, "nothing muted in the song itself") }
+        }
+        spec.it("are of what is heard, and no lane brings another back") callback {
+            p, r = two_clicks()
+            Point[] ps = []
+            ps.push(Point { at: 0, value: 0.0, curve: 0.0 })
+            p.tracks[0].lanes.push(Lane { target: Target { what: What.Mute, device: 0, kind: "", param: "", name: "", lo: 0.0, hi: 1.0 }, on: true, points: ps })
+            p.tracks[0].mute = true
+            l, _b = render.render_song(r, p, 0, 960)
+            spec.assert_true(peak(l) > 0.1, "its lane has it play, whatever its button says")
+            p.tracks[0].mute = false
+            l, _b = render.render_song(r, stems.alone(p, 1), 0, 960)
+            near(peak(l), 0.0, 0.000001, "the first stays out of the second's")
+            p.tracks[0].mute = true
+            spec.assert_eq(stems.stem_tracks(p).len, 1, "a muted one has none")
+        }
+        spec.it("have names that a file may") callback {
+            spec.assert_str_eq(stems.file_safe("Kick/Snare: \"A\"?"), "Kick_Snare_ _A__", "no marks")
+            spec.assert_str_eq(stems.file_safe("  "), "Track", "and never none")
+        }
+    }
+    spec.describe(fw, "a keyboard's wheels") {
+        spec.it("say how far they are, middle and ends") callback {
+            r = render.new_renderer(RATE)
+            render.control(r, 0xe0, 0, 64)
+            near(r.bend, 0.0, 0.0, "at rest")
+            render.control(r, 0xe0, 127, 127)
+            near(r.bend, 1.0, 0.001, "up")
+            render.control(r, 0xe0, 0, 0)
+            near(r.bend, -1.0, 0.0, "down")
+            render.control(r, 0xb0, 1, 127)
+            render.control(r, 0xb0, 7, 3)
+            near(r.wheel, 1.0, 0.0, "the wheel, and no other controller")
+            render.control(r, 0xd0, 127, 0)
+            near(r.touch, 1.0, 0.0, "pressed on")
+            render.let_go(r)
+            near(r.bend + r.wheel + r.touch, 0.0, 0.0, "all back when a keyboard goes")
+        }
+        spec.it("bend what is played on a track that listens, and never what is exported") callback {
+            p = model.default_project()
+            p.tracks[1].devices.push(devices.new_device(50, devices.find("synth-v2")))
+            Note[] ns = []
+            ns.push(Note { id: 1, pitch: 60, start: 0, length: 960, velocity: 127 })
+            p.tracks[1].midi.push(MidiClip { id: 77, name: "", start: 0, length: 960, disabled: false, notes: ns })
+            plain = render.new_renderer(RATE)
+            bent = render.new_renderer(RATE)
+            render.control(bent, 0xe0, 127, 127)
+            a = _live(plain, p)
+            spec.assert_true(peak(a) > 0.01, "it sounds")
+            near(_apart(a, _live(bent, p)), 0.0, 0.0, "not while it does not listen")
+            p.tracks[1].arm = true
+            render.control(bent, 0xe0, 127, 127)
+            spec.assert_true(_apart(a, _live(bent, p)) > 0.01, "bent when it does")
+            render.control(bent, 0xe0, 127, 127)
+            b, _r = render.render_song(bent, p, 0, 960)
+            c, _r = render.render_song(plain, p, 0, 960)
+            near(_apart(b, c), 0.0, 0.0, "nor in an export")
         }
     }
     spec.describe(fw, "a changing tempo") {

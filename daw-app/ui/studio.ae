@@ -15,7 +15,7 @@ exports (
     place_clip, split_at, split_at_playhead, duplicate_selected, add_midi_clip, set_send_level, add_return, add_device,
     set_param, set_param_norm, set_params, link, unlink, set_link, link_new, said_by, load_preset, step_preset, listen_to, may_listen, page_of, turn_page, band_of, turn_band, laid_out, Laid, layer_of, turn_layer, read_file, make_halves, view_of, toggle_play, rewind, seek, playhead, tap_tempo, tempo_drag, toggle_loop,
     open_menu, close_menu, ask, answer, cancel_ask, rename_track, edit_tempo,
-    new_song, open_song, open_from, save_song, save_as, import_audio, import_at, export_mix, adopt, title,
+    new_song, open_song, open_from, save_song, save_as, import_audio, import_at, export_mix, export_stems, export_midi, adopt, title,
     track_now, master_now, bpm_now,  is_automated, put_lane, automate, power_lane, toggle_arm_lanes, toggle_lanes, keep_writing, master_h, open_extras, EXTRA_H,
     snap_ticks, snap_text, snap_to, SNAP_COUNT, tick_to_x, x_to_tick, zoom_by, set_hzoom, set_vzoom, fit_song,
     row_height, row_top, tracks_height, row_at, scroll_rows, asset_sound, hold_sound, note_tool, set_notes, song_folder, now, follow
@@ -46,7 +46,10 @@ import engine.desk (Desk)
 import core.prefs
 import core.presets
 import core.prefs (Prefs)
+import core.smf
+import core.stems
 import engine.render
+import engine.render (Renderer)
 import engine.voices
 import soundkit.keyboard (Port)
 import soundkit.microphone (Input)
@@ -69,6 +72,8 @@ struct Host {
     choose_save: fn      // |title, name| -> string
     read_sound: fn       // |path| -> Sound, 0 frames when it cannot be read
     write_sound: fn      // |path, left, right, frames, rate, bits| -> string, "" or why not
+    write_bytes: fn      // |path, int[]| -> string, "" or why not
+    new_folder: fn       // |dir, name| -> string: one that was not there, "" when it cannot be
     load: fn             // |dir| -> string, the project file's text, "" when there is none
     save: fn             // |project: ptr, dir| -> string, "" or why not
     // For recording
@@ -1087,6 +1092,58 @@ asset_sound(st: *Studio, id: long) -> Sound {
     return Sound { rate: 0, channels: 0, frames: 0, samples: none_ }
 }
 
+// One of its own, that has every sound: the one that is playing goes on undisturbed.
+_renderer(st: *Studio) -> *Renderer {
+    r = render.new_renderer(st.desk.rate)
+    for h in st.sounds { render.load_sound(r, h.asset, h.sound)  render.load_halves(r, h.asset, h.halves) }
+    return r
+}
+
+// Each track by itself, dry of any return, as a WAV in a new folder: those that are
+// heard and have something to play.
+export_stems(st: *Studio) {
+    p = st.doc.project
+    long to = model.project_end(p)
+    those = stems.stem_tracks(p)
+    if those.len == 0 || to <= 0 { say(st, "There is nothing to export yet")  changed(st)  return }
+    f = st.host.choose_folder
+    string under = call(f, "Export stems into")
+    if under == "" { return }
+    g = st.host.new_folder
+    string dir = call(g, under, "${p.name} Stems")
+    if dir == "" { say(st, "Not exported: no folder could be made in ${under}")  changed(st)  return }
+    r = _renderer(st)
+    w = st.host.write_sound
+    for (n = 0; n < those.len; n++) {
+        q = stems.alone(p, those[n])
+        l, b = render.render_song(r, q, 0, to)
+        number = "${n + 1}"
+        if n < 9 { number = "0${number}" }
+        string err = call(w, "${dir}/${number} ${stems.file_safe(p.tracks[those[n]].name)}.wav", l, b, l.len, r.rate, 24)
+        heap.free(q)
+        if err != "" { say(st, "Not exported: ${err}")  changed(st)  return }
+    }
+    say(st, "Exported ${those.len} stems to ${path.basename(dir)}")
+    changed(st)
+}
+
+// A MIDI clip as a file.
+export_midi(st: *Studio, clip: long) {
+    p = st.doc.project
+    i, j = model.find_midi(p, clip)
+    if i < 0 { return }
+    m = p.tracks[i].midi[j]
+    f = st.host.choose_save
+    string to = call(f, "Export MIDI", "${stems.file_safe("${p.tracks[i].name} ${m.name}")}.mid")
+    if to == "" { return }
+    low = string.to_lower(to)
+    if string.ends_with(low, ".mid") == 0 && string.ends_with(low, ".midi") == 0 { to = "${to}.mid" }
+    g = st.host.write_bytes
+    string err = call(g, to, smf.clip_file(p, m))
+    if err == "" { say(st, "Exported ${path.basename(to)}") } else { say(st, "Not exported: ${err}") }
+    changed(st)
+}
+
 // The whole song, or its loop, as a WAV.
 export_mix(st: *Studio, bits: int, loop_only: bool) {
     p = st.doc.project
@@ -1097,9 +1154,7 @@ export_mix(st: *Studio, bits: int, loop_only: bool) {
     f = st.host.choose_save
     string out = call(f, "Export mix", "${p.name}.wav")
     if out == "" { return }
-    // A renderer of its own: the one that is playing goes on undisturbed.
-    r = render.new_renderer(st.desk.rate)
-    for h in st.sounds { render.load_sound(r, h.asset, h.sound)  render.load_halves(r, h.asset, h.halves) }
+    r = _renderer(st)
     l, b = render.render_song(r, p, from, to)
     w = st.host.write_sound
     string err = call(w, out, l, b, l.len, r.rate, bits)

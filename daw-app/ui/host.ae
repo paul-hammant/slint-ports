@@ -54,6 +54,14 @@ _tape(folder: string, name: string, channels: int, rate: int) -> Reeled {
     return Reeled { tape: t as ptr, path: file, error: bad }
 }
 
+_new_folder(under: string, name: string) -> string {
+    dir = "${under}/${name}"
+    n = 2
+    while fs.dir_exists(dir) == 1 || fs.file_exists(dir) == 1 { dir = "${under}/${name} ${n}"  n = n + 1 }
+    if fs.mkdir_p(dir) != "" { return "" }
+    return dir
+}
+
 _chain_files() -> string[] {
     string[] out = []
     dir = "${_place("XDG_CONFIG_HOME", ".config")}/Chains"
@@ -75,6 +83,12 @@ desktop(rate: int) -> Host {
         choose_save: |title: string, name: string| { return ui.save_file(title, name) },
         read_sound: |from: string| { s, _e = wav.read(from)  return s },
         write_sound: |to: string, l: float[], r: float[], n: int, rate: int, bits: int| { return wav.write(to, l, r, n, rate, bits) },
+        write_bytes: |to: string, data: int[]| {
+            out = make([]byte, data.len)
+            for (i = 0; i < data.len; i++) { out[i] = data[i] as byte }
+            return fs.write_atomic(to, out)
+        },
+        new_folder: |under: string, name: string| { return _new_folder(under, name) },
         load: |dir: string| { t, _e = fs.read("${dir}/${persist.PROJECT_FILE}")  return t },
         save: |p: ptr, dir: string| { return persist.save(p as *Project, dir) },
         clock: || { return os.now_monotonic_ns() },

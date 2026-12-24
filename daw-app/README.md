@@ -21,7 +21,8 @@ AGPL-3.0-or-later, see [LICENSE](LICENSE). The Inter typeface is under the
   clocks of both devices. A count-in of one or two bars (right-click the record button);
   round a loop, notes pile up in one clip and sound makes a take of each time round.
 - MIDI keyboards, found as they are plugged in: they play the tracks that are armed or
-  monitored (I), whether or not the song is playing. The sustain pedal is heard; clips
+  monitored (I), whether or not the song is playing. The sustain pedal is heard, and by
+  Synth V2 and the samplers the bend, by Synth V2 the wheel and a key pressed on; clips
   record the keys only, as the original's do.
 - Automation: lanes for a track's volume, pan, mute, trim, width and mono, the synth's
   cutoff, resonance and output, every device parameter and its switch, and the master's
@@ -77,16 +78,18 @@ AGPL-3.0-or-later, see [LICENSE](LICENSE). The Inter typeface is under the
   song waits for it, so that every track stays together, live and in a file.
 - Undo and redo, and the original's `.dsproj` project format. Opening a project
   that uses something this port lacks says so, because saving would lose it.
-- WAV import, and export of the mix or the loop as 16 or 24-bit WAV.
+- WAV import, and export of the mix or the loop as 16 or 24-bit WAV; of each track by
+  itself, dry of any return, into a new folder (File menu); and of a MIDI clip as a
+  Standard MIDI File, at the song's tempo as it changes (the clip's menu).
 
 ## Not ported
 
-The bends and other controllers of a keyboard; choosing a keyboard or channel for a
+Choosing a keyboard or channel for a
 track; MIDI on other than Linux; AU, VST3 and CLAP plugins; the large windows the character
 devices, the spectrum and the shaper open into, with their meters; automation of a shaper's
 points; a search in the choice of a
 lane, and the value of a point under the pointer; groups and warping; Smart Fill, the
-assistant and MCP; stems, MP3, MIDI and Ableton export; the settings panel and the light
+assistant and MCP; MP3 and Ableton export; the settings panel and the light
 theme.
 
 The engine runs on a thread of its own, with its own copy of the song, so a window busy

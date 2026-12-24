@@ -158,10 +158,10 @@ _routes(p: float[]) -> float[] {
 }
 
 // What each source is for a voice, or for none; and each target is moved by.
-_sources(z: float[], p: float[], v: int, out: float[]) {
+_sources(z: float[], p: float[], v: int, now: Now, out: float[]) {
     out[0] = 0.0
-    out[7] = p[WHEEL]
-    out[8] = 0.0
+    out[7] = _unit(p[WHEEL] + now.wheel)
+    out[8] = now.touch
     if v < 0 {
         out[1] = 0.0
         out[2] = 0.0
@@ -474,7 +474,7 @@ _look(z: float[], v: int, p: float[], rs: float[], src: float[], m: float[], n: 
         if shape < 5 { x = lfo_wave(shape, next) }
         z[v + W_VALUE + k] = x * _unit(p[at + 6] + z[v + W_DEPTH + k]) * in_
     }
-    _sources(z, p, v, src)
+    _sources(z, p, v, now, src)
     _moved(rs, src, m)
     z[v + W_RATE] = m[18]
     z[v + W_RATE + 1] = m[19]
@@ -483,7 +483,7 @@ _look(z: float[], v: int, p: float[], rs: float[], src: float[], m: float[], n: 
     z[v + SINCE] = z[v + SINCE] + secs
 
     if p[GLIDE] > 0.0 { z[v + PITCH] = z[v + PITCH] + (z[v + TO] - z[v + PITCH]) * (1.0 - math.exp(-3.0 * secs / p[GLIDE])) } else { z[v + PITCH] = z[v + TO] }
-    base = z[v + PITCH] + m[1]
+    base = z[v + PITCH] + now.bend * p[GLIDE + 1] + m[1]
     layers = _pick(p[UNISON]) + 1
     detune = _unit(p[UNISON + 1] + m[17])
     norm = 1.4142135623730951 / math.sqrt(layers * 1.0)
@@ -791,7 +791,7 @@ play_synth(d: Device, z: float[], dl: float[], dr: float[], hits: Hit[], keeps: 
             if now.playing && p[LFO + j * LFO_STRIDE + 2] >= 0.5 { z[FREE + j] = wrap((beat + k / rate * now.bpm / 60.0) / NOTES[_pick(p[LFO + j * LFO_STRIDE + 3])]) }
         }
         if z[AWAKE] > 0.0 {
-            if looks { _sources(z, p, _speaker(z), src)  _moved(rs, src, m)  for (i = 0; i < TARGET_COUNT; i++) { z[SYNTH_SAID + SAID_MOVED + i] = m[i] } }
+            if looks { _sources(z, p, _speaker(z), now, src)  _moved(rs, src, m)  for (i = 0; i < TARGET_COUNT; i++) { z[SYNTH_SAID + SAID_MOVED + i] = m[i] } }
             _effects(z, dl, dr, fx_line, p, fx, x, y, k, Clock { rate: rate, bpm: now.bpm, beat: beat, playing: now.playing })
             loud = 0.0
             for (i = 0; i < k; i++) { loud = math.max_float(loud, math.max_float(math.abs_float(x[i]), math.abs_float(y[i]))) }

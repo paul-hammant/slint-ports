@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// smf.ae: a MIDI clip as a Standard MIDI File, at the song's tempo as it changes.
+
+exports ( clip_file, tempo_steps )
+
+import core.model
+import core.model (Project, MidiClip, Note, TrackKind)
+import std.math
+import std.string
+
+struct Step { at: long  bpm: float }
+// What there is at a tick: `rank` puts what says something first, then what lets go.
+struct Event { at: long  rank: int  data: int[] }
+
+// The tempo from where a clip begins: at that, and at each change inside it. A ramp is
+// one step to each sixteenth, as fast as the ramp is there on the whole.
+tempo_steps(p: *Project, start: long, length: long) -> Step[] {
+    Step[] out = []
+    long end = start + length
+    out.push(Step { at: 0, bpm: model.bpm_at(p, start) })
+    for (i = 0; i < p.tempo.len; i++) {
+        q = p.tempo[i]
+        long upto = end
+        if i + 1 < p.tempo.len { upto = p.tempo[i + 1].at }
+        if q.at > start && q.at < end && !q.ramp { out.push(Step { at: q.at - start, bpm: q.bpm }) }
+        if q.ramp {
+            long t = q.at
+            while t < upto && t < end {
+                long b = (t / 240 + 1) * 240         // the song's own sixteenths
+                if b > upto { b = upto }
+                if b > start {
+                    long a = t
+                    if a < start { a = start }
+                    bpm = (b - a) / 960.0 * 60.0 / model.seconds_between(p, a, b)
+                    if a == start { out[0].bpm = bpm } else { out.push(Step { at: a - start, bpm: bpm }) }
+                }
+                t = b
+            }
+        }
+    }
+    return out
+}
+
+// The bytes of it: one track, on the first channel, its notes no longer than the clip.
+clip_file(p: *Project, m: MidiClip) -> int[] {
+    Event[] all = []
+    for s in tempo_steps(p, m.start, m.length) {
+        us = math.min_int(16777215, (60000000.0 / math.max_float(1.0, s.bpm) + 0.5) as int)
+        int[] d = []
+        for v in [255, 81, 3, us >> 16, (us >> 8) & 255, us & 255] { d.push(v) }
+        all.push(Event { at: s.at, rank: 0, data: d })
+    }
+    power = 0
+    while 1 << power < p.sig_den { power = power + 1 }
+    int[] sig = []
+    for v in [255, 88, 4, p.sig_num, power, 24, 8] { sig.push(v) }
+    all.push(Event { at: 0, rank: 0, data: sig })
+    if m.name != "" {
+        int[] name = []
+        name.push(255)
+        name.push(3)
+        for v in _length(string.length(m.name)) { name.push(v) }
+        for b in string.bytes(m.name) { name.push(b as int) }
+        all.push(Event { at: 0, rank: 0, data: name })
+    }
+    for n in m.notes {
+        if n.start >= m.length || n.length <= 0 { continue }
+        long end = n.start + n.length
+        if end > m.length { end = m.length }
+        int[] on = []
+        on.push(144)
+        on.push(n.pitch)
+        on.push(math.max_int(1, n.velocity))
+        int[] off = []
+        off.push(128)
+        off.push(n.pitch)
+        off.push(0)
+        all.push(Event { at: n.start, rank: 2, data: on })
+        all.push(Event { at: end, rank: 1, data: off })
+    }
+    for (k = 1; k < all.len; k++) {
+        one = all[k]
+        i = k
+        while i > 0 && (all[i - 1].at > one.at || all[i - 1].at == one.at && all[i - 1].rank > one.rank) { all[i] = all[i - 1]  i = i - 1 }
+        all[i] = one
+    }
+    int[] track = []
+    long last = 0
+    for e in all {
+        for v in _length((e.at - last) as int) { track.push(v) }
+        for v in e.data { track.push(v) }
+        last = e.at
+    }
+    for v in _length((m.length - last) as int) { track.push(v) }
+    for v in [255, 47, 0] { track.push(v) }
+    int[] out = []
+    for v in [77, 84, 104, 100, 0, 0, 0, 6, 0, 0, 0, 1, 960 >> 8, 960 & 255, 77, 84, 114, 107] { out.push(v) }
+    for v in [track.len >> 24, (track.len >> 16) & 255, (track.len >> 8) & 255, track.len & 255] { out.push(v) }
+    for v in track { out.push(v) }
+    return out
+}
+
+// A number in sevens of bits, all but the last marked.
+_length(n: int) -> int[] {
+    int[] out = []
+    shift = 28
+    while shift > 0 && n >> shift == 0 { shift = shift - 7 }
+    while shift >= 0 {
+        v = (n >> shift) & 127
+        if shift > 0 { v = v | 128 }
+        out.push(v)
+        shift = shift - 7
+    }
+    return out
+}

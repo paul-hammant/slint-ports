@@ -12,7 +12,7 @@
 // A device that sees ahead lets its sound out late. The rest then wait for it, so
 // that all of the song stays together: everything is heard `latency` late.
 
-exports ( Renderer, new_renderer, load_sound, load_halves, render_block, render_song, reset, latency, level_of, readings, BLOCK, note_hz, waveform, key, press, pedal, let_go, listens )
+exports ( Renderer, new_renderer, load_sound, load_halves, render_block, render_song, reset, latency, level_of, readings, BLOCK, note_hz, waveform, key, press, pedal, control, let_go, listens )
 
 import core.model
 import core.automation
@@ -70,6 +70,9 @@ struct Renderer {
     // What comes in, for the next block
     voices: Voice[]
     pedal: bool          // the sustain pedal is down
+    bend: float          // the wheels, and how hard the keys are held down: see Now
+    wheel: float
+    touch: float
     count: long          // frames made since the beginning of things
     ear: float[]         // the microphone, interleaved, `ear_channels` wide; 0 for none
     ear_channels: int
@@ -189,7 +192,16 @@ pedal(r: *Renderer, down: bool) {
 }
 
 // Every key let go, and the pedal: the keyboard is gone.
-let_go(r: *Renderer) { r.pedal = false  for (i = 0; i < r.voices.len; i++) { if r.voices[i].up < 0 { r.voices[i].up = r.count } } }
+// Its other controls, by the message: the bend, the wheel, and a key or all of them
+// pressed on.
+control(r: *Renderer, kind: int, a: int, b: int) {
+    if kind == 0xe0 { r.bend = ((b << 7 | a) - 8192) / 8192.0 }
+    if kind == 0xb0 && a == 1 { r.wheel = b / 127.0 }
+    if kind == 0xd0 { r.touch = a / 127.0 }
+    if kind == 0xa0 { r.touch = b / 127.0 }
+}
+
+let_go(r: *Renderer) { r.pedal = false  r.bend = 0.0  r.wheel = 0.0  r.touch = 0.0  for (i = 0; i < r.voices.len; i++) { if r.voices[i].up < 0 { r.voices[i].up = r.count } } }
 
 // A block on: those on tracks that no longer listen are let go, and those that
 // have rung out are forgotten.
@@ -325,6 +337,8 @@ _first_frame(p: *Project, r: *Renderer, tick: long) -> long { return math.ceil(m
 _play_own(p: *Project, r: *Renderer, t: Track, from: long, l: float[], b: float[], n: int, now: Now) {
     d = t.devices[0]
     if !d.enabled { return }
+    heard = now
+    if listens(t) && !r.recorded { heard.bend = r.bend  heard.wheel = r.wheel  heard.touch = r.touch }
     room = effects.room_for(d.kind, now.rate)
     mi = _memory(r, d.id, OF_DEVICE, room.state, room.line)
     z = r.memory[mi].z
@@ -332,7 +346,7 @@ _play_own(p: *Project, r: *Renderer, t: Track, from: long, l: float[], b: float[
     hits = _hits(p, r, t, from, n, keeps)
     if d.kind == "synth-v2" {
         if hits.len == 0 && !polysynth.synth_rings(z) { return }
-        polysynth.play_synth(d, z, r.memory[mi].dl, r.memory[mi].dr, hits, keeps, l, b, n, now)
+        polysynth.play_synth(d, z, r.memory[mi].dl, r.memory[mi].dr, hits, keeps, l, b, n, heard)
         if polysynth.synth_rings(z) { r.ringing = true }
         return
     }
@@ -346,7 +360,7 @@ _play_own(p: *Project, r: *Renderer, t: Track, from: long, l: float[], b: float[
         for (i = 0; i < r.loaded.len; i++) { if r.loaded[i].asset == q.asset { s = voices.source(q.asset, r.loaded[i].sound, r.loaded[i].halves) } }
         sounds.push(s)
     }
-    sampler.play_sampler(r.kit, d, z, sounds, hits, keeps, l, b, n, now)
+    sampler.play_sampler(r.kit, d, z, sounds, hits, keeps, l, b, n, heard)
     if sampler.rings(d.kind, z) { r.ringing = true }
 }
 

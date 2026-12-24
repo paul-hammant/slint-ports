@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// stems.ae: a song as its tracks one by one: which there are, and the song with one alone.
+
+exports ( stem_tracks, alone, file_safe )
+
+import core.model
+import core.model (Project, Lane, Send, What)
+import std.string
+
+// Those that are heard and have something to play.
+stem_tracks(p: *Project) -> int[] {
+    int[] out = []
+    for (i = 0; i < p.tracks.len; i++) {
+        t = p.tracks[i]
+        plays = false
+        for c in t.clips { if !c.disabled { plays = true } }
+        for m in t.midi { if !m.disabled { plays = true } }
+        if plays && !t.mute && model.passes_solo(p, i) { out.push(i) }
+    }
+    return out
+}
+
+// Dry of any return. A lane of another's mute would bring it back, and so goes too.
+alone(p: *Project, index: int) -> *Project {
+    q = model.copy_project(p)
+    for (i = 0; i < q.tracks.len; i++) {
+        q.tracks[i].solo = false
+        Send[] none_ = []
+        q.tracks[i].sends = none_
+        if i == index { continue }
+        q.tracks[i].mute = true
+        Lane[] lanes = []
+        for l in q.tracks[i].lanes { if l.target.what != What.Mute { lanes.push(l) } }
+        q.tracks[i].lanes = lanes
+    }
+    return q
+}
+
+// A name as a file may have it.
+file_safe(name: string) -> string {
+    out = name
+    for c in ["<", ">", ":", "\"", "/", "\\", "|", "?", "*"] { out = string.replace_all(out, c, "_") }
+    if string.trim(out) == "" { return "Track" }
+    return string.trim(out)
+}

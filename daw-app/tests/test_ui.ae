@@ -121,6 +121,8 @@ mock(w: @keep *World) -> Host {
             w.asked = "${w.asked}write:${to}:${l.len}:${rate}:${bits} "
             return w.refuse
         },
+        write_bytes: |to: string, data: int[]| { w.asked = "${w.asked}bytes:${to}:${data.len} "  return w.refuse },
+        new_folder: |under: string, name: string| { w.asked = "${w.asked}new:${under}/${name} "  return "${under}/${name}" },
         load: |dir: string| { w.asked = "${w.asked}load:${dir} "  return w.text },
         save: |_p: ptr, dir: string| { w.asked = "${w.asked}save:${dir} "  return w.refuse },
         clock: || { return w.ns },
@@ -1190,6 +1192,28 @@ main() {
             w.frames = 0
             studio.import_audio(st)
             spec.assert_contains(st.status, "not a sound file", "and what is not sound is refused")
+        }
+        spec.it("stems are the tracks that are heard, each to a file, and a MIDI clip is one") callback {
+            w = world()
+            w.file = "/x/a.wav"
+            w.folder = "/out"
+            st = studio_with(model.default_project(), w)
+            studio.export_stems(st)
+            spec.assert_contains(st.status, "nothing to export", "none yet")
+            studio.import_audio(st)
+            studio.add_midi_clip(st, 2, 0)
+            id = st.clip
+            w.asked = ""
+            studio.export_stems(st)
+            spec.assert_contains(w.asked, "new:/out/Untitled Stems write:/out/Untitled Stems/01 Audio.wav", "in a folder of their own")
+            spec.assert_contains(w.asked, "write:/out/Untitled Stems/02 Instrument.wav", "both")
+            studio.toggle_flag(st, st.doc.project.tracks[0].id, Flag.Solo)
+            w.asked = ""
+            studio.export_stems(st)
+            spec.assert_contains(st.status, "Exported 1 stems", "only what is heard")
+            w.save_to = "/out/tune"
+            studio.export_midi(st, id)
+            spec.assert_contains(w.asked, "bytes:/out/tune.mid:", "as a .mid")
         }
         spec.it("export writes the song at the bits asked for") callback {
             w = world()
