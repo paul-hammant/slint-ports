@@ -20,7 +20,8 @@ A change made here is a commit of its own after that one, so
   takes a reference and wraps a variant, as `return v, ""` did. Before, a struct or
   sum holding a slice was freed twice. `tests/syntax/test_result_value_slot_owned.ae`.
 - **aether, `contrib/avcodec`**: `seek` to the keyframe before a time and `duration_ms`;
-  it only decoded forward from the start.
+  it only decoded forward from the start. `pts_ms` is set for the frames a decoder
+  held back to the end of the file, counts from the stream's start and is rounded.
 - **aether-ui, `backend/aether_ui_gtk4.c`**: a file dialog takes the answer a driver has
   queued (`POST /prompts/answer`) in a window on screen, not only headless, where GTK
   lays nothing out for a spec to read.
