@@ -3,9 +3,18 @@
 import scenekit.paint
 import scenekit.scene
 import scenekit.scene (Surface, element, rectangle, touch_area, clicked, double_clicked,
-    right_clicked, dragged, scrolled, clipped, within, surface_of, headless, refresh, press, touch_box,
+    right_clicked, dragged, scrolled, moved_over, clipped, within, surface_of, headless, refresh, press, touch_box,
     has_touch, drag_to, wheel, press_right, press_double, pointer_down, pointer_move, pointer_up, set_zoom, hovering, nodes, shows, text_in, text_at)
+import scenekit.menu
+import scenekit.menu (MenuItem, Skin, menu_layer)
 import std.spec
+
+// The thirty-first ticked.
+fifty() -> MenuItem[] {
+    MenuItem[] items = []
+    for (i = 0; i < 50; i++) { items.push(menu.item(i, "No ${i}", "", i == 30)) }
+    return items
+}
 
 main() {
     fw = spec.init()
@@ -191,6 +200,58 @@ main() {
             pointer_move(s, 5.0, 5.0)
             pointer_move(s, 6.0, 6.0)
             spec.assert_eq(lit, 1, "lit once: moving within it builds nothing")
+        }
+        spec.it("tells one that listens where the pointer goes over it, but not in a drag") callback {
+            log = ""
+            s = headless(100, 100) callback |root: ptr| {
+                within(root) {
+                    element(10.0, 0.0, 50.0, 50.0) {
+                        touch_area("row") {
+                            moved_over() callback |x: float, _y: float| { log = "${log}${x as int} " }
+                            dragged() callback |_phase: int, _x: float, _y: float| { return }
+                        }
+                    }
+                }
+            }
+            pointer_move(s, 15.0, 5.0)
+            pointer_move(s, 80.0, 5.0)
+            pointer_move(s, 20.0, 5.0)
+            pointer_down(s, 20.0, 5.0)
+            pointer_move(s, 30.0, 5.0)
+            pointer_up(s, 30.0, 5.0)
+            spec.assert_str_eq(log, "5 10 ", "from its own corner")
+        }
+    }
+    spec.describe(fw, "a menu") {
+        spec.it("taller than the window scrolls, from where its tick is, and is picked from there") callback {
+            m = menu.new_menu()
+            picked = -1
+            menu.show(m, fifty(), 10.0, 10.0, |i: int| { picked = i })
+            tries = 0
+            s = headless(300, 200) callback |root: ptr| { menu_layer(root, m, Skin { ground: 0, line: 0, ink: 0, dim: 0, hot: 0, hot_ink: 0, width: 100.0, size: 10.0, row: 20.0 }, || { tries = tries + 1 }) }
+            spec.assert_true(has_touch(s, "Menu No 30") && !has_touch(s, "Menu No 0"), "the tick is in sight")
+            wheel(s, "Menu No 30", 0.0, 500.0)
+            refresh(s)
+            spec.assert_true(press(s, "Menu No 49"), "the last can be reached")
+            spec.assert_eq(picked, 49, "and picked")
+            menu.show(m, fifty(), 10.0, 10.0, |i: int| { picked = i })
+            refresh(s)
+            wheel(s, "Menu No 30", 0.0, -500.0)
+            refresh(s)
+            spec.assert_true(press(s, "Menu No 0"), "and the first")
+        }
+        spec.it("that fits stays where it is") callback {
+            m = menu.new_menu()
+            MenuItem[] items = []
+            items.push(menu.item(0, "One", "", false))
+            items.push(menu.item(1, "Two", "", true))
+            menu.show(m, items, 10.0, 10.0, |_i: int| { return })
+            s = headless(300, 200) callback |root: ptr| { menu_layer(root, m, Skin { ground: 0, line: 0, ink: 0, dim: 0, hot: 0, hot_ink: 0, width: 100.0, size: 10.0, row: 20.0 }, || { return }) }
+            _x, y, _w, _h = touch_box(s, "Menu One")
+            wheel(s, "Menu Two", 0.0, 5.0)
+            refresh(s)
+            _x, now, _w, _h = touch_box(s, "Menu One")
+            spec.assert_true(y == now && has_touch(s, "Menu Two"), "all of it")
         }
     }
     spec.describe(fw, "a colour") {

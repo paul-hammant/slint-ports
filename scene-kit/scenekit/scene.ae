@@ -24,7 +24,7 @@ exports (
     surface, refresh, set_zoom, surface_widget, surface_of, headless,
     within, element, column, stacked, gap, used_by, rectangle, bordered, faded, clipped,
     text_at, text_in, text_elided, path_icon, path_icon_in, image_at, modifiers_of, circle, arc_at, line_at, tint, wash,
-    touch_area, clicked, double_clicked, right_clicked, dragged, scrolled,
+    touch_area, clicked, double_clicked, right_clicked, dragged, scrolled, moved_over,
     width_of, height_of, canvas_of, offset_of, pointer_x, pointer_y, hovering, hovering_here,
     press, press_right, press_right_at, press_double, drag_to, wheel, touch_count, has_touch, touch_box, nodes, shows,
     pointer_down, pointer_move, pointer_up, pointer_at,
@@ -50,6 +50,7 @@ const HEARS_DOUBLE: int = 2
 const HEARS_RIGHT: int = 4
 const HEARS_DRAG: int = 8
 const HEARS_SCROLL: int = 16
+const HEARS_MOVE: int = 32
 
 struct Icon { d: string  path: ptr }
 
@@ -65,6 +66,7 @@ struct Touch {
     on_right: fn         // |x, y| { }, element coordinates
     on_drag: fn          // |phase, x, y| { }, element coordinates
     on_scroll: fn        // |dx, dy| { }
+    on_move: fn          // |x, y| { }, element coordinates
 }
 
 // Elements are placed in units; a surface shows `z` pixels to each, so a whole
@@ -440,6 +442,10 @@ right_clicked(_ctx: ptr, cb: @keep fn) { t = _touch(_ctx)  t.hears = t.hears | H
 dragged(_ctx: ptr, cb: @keep fn) { t = _touch(_ctx)  t.hears = t.hears | HEARS_DRAG  t.on_drag = cb }
 scrolled(_ctx: ptr, cb: @keep fn) { t = _touch(_ctx)  t.hears = t.hears | HEARS_SCROLL  t.on_scroll = cb }
 
+// moved_over() callback |x: float, y: float| { … }: the pointer goes over it with nothing
+// held.
+moved_over(_ctx: ptr, cb: @keep fn) { t = _touch(_ctx)  t.hears = t.hears | HEARS_MOVE  t.on_move = cb }
+
 // Whether the pointer is over the touch area named `label`.
 hovering(_ctx: ptr, label: string) -> bool {
     e = _ctx as *El
@@ -561,6 +567,13 @@ pointer_move(s: *Surface, x: float, y: float) {
         s.hover = now
         refresh(s)
     }
+    t = _at(s, x, y)
+    if t == null { return }
+    if (t.hears & HEARS_MOVE) == 0 { return }
+    f = t.on_move
+    _enter(s)
+    call(f, (x - t.x) / s.z, (y - t.y) / s.z)
+    _leave(s)
 }
 
 pointer_up(s: *Surface, x: float, y: float) {
