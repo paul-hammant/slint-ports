@@ -1,0 +1,101 @@
+// Which keys do what, and what can be made of them.
+import core.keymap
+import core.keymap (Keymap, ACTIONS)
+import std.spec
+import std.string
+
+as_it_comes() -> string[] { string[] out = []  return out }
+does(m: *Keymap, chord: string, track: bool, clip: bool, typing: bool) -> string {
+    i = keymap.action_for(m, chord, track, clip, typing)
+    if i < 0 { return "" }
+    return ACTIONS[i].id
+}
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "a key") {
+        spec.it("is written the same however the toolkit has it") callback {
+            spec.assert_str_eq(keymap.chord_of("z", 2, false), "primary+z", "Ctrl")
+            spec.assert_str_eq(keymap.chord_of("Z", 3, false), "primary+shift+z", "and Shift")
+            spec.assert_str_eq(keymap.chord_of("z", 8, true), "primary+z", "command, on a Mac")
+            spec.assert_str_eq(keymap.chord_of("Return", 0, false), "enter", "by its name here")
+            spec.assert_str_eq(keymap.chord_of("BackSpace", 4, false), "alt+backspace", "or its own")
+            spec.assert_str_eq(keymap.chord_of("Control_L", 2, false), "", "a modifier by itself is none")
+        }
+        spec.it("does what it does where that works, and the narrower of two") callback {
+            m = keymap.new_map("Device", as_it_comes())
+            spec.assert_str_eq(does(m, "space", false, false, false), "transport.play_pause", "always")
+            spec.assert_str_eq(does(m, "s", false, false, false), "", "not with no track")
+            spec.assert_str_eq(does(m, "s", true, false, false), "track.solo", "with one")
+            spec.assert_str_eq(does(m, "delete", true, true, false), "clip.delete", "the clip before its track")
+            spec.assert_str_eq(does(m, "delete", true, false, false), "track.delete", "or the track")
+            spec.assert_str_eq(does(m, "primary+k", true, true, false), "", "or nothing")
+        }
+        spec.it("is the field's while something is typed, if it is one to type or edit with") callback {
+            m = keymap.new_map("Device", as_it_comes())
+            spec.assert_true(does(m, "r", true, true, true) == "" && does(m, "primary+z", true, true, true) == "", "these")
+            spec.assert_str_eq(does(m, "primary+s", true, true, true), "file.save", "and not this")
+        }
+        spec.it("is shown on a badge each") callback {
+            b = keymap.badges("primary+shift+comma", false)
+            spec.assert_true(b.len == 3 && b[0] == "Ctrl" && b[1] == "Shift" && b[2] == ",", "in words")
+            c = keymap.badges("primary+up", true)
+            spec.assert_true(c[0] == "⌘" && c[1] == "↑", "as a Mac has them")
+        }
+    }
+    spec.describe(fw, "the keys") {
+        spec.it("come with none that does two things at once, in any preset") callback {
+            for (p = 0; p < keymap.PRESETS.len; p = p + 2) {
+                m = keymap.new_map(keymap.PRESETS[p], as_it_comes())
+                for (i = 0; i < ACTIONS.len; i++) { for (k = i + 1; k < ACTIONS.len; k++) {
+                    if ACTIONS[i].needs != ACTIONS[k].needs { continue }
+                    for a in keymap.chords_of(m, i) { for b in keymap.chords_of(m, k) { spec.assert_true(a != b, "${keymap.PRESETS[p]}: ${a} is ${ACTIONS[i].id} and ${ACTIONS[k].id}") } }
+                } }
+            }
+        }
+        spec.it("name only what there is, in a preset") callback {
+            for (p = 0; p < keymap.PRESETS.len; p = p + 2) {
+                m = keymap.new_map(keymap.PRESETS[p], as_it_comes())
+                said = 0
+                rest = keymap.PRESETS[p + 1]
+                while string.contains(rest, "=") == 1 && rest != "" { cut = string.index_of(rest, "; ")  one = rest  rest = ""  if cut >= 0 { rest = string.substring(one, cut + 2, string.length(one))  one = string.substring(one, 0, cut) }  said = said + 1  id = string.substring(one, 0, string.index_of(one, "="))  at = keymap.index_of(id)  spec.assert_true(at >= 0, "${one}: ${id} is ${at}") }
+                spec.assert_true(p == 0 || said > 3, "${keymap.PRESETS[p]} has some")
+                heap.free(m)
+            }
+        }
+        spec.it("are those of another program, where that is chosen") callback {
+            m = keymap.new_map("Logic Pro", as_it_comes())
+            spec.assert_str_eq(does(m, "c", false, false, false), "transport.loop_toggle", "its loop")
+            spec.assert_eq(keymap.chords_of(m, keymap.index_of("track.fold")).len, 0, "and what it has not")
+            spec.assert_str_eq(keymap.preset_name("Nonesuch"), "Device", "one there is not is this one's own")
+        }
+        spec.it("can be changed, and taken from what had them") callback {
+            m = keymap.new_map("Device", as_it_comes())
+            keymap.assign(m, keymap.index_of("transport.record"), "space")
+            spec.assert_str_eq(does(m, "space", false, false, false), "transport.record", "now this")
+            spec.assert_eq(keymap.chords_of(m, keymap.index_of("transport.play_pause")).len, 0, "and not that")
+            keymap.assign(m, keymap.index_of("track.solo"), "m")
+            spec.assert_str_eq(does(m, "0", true, false, false), "track.mute", "which keeps its others")
+            keymap.assign(m, keymap.index_of("clip.delete"), "")
+            spec.assert_str_eq(does(m, "delete", true, true, false), "track.delete", "or have none")
+        }
+        spec.it("are kept as what differs, and are that again") callback {
+            m = keymap.new_map("Bitwig", as_it_comes())
+            spec.assert_eq(keymap.changes(m, "Bitwig").len, 0, "nothing yet")
+            keymap.assign(m, keymap.index_of("transport.record"), "f9")
+            keymap.assign(m, keymap.index_of("edit.undo"), "")
+            kept = keymap.changes(m, "Bitwig")
+            spec.assert_eq(kept.len, 2, "two")
+            n = keymap.new_map("Bitwig", kept)
+            spec.assert_true(does(n, "f9", false, false, false) == "transport.record" && does(n, "primary+z", false, false, false) == "", "again")
+        }
+        spec.it("are found by name, by when they work, and by themselves") callback {
+            m = keymap.new_map("Device", as_it_comes())
+            u = keymap.index_of("edit.undo")
+            spec.assert_true(keymap.is_shown(m, u, "UNDO", false) && keymap.is_shown(m, u, "ctrl+z", false) && keymap.is_shown(m, u, "", false), "either way")
+            spec.assert_true(keymap.is_shown(m, keymap.index_of("track.solo"), "track sel", false) && !keymap.is_shown(m, u, "zzz", false), "or not")
+            spec.assert_eq(keymap.sections().len, 5, "in five sections")
+        }
+    }
+    return spec.run_summary(fw)
+}

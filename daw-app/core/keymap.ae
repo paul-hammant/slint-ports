@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// keymap.ae: which keys do what: what there is to do, the keys each comes with, those that
+// other programs have for it, and what somebody has made of them.
+//
+// A chord is written as "primary+shift+z": primary is Ctrl, or on a Mac the command key.
+
+exports (
+    Action, ACTIONS, ALWAYS, TRACK, CLIP, Keymap, PRESETS, new_map, preset_name, chords_of, chord_of, action_for,
+    assign, changes, index_of, badges, sections, is_shown, needs_text
+)
+
+import std.string
+
+// When one works.
+const ALWAYS: int = 0
+const TRACK: int = 1                     // a track is selected
+const CLIP: int = 2                      // a clip is
+const NEEDS[] = ["Always", "Track selected", "Clip selected"]
+needs_text(needs: int) -> string { return NEEDS[needs] }
+
+// `keys` has a space between two that do the same.
+struct Action { id: string  section: string  label: string  keys: string  needs: int }
+
+const ACTIONS[] = [
+    Action { id: "transport.play_pause", section: "Transport", label: "Play / pause", keys: "space", needs: ALWAYS },
+    Action { id: "transport.stop_return", section: "Transport", label: "Stop and return to start", keys: "enter home", needs: ALWAYS },
+    Action { id: "transport.record", section: "Transport", label: "Start / stop recording", keys: "r", needs: ALWAYS },
+    Action { id: "transport.loop_toggle", section: "Transport", label: "Loop on / off", keys: "primary+l", needs: ALWAYS },
+    Action { id: "transport.tap_tempo", section: "Transport", label: "Tap tempo", keys: "shift+t", needs: ALWAYS },
+    Action { id: "edit.undo", section: "Editing", label: "Undo last action", keys: "primary+z", needs: ALWAYS },
+    Action { id: "edit.redo", section: "Editing", label: "Redo last action", keys: "primary+shift+z", needs: ALWAYS },
+    Action { id: "clip.split_at_marker", section: "Editing", label: "Split clip at the playhead", keys: "primary+e", needs: CLIP },
+    Action { id: "clip.reverse", section: "Editing", label: "Reverse selected clip", keys: "primary+r", needs: CLIP },
+    Action { id: "clip.duplicate", section: "Editing", label: "Duplicate selected clip", keys: "primary+d", needs: CLIP },
+    Action { id: "clip.insert_midi", section: "Editing", label: "Insert empty MIDI clip", keys: "primary+shift+m", needs: TRACK },
+    Action { id: "clip.delete", section: "Editing", label: "Delete selected clip", keys: "delete backspace", needs: CLIP },
+    Action { id: "tool.scissors", section: "Editing", label: "Scissors tool", keys: "t", needs: ALWAYS },
+    Action { id: "track.group", section: "Tracks", label: "Group track", keys: "primary+g", needs: TRACK },
+    Action { id: "track.ungroup", section: "Tracks", label: "Ungroup tracks", keys: "primary+shift+g", needs: TRACK },
+    Action { id: "track.duplicate", section: "Tracks", label: "Duplicate track", keys: "primary+d", needs: TRACK },
+    Action { id: "track.add_instrument", section: "Tracks", label: "Add instrument track", keys: "primary+shift+t", needs: ALWAYS },
+    Action { id: "track.add_audio", section: "Tracks", label: "Add audio track", keys: "primary+t", needs: ALWAYS },
+    Action { id: "track.arm", section: "Tracks", label: "Arm / disarm selected track", keys: "shift+r", needs: TRACK },
+    Action { id: "view.toggle_automation", section: "Tracks", label: "Show / hide automation", keys: "a", needs: ALWAYS },
+    Action { id: "track.mute", section: "Tracks", label: "Mute track", keys: "0 m", needs: TRACK },
+    Action { id: "track.solo", section: "Tracks", label: "Solo selected track", keys: "s", needs: TRACK },
+    Action { id: "track.monitor", section: "Tracks", label: "Input monitoring on / off", keys: "i", needs: TRACK },
+    Action { id: "track.fold", section: "Tracks", label: "Fold / unfold selected group", keys: "u", needs: TRACK },
+    Action { id: "track.rename", section: "Tracks", label: "Rename track", keys: "primary+r", needs: TRACK },
+    Action { id: "track.delete", section: "Tracks", label: "Delete track", keys: "delete backspace", needs: TRACK },
+    Action { id: "view.toggle_mixer", section: "Navigation", label: "Show / hide mixer", keys: "primary+alt+m", needs: ALWAYS },
+    Action { id: "view.switch_bottom_tab", section: "Navigation", label: "Switch between clip editor and devices", keys: "shift+tab", needs: ALWAYS },
+    Action { id: "view.fit_width", section: "Navigation", label: "Zoom to fit the song", keys: "w z shift+w", needs: ALWAYS },
+    Action { id: "draw_mode.toggle", section: "Navigation", label: "Draw mode (automation pencil)", keys: "b", needs: ALWAYS },
+    Action { id: "track.select_prev", section: "Navigation", label: "Select previous track", keys: "up", needs: TRACK },
+    Action { id: "track.select_next", section: "Navigation", label: "Select next track", keys: "down", needs: TRACK },
+    Action { id: "view.zoom_in", section: "Navigation", label: "Zoom timeline in", keys: "primary+period", needs: ALWAYS },
+    Action { id: "file.new", section: "Files", label: "New project", keys: "primary+n", needs: ALWAYS },
+    Action { id: "file.open", section: "Files", label: "Open project", keys: "primary+o", needs: ALWAYS },
+    Action { id: "file.open_live", section: "Files", label: "Open an Ableton Live set", keys: "primary+shift+o", needs: ALWAYS },
+    Action { id: "file.save", section: "Files", label: "Save project", keys: "primary+s", needs: ALWAYS },
+    Action { id: "file.save_as", section: "Files", label: "Save project as", keys: "primary+shift+s", needs: ALWAYS },
+    Action { id: "file.import_audio", section: "Files", label: "Import audio", keys: "primary+i", needs: ALWAYS },
+    Action { id: "file.export_audio", section: "Files", label: "Export audio", keys: "primary+shift+e", needs: ALWAYS },
+    Action { id: "file.export_live", section: "Files", label: "Export an Ableton Live project", keys: "primary+alt+e", needs: ALWAYS },
+    Action { id: "app.settings", section: "Files", label: "Open settings", keys: "primary+comma", needs: ALWAYS }
+]
+
+// What other programs have for the same, by the name of each: "id=keys", "; " between
+// them; one with no keys is not to be had there.
+const PRESETS[] = [
+    "Device", "",
+    "Ableton Live", "transport.record=r f9; track.arm=c; track.mute=0; view.switch_bottom_tab=shift+tab f12; file.export_audio=primary+shift+r",
+    "Logic Pro", "transport.record=r *; transport.loop_toggle=c; clip.split_at_marker=primary+t; clip.reverse=ctrl+shift+r; clip.duplicate=primary+r; track.add_instrument=primary+alt+s; track.add_audio=primary+alt+a; track.arm=ctrl+r; track.mute=m ctrl+m; track.fold=; view.toggle_mixer=x",
+    "FL Studio", "transport.tap_tempo=; clip.duplicate=primary+b; track.group=; track.ungroup=; track.duplicate=primary+b; track.add_audio=shift+t; track.arm=r; transport.record=primary+r; clip.reverse=; track.mute=m; view.toggle_mixer=f9",
+    "Bitwig", "transport.loop_toggle=\\; track.add_instrument=primary+t; track.add_audio=; track.arm=a; view.toggle_automation=; track.mute=m; view.toggle_mixer=f4",
+    "Pro Tools", "transport.record=r f12; transport.loop_toggle=primary+shift+l; track.duplicate=; track.add_instrument=; track.add_audio=primary+shift+n; track.arm=shift+r; track.mute=shift+m; track.solo=shift+s; track.monitor=shift+i; view.toggle_mixer=primary+=; view.fit_width=alt+a",
+    "BandLab", "transport.loop_toggle=c; clip.split_at_marker=s; track.arm=r; transport.record=shift+r; track.mute=shift+m; track.solo=shift+s"
+]
+
+// The keys of each of ACTIONS as they are now.
+struct Keymap { now: string[] }
+
+// -1 for what there is not.
+index_of(id: string) -> int { for (i = 0; i < ACTIONS.len; i++) { if ACTIONS[i].id == id { return i } } return -1 }
+
+_set(m: *Keymap, said: string) {
+    eq = string.index_of(said, "=")
+    if eq < 1 { return }
+    i = index_of(string.substring(said, 0, eq))
+    if i >= 0 { m.now[i] = string.substring(said, eq + 1, string.length(said)) }
+}
+_parts(s: string, by: string) -> string[] {
+    string[] out = []
+    rest = s
+    while rest != "" {
+        one = rest
+        cut = string.index_of(rest, by)
+        rest = ""
+        if cut >= 0 { rest = string.substring(one, cut + string.length(by), string.length(one))  one = string.substring(one, 0, cut) }
+        if one != "" { out.push(one) }
+    }
+    return out
+}
+
+// One there is, whatever was asked for.
+preset_name(name: string) -> string {
+    for (i = 0; i < PRESETS.len; i = i + 2) { if PRESETS[i] == name { return name } }
+    return PRESETS[0]
+}
+// A preset's keys, with `changed` on top of them: "id=keys", each.
+new_map(preset: string, changed: string[]) -> *Keymap {
+    m = heap.new(Keymap)
+    m.now = make([]string, ACTIONS.len)
+    for (i = 0; i < ACTIONS.len; i++) { m.now[i] = ACTIONS[i].keys }
+    for (i = 0; i < PRESETS.len; i = i + 2) { if PRESETS[i] == preset { for one in _parts(PRESETS[i + 1], "; ") { _set(m, one) } } }
+    for one in changed { _set(m, one) }
+    return m
+}
+chords_of(m: *Keymap, i: int) -> string[] { return _parts(m.now[i], " ") }
+
+// What differs from the preset, to be kept.
+changes(m: *Keymap, preset: string) -> string[] {
+    string[] none_ = []
+    as_was = new_map(preset, none_)
+    string[] out = []
+    for (i = 0; i < ACTIONS.len; i++) { if m.now[i] != as_was.now[i] { out.push("${ACTIONS[i].id}=${m.now[i]}") } }
+    heap.free(as_was)
+    return out
+}
+
+// The one chord that does this from now on, "" for none; and nothing else that works at
+// the same times has it any more.
+assign(m: *Keymap, i: int, chord: string) {
+    if chord != "" {
+        for (k = 0; k < ACTIONS.len; k++) {
+            if k == i || ACTIONS[k].needs != ACTIONS[i].needs { continue }
+            left = ""
+            for c in chords_of(m, k) { if c != chord { if left != "" { left = "${left} " }  left = "${left}${c}" } }
+            m.now[k] = left
+        }
+    }
+    m.now[i] = chord
+}
+
+// ── Keys ───────────────────────────────────────────────────────────────────
+
+const SHIFT: int = 1
+const CTRL: int = 2
+const ALT: int = 4
+const COMMAND: int = 8
+
+// As the toolkit names them, and as they are written here; those of one letter are as they are.
+const NAMES[] = [
+    "return", "enter", "kp_enter", "enter", "page_up", "pageup", "page_down", "pagedown", "equal", "=", "minus", "-",
+    "backslash", "\\", "slash", "/", "asterisk", "*", "kp_multiply", "*", "plus", "plus", "iso_left_tab", "tab", "caps_lock", "capslock",
+    "bracketleft", "[", "bracketright", "]", "semicolon", ";", "apostrophe", "'", "grave", "`", " ", "space", ",", "comma", ".", "period"
+]
+
+// The chord that a key and its modifiers make; "" of a modifier by itself.
+chord_of(key: string, mods: int, mac: bool) -> string {
+    k = string.to_lower(key)
+    for m in ["shift", "control", "alt", "super", "meta", "hyper", "iso_level"] { if string.starts_with(k, m) == 1 { return "" } }
+    if k == "" { return "" }
+    for (i = 0; i < NAMES.len; i = i + 2) { if NAMES[i] == k { k = NAMES[i + 1]  break } }
+    out = ""
+    if mac && (mods & COMMAND) != 0 || !mac && (mods & CTRL) != 0 { out = "primary+" }
+    if mac && (mods & CTRL) != 0 || !mac && (mods & COMMAND) != 0 { out = "${out}ctrl+" }
+    if (mods & SHIFT) != 0 { out = "${out}shift+" }
+    if (mods & ALT) != 0 { out = "${out}alt+" }
+    return "${out}${k}"
+}
+
+// Those that a field has a use for itself.
+const TYPED[] = ["primary+a", "primary+c", "primary+v", "primary+x", "primary+z", "primary+shift+z"]
+_for_a_field(chord: string) -> bool {
+    for t in TYPED { if t == chord { return true } }
+    return string.contains(chord, "primary+") == 0 && string.contains(chord, "ctrl+") == 0 && string.contains(chord, "alt+") == 0
+}
+
+// What a chord does now: of two, the one that needs more. -1 for nothing, as while
+// something is typed and the field wants it.
+action_for(m: *Keymap, chord: string, track: bool, clip: bool, typing: bool) -> int {
+    if chord == "" || typing && _for_a_field(chord) { return -1 }
+    best = -1
+    for (i = 0; i < ACTIONS.len; i++) {
+        needs = ACTIONS[i].needs
+        if needs == TRACK && !track || needs == CLIP && !clip { continue }
+        if best >= 0 { if ACTIONS[best].needs >= needs { continue } }
+        for c in chords_of(m, i) { if c == chord { best = i } }
+    }
+    return best
+}
+
+// ── As they are shown ──────────────────────────────────────────────────────
+
+const SHOWN[] = [
+    "primary", "Ctrl", "ctrl", "Super", "shift", "Shift", "alt", "Alt", "space", "Space", "enter", "Enter", "home", "Home", "end", "End",
+    "delete", "Del", "backspace", "⌫", "escape", "Esc", "tab", "Tab", "up", "↑", "down", "↓", "left", "←", "right", "→",
+    "pageup", "PgUp", "pagedown", "PgDn", "comma", ",", "period", ".", "plus", "+", "capslock", "Caps Lock"
+]
+const MAC[] = ["primary", "⌘", "ctrl", "⌃", "shift", "⇧", "alt", "⌥"]
+
+// A chord's keys, each to have a badge of its own.
+badges(chord: string, mac: bool) -> string[] {
+    string[] out = []
+    for p in _parts(chord, "+") {
+        face = string.to_upper(p)
+        for (i = 0; i < SHOWN.len; i = i + 2) { if SHOWN[i] == p { face = SHOWN[i + 1] } }
+        if mac { for (i = 0; i < MAC.len; i = i + 2) { if MAC[i] == p { face = MAC[i + 1] } } }
+        out.push(face)
+    }
+    return out
+}
+
+sections() -> string[] {
+    string[] out = []
+    for a in ACTIONS { if out.len == 0 || out[out.len - 1] != a.section { out.push(a.section) } }
+    return out
+}
+
+// Whether what is typed finds it: by its name, when it works, or its keys.
+is_shown(m: *Keymap, i: int, typed: string, mac: bool) -> bool {
+    q = string.to_lower(string.trim(typed))
+    if q == "" { return true }
+    a = ACTIONS[i]
+    if string.contains(string.to_lower(a.label), q) == 1 || string.contains(string.to_lower(NEEDS[a.needs]), q) == 1 { return true }
+    for c in chords_of(m, i) {
+        keys = ""
+        for b in badges(c, mac) { if keys != "" { keys = "${keys}+" }  keys = "${keys}${b}" }
+        if string.contains(string.to_lower(keys), q) == 1 { return true }
+    }
+    return false
+}
