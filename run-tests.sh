@@ -5,6 +5,7 @@
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 . "$ROOT/env.sh"
+. "$ROOT/window.sh"
 OUT="$ROOT/build/tests"; mkdir -p "$OUT"
 LIBS=(--lib "$ROOT/scene-kit" --lib "$ROOT/vendor/aether-ui" --lib "$ROOT/vendor/aether-ui/tests/lib" --lib "$ROOT/vendor/aether")
 
@@ -42,46 +43,16 @@ races() {  # races part file
 }
 
 app() {    # app part port
-    local name="$1-app" display rc=1
+    local name="$1-app"
     if ! (cd "$ROOT/$1" && ae build main.ae --quick --lib . "${LIBS[@]}" -DAETHER_UI_WITH_DRIVER -o "$OUT/$name" &&
           ae build tests/spec_app.ae --quick --lib . "${LIBS[@]}" -o "$OUT/$1-spec") >"$OUT/$name.log" 2>&1; then
         echo "FAIL $name does not build"; grep -A4 '^error' "$OUT/$name.log" | head -20; return 1
     fi
-    export AETHER_UI_TEST_PORT="$2" AETHER_UI_NO_ANIMATION=1 LIBGL_ALWAYS_SOFTWARE=1 GTK_A11Y=none
-    export FONTCONFIG_FILE="$ROOT/$1/assets/fonts.conf" SPEC_OUT="$OUT/$1-files"
-    export XDG_CONFIG_HOME="$OUT/$1-files/config"
-    rm -rf "$SPEC_OUT"; mkdir -p "$SPEC_OUT"
-    export XDG_DATA_HOME="$OUT/$1-files/data"
-    # A keyboard for it to hear: ALSA's place taken by a stand-in fed from a fifo.
-    local midi="$ROOT/vendor/aether/contrib/midi/fake_seq.c" pulse=""
-    if cc -shared -fPIC "$midi" -o "$SPEC_OUT/fake_seq.so" 2>/dev/null && mkfifo "$SPEC_OUT/keys"; then
-        export AETHER_MIDI_LIB="$SPEC_OUT/fake_seq.so" FAKE_MIDI="$SPEC_OUT/keys"
-    fi
-    # And where there is PulseAudio, speakers of its own that its microphone hears.
-    if command -v pulseaudio >/dev/null && command -v pactl >/dev/null; then
-        local run; run="$(mktemp -d)"
-        env XDG_RUNTIME_DIR="$run" PULSE_RUNTIME_PATH="$run" HOME="$run" pulseaudio -n --daemonize=no --exit-idle-time=-1 --use-pid-file=no \
-            -L "module-native-protocol-unix socket=$run/native auth-anonymous=1" -L "module-null-sink sink_name=out" >/dev/null 2>&1 & pulse=$!
-        for _ in $(seq 50); do [ -S "$run/native" ] && break; sleep 0.1; done
-        if [ -S "$run/native" ]; then
-            export PULSE_SERVER="unix:$run/native"
-            pactl set-default-sink out && pactl set-default-source out.monitor
-            # Silence, always: a null sink nobody plays to takes two seconds to wake.
-            pacat --raw --latency-msec=20 /dev/zero >/dev/null 2>&1 & pulse="$pulse $!"
-            sleep 2
-        fi
-    fi
-    exec 9<> <(:)
-    Xvfb -displayfd 9 -screen 0 1700x1100x24 >/dev/null 2>&1 & local xvfb=$!
-    read -r -t 10 display <&9 || { echo "FAIL $name: no Xvfb"; return 1; }
-    (cd "$ROOT/$1" && DISPLAY=":$display" exec "$OUT/$name") >"$OUT/$name.log" 2>&1 & local pid=$!
-    if timeout 120 "$OUT/$1-spec" >"$OUT/$1-spec.log" 2>&1; then
-        echo "ok   $1 in its window: $(grep passing "$OUT/$1-spec.log" | tr -s ' ')"; rc=0
+    if in_window "$1" "$2" "$OUT/$1-files" 1700x1100x24 "$OUT/$name" "$OUT/$1-spec" >"$OUT/$1-spec.log" 2>&1; then
+        echo "ok   $1 in its window: $(grep passing "$OUT/$1-spec.log" | tr -s ' ')"
     else
-        echo "FAIL $1 in its window"; grep -E 'FAIL|✗|panic' "$OUT/$1-spec.log" | cut -c1-300 | head -30
+        echo "FAIL $1 in its window"; grep -E 'FAIL|✗|panic|no Xvfb' "$OUT/$1-spec.log" | cut -c1-300 | head -30; return 1
     fi
-    kill "$pid" "$xvfb" $pulse 2>/dev/null; wait "$pid" "$xvfb" $pulse 2>/dev/null
-    return $rc
 }
 
 parts=("$@"); [ ${#parts[@]} -gt 0 ] || parts=(scene-kit daw-app concat-app)
@@ -92,5 +63,6 @@ for part in "${parts[@]}"; do
     port=$((port + 1))
     if [ -f "$ROOT/$part/main.ae" ]; then app "$part" $port & jobs+=($!); fi
 done
+[ $# -gt 0 ] || { "$ROOT/check-docs.sh" --offline & jobs+=($!); }
 bad=0; for j in "${jobs[@]}"; do wait "$j" || bad=1; done
 exit $bad

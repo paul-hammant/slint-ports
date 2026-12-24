@@ -1,0 +1,45 @@
+// The pictures in README.md: ./screenshots.sh concat-app runs this against the app.
+import std.fs
+import std.os
+import testing.surfaces
+import testing.surfaces (press, press_double, drag, wait_shows, shoot, ffmpeg)
+import uidriver
+
+must(ok: bool, what: string) { if !ok { println("not done: ${what}")  exit(1) } }
+take(name: string) { err = shoot("${os.getenv("SPEC_OUT")}/shots", name, 2)  must(err == "", "${name}: ${err}") }
+
+main() {
+    out = os.getenv("SPEC_OUT")
+    must(fs.mkdir_p("${out}/shots") == "", "a place for them")
+    surfaces.ready()
+    must(wait_shows("Welcome", 300), "the start screen")
+    press("Open the demo")
+    must(wait_shows("Before the light", 30), "the demo")
+    drag("Ruler", 240, 0)                // to where the sun is up
+    press("Clip Sun 5")
+    take("editor")
+
+    // A film of slow colours, made here.
+    film = "${out}/Dusk.mp4"
+    must(ffmpeg(["-f", "lavfi", "-i", "gradients=s=1280x720:r=30:d=6:speed=0.02:c0=0x1b2a49:c1=0xc8553d:c2=0xf28f3b:c3=0x588b8b:n=4", "-f", "lavfi", "-i",
+        "sine=frequency=220:duration=6", "-shortest", "-pix_fmt", "yuv420p", film]), "a film")
+    uidriver.answer_prompt("open", film)
+    press("Import")
+    must(wait_shows("Dusk.mp4", 80), "in the bin")
+    press("New timeline")
+    press("Add Dusk.mp4")
+    press_double("File Dusk.mp4")
+    sleep(500)
+    press("Add mask Circle")
+    press("Key Opacity")
+    sleep(500)
+    take("mask")
+    drag("Ruler", -100, 0)
+    for what in ["Scale", "Rotation", "Opacity"] { press("Key ${what}") }
+    drag("Ruler", -200, 0)
+    press("Key Scale")
+    uidriver.window_key("K")
+    must(wait_shows("Keyframes", 30), "the keyframes pane")
+    take("keyframes")
+    exit(0)
+}

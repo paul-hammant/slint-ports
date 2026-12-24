@@ -2,9 +2,12 @@
 // areas, over AetherUIDriver. What a spec presses is where that area is now, and
 // what it reads is what is drawn.
 
-exports ( ready, press, press_right, press_double, drag, has, shows, wait_shows, count_like, area_like, text_right_of, text_inside, type_into, press_button )
+exports ( ready, press, press_right, press_double, drag, has, shows, wait_shows, count_like, area_like, text_right_of, text_inside, type_into, press_button, shoot, ffmpeg )
 
+import std.http.client
 import std.json
+import std.list
+import std.os
 import std.string
 import uidriver
 
@@ -139,3 +142,48 @@ text_inside(label: string) -> string {
 // The last native field, or button of that name: a dialog's.
 type_into(text: string) { uidriver.post_ok("/widget/${uidriver.widget_id_last_of("textfield", "")}/set_text?v=${text}", "type") }
 press_button(name: string) { uidriver.click_widget(uidriver.widget_id_last_of("button", name)) }
+
+// The window as it is on its display, `scale` pixels to a unit, to dir/name.png, less the
+// driver's own banner. "", or why not.
+shoot(dir: string, name: string, scale: int) -> string {
+    uidriver.unhover()
+    sleep(400)
+    // How large it is, by the picture that the driver can take, at one to a unit.
+    req = client.request("GET", uidriver.url_of("/screenshot"))
+    resp, err = client.send_request(req)
+    client.request_free(req)
+    if err != "" { return err }
+    png = client.response_body_bytes(resp)
+    if png.len < 24 { client.response_free(resp)  return "no picture of the window" }
+    w = ((png[18] as int) * 256 + (png[19] as int)) * scale
+    h = ((png[22] as int) * 256 + (png[23] as int)) * scale
+    client.response_free(resp)
+    y = 0
+    tall = 0
+    ws, bad = json.parse(uidriver.get_body("/widgets"))
+    if bad == "" {
+        for (i = 0; i < json.array_size(ws); i++) {
+            k, _e = json.array_get(ws, i)
+            if _flag(k, "banner") { y = _num(k, "y") * scale  tall = _num(k, "h") * scale }
+        }
+        json.free(ws)
+    }
+    below = "crop=iw:ih-${y + tall}:0:${y + tall}"
+    whole = "[0]${below}[v]"
+    if y > 0 { whole = "[0]split[a][b];[a]crop=iw:${y}:0:0[c];[b]${below}[d];[c][d]vstack[v]" }
+    // In a palette of its own, to be small.
+    whole = "${whole};[v]split[e][f];[e]palettegen=stats_mode=single[p];[f][p]paletteuse=dither=none"
+    screen = os.getenv("DISPLAY")
+    if !ffmpeg(["-f", "x11grab", "-draw_mouse", "0", "-video_size", "${w}x${h}", "-i", "${screen}.0+0,0", "-frames:v", "1", "-filter_complex", whole, "${dir}/${name}.png"]) { return "ffmpeg took no picture" }
+    return ""
+}
+
+// Runs ffmpeg with those words; whether it did as it was told.
+ffmpeg(words: string[]) -> bool {
+    argv = list.new()
+    defer list.free(argv)
+    for a in ["-y", "-loglevel", "error"] { list.add(argv, a) }
+    for a in words { list.add(argv, a) }
+    _out, code, _err = os.run_capture("ffmpeg", argv, null)
+    return code == 0
+}

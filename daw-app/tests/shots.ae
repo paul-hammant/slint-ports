@@ -1,0 +1,55 @@
+// The pictures in README.md: ./screenshots.sh daw-app runs this against the app.
+import std.fs
+import std.os
+import std.string
+import testing.surfaces
+import testing.surfaces (press, press_double, wait_shows, shoot, ffmpeg)
+import uidriver
+
+must(ok: bool, what: string) { if !ok { println("not done: ${what}")  exit(1) } }
+take(name: string) { err = shoot("${os.getenv("SPEC_OUT")}/shots", name, 2)  must(err == "", "${name}: ${err}") }
+
+// Eight hits at 100 to the minute, a low one and a high one by turns.
+make_break(to: string) -> bool {
+    hit = "mod(t,0.6)"
+    low = "0.8*sin(2*PI*(55*${hit}+9*(1-exp(-${hit}*30))))*exp(-${hit}*9)"
+    high = "0.5*(random(0)-0.5)*exp(-${hit}*22)"
+    return ffmpeg(["-f", "lavfi", "-i", "aevalsrc=if(lt(mod(t\\,1.2)\\,0.6)\\,${comma(low)}\\,${comma(high)}):s=48000:d=4.8", "-c:a", "pcm_s16le", to])
+}
+comma(s: string) -> string { return string.replace_all(s, ",", "\\,") }
+
+main() {
+    out = os.getenv("SPEC_OUT")
+    must(fs.mkdir_p("${out}/shots") == "", "a place for them")
+    surfaces.ready()
+    must(wait_shows("Kick", 300), "the demo song")
+    press("Track 2")
+    press("Devices tab")
+    take("song")
+
+    press("Clip Bass verse 12")
+    press("Mixer")
+    take("mixer")
+    press("Mixer")
+
+    press("Instruments")
+    must(press_double("Synth V2, on a new instrument track"), "Synth V2")
+    must(wait_shows("Synth V2", 20), "its card")
+    press("Synth V2 preset")
+    press("Menu Velour Pad")
+    press("Synth V2 page Matrix")
+    take("synth")
+
+    song = "${out}/Break.dsproj"
+    must(fs.mkdir_p(song) == "", "a folder for the song")
+    text, err = fs.read("${os.getenv("FIXTURES")}/Break.dsproj/project.json")
+    must(err == "" && fs.write("${song}/project.json", text) == "" && make_break("${song}/break.wav"), "a song with a break in it")
+    uidriver.answer_prompt("folder", song)
+    uidriver.window_key("Primary+O")
+    must(wait_shows("Drums", 50), "opened")
+    press("Clip Break 21")
+    press("Clip tab")
+    sleep(1500)                          // for its transients to be found
+    take("warping")
+    exit(0)
+}
