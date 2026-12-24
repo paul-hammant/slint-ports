@@ -22,6 +22,67 @@ keyframes, and a film at the end of it. It is a port of
 ![The keyframes pane](screenshots/keyframes.png)
 *The same film's keys: scale, rotation and opacity, each on a line of its own.*
 
+## A slice of the interface
+
+The small button beside a number that steps to its key before, or the one after. It lights
+under the pointer, and is dimmed where there is no key to go to. The original, in Slint, from
+[`controls.slint`](https://github.com/jub0t/Concat/blob/06ae7e561e48d07a0c448d37b9db7037ec70e9dd/src/crates/concat/ui/inspector/controls.slint):
+
+<!-- from https://github.com/jub0t/Concat/blob/06ae7e561e48d07a0c448d37b9db7037ec70e9dd/src/crates/concat/ui/inspector/controls.slint -->
+```slint
+component KeyButton inherits Rectangle {
+    in property <Glyph> glyph;
+    in property <bool> filled;
+    in property <bool> enabled: true;
+    in property <color> tint: Theme.fg-dim;
+
+    callback clicked();
+
+    width: 17px;
+    height: 17px;
+    border-radius: Theme.r-xs;
+    background: touch.has-hover && root.enabled ? Theme.field : Colors.transparent;
+    opacity: root.enabled ? 1.0 : 0.35;
+
+    Icon {
+        glyph: root.glyph;
+        size: 11px;
+        filled: root.filled;
+        tint: touch.has-hover && root.enabled ? Theme.fg : root.tint;
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+```
+
+The port, from [`ui/widgets.ae`](ui/widgets.ae). What the component takes as properties and
+gives back by a callback are a function's parameters, and what is nested in it are blocks:
+
+<!-- from concat-app/ui/widgets.ae -->
+```
+_key_button(_ctx: ptr, x: float, y: float, d: string, ink: int, live: bool, label: string, press: @keep fn) {
+    element(_ctx, x, y, 17.0, 17.0) {
+        strong = 1.0
+        if !live { strong = 0.35 }
+        if live && hovering(label) { wash(0.0, 0.0, 17.0, 17.0, tokens.R_XS, tokens.FIELD, 1.0) }
+        faded(strong) { icon(d, 3.0, 3.0, 11.0, ink) }
+        if live { touch_area(label) { clicked() callback { call(press) } } }
+    }
+}
+```
+
+Slint works out again whatever depends on `enabled` or the pointer when they change. Here the
+surface is built again, and draws what it finds, so a button that is not to be pressed simply
+has no `touch_area`.
+
+`element`, `wash`, `faded` and `touch_area` are [`scene-kit`](../scene-kit)'s, drawn on a
+canvas of aether-ui's. The window around them is laid out with aether-ui's own `window`,
+`vstack` and `hstack`, in the same style of blocks, in [`main.ae`](main.ae).
+
 ## An ease, solved
 
 How far along an eased move is at a moment: Newton's steps, on the way to a CSS timing
