@@ -8,7 +8,7 @@
 exports (
     Now, TAU, val, on, choice, fresh, set, glide, pole, gain_of, db_of, blend, clamp, tanh_, wrap,
     tap, tap_between, put, svf_design, svf, onepole, onepole_gain, shelf, biquad_pass, biquad_turn, biquad, half_design, half_up, half_down, HALF_LONG, HALF_SHORT, OVER_SIZE,
-    over_design, twice, once, four_times, once_of_four, peak_design, true_peak, PEAK_SIZE, division_quarters,
+    over_design, twice, once, four_times, once_of_four, times, back, BIG_OVER_SIZE, over_late, look_ahead, LOOK_SIZE, peak_design, true_peak, PEAK_SIZE, division_quarters,
     lfo_begin, lfo_tick, random, mix_gains
 )
 
@@ -312,6 +312,72 @@ once_of_four(z: float[], at: int, ch: int, xs: float[]) -> float {
     a = half_down(z, at + 33, s, HALF_SHORT, xs[0], xs[1])
     b = half_down(z, at + 33, s, HALF_SHORT, xs[2], xs[3])
     return once(z, at, ch, a, b)
+}
+
+// The same by 1, 2, 4 or 8, a third stage after the other two.
+const BIG_OVER_SIZE: int = 666
+over_late(by: int) -> int {
+    if by == 1 { return 0 }
+    if by == 2 { return 32 }
+    if by == 4 { return 40 }
+    return 44
+}
+times(z: float[], at: int, ch: int, x: float, by: int, out: float[]) {
+    if by == 1 { out[0] = x  return }
+    if by == 2 { p, q = twice(z, at, ch, x)  out[0] = p  out[1] = q  return }
+    four_times(z, at, ch, x, out)
+    if by == 4 { return }
+    for (k = 3; k >= 0; k--) { out[k + 4] = out[k] }
+    for (k = 0; k < 4; k++) {
+        p, q = half_up(z, at + 33, at + 510 + ch * 78, HALF_SHORT, out[k + 4])
+        out[2 * k] = p
+        out[2 * k + 1] = q
+    }
+}
+back(z: float[], at: int, ch: int, xs: float[], by: int) -> float {
+    if by == 1 { return xs[0] }
+    if by == 2 { return once(z, at, ch, xs[0], xs[1]) }
+    if by == 8 { for (k = 0; k < 4; k++) { xs[k] = half_down(z, at + 33, at + 510 + ch * 78, HALF_SHORT, xs[2 * k], xs[2 * k + 1]) } }
+    return once_of_four(z, at, ch, xs)
+}
+
+// ── Seeing ahead ───────────────────────────────────────────────────────────
+// Each frame needs some gain, 0 or less, to keep it under a ceiling. The least of
+// them over a window is held, let go of slowly, and averaged over the window: so
+// the turn is smooth, and all there `window - 1` frames after it was asked for. Its
+// state is LOOK_SIZE floats, and three rings of `size`, longer than the window.
+
+const LOOK_SIZE: int = 7
+
+look_ahead(z: float[], at: int, xs: float[], base: int, size: int, need: float, window: int, release: float) -> float {
+    held = base
+    since = base + size
+    run = base + 2 * size
+    long head = z[at] as long            // the queue of the least, by how many have gone through it
+    long tail = z[at + 1] as long
+    long t = z[at + 2] as long
+    w = z[at + 3] as int
+    if z[at + 6] as int != window {      // another window: what is in it is summed afresh
+        z[at + 6] = window * 1.0
+        z[at + 4] = 0.0
+        for (i = 0; i < window; i++) { z[at + 4] = z[at + 4] + xs[run + (w - i + size) % size] }
+    }
+    while tail > head && xs[held + (tail - 1) % size] >= need { tail = tail - 1 }
+    xs[held + tail % size] = need
+    xs[since + tail % size] = t * 1.0
+    tail = tail + 1
+    while t - xs[since + head % size] >= window { head = head + 1 }
+    follow = math.min_float(xs[held + head % size], z[at + 5] * release)
+    if follow > -0.000000001 { follow = 0.0 }
+    gone = xs[run + (w + 1 - window + size) % size]
+    w = put(xs, run, size, w, follow)
+    z[at] = head * 1.0
+    z[at + 1] = tail * 1.0
+    z[at + 2] = t + 1.0
+    z[at + 3] = w * 1.0
+    z[at + 4] = z[at + 4] + follow - gone
+    z[at + 5] = follow
+    return z[at + 4] / window
 }
 
 // ── The peak between samples ───────────────────────────────────────────────

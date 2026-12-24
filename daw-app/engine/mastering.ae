@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// mastering.ae: the Mastering Limiter: two stages at up to eight times the rate, a
+// slow one that takes a share of what each peak needs and a quick one, seeing ahead,
+// that takes the rest; and a guard on what comes out of them.
+
+exports ( mastering, mastering_late, mastering_line, MASTER_Z )
+
+import core.model (Device)
+import engine.dsp
+import engine.dsp (Now, val, on, choice, fresh, set, glide, pole, gain_of, put)
+import std.math
+
+const LOOK_MS: float = 5.0
+const GUARD: int = 16
+const GUARD_LATE: int = 21               // its window less one, and the six of a true peak
+const PEAK_LATE: int = 6
+const MOST: int = 8
+const FACTORS[] = [1, 2, 4, 8]
+const BITS[] = [0, 24, 20, 16]
+// By style: the slow stage's share of the need, and how much slower it lets go.
+const SHARES[] = [0.5, 0.35, 1.0, 0.8]
+const SLOWER[] = [1.0, 0.6, 1.5, 1.0]
+
+_look(rate: float) -> int { return math.ceil(LOOK_MS * rate / 1000.0) as int }
+
+// How late it is goes by its Oversampling, and by nothing else.
+mastering_late(d: Device, rate: float) -> int {
+    by = FACTORS[choice(d, "oversampling")]
+    seen = 0
+    if by < 4 { seen = PEAK_LATE / by }
+    return dsp.over_late(by) + _look(rate) + seen + GUARD_LATE
+}
+
+// Each side's rings: at the higher rate the sound, the slow gain, the quick one and
+// what the quick one looks ahead with; then at the song's the dry sound, the push it
+// was given, and the guard's look.
+_long(rate: float) -> int { return _look(rate) * MOST + 16 }
+_short(rate: float) -> int { return _look(rate) + 80 }
+mastering_line(rate: float) -> int { return 6 * _long(rate) + 5 * _short(rate) }
+
+// In z: the push, what it runs at, the two slow gains of each side, the dither's
+// last two errors of each, the rings' places; the three looks, the oversampler, and
+// three pairs of true peaks: left and right, the two it works on, and the guard's.
+const SLOW: int = 3
+const ERR: int = 7
+const LOOKS: int = 16
+const OVER: int = 40
+const PEAKS: int = 706
+const MASTER_Z: int = 1000
+
+_needed(peak: float, ceiling: float) -> float {
+    if peak > ceiling { return math.log(ceiling / peak) }
+    return 0.0
+}
+_loudest(a: float, b: float) -> float { return math.max_float(math.abs_float(a), math.abs_float(b)) }
+
+mastering(d: Device, z: float[], dl: float[], dr: float[], l: float[], b: float[], n: int, now: Now) {
+    rate = now.rate
+    by = FACTORS[choice(d, "oversampling")]
+    if z[2] as int != by {               // another rate: begin clean
+        for (i = 0; i < z.len; i++) { z[i] = 0.0 }
+        for (i = 0; i < dl.len; i++) { dl[i] = 0.0  dr[i] = 0.0 }
+        z[2] = by * 1.0
+        z[15] = 1.0
+        dsp.over_design(z, OVER)
+        for (k = 0; k < 3; k++) { dsp.peak_design(z, PEAKS + k * dsp.PEAK_SIZE) }
+    }
+    high = rate * by
+    size = _long(rate)
+    short = _short(rate)
+    base = 6 * size
+    ceiling = gain_of(val(d, "ceiling"))
+    push = gain_of(val(d, "ceiling") - val(d, "threshold"))
+    style = choice(d, "style")
+    share = SHARES[style]
+    release = val(d, "release") * SLOWER[style]
+    auto = on(d, "auto_release")
+    up = pole(val(d, "attack"), high)
+    down = pole(release, high)
+    if auto { down = pole(0.35 * release, high) }
+    up_long = pole(4.0 * val(d, "attack") + 20.0, high)
+    down_long = pole(2.5 * release, high)
+    quick = pole(dsp.clamp(0.2 * release, 1.0, 50.0), high)
+    furthest = _look(rate) * by
+    look = math.max_int(1, math.min_int(furthest, (val(d, "lookahead") * high / 1000.0 + 0.5) as int))
+    slow_link = val(d, "release_link") / 100.0
+    quick_link = val(d, "transient_link") / 100.0
+    sides = on(d, "ms_mode")
+    peaks = on(d, "true_peak")
+    between = peaks && by < 4            // four times over, the samples are close enough
+    seen = 0
+    if by < 4 { seen = PEAK_LATE }
+    unity = on(d, "unity_monitor")
+    delta = on(d, "delta_monitor")
+    aside = on(d, "bypass")
+    bits = BITS[choice(d, "dither_bits")]
+    shape = choice(d, "dither_shape")
+    late = mastering_late(d, rate)
+    guard = pole(10.0, rate)
+    a = pole(20.0, rate)
+    set(z, 1, push, fresh(z))
+    ul = make([]float, MOST)
+    ur = make([]float, MOST)
+    w = z[11] as int
+    sw = z[12] as int
+    for (i = 0; i < n; i++) {
+        xl = l[i]
+        xr = b[i]
+        pg = glide(z, 1, push, a)
+        dsp.times(z, OVER, 0, xl * pg, by, ul)
+        dsp.times(z, OVER, 1, xr * pg, by, ur)
+        for (j = 0; j < by; j++) {
+            put(dl, 0, size, w, ul[j])
+            next = put(dr, 0, size, w, ur[j])
+            // How loud each side is, and each of the two it works on.
+            at = (next - seen + size) % size
+            pl = math.abs_float(dl[at])
+            pr = math.abs_float(dr[at])
+            pa = pl
+            pb = pr
+            if between {
+                pl = dsp.true_peak(z, PEAKS, 0, ul[j])
+                pr = dsp.true_peak(z, PEAKS, 1, ur[j])
+                pa = pl
+                pb = pr
+            }
+            if sides {
+                if between {
+                    pa = dsp.true_peak(z, PEAKS + dsp.PEAK_SIZE, 0, 0.5 * (ul[j] + ur[j]))
+                    pb = dsp.true_peak(z, PEAKS + dsp.PEAK_SIZE, 1, 0.5 * (ul[j] - ur[j]))
+                } else {
+                    pa = math.abs_float(0.5 * (dl[at] + dr[at]))
+                    pb = math.abs_float(0.5 * (dl[at] - dr[at]))
+                }
+            }
+            linked = _needed(math.max_float(pl, pr), ceiling)
+            one = _side(z, 0, dl, size, w, _needed(pa, ceiling), linked, share, slow_link, quick_link, up, down, up_long, down_long, quick, auto, furthest, look)
+            two = _side(z, 1, dr, size, w, _needed(pb, ceiling), linked, share, slow_link, quick_link, up, down, up_long, down_long, quick, auto, furthest, look)
+            from = (next - furthest - seen + 2 * size) % size
+            oa = dl[from]
+            ob = dr[from]
+            if sides { oa = 0.5 * (dl[from] + dr[from])  ob = 0.5 * (dl[from] - dr[from]) }
+            oa = oa * math.exp(one)
+            ob = ob * math.exp(two)
+            ul[j] = oa
+            ur[j] = ob
+            if sides { ul[j] = oa + ob  ur[j] = oa - ob }
+            w = next
+        }
+        yl = dsp.back(z, OVER, 0, ul, by)
+        yr = dsp.back(z, OVER, 1, ur, by)
+
+        // The guard: what the way back down leaves over the ceiling.
+        put(dl, base + short, short, sw, yl)
+        put(dr, base + short, short, sw, yr)
+        put(dl, base, short, sw, xl)
+        gl = dsp.true_peak(z, PEAKS + 2 * dsp.PEAK_SIZE, 0, yl)
+        gr = dsp.true_peak(z, PEAKS + 2 * dsp.PEAK_SIZE, 1, yr)
+        put(dl, base + 2 * short, short, sw, pg)
+        sw = put(dr, base, short, sw, xr)
+        top = math.max_float(gl, gr)
+        if !peaks { k = base + short + (sw - PEAK_LATE + short) % short  top = _loudest(dl[k], dr[k]) }
+        held = math.exp(dsp.look_ahead(z, LOOKS + 16, dr, base + 2 * short, short, _needed(top, ceiling), GUARD, guard))
+        k = base + short + (sw - GUARD_LATE + short) % short
+        yl = dsp.clamp(dl[k] * held, -ceiling, ceiling)
+        yr = dsp.clamp(dr[k] * held, -ceiling, ceiling)
+
+        k = (sw - late + short) % short
+        dry_l = dl[base + k]
+        dry_r = dr[base + k]
+        given = dl[base + 2 * short + k]
+        if given == 0.0 { given = pg }       // begun less than its lateness ago
+        if unity { yl = yl / given  yr = yr / given }
+        else if delta { yl = dry_l * given - yl  yr = dry_r * given - yr }
+        if bits > 0 { yl = _dithered(z, 0, yl, bits, shape)  yr = _dithered(z, 1, yr, bits, shape) }
+        if aside { yl = dry_l  yr = dry_r }
+        l[i] = yl
+        b[i] = yr
+    }
+    z[11] = w * 1.0
+    z[12] = sw * 1.0
+}
+
+// One of the two at the higher rate: what it is to be turned by, in time with the sound.
+_side(z: float[], c: int, xs: float[], size: int, w: int, own: float, linked: float, share: float, slow_link: float, quick_link: float,
+    up: float, down: float, up_long: float, down_long: float, quick: float, auto: bool, furthest: int, look: int) -> float {
+    want = share * (slow_link * linked + (1.0 - slow_link) * own)
+    k = down
+    if want < z[SLOW + c] { k = up }
+    s = glide(z, SLOW + c, want, k)
+    if auto {                            // of a quick way back and a long one, the deeper
+        k = down_long
+        if want < z[SLOW + 2 + c] { k = up_long }
+        s = math.min_float(s, glide(z, SLOW + 2 + c, want, k))
+    }
+    rest = math.min_float(0.0, quick_link * linked + (1.0 - quick_link) * own - s)
+    fade = dsp.look_ahead(z, LOOKS + c * 8, xs, 3 * size, size, rest, look + 1, quick)
+    put(xs, size, size, w, s)
+    next = put(xs, 2 * size, size, w, fade)
+    return xs[size + (next - furthest + size) % size] + xs[2 * size + (next - furthest + look + size) % size]
+}
+
+// To so many bits, with noise that hides the steps, and the steps' errors pushed up
+// where they are heard the least.
+_dithered(z: float[], c: int, x: float, bits: int, shape: int) -> float {
+    q = math.pow(2.0, 1.0 - bits)
+    e = ERR + c * 2
+    fed = 0.0
+    if shape == 1 { fed = 0.5 * z[e] }
+    if shape == 2 { fed = z[e] }
+    if shape == 3 { fed = 2.0 * z[e] - z[e + 1] }
+    v = x - fed
+    noise = 0.5 * (dsp.random(z, 15) + dsp.random(z, 15)) * q
+    y = dsp.clamp(math.floor((v + noise) / q + 0.5) * q, -1.0, 1.0 - q)
+    z[e + 1] = z[e]
+    z[e] = dsp.clamp(y - v, -4.0 * q, 4.0 * q)
+    return y
+}

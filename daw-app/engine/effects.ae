@@ -13,8 +13,11 @@ import engine.dsp (Now)
 import engine.dynamics
 import engine.echo
 import engine.eq
+import engine.grains
+import engine.mastering
 import engine.modulation
 import engine.pitch
+import engine.restore
 import engine.space
 import engine.tone
 
@@ -36,6 +39,10 @@ room_for(kind: string, rate: float) -> Room {
     if kind == "multiband-compressor" { return Room { state: dynamics.MULTI_Z, line: 0 } }
     if kind == "channeleq" { return Room { state: eq.EQ_Z, line: 0 } }
     if kind == "echo" { return Room { state: echo.ECHO_Z, line: echo.echo_line(rate) } }
+    if kind == "mastering-limiter" { return Room { state: mastering.MASTER_Z, line: mastering.mastering_line(rate) } }
+    if kind == "declipper" { return Room { state: restore.CLIPPED_Z, line: restore.declipper_line(rate) } }
+    if kind == "denoiser" { return Room { state: 4, line: restore.denoiser_line(rate) } }
+    if kind == "grains" { return Room { state: grains.GRAINS_Z, line: grains.grains_line(rate) } }
     if kind == "delay" { return Room { state: 1, line: space.delay_line(rate) } }
     if kind == "reverb" { return Room { state: space.REVERB_Z, line: space.reverb_line(rate) } }
     if kind == "pitch-shifter" { return Room { state: 4, line: pitch.shifter_line(rate) } }
@@ -43,13 +50,17 @@ room_for(kind: string, rate: float) -> Room {
 }
 
 // How many frames later than it goes in a sound comes out.
-latency(kind: string, rate: float) -> int {
+latency(d: Device, rate: float) -> int {
+    kind = d.kind
     if kind == "limiter" { return dynamics.limiter_late(rate) }
     if kind == "gate" { return dynamics.gate_late(rate) }
     if kind == "glue-compressor" || kind == "transient-shaper" { return dynamics.GLUE_LATE }
     if kind == "ring-mod" { return modulation.RING_LATE }
     if kind == "soft-clipper" || kind == "tapesaturation" { return tone.CLIP_LATE }
     if kind == "pitch-shifter" { return pitch.shifter_late(rate) }
+    if kind == "mastering-limiter" { return mastering.mastering_late(d, rate) }
+    if kind == "declipper" { return restore.declipper_late(rate) }
+    if kind == "denoiser" { return restore.denoiser_late(rate) }
     return 0
 }
 
@@ -82,4 +93,8 @@ run(d: Device, z: float[], dl: float[], dr: float[], l: float[], b: float[], n: 
     if d.kind == "trance-gate" { modulation.trance_gate(d, z, l, b, n, now) }
     if d.kind == "channeleq" { eq.channel_eq(d, z, l, b, n, now) }
     if d.kind == "echo" { echo.echo(d, z, dl, dr, l, b, n, now) }
+    if d.kind == "mastering-limiter" { mastering.mastering(d, z, dl, dr, l, b, n, now) }
+    if d.kind == "declipper" { restore.declipper(d, z, dl, dr, l, b, n, now) }
+    if d.kind == "denoiser" { restore.denoiser(d, z, dl, dr, l, b, n, now) }
+    if d.kind == "grains" { grains.grains(d, z, dl, dr, l, b, n, now) }
 }

@@ -1,6 +1,8 @@
 // The devices that give a sound somewhere to be, and the one that moves its pitch.
 import core.model (Device)
+import engine.dsp (Now)
 import engine.echo
+import engine.grains
 import std.math
 import std.spec
 import tests.bench (RATE, TAU, SECOND, near, still, fresh, with, tone, flat, click, hiss, pieces, through, loud, at_hz, peak, db)
@@ -15,6 +17,12 @@ loudest(xs: float[], from: int, to: int) -> int {
     at = from
     for (i = from; i < to; i++) { if math.abs_float(xs[i]) > math.abs_float(xs[at]) { at = i } }
     return at
+}
+
+// Grains on each eighth, an eighth long, from the eighth before, and nothing by chance.
+in_time() -> Device {
+    d = with(with(with(fresh("grains"), "mode", 1.0), "rate", 5.0), "position_note", 3.0)
+    return with(with(with(with(d, "spray", 0.0), "width", 0.0), "mix", 100.0), "shape", 0.0)
 }
 
 main() {
@@ -119,6 +127,41 @@ main() {
             built = through(with(d, "mode_cartridge", 1.0), xs)
             spec.assert_true(peak(built, again, again + 20000) > 0.05, "round it came")
             spec.assert_true(peak(through(d, xs), again, again + 20000) < 0.001, "and not without")
+        }
+    }
+    spec.describe(fw, "the grains") {
+        spec.it("in time, play one a step from as far back as they are told") callback {
+            // An eighth back, an eighth at a time: each step is the one before it.
+            d = in_time()
+            now = Now { rate: RATE, bpm: 120.0, beat: 0.0, playing: true }
+            l, _r = pieces(d, click(3000, SECOND), click(3000, SECOND), 128, now)
+            at = loudest(l, 0, SECOND)
+            near(at * 1.0, 15000.0, 2.0, "a quarter of a second after")
+        }
+        spec.it("play at their own pitch, and backwards") callback {
+            now = Now { rate: RATE, bpm: 120.0, beat: 0.0, playing: true }
+            l, _r = pieces(with(in_time(), "pitch", 12.0), tone(440.0, 0.4, SECOND), tone(440.0, 0.4, SECOND), 128, now)
+            // Two in time do not meet in phase, so one step alone.
+            spec.assert_true(at_hz(l, 880.0, 25000, 35000) > 0.2, "an octave up")
+            l, _r = pieces(with(in_time(), "reverse", 100.0), click(3000, SECOND), click(3000, SECOND), 128, now)
+            // The third step starts at 12000 and goes back: 9000 frames on, it is there.
+            near(loudest(l, 0, SECOND) * 1.0, 33000.0, 2.0, "come to from its far side")
+        }
+        spec.it("fall as thick as Density says, and go on when frozen") callback {
+            d = with(with(with(fresh("grains"), "mix", 100.0), "size", 50.0), "density", 40.0)
+            xs = tone(440.0, 0.4, 2 * SECOND)
+            for (i = SECOND; i < 2 * SECOND; i++) { xs[i] = 0.0 }
+            spec.assert_true(loud(through(d, xs), 24000, SECOND) > 0.1, "a cloud")
+            spec.assert_true(loud(through(d, xs), SECOND + 24000, 2 * SECOND) < 0.001, "that ends with its sound")
+            held = with(with(d, "freeze", 1.0), "position", 100.0)
+            spec.assert_true(loud(through(held, xs), 0, 2 * SECOND) < 0.000001, "frozen from the start there is nothing in it")
+        }
+        spec.it("land on the notes of their scale") callback {
+            near(grains.snapped(3.4, 12.0, 4), 4.0, 0.0, "Key: a major third")
+            near(grains.snapped(8.6, 12.0, 5), 7.0, 0.0, "Key Chord: a fifth")
+            near(grains.snapped(-5.0, 12.0, 3), -5.0, 0.0, "Octave and fifth, below")
+            near(grains.snapped(11.0, 10.0, 2), 0.0, 0.0, "no octave within ten")
+            near(grains.snapped(3.4, 12.0, 0), 3.4, 0.0, "Free")
         }
     }
     spec.describe(fw, "the pitch shifter") {

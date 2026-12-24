@@ -14,6 +14,7 @@ import engine.dsp
 import engine.dsp (val, on, choice, clamp)
 import engine.echo
 import engine.eq
+import engine.grains
 import engine.modulation
 import engine.tone
 import scenekit.scene (wash, line_at, tint)
@@ -149,6 +150,23 @@ _curve(d: Device, u: float) -> float {
         db = -60.0 + u * 60.0
         over = math.max_float(0.0, db - val(d, "threshold"))
         return _level(-60.0, db - over * (1.0 - 1.0 / val(d, "ratio")))
+    }
+    if d.kind == "mastering-limiter" { return _level(-36.0, math.min_float(-36.0 + u * 36.0 + val(d, "ceiling") - val(d, "threshold"), val(d, "ceiling"))) }
+    if d.kind == "denoiser" {
+        db = -90.0 + u * 90.0
+        under = clamp((val(d, "threshold") - db) / 6.0, 0.0, 1.0)
+        return _level(-90.0, db + val(d, "reduction") * under * under * (3.0 - 2.0 * under))
+    }
+    if d.kind == "declipper" {
+        // A wave with its top drawn again over where it was cut.
+        cut = dsp.gain_of(val(d, "threshold"))
+        x = 1.3 * math.sin(TAU * u)
+        return 0.5 + 0.36 * dsp.blend(clamp(x, -cut, cut), x, val(d, "mix") / 100.0)
+    }
+    if d.kind == "grains" {
+        // Three of them, one after another.
+        p = u * 3.0
+        return 0.1 + 0.8 * grains.grain_shape(p - math.floor(p), val(d, "shape") / 100.0) * (0.75 + 0.25 * math.cos(p * 40.0))
     }
     if d.kind == "limiter" { return _level(-36.0, math.min_float(-36.0 + u * 36.0 + val(d, "input_gain"), val(d, "ceiling"))) }
     if d.kind == "gate" {

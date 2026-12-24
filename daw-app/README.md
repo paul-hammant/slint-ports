@@ -31,17 +31,17 @@ AGPL-3.0-or-later, see [LICENSE](LICENSE). The Inter typeface is under the
 - Tempo changes along the song: in the master's row choose Song › Tempo. A point holds its
   tempo, or by its right click ramps to the next. They are marked on the ruler, and the
   transport shows and sets the one at the playhead. Bars stay put and time stretches.
-- Devices: a simple synth and 27 of the effects, each with its panel and a drawing of what
+- Devices: a simple synth and 31 of the effects, each with its panel and a drawing of what
   it does.
-  - Dynamics and utility: compressor, limiter, gate, glue compressor, multiband
-    compressor, transient shaper, utility, stereo widener.
+  - Dynamics and utility: compressor, limiter, mastering limiter, gate, glue
+    compressor, multiband compressor, transient shaper, utility, stereo widener.
   - Tone: Channel EQ, whose bands are dragged by their points; auto filter; distortion,
     soft clipper, tape saturation, bit crusher.
   - Movement: tremolo, auto-panner, chorus, flanger, phaser, ring mod; trance gate, whose
     steps are clicked on and off. Rates can follow the song's tempo.
   - Space and pitch: delay, echo (tape loop, drum, cartridge), reverb (room, hall, plate,
-    spring, shimmer, haze), pitch shifter.
-  - Restoration: de-hummer, de-esser.
+    spring, shimmer, haze), grains, pitch shifter.
+  - Restoration: de-hummer, de-esser, de-noiser, de-clipper.
 
   The first five ported (utility, auto filter, distortion, delay, compressor) have the main
   few of their parameters. The others have all of theirs, but for sidechain inputs and the
@@ -55,10 +55,12 @@ AGPL-3.0-or-later, see [LICENSE](LICENSE). The Inter typeface is under the
 ## Not ported
 
 The bends and other controllers of a keyboard; choosing a keyboard or channel for a
-track; MIDI on other than Linux; AU, VST3 and CLAP plugins; the other 15 or so devices,
-sidechain inputs and the presets; a search in the choice of a lane, and the value of a point under the
-pointer; groups and warping; Smart Fill, the assistant and MCP; stems, MP3,
-MIDI and Ableton export; the settings panel and the light theme.
+track; MIDI on other than Linux; AU, VST3 and CLAP plugins; the other effects (the
+character compressor, EQ and mod, pitch corrector, shaper, LFO, tuner, spectrum), the
+rack, the samplers and the larger synth; sidechain inputs and the presets; a search in the
+choice of a lane, and the value of a point under the pointer; groups and warping; Smart
+Fill, the assistant and MCP; stems, MP3, MIDI and Ableton export; the settings panel and
+the light theme.
 
 The engine runs on a thread of its own, with its own copy of the song, so a window busy
 drawing does not hold the sound up. The window reaches it only through `engine/desk.ae`.
@@ -66,8 +68,8 @@ On a virtual sound card here a key was heard after a median of 37 ms, and it was
 the engine shared the window's thread. Half of that is the card's: under the gear it can
 be asked to take 5 ms at a time, not 10, for 20 ms in all, from the next start. Here, with
 no graphics card and all the drawing done by the processor, 5 ms dropped 2% of the sound.
-What a device needs to see ahead (20 ms for a limiter or a gate, 43 ms for a pitch
-shifter, a millisecond or less for the rest) is added to that for every track.
+What a device needs to see ahead (20 ms for a limiter or a gate, 6 for the
+mastering limiter, 21 for the de-noiser, 43 for the pitch shifter, 2 or less for the rest) is added to that for every track.
 The thread asks for no real-time priority, so a computer busy with other things can still
 make a gap. If a machine's sound card misreports itself, put takes right with Recording
 offset, under the gear.

@@ -1,0 +1,217 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// restore.ae: two devices that mend a sound: the De-Clipper, which draws again the
+// tops that were cut off, and the De-Noiser, which turns down what is only noise.
+
+exports ( declipper, declipper_late, declipper_line, CLIPPED_Z, denoiser, denoiser_late, denoiser_line )
+
+import core.model (Device)
+import engine.dsp
+import engine.dsp (Now, TAU, val, choice, fresh, set, glide, pole, gain_of, blend)
+import engine.fft
+import std.math
+
+// ── De-clipper ─────────────────────────────────────────────────────────────
+// A run of samples at the threshold or over is a top cut off. Once it is over, an
+// arc is drawn from the last good sample before it to the first after, leaving and
+// arriving as steeply as the sound did. What that makes is held under a ceiling.
+
+const TAPS: int = 16                     // of the sinc a true peak is found by, seven before
+const AHEAD: int = 8
+const CLIPPED_Z: int = 144               // KERNEL and seven phases of TAPS
+const KERNEL: int = 32
+
+_window(rate: float) -> int { return 64 * math.max_int(1, (rate / 48000.0 + 0.5) as int) }
+declipper_late(rate: float) -> int { w = _window(rate)  return w + AHEAD + w / 2 }
+_ring(rate: float) -> int { return 2 * _window(rate) }
+declipper_line(rate: float) -> int { return 6 * _ring(rate) }
+
+declipper(d: Device, z: float[], dl: float[], dr: float[], l: float[], b: float[], n: int, now: Now) {
+    window = _window(now.rate)
+    ramp = window / 2
+    size = _ring(now.rate)
+    threshold = gain_of(val(d, "threshold"))
+    ceiling = gain_of(val(d, "ceiling"))
+    mix = val(d, "mix") / 100.0
+    finer = 2 << choice(d, "oversampling")
+    first = fresh(z)
+    set(z, 1, mix, first)
+    if first { for (c = 0; c < 2; c++) { z[8 + c * 8] = -1.0  z[10 + c * 8] = -1.0 }  z[2] = size * 1.0 }
+    if z[3] as int != finer { z[3] = finer * 1.0  _kernel(z, finer) }
+    a = pole(20.0, now.rate)
+    slow = pole(50.0, now.rate)
+    long t = z[2] as long
+    for (i = 0; i < n; i++) {
+        m = glide(z, 1, mix, a)
+        top = math.max_float(_mended(z, 8, dl, size, t, l[i], threshold, window, m, finer), _mended(z, 16, dr, size, t, b[i], threshold, window, m, finer))
+        need = 0.0
+        if top > ceiling { need = math.log(ceiling / top) }
+        g = math.exp(dsp.look_ahead(z, 24, dl, 3 * size, size, need, ramp + 1, slow))
+        from = 2 * size + (t - AHEAD - ramp) % size
+        l[i] = dsp.clamp(dl[from] * g, -ceiling, ceiling)
+        b[i] = dsp.clamp(dr[from] * g, -ceiling, ceiling)
+        t = t + 1
+    }
+    z[2] = t * 1.0
+}
+
+_kernel(z: float[], finer: int) {
+    for (p = 1; p < finer; p++) {
+        sum = 0.0
+        at = KERNEL + (p - 1) * TAPS
+        for (k = 0; k < TAPS; k++) {
+            x = p * 1.0 / finer - (k - 7)
+            y = TAU / 2.0 * x
+            z[at + k] = math.sin(y) / y * (0.42 + 0.5 * math.cos(y / 8.0) + 0.08 * math.cos(y / 4.0))
+            sum = sum + z[at + k]
+        }
+        for (k = 0; k < TAPS; k++) { z[at + k] = z[at + k] / sum }
+    }
+}
+
+// One side's frame `t` taken in, and how loud the mended sound is eight before the
+// last of it. A side has three rings: as it came, mended, and as it goes on. Of its
+// state at `s`: the run it is in (its first frame, or -1, and its sign), and the one
+// just over (first, last, sign), which waits a frame to see how the sound goes on.
+_mended(z: float[], s: int, xs: float[], size: int, t: long, x: float, threshold: float, window: int, mix: float, finer: int) -> float {
+    xs[t % size] = x
+    xs[size + t % size] = x
+    if z[s + 2] >= 0.0 && t as float == z[s + 3] + 1.0 {
+        _arc(xs, size, z[s + 2] as long, z[s + 3] as long, z[s + 4], threshold)
+        z[s + 2] = -1.0
+    }
+    sign = 1.0
+    if x < 0.0 { sign = -1.0 }
+    cut = math.abs_float(x) >= threshold
+    if z[s] >= 0.0 && !(cut && sign == z[s + 1]) {
+        if t - z[s] <= window - 4 && z[s + 2] < 0.0 { z[s + 2] = z[s]  z[s + 3] = t * 1.0  z[s + 4] = z[s + 1] }
+        z[s] = -1.0
+    }
+    if z[s] < 0.0 && cut { z[s] = t * 1.0  z[s + 1] = sign }
+
+    from = (t - window) % size
+    xs[2 * size + t % size] = blend(xs[from], xs[size + from], mix)
+    top = math.abs_float(xs[2 * size + (t - AHEAD) % size])
+    for (p = 0; p < finer - 1; p++) {
+        v = 0.0
+        for (k = 0; k < TAPS; k++) { v = v + xs[2 * size + (t - AHEAD - 7 + k) % size] * z[KERNEL + p * TAPS + k] }
+        top = math.max_float(top, math.abs_float(v))
+    }
+    return top
+}
+
+// The frames [from, to) of the mended ring drawn anew: never lower than they were,
+// for a cut top was at least as high as where it was cut, nor 12 dB higher.
+_arc(xs: float[], size: int, from: long, to: long, sign: float, threshold: float) {
+    xa = xs[size + (from - 1) % size]
+    xb = xs[size + to % size]
+    ma = xa - xs[size + (from - 2) % size]
+    mb = xs[size + (to + 1) % size] - xb
+    span = (to - from + 1) * 1.0
+    for (i = 0; i < to - from; i++) {
+        long k = from + i
+        u = (i + 1) / span
+        u2 = u * u
+        u3 = u2 * u
+        y = (2.0 * u3 - 3.0 * u2 + 1.0) * xa + (u3 - 2.0 * u2 + u) * span * ma + (3.0 * u2 - 2.0 * u3) * xb + (u3 - u2) * span * mb
+        at = size + k % size
+        xs[at] = sign * math.min_float(threshold * 3.98107, math.max_float(math.abs_float(xs[at]), sign * y))
+    }
+}
+
+// ── De-noiser ──────────────────────────────────────────────────────────────
+// The spectrum a window at a time, four to its length: what of it is quieter than
+// the threshold is noise, and is turned down, a little together with what is beside
+// it, so that it does not burble.
+
+denoiser_late(rate: float) -> int {
+    n = 1024
+    while n < rate * 1024.0 / 48000.0 / 1.42 { n = n * 2 }
+    return n
+}
+// A side's windows of `n`: in, out, sum, and its spectrum's two; and on the first
+// side what both go by: the window, the turns, the levels, the wants and the gains.
+const RE: int = 3
+const IM: int = 4
+const WINDOW: int = 5
+const TURNS: int = 6
+const LEVEL: int = 7
+const WANT: int = 8
+const GAIN: int = 9
+denoiser_line(rate: float) -> int { return 10 * denoiser_late(rate) }
+
+denoiser(d: Device, z: float[], dl: float[], dr: float[], l: float[], b: float[], n: int, now: Now) {
+    size = denoiser_late(now.rate)
+    late = size - size / 4
+    first = fresh(z)
+    set(z, 1, val(d, "mix") / 100.0, first)
+    set(z, 2, late * 1.0, first)
+    if first {
+        for (i = 0; i < size; i++) { dl[WINDOW * size + i] = math.sin(TAU / 2.0 * i / size) }
+        fft.turns(dl[TURNS * size..(TURNS + 1) * size], size)
+    }
+    at = z[2] as int
+    for (i = 0; i < n; i++) {
+        dl[at] = l[i]
+        dr[at] = b[i]
+        l[i] = dl[size + at - late]
+        b[i] = dr[size + at - late]
+        at = at + 1
+        if at == size { at = late  _quieten(d, z, dl, dr, size, now.rate) }
+    }
+    z[2] = at * 1.0
+}
+
+_quieten(d: Device, z: float[], dl: float[], dr: float[], n: int, rate: float) {
+    hop = n / 4
+    bins = n / 2 + 1
+    _apart(dl, dl, n)
+    _apart(dr, dl, n)
+    level = dl[LEVEL * n..(LEVEL + 1) * n]
+    want = dl[WANT * n..(WANT + 1) * n]
+    gain = dl[GAIN * n..(GAIN + 1) * n]
+    // The louder side's power in each, where a full sine is 1: the window adds up to 2n / pi.
+    scale = 9.869604401089358 / (1.0 * n * n)
+    for (k = 0; k < bins; k++) { want[k] = math.max_float(_power(dl, n, k), _power(dr, n, k)) * scale }
+    a = 0.92 * val(d, "frequency_smoothing") / 100.0
+    for (k = 1; k < bins; k++) { want[k] = want[k] + a * (want[k - 1] - want[k]) }
+    for (k = bins - 2; k >= 0; k--) { want[k] = want[k] + a * (want[k + 1] - want[k]) }
+    threshold = val(d, "threshold")
+    most = val(d, "reduction")
+    opens = pole(val(d, "attack"), rate / hop)
+    shuts = pole(val(d, "release"), rate / hop)
+    mix = glide(z, 1, val(d, "mix") / 100.0, 0.5)
+    for (k = 0; k < bins; k++) {
+        level[k] = 0.5 * (level[k] + want[k])
+        under = dsp.clamp((threshold - 4.342944819032518 * math.log(level[k] + 0.00000000000000000001)) / 6.0, 0.0, 1.0)
+        to = most * under * under * (3.0 - 2.0 * under)
+        r = shuts
+        if to > gain[k] { r = opens }
+        want[k] = 1.0 - mix * (1.0 - gain_of(glide(gain, k, to, r)))
+    }
+    _together(dl, dl, want, n)
+    _together(dr, dl, want, n)
+}
+
+_power(xs: float[], n: int, k: int) -> float { re = xs[RE * n + k]  im = xs[IM * n + k]  return re * re + im * im }
+
+_apart(xs: float[], both: float[], n: int) {
+    for (i = 0; i < n; i++) { xs[RE * n + i] = xs[i] * both[WINDOW * n + i]  xs[IM * n + i] = 0.0 }
+    fft.transform(xs[RE * n..(RE + 1) * n], xs[IM * n..(IM + 1) * n], both[TURNS * n..(TURNS + 1) * n], n, -1.0)
+}
+
+_together(xs: float[], both: float[], gain: float[], n: int) {
+    hop = n / 4
+    re = xs[RE * n..(RE + 1) * n]
+    im = xs[IM * n..(IM + 1) * n]
+    sum = xs[2 * n..3 * n]
+    for (k = 0; k <= n / 2; k++) { re[k] = re[k] * gain[k]  im[k] = im[k] * gain[k] }
+    fft.mirror(re, im, n)
+    fft.transform(re, im, both[TURNS * n..(TURNS + 1) * n], n, 1.0)
+    for (i = 0; i < n; i++) { sum[i] = sum[i] + re[i] * both[WINDOW * n + i] / (2.0 * n) }
+    for (i = 0; i < hop; i++) { xs[n + i] = sum[i] }
+    for (i = 0; i < n - hop; i++) { sum[i] = sum[i + hop]  xs[i] = xs[i + hop] }
+    for (i = n - hop; i < n; i++) { sum[i] = 0.0 }
+}

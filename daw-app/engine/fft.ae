@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// fft.ae: a sound's spectrum, and back: for the devices that take one apart.
+
+exports ( turns, transform, mirror )
+
+import std.math
+
+const TAU: float = 6.283185307179586
+
+// What a transform of n turns by: n / 2 cosines, then as many sines.
+turns(co: float[], n: int) {
+    for (i = 0; i < n / 2; i++) { co[i] = math.cos(TAU * i / n)  co[n / 2 + i] = math.sin(TAU * i / n) }
+}
+
+// The FFT of n complex numbers in place; `sign` -1 there, 1 back (and n times too loud).
+transform(re: float[], im: float[], co: float[], n: int, sign: float) {
+    half = n / 2
+    j = 0
+    for (i = 1; i < n; i++) {
+        bit = half
+        while (j & bit) != 0 { j = j ^ bit  bit = bit / 2 }
+        j = j | bit
+        if i < j {
+            t = re[i]
+            re[i] = re[j]
+            re[j] = t
+            t = im[i]
+            im[i] = im[j]
+            im[j] = t
+        }
+    }
+    span = 1
+    while span < n {
+        skip = half / span
+        for (k = 0; k < span; k++) {
+            c = co[k * skip]
+            s = co[half + k * skip] * sign
+            for (i = k; i < n; i = i + 2 * span) {
+                o = i + span
+                xr = re[o] * c - im[o] * s
+                xi = re[o] * s + im[o] * c
+                re[o] = re[i] - xr
+                im[o] = im[i] - xi
+                re[i] = re[i] + xr
+                im[i] = im[i] + xi
+            }
+        }
+        span = span * 2
+    }
+}
+
+// Half a spectrum in re and im made whole, as that of real numbers is.
+mirror(re: float[], im: float[], n: int) {
+    im[0] = 0.0
+    im[n / 2] = 0.0
+    for (k = 1; k < n / 2; k++) { re[n - k] = re[k]  im[n - k] = -im[k] }
+}

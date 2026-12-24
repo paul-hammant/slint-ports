@@ -1,0 +1,284 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// grains.ae: what was just played, in small pieces: each reaches back into the last
+// twenty seconds and plays a moment of them, at its own pitch and place, forwards or
+// back. They fall by chance, or on the steps of the song.
+
+exports ( grains, grains_line, GRAINS_Z, grain_shape, snapped )
+
+import core.model (Device)
+import engine.dsp
+import engine.dsp (Now, TAU, val, on, choice, fresh, set, glide, pole, gain_of, blend, put, tap_between)
+import std.math
+
+const SECONDS: int = 20
+const VOICES: int = 64
+const VOICE: int = 6                     // where it reads, by how much, how far through, by how much, left, right
+const TABLE: int = 1024                  // the shape of a grain
+const BACKS[] = [0.0, 0.125, 0.25, 0.5, 0.75, 1.0, 2.0, 4.0, 8.0, 16.0]
+const STEPS[] = [2.0, 1.5, 1.0, 0.6666666666666666, 0.75, 0.5, 0.3333333333333333, 0.375, 0.25, 0.16666666666666666, 0.125, 0.0625]
+// The notes of each scale from Chromatic on, a bit to a semitone.
+const SCALES[] = [4095, 1, 129, 2741, 145, 661]
+const BLURS[] = [7.1, 11.3, 17.9, 29.3]
+const SPACES[] = [37.3, 47.9, 61.1, 73.7]
+const TAPE: int = 1
+const SAMPLER: int = 2
+
+// In z after the single ones: two shelves, their states, the voices, the table.
+const SHELVES: int = 32
+const PAST: int = 42
+const GRAIN: int = 50
+const SHAPE: int = 434
+const GRAINS_Z: int = 1458
+
+_held(rate: float) -> int { return (rate * SECONDS) as int }
+_blur(rate: float) -> int { return (0.06 * rate) as int + 8 }
+_space(rate: float) -> int { return (0.12 * rate) as int + 8 }
+grains_line(rate: float) -> int { return _held(rate) + 4 * _blur(rate) + 2 * _space(rate) }
+
+// How loud a grain is at `x` of its length: nearly square at 0, a raised cosine at
+// the middle, a narrow bell at 1.
+grain_shape(x: float, shape: float) -> float {
+    edge = math.min_float(x, 1.0 - x) / (0.5 * dsp.clamp(shape * 2.0, 0.02, 1.0))
+    if edge >= 1.0 { return 1.0 }
+    w = 0.5 - 0.5 * math.cos(TAU / 2.0 * edge)
+    if shape > 0.5 { return math.pow(w, 1.0 + 4.0 * (shape - 0.5)) }
+    return w
+}
+
+// The nearest note of a scale to a shift, no further than `most`; 0 is any at all.
+snapped(st: float, most: float, scale: int) -> float {
+    if scale == 0 { return st }
+    best = 0.0
+    far = 1000.0
+    for (k = -24; k <= 24; k++) {
+        inside = math.abs_int(k) * 1.0 <= most + 0.001
+        if inside && ((SCALES[scale - 1] >> ((k + 24) % 12)) & 1) == 1 {
+            off = math.abs_float(k - st)
+            if off < far { far = off  best = k * 1.0 }
+        }
+    }
+    return best
+}
+
+_chance(z: float[]) -> float { return 0.5 * (dsp.random(z, 6) + 1.0) }
+
+_squash(x: float) -> float { c = dsp.clamp(x, -3.0, 3.0)  return c * (27.0 + c * c) / (27.0 + 9.0 * c * c) }
+
+grains(d: Device, z: float[], dl: float[], dr: float[], l: float[], b: float[], n: int, now: Now) {
+    rate = now.rate
+    size = _held(rate)
+    in_time = choice(d, "mode") == 1
+    beat = 60.0 / now.bpm
+    step_beats = STEPS[choice(d, "rate")]
+    step_s = step_beats * beat
+    back = val(d, "position") / 1000.0
+    spray = val(d, "spray") / 1000.0
+    long_ = val(d, "size") / 1000.0
+    if in_time {
+        back = BACKS[choice(d, "position_note")] * beat
+        long_ = step_s * val(d, "gate") / 100.0
+        if spray > 0.0005 { spray = math.max_float(step_s, spray) } else { spray = 0.0 }
+    }
+    density = val(d, "density")
+    freeze = 0.0
+    if on(d, "freeze") { freeze = 1.0 }
+    fb = val(d, "feedback") / 100.0
+    blur = val(d, "blur") / 100.0
+    space = val(d, "space") / 100.0
+    kind = choice(d, "character")
+    mix = val(d, "mix") / 100.0
+    out = gain_of(val(d, "output"))
+    dsp.shelf(z, SHELVES, 650.0, -0.09 * val(d, "tone"), false, rate)
+    dsp.shelf(z, SHELVES + 5, 2200.0, 0.09 * val(d, "tone"), true, rate)
+    lp = math.exp(-TAU * 11000.0 / rate)
+    if kind == TAPE { lp = math.exp(-TAU * 7000.0 / rate) }
+    first = fresh(z)
+    set(z, 1, mix, first)
+    set(z, 5, -1000000000.0, first)      // the step it is in
+    set(z, 6, 2779096461.0, first)       // chance
+    shape = val(d, "shape") / 100.0
+    if first || z[7] != shape { z[7] = shape  for (i = 0; i < TABLE; i++) { z[SHAPE + i] = grain_shape(i * 1.0 / (TABLE - 1), shape) } }
+    // As loud however many are sounding at once.
+    played = math.min_float(long_, _furthest(size, rate) / rate / math.pow(2.0, val(d, "pitch") / 12.0))
+    together = density * played
+    if in_time { together = played / step_s }
+    level = 1.0 / math.sqrt(math.max_float(1.0, together))
+    a = pole(20.0, rate)
+    if now.playing { z[4] = now.beat }
+    begun = z[4]
+    w = z[2] as int
+    ring = _blur(rate)
+    room = _space(rate)
+    bw = z[8] as int
+    sw = z[9] as int
+    v = make([]float, 4)
+    for (i = 0; i < n; i++) {
+        xl = l[i]
+        xr = b[i]
+        step = math.floor((begun + i / rate / beat) / step_beats + 0.000000001)
+        turned = step != z[5]
+        if freeze != z[10] && (!in_time || freeze == 0.0 || turned) { z[10] = freeze }
+        if z[10] == 0.0 {
+            dl[w] = xl + fb * z[11]
+            dr[w] = xr + fb * z[12]
+            w = w + 1
+            if w == size { w = 0 }
+        }
+        z[13] = z[13] + 1.0
+        if z[13] >= 256.0 {              // Drift: a slow walk
+            z[13] = 0.0
+            z[14] = dsp.clamp(z[14] + dsp.random(z, 6) * 0.05, -1.0, 1.0)
+            z[15] = dsp.clamp(z[15] + dsp.random(z, 6) * 0.05, -1.0, 1.0)
+        }
+        fire = false
+        if in_time { if turned { fire = _chance(z) < val(d, "chance") / 100.0 } }
+        else {
+            z[16] = z[16] - 1.0
+            if z[16] <= 0.0 {
+                fire = true
+                z[16] = z[16] + dsp.clamp(-math.log(math.max_float(_chance(z), 0.0001)), 0.2, 4.0) * rate / density
+            }
+        }
+        z[5] = step
+        if fire { _begin(d, z, size, w, back, spray, long_, rate) }
+
+        gl = 0.0
+        gr = 0.0
+        waver = 1.0
+        if kind == TAPE { z[17] = dsp.wrap(z[17] + 0.9 / rate)  waver = 1.0 + 0.003 * math.sin(TAU * z[17]) }
+        for (k = GRAIN; k < GRAIN + VOICES * VOICE; k = k + VOICE) {
+            if z[k + 3] > 0.0 {
+                e = z[SHAPE + (z[k + 2] * (TABLE - 1)) as int]
+                gl = gl + _at(dl, size, z[k]) * e * z[k + 4]
+                gr = gr + _at(dr, size, z[k]) * e * z[k + 5]
+                z[k] = z[k] + z[k + 1] * waver
+                if z[k] >= size { z[k] = z[k] - size }
+                if z[k] < 0.0 { z[k] = z[k] + size }
+                z[k + 2] = z[k + 2] + z[k + 3]
+                if z[k + 2] >= 1.0 { z[k + 3] = 0.0 }
+            }
+        }
+        gl = gl * level
+        gr = gr * level
+        if kind == TAPE {
+            gl = _squash(glide(z, 18, gl, lp) * 1.4) / 1.4
+            gr = _squash(glide(z, 19, gr, lp) * 1.4) / 1.4
+        }
+        if kind == SAMPLER {             // twelve bits, at 26 kHz
+            z[20] = z[20] + 26040.0 / rate
+            if z[20] >= 1.0 { z[20] = z[20] - 1.0  z[21] = math.floor(gl * 2048.0 + 0.5) / 2048.0  z[22] = math.floor(gr * 2048.0 + 0.5) / 2048.0 }
+            gl = glide(z, 18, z[21], lp)
+            gr = glide(z, 19, z[22], lp)
+        }
+        if blur > 0.0 {
+            bl = gl
+            br = gr
+            for (k = 0; k < 4; k++) {
+                far = BLURS[k] * rate / 1000.0 * (0.5 + blur)
+                bl = _smear(dl, size + k * ring, ring, bw, bl, far, 0.65 * blur)
+                br = _smear(dr, size + k * ring, ring, bw, br, far * 1.09, 0.65 * blur)
+            }
+            bw = bw + 1
+            if bw == ring { bw = 0 }
+            gl = blend(gl, bl, blur)
+            gr = blend(gr, br, blur)
+        }
+        gl = dsp.biquad(z, SHELVES + 5, PAST + 2, dsp.biquad(z, SHELVES, PAST, gl))
+        gr = dsp.biquad(z, SHELVES + 5, PAST + 6, dsp.biquad(z, SHELVES, PAST + 4, gr))
+        z[11] = _squash(gl)
+        z[12] = _squash(gr)
+        if space > 0.0 {                 // four delays that feed each other
+            base = size + 4 * ring
+            for (k = 0; k < 4; k++) {
+                far = SPACES[k] * rate / 1000.0 * (0.6 + 0.6 * space) - 1.0
+                y = 0.0
+                if k % 2 == 0 { y = tap_between(dl, base + k / 2 * room, room, sw, far) } else { y = tap_between(dr, base + k / 2 * room, room, sw, far) }
+                v[k] = glide(z, 24 + k, y, 0.35) * (0.72 + 0.2 * space)
+            }
+            p = v[0] + v[1]
+            q = v[0] - v[1]
+            r = v[2] + v[3]
+            s = v[2] - v[3]
+            put(dl, base, room, sw, 0.5 * (p + r) + gl * 0.5)
+            put(dr, base, room, sw, 0.5 * (q + s) + gr * 0.5)
+            put(dl, base + room, room, sw, 0.5 * (p - r) + gl * 0.5)
+            sw = put(dr, base + room, room, sw, 0.5 * (q - s) + gr * 0.5)
+            gl = gl + space * (v[0] + v[2]) * 0.6
+            gr = gr + space * (v[1] + v[3]) * 0.6
+        }
+        m = glide(z, 1, mix, a)
+        l[i] = blend(xl, gl * out, m)
+        b[i] = blend(xr, gr * out, m)
+    }
+    z[2] = w * 1.0
+    z[4] = begun + n / rate / beat
+    z[8] = bw * 1.0
+    z[9] = sw * 1.0
+}
+
+_at(xs: float[], size: int, pos: float) -> float {
+    i = pos as int
+    f = pos - i
+    j = i + 1
+    if j == size { j = 0 }
+    k = j + 1
+    if k == size { k = 0 }
+    h = i - 1
+    if h < 0 { h = size - 1 }
+    ym = xs[h]
+    y0 = xs[i]
+    y1 = xs[j]
+    y2 = xs[k]
+    c1 = 0.5 * (y1 - ym)
+    c2 = ym - 2.5 * y0 + 2.0 * y1 - 0.5 * y2
+    c3 = 0.5 * (y2 - ym) + 1.5 * (y0 - y1)
+    return ((c3 * f + c2) * f + c1) * f + y0
+}
+
+_smear(xs: float[], base: int, size: int, w: int, x: float, d: float, g: float) -> float {
+    old = tap_between(xs, base, size, w, d - 1.0)
+    y = x + g * old
+    put(xs, base, size, w, y)
+    return old - g * y
+}
+
+// The most of what is held that one grain may read.
+_furthest(size: int, rate: float) -> float { return 0.5 * size - 0.002 * rate - 8.0 }
+
+// One more grain, in place of the oldest.
+_begin(d: Device, z: float[], size: int, w: int, back: float, spray: float, long_: float, rate: float) {
+    k = GRAIN + z[3] as int * VOICE
+    z[3] = z[3] + 1.0
+    if z[3] >= VOICES { z[3] = 0.0 }
+    drift = 0.5 * val(d, "drift") / 100.0
+    spread = val(d, "spread")
+    st = val(d, "pitch") + drift * z[15]
+    if spread > 0.0 { st = st + snapped(dsp.random(z, 6) * spread, spread, choice(d, "scale")) }
+    ratio = math.pow(2.0, st / 12.0)
+    by = ratio
+    if _chance(z) < val(d, "reverse") / 100.0 { by = -ratio }
+    // Where it reads and where the sound is written move apart, or together: in all of
+    // its length it must neither pass the one nor fall off the end of what is held.
+    going = 1.0
+    if z[10] != 0.0 { going = 0.0 }
+    apart = going - by
+    guard = 0.002 * rate
+    len = math.min_float(long_ * rate, _furthest(size, rate) / ratio)
+    if apart != 0.0 { len = math.min_float(len, (size - guard - 8.0) / math.abs_float(apart)) }
+    len = math.max_float(len, 16.0)
+    far = (back + _chance(z) * spray + drift * math.abs_float(z[14])) * rate
+    far = math.max_float(far, guard + len * math.max_float(0.0, -apart))
+    far = math.min_float(far, size - 8.0 - len * math.max_float(0.0, apart))
+    at = w - far
+    if at < 0.0 { at = at + size }
+    pan = (dsp.random(z, 6) * val(d, "width") / 100.0 + 1.0) * TAU / 8.0
+    z[k] = at
+    z[k + 1] = by
+    z[k + 2] = 0.0
+    z[k + 3] = 1.0 / len
+    z[k + 4] = math.cos(pan) * 1.4142135623730951
+    z[k + 5] = math.sin(pan) * 1.4142135623730951
+}
