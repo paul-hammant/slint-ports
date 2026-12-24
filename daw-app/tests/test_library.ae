@@ -1,0 +1,70 @@
+// The parts Smart Fill makes: always the same, in key, and inside what they are to fill.
+import core.library
+import core.library (Pattern)
+import std.spec
+
+const BAR: long = 3840
+
+// Every note there is, as a number.
+sum(ps: Pattern[], was: long) -> long {
+    long h = was
+    for p in ps { for n in p.notes { h = (h * 31 + n.pitch) % 1000000007  h = (h * 31 + n.start) % 1000000007  h = (h * 31 + n.length) % 1000000007  h = (h * 31 + n.velocity) % 1000000007 } }
+    return h
+}
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "a part") {
+        spec.it("is, for every kind and genre, note for note what the original makes") callback {
+            // Taken from the original's own library, asked for the same: 2,112 patterns.
+            long h = 0
+            for (part = 0; part < 4; part++) { for (genre = 0; genre < library.GENRES.len; genre++) { for (set = 0; set < 4; set++) {
+                h = sum(library.create_set(part, genre, 2, false, set, BAR * 4, BAR), h)
+            } } }
+            spec.assert_eq_long(h, 733994391, "all of them")
+        }
+        spec.it("has six to a set, each with a name of its own, and in the song's key") callback {
+            keys = [2, 4, 5, 7, 9, 10, 0]      // D minor
+            for (part = 0; part < 4; part++) {
+                ps = library.create_set(part, 0, 2, true, 3, BAR * 4, BAR)
+                spec.assert_eq(ps.len, library.SET_SIZE, "six")
+                for (i = 0; i < ps.len; i++) {
+                    spec.assert_true(ps[i].notes.len > 0, ps[i].name)
+                    for (k = 0; k < i; k++) { spec.assert_true(ps[k].name != ps[i].name, "twice ${ps[i].name}") }
+                    if part == library.BASS { continue }      // one style has a fifth of its own
+                    for n in ps[i].notes { ok = false  for q in keys { if n.pitch % 12 == q { ok = true } }  spec.assert_true(ok, "${ps[i].name}: ${n.pitch}") }
+                }
+            }
+        }
+        spec.it("stays inside its clip, however long that is, in order") callback {
+            long[] lengths = [240, 1000, 7680, 34560]
+            for (part = 0; part < 4; part++) { for (k = 0; k < 4; k++) {
+                long clip = lengths[k]
+                long end = clip
+                if end < 960 { end = 960 }
+                for p in library.create_set(part, 9, -1, false, 0, clip, BAR) {
+                    long last = 0
+                    for (i = 0; i < p.notes.len; i++) {
+                        n = p.notes[i]
+                        spec.assert_true(n.start >= last && n.length > 0 && n.start + n.length <= end && n.id == i + 1, "${p.name}: ${n.start}")
+                        last = n.start
+                    }
+                }
+            } }
+        }
+        spec.it("is another when it is asked for again") callback {
+            a = library.create_set(library.LEAD, 0, -1, false, 0, BAR * 2, BAR)
+            b = library.create_set(library.LEAD, 0, -1, false, 1, BAR * 2, BAR)
+            spec.assert_true(sum(a, 0) != sum(b, 0), "the next set")
+        }
+    }
+    spec.describe(fw, "a genre") {
+        spec.it("is found by part of its name") callback {
+            spec.assert_eq(library.genres_matching("").len, library.GENRES.len - 1, "all but Any")
+            hs = library.genres_matching(" hop ")
+            spec.assert_true(hs.len == 1 && library.GENRES[hs[0]] == "Hip-hop", "one")
+            spec.assert_eq(library.genres_matching("zzz").len, 0, "or none")
+        }
+    }
+    return spec.run_summary(fw)
+}

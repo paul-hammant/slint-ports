@@ -1,0 +1,434 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// library.ae: the parts that Smart Fill makes. Each is a progression of chords in the song's
+// key, played in one of the styles of its kind with the feel of a genre, and always the same
+// for the same part, genre, key and set: nothing is looked up, and nothing is random.
+
+exports ( PARTS, CHORDS, BASS, LEAD, ARP, GENRES, SET_SIZE, Pattern, create_set, genres_matching )
+
+import core.model
+import core.model (Note)
+import std.math
+import std.string
+
+const CHORDS: int = 0
+const BASS: int = 1
+const LEAD: int = 2
+const ARP: int = 3
+const PARTS[] = ["Chords", "Bass", "Lead", "Arp"]
+
+// The first is the neutral feel. A saved clip would have the number of one, so another only
+// ever goes at the end.
+const GENRES[] = [
+    "Any", "Afrobeats", "Ambient", "Drill", "Drum & bass", "EDM", "Electronic", "Experimental", "Folk", "Future bass", "Hip-hop",
+    "House", "Indie", "Lo-fi", "Neo-soul", "Pop", "R&B", "Reggaeton", "Singer-songwriter", "Techno", "Trap", "UK garage"
+]
+const SET_SIZE: int = 6
+
+struct Pattern { name: string  notes: Note[] }
+
+const PPQ: long = 960
+const S8: long = 480
+const S16: long = 240
+
+// How a genre plays: its scale when the song has no key, the grid of its notes and how far
+// the off-beats are pushed, how busy it is (0 to 2), how many octaves up, and which of
+// PROGRESSIONS it uses, a digit for each.
+struct Feel { minor: bool  grid: long  swing: float  density: int  octave: int  uses: string }
+const FEELS[] = [
+    Feel { minor: true, grid: 240, swing: 0.0, density: 1, octave: 0, uses: "01234567" },
+    Feel { minor: false, grid: 240, swing: 0.12, density: 2, octave: 0, uses: "136" },
+    Feel { minor: false, grid: 480, swing: 0.0, density: 0, octave: 0, uses: "457" },
+    Feel { minor: true, grid: 240, swing: 0.0, density: 1, octave: -1, uses: "027" },
+    Feel { minor: true, grid: 240, swing: 0.0, density: 2, octave: 0, uses: "025" },
+    Feel { minor: true, grid: 240, swing: 0.0, density: 2, octave: 0, uses: "013" },
+    Feel { minor: true, grid: 240, swing: 0.0, density: 1, octave: 0, uses: "057" },
+    Feel { minor: true, grid: 240, swing: 0.0, density: 1, octave: 0, uses: "257" },
+    Feel { minor: false, grid: 480, swing: 0.0, density: 1, octave: 0, uses: "146" },
+    Feel { minor: false, grid: 240, swing: 0.0, density: 2, octave: 0, uses: "134" },
+    Feel { minor: true, grid: 240, swing: 0.18, density: 1, octave: -1, uses: "026" },
+    Feel { minor: true, grid: 240, swing: 0.0, density: 2, octave: 0, uses: "134" },
+    Feel { minor: false, grid: 480, swing: 0.0, density: 1, octave: 0, uses: "137" },
+    Feel { minor: false, grid: 240, swing: 0.2, density: 0, octave: -1, uses: "547" },
+    Feel { minor: false, grid: 240, swing: 0.15, density: 1, octave: 0, uses: "573" },
+    Feel { minor: false, grid: 480, swing: 0.0, density: 1, octave: 0, uses: "134" },
+    Feel { minor: true, grid: 240, swing: 0.1, density: 1, octave: 0, uses: "526" },
+    Feel { minor: true, grid: 240, swing: 0.0, density: 2, octave: 0, uses: "062" },
+    Feel { minor: false, grid: 480, swing: 0.0, density: 0, octave: 0, uses: "143" },
+    Feel { minor: true, grid: 240, swing: 0.0, density: 2, octave: -1, uses: "027" },
+    Feel { minor: true, grid: 240, swing: 0.0, density: 1, octave: -1, uses: "026" },
+    Feel { minor: true, grid: 240, swing: 0.25, density: 2, octave: 0, uses: "503" }
+]
+
+// Four chords each, by the step of the scale that is their root: 0 for the tonic.
+const PROGRESSIONS[] = [
+    0, 5, 2, 6,      // i VI III VII
+    0, 4, 5, 3,      // I V vi IV
+    0, 3, 4, 0,      // i iv v i
+    5, 3, 0, 4,      // vi IV I V
+    0, 3, 0, 4,      // I IV I V
+    1, 4, 0, 5,      // ii V I vi
+    0, 6, 5, 6,      // i VII VI VII
+    3, 4, 2, 5       // IV V iii vi
+]
+const MAJOR[] = [0, 2, 4, 5, 7, 9, 11]
+const MINOR[] = [0, 2, 3, 5, 7, 8, 10]
+
+struct Chord { root: int  start: long  length: long }
+struct Player {
+    tonic: int
+    minor: bool
+    feel: Feel
+    chords: Chord[]
+    end: long
+    state: long              // of the numbers that only look random
+    out: Note[]
+}
+
+// An xorshift of 64 bits without a sign.
+_below(c: *Player, n: int) -> int {
+    long s = c.state
+    s = s ^ (s << 13)
+    s = s ^ ((s >> 7) & 0x01ffffffffffffff)
+    s = s ^ (s << 17)
+    c.state = s
+    // The remainder of it as a number without a sign: of its upper bits, and then the last.
+    long half = (s >> 1) & 0x7fffffffffffffff
+    return ((half % n * 2 + (s & 1)) % n) as int
+}
+
+// The pitch of a step of the scale, 0 for the tonic about middle C.
+_pitch(c: *Player, step: int) -> int {
+    octave = 0
+    while step < 0 { step = step + 7  octave = octave - 1 }
+    while step > 6 { step = step - 7  octave = octave + 1 }
+    up = MAJOR[step]
+    if c.minor { up = MINOR[step] }
+    return c.tonic + up + 12 * octave
+}
+
+_note(c: *Player, pitch: int, start: long, length: long, velocity: int) {
+    long late = 0
+    if start % (2 * c.feel.grid) == c.feel.grid { late = (c.feel.swing * c.feel.grid) as long }
+    p = pitch + 12 * c.feel.octave
+    if p < 0 { p = 0 }
+    if p > 127 { p = 127 }
+    long len = length - late
+    if len < PPQ / 16 { len = PPQ / 16 }
+    c.out.push(Note { id: 0, pitch: p, start: start + late, length: len, velocity: velocity })
+}
+
+// Root, third, fifth and seventh, in steps.
+_tone(root: int, k: int) -> int { return root + 2 * k }
+
+// Close about middle C, lowest first.
+_voiced(c: *Player, root: int, n: int) -> int[] {
+    int[] out = make([]int, n)
+    for (i = 0; i < n; i++) {
+        p = _pitch(c, _tone(root, i))
+        while p < 55 { p = p + 12 }
+        while p > 72 { p = p - 12 }
+        k = i
+        while k > 0 { if out[k - 1] <= p { break }  out[k] = out[k - 1]  k = k - 1 }
+        out[k] = p
+    }
+    return out
+}
+
+_chord_at(c: *Player, t: long) -> Chord {
+    out = c.chords[0]
+    for h in c.chords { if h.start <= t { out = h } }
+    return out
+}
+
+// ── Chords ─────────────────────────────────────────────────────────────────
+
+_held(c: *Player) { for h in c.chords { for p in _voiced(c, h.root, 3) { _note(c, p, h.start, h.length - PPQ / 16, 92) } } }
+
+_pulsing(c: *Player) {
+    long step = S8
+    if c.feel.density == 0 { step = PPQ }
+    for h in c.chords {
+        for (long t = h.start; t < h.start + h.length; t = t + step) {
+            loud = 78
+            if (t - h.start) % PPQ == 0 { loud = 100 }
+            for p in _voiced(c, h.root, 4) { _note(c, p, t, step * 3 / 4, loud) }
+        }
+    }
+}
+
+_stabs(c: *Player) {
+    for h in c.chords {
+        for (long t = h.start + S8; t < h.start + h.length; t = t + PPQ) { for p in _voiced(c, h.root, 3) { _note(c, p + 12, t, S16, 104) } }
+    }
+}
+
+// Pushed: three eighths, three and two.
+_pushed(c: *Player) {
+    for h in c.chords {
+        long end = h.start + h.length
+        for (long bar = h.start; bar < end; bar = bar + 4 * PPQ) {
+            for (i = 0; i < 3; i++) {
+                long at = bar + 3 * i * S8
+                long len = 3 * S8
+                if i == 2 { len = 2 * S8 }
+                if at >= end { continue }
+                if len > end - at { len = end - at }
+                loud = 86
+                if i == 0 { loud = 100 }
+                for p in _voiced(c, h.root, 4) { _note(c, p, at, len - S16 / 2, loud) }
+            }
+        }
+    }
+}
+
+// ── Basses ─────────────────────────────────────────────────────────────────
+
+_roots(c: *Player) { for h in c.chords { _note(c, _pitch(c, h.root) - 24, h.start, h.length - S16, 100) } }
+
+_octaves(c: *Player) {
+    for h in c.chords {
+        root = _pitch(c, h.root) - 24
+        up = false
+        for (long t = h.start; t < h.start + h.length; t = t + S8) {
+            if up { _note(c, root + 12, t, S8 - S16 / 2, 84) } else { _note(c, root, t, S8 - S16 / 2, 104) }
+            up = !up
+        }
+    }
+}
+
+// Quarters through the chord, and to the next one's root by a step.
+_walking(c: *Player) {
+    n = c.chords.len
+    for (i = 0; i < n; i++) {
+        h = c.chords[i]
+        next = c.chords[(i + 1) % n].root
+        beats = (h.length / PPQ) as int
+        if beats < 1 { beats = 1 }
+        for (b = 0; b < beats; b++) {
+            step = _tone(h.root, b % 3)
+            loud = 90
+            if b == 0 { step = h.root  loud = 104 } else if beats - b == 1 {
+                step = next - 1
+                if _below(c, 2) == 0 { step = next + 1 }
+            }
+            _note(c, _pitch(c, step) - 24, h.start + b * PPQ, PPQ - S16, loud)
+        }
+    }
+}
+
+const SYNC_AT[] = [0, 3, 6, 10, 14]          // in sixteenths
+const SYNC_LONG[] = [3, 2, 1, 2, 1]
+const SYNC_UP[] = [0, 0, 12, 0, 7]
+_syncopated(c: *Player) {
+    for h in c.chords {
+        root = _pitch(c, h.root) - 24
+        for (long bar = h.start; bar < h.start + h.length; bar = bar + 4 * PPQ) {
+            for (i = 0; i < 5; i++) {
+                long at = bar + SYNC_AT[i] * S16
+                loud = 92
+                if i == 0 { loud = 106 }
+                if at < h.start + h.length { _note(c, root + SYNC_UP[i], at, SYNC_LONG[i] * S16, loud) }
+            }
+        }
+    }
+}
+
+// ── Leads ──────────────────────────────────────────────────────────────────
+
+// From step to step of the scale, and on one of the chord's own where that changes.
+const WALK[] = [-2, -1, -1, 1, 1, 2]
+_stepwise(c: *Player) {
+    long step = S8 * 2
+    if c.feel.density >= 2 { step = S16 * 2 }
+    pos = 0
+    long t = 0
+    while t < c.end {
+        h = _chord_at(c, t)
+        if t == h.start { pos = _tone(h.root, _below(c, 3)) + 7 } else { pos = pos + WALK[_below(c, 6)] }
+        rest = _below(c, 5) == 0 && t != h.start
+        if rest { t = t + step  continue }
+        long len = step
+        if _below(c, 3) == 0 { len = step * 2 }
+        loud = 96 - _below(c, 16)
+        _note(c, _pitch(c, pos), t, len - S16 / 2, loud)
+        t = t + len
+    }
+}
+
+// Three notes up, a step higher each time.
+_rising(c: *Player) {
+    for h in c.chords {
+        lift = 0
+        for (long t = h.start; t < h.start + h.length; t = t + 2 * PPQ) {
+            for (i = 0; i < 3; i++) {
+                long at = t + i * S8
+                long len = S8
+                if i == 2 { len = 2 * S8 }
+                if at < h.start + h.length { _note(c, _pitch(c, h.root + 7 + 2 * i + lift), at, len - S16 / 2, 98) }
+            }
+            lift = lift + 1
+        }
+    }
+}
+
+// A bar on the chord's notes, and one answering lower to the same rhythm.
+_answering(c: *Player) {
+    long[] at = []
+    for (i = 0; i < 4; i++) { long off = i * PPQ  if _below(c, 2) != 0 { off = off + S8 }  at.push(off) }
+    answer = false
+    for (long bar = 0; bar < c.end; bar = bar + 4 * PPQ) {
+        for (i = 0; i < 4; i++) {
+            long t = bar + at[i]
+            if t >= c.end { break }
+            h = _chord_at(c, t)
+            if answer { _note(c, _pitch(c, _tone(h.root, i % 3) + 4), t, S8 + S16, 84) } else { _note(c, _pitch(c, _tone(h.root, i % 3) + 7), t, S8 + S16, 100) }
+        }
+        answer = !answer
+    }
+}
+
+_sparse(c: *Player) {
+    for h in c.chords {
+        top = _tone(h.root, 2) + 7
+        long half = h.length / 2
+        if half < S8 { half = S8 }
+        _note(c, _pitch(c, top), h.start, half, 96)
+        if h.length >= 2 * PPQ { _note(c, _pitch(c, top + 1), h.start + h.length - PPQ + S8, S8, 82) }
+    }
+}
+
+// ── Arps ───────────────────────────────────────────────────────────────────
+
+// Which note of the chord each is, a digit for one; 4 is the first an octave up.
+const ORDERS[] = ["0123", "4321", "01234321", "021324"]
+_arp(c: *Player, order: string) {
+    n = string.length(order)
+    long step = S16
+    if c.feel.density == 0 { step = S8 }
+    for h in c.chords {
+        tones = _voiced(c, h.root, 4)
+        i = 0
+        for (long t = h.start; t < h.start + h.length; t = t + step) {
+            k = string.char_at(order, i % n) - 48
+            p = tones[k % 4]
+            if k >= 4 { p = p + 12 }
+            loud = 82
+            if (t - h.start) % PPQ == 0 { loud = 100 }
+            _note(c, p, t, step - S16 / 4, loud)
+            i = i + 1
+        }
+    }
+}
+
+// ── A set ──────────────────────────────────────────────────────────────────
+
+// Four of each part's, in order.
+const STYLES[] = [
+    "Held chords", "Pulsing chords", "Off-beat stabs", "Pushed chords",
+    "Root bass", "Octave bass", "Walking bass", "Syncopated bass",
+    "Stepwise lead", "Rising hook", "Call and answer", "Sparse hook",
+    "Up arp", "Down arp", "Up-down arp", "Broken thirds"
+]
+_play(c: *Player, style: int) {
+    match style {
+        0 -> { _held(c) }
+        1 -> { _pulsing(c) }
+        2 -> { _stabs(c) }
+        3 -> { _pushed(c) }
+        4 -> { _roots(c) }
+        5 -> { _octaves(c) }
+        6 -> { _walking(c) }
+        7 -> { _syncopated(c) }
+        8 -> { _stepwise(c) }
+        9 -> { _rising(c) }
+        10 -> { _answering(c) }
+        11 -> { _sparse(c) }
+        _ -> { _arp(c, ORDERS[style - 12]) }
+    }
+}
+
+// A chord to a bar from four bars up, going round; faster in less.
+_spans(progression: int, clip: long, bar: long) -> Chord[] {
+    long bars = clip / bar
+    if bars < 1 { bars = 1 }
+    long each = bar
+    if bars < 4 { each = bars * bar / 4 }
+    if each < PPQ { each = PPQ }
+    long end = clip
+    if end < each { end = each }
+    Chord[] out = []
+    i = 0
+    for (long t = 0; t < end; t = t + each) {
+        long len = each
+        if len > end - t { len = end - t }
+        out.push(Chord { root: PROGRESSIONS[progression * 4 + i % 4], start: t, length: len })
+        i = i + 1
+    }
+    return out
+}
+
+_before(a: Note, b: Note) -> bool { return a.start < b.start || a.start == b.start && a.pitch <= b.pitch }
+
+// Those that start in the clip, cut at its end, in order and numbered.
+_trimmed(ns: Note[], end: long) -> Note[] {
+    Note[] out = []
+    for n in ns {
+        if n.start >= end { continue }
+        q = n
+        if q.start + q.length > end { q.length = end - q.start }
+        k = out.len
+        out.push(q)
+        while k > 0 { if _before(out[k - 1], q) { break }  out[k] = out[k - 1]  k = k - 1 }
+        out[k] = q
+    }
+    for (i = 0; i < out.len; i++) { out[i].id = i + 1 }
+    return out
+}
+
+// The six patterns of the `set`th time that such a part was asked for, to fill `clip` ticks.
+// `root` is the song's key, -1 where it has none.
+create_set(part: int, genre: int, root: int, minor: bool, set: int, clip: long, bar: long) -> Pattern[] {
+    f = FEELS[genre]
+    tonic = 60
+    small = f.minor
+    if root >= 0 { tonic = 60 + root  small = minor }
+    if root > 5 { tonic = tonic - 12 }
+    long end = clip
+    if end < PPQ { end = PPQ }
+    Pattern[] out = []
+    for (i = 0; i < SET_SIZE; i++) {
+        long seed = ((part as long) << 40) ^ ((genre as long) << 32) ^ ((set as long) << 8) ^ i
+        Note[] nothing = []
+        Chord[] no_chords = []
+        c = heap.new(Player)
+        c.tonic = tonic
+        c.minor = small
+        c.feel = f
+        c.state = ((seed + 1) * GOLDEN) | 1
+        c.out = nothing
+        c.chords = no_chords
+        n = string.length(f.uses)
+        c.chords = _spans(string.char_at(f.uses, (_below(c, 64) + i) % n) - 48, clip, bar)
+        last = c.chords[c.chords.len - 1]
+        c.end = last.start + last.length
+        style = part * 4 + (i + set) % 4
+        _play(c, style)
+        name = STYLES[style]
+        if i >= 4 { name = "${name} 2" }
+        out.push(Pattern { name: name, notes: _trimmed(c.out, end) })
+        heap.free(c)
+    }
+    return out
+}
+const GOLDEN: long = -7046029254386353131      // 2^64 over the golden ratio, as it is with a sign
+
+// The genres with that in their names, but for Any.
+genres_matching(typed: string) -> int[] {
+    q = string.to_lower(string.trim(typed))
+    int[] out = []
+    for (i = 1; i < GENRES.len; i++) { if q == "" || string.contains(string.to_lower(GENRES[i]), q) == 1 { out.push(i) } }
+    return out
+}
