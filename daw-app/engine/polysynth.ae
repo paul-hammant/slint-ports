@@ -1,0 +1,856 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// polysynth.ae: Synth V2: sixteen voices, each of two oscillators as many as eight deep,
+// a sub and a noise, a filter, two envelopes and two waves, moved by each other through
+// thirty-two routes; and four effects after them.
+
+exports ( play_synth, SYNTH_Z, synth_line, SYNTH_SAID, SYNTH_SAYS, synth_rings, osc_shape, SAID_LFO, SAID_MOVED, SAID_VOICES )
+
+import core.devices
+import core.model (Device)
+import core.routes
+import core.routes (MOD, FX, FX_STRIDE, VOLUME, WHEEL, MACRO, MAP, PRESET_, NOISE_TYPE, SUB_SHAPE, NOISE_WIDTH, LATE, SUB_TUNE, PRIORITY, SUB_WAVE,
+    VOICE_MODE, DEPTHS, ROUTES, MAPS)
+import engine.dsp
+import engine.dsp (Now, TAU, clamp, wrap, fresh, glide, pole, gain_of, random, blep, blamp)
+import engine.lfo (lfo_wave)
+import engine.polyfx
+import engine.polyfx (Clock, FX_Z, FX_PARAMS)
+import engine.sampler (Hit)
+import std.math
+
+const VOICES: int = 16
+const DEEP: int = 8
+const EVERY: int = 16                    // frames between looks at what moves things
+const TARGET_COUNT: int = 30
+const SOURCE_COUNT: int = 10
+
+// Its parameters by place, that routes does not name.
+const OSC1: int = 0                      // wave, shape, octave, semitones, fine, level
+const OSC2: int = 6
+const CROSS: int = 12
+const SUB: int = 13
+const NOISE: int = 15                    // and its colour
+const UNISON: int = 17                   // how many, detuned, spread
+const FILTER: int = 20                   // type, cutoff, resonance, drive, key, envelope, velocity
+const HIGH_PASS: int = 27
+const AMP: int = 28
+const ENV2: int = 32
+const AMP_VELOCITY: int = 36
+const LFO: int = 37                      // shape, rate, sync, note, retrigger, fade, depth
+const LFO_STRIDE: int = 7
+const GLIDE: int = 180
+const DRIFT: int = 182
+
+// In z: 1 the volume, 2 frames to the next look, 3 how many notes there have been, 4 the
+// newest voice, 5 the last note and 6 whether there is one, 7 the voice mode, 8 and 9
+// the free waves, 10 whether it is awake and 11 how long it has been quiet; 12 how
+// many keys are down, and from 16 which; what it says; the effects; the voices.
+const COUNT: int = 2
+const ORDER: int = 3
+const NEWEST: int = 4
+const LAST: int = 5
+const PLAYED: int = 6
+const MODE: int = 7
+const FREE: int = 8
+const AWAKE: int = 10
+const QUIET: int = 11
+const DOWN: int = 12
+const DICE: int = 13
+const KEYS: int = 16
+const SYNTH_SAID: int = 40               // how many voices; the envelopes; the waves and where they are; the effects' three each; how loud; then what moves each target
+const SAID_VOICES: int = 0
+const SAID_LFO: int = 3
+const SAID_FX: int = 7
+const SAID_LEVEL: int = 19
+const SAID_MOVED: int = 20
+const SYNTH_SAYS: int = 50
+const SLOTS: int = 100
+const FIRST: int = 612
+
+// A voice.
+const V: int = 240
+const ON: int = 0
+const GATE: int = 1
+const NOTE: int = 2
+const VELOCITY: int = 3
+const BORN: int = 4
+const PITCH: int = 5
+const TO: int = 6
+const CHANCE: int = 7
+const SINCE: int = 8
+const A_STAGE: int = 9
+const A_LEVEL: int = 10
+const E_STAGE: int = 11
+const E_LEVEL: int = 12
+const LIVE: int = 13
+const ROLL: int = 14
+const PRIMED: int = 15
+const GAIN: int = 16
+const GAIN_STEP: int = 17
+const W_PHASE: int = 18                  // of the two waves, and so for the next five
+const W_A: int = 20
+const W_B: int = 22
+const W_VALUE: int = 24
+const W_RATE: int = 26
+const W_DEPTH: int = 28
+const SUB_P: int = 30
+const SUB_STEP: int = 31
+const SUB_LEVEL: int = 32
+const HISS: int = 33
+const BY_OTHER: int = 34                 // how much the second bends the first
+const SHAPE: int = 35
+const LEVEL: int = 37
+const F_G: int = 39
+const F_K: int = 40
+const F_POST: int = 41
+const F_PRE: int = 42
+const HP: int = 43                       // 0 for none
+const PAN_L: int = 44
+const PAN_R: int = 45
+const STRAY: int = 48                    // each layer's own drift, and where that goes
+const STRAY_TO: int = 56
+const STEP: int = 64                     // a frame's phase of each layer, for the one and the other
+const SIDE_L: int = 80
+const SIDE_R: int = 88
+const OSC: int = 96                      // five of each layer: its phase, two more, two last sounds
+const GRAIN: int = 176                   // the noise's, 28 of them
+const POLES: int = 206                   // the filters'
+const SYNTH_Z: int = 4452
+
+synth_line(rate: float) -> int { return 4 * polyfx.fx_line(rate) }
+synth_rings(z: float[]) -> bool { return z[AWAKE] > 0.0 }
+
+_pick(v: float) -> int { return (v + 0.5) as int }
+_unit(v: float) -> float { return clamp(v, 0.0, 1.0) }
+
+// ── What it is set to ──────────────────────────────────────────────────────
+
+// Every parameter as the synth's own macros have it.
+_values(d: Device) -> float[] {
+    out = make([]float, d.params.len)
+    for (i = 0; i < out.len; i++) { out[i] = d.params[i].value }
+    def = devices.find(d.kind)
+    for (j = 0; j < MAPS; j++) {
+        at = MAP + j * 4
+        macro = _pick(out[at])
+        if macro == 0 { continue }
+        i = routes.mapped_param(_pick(out[at + 1]), _pick(out[LATE + j]))
+        if i < 0 || i >= MACRO && i <= PRESET_ { continue }
+        m = _unit(d.params[MACRO + macro - 1].value)
+        out[i] = devices.value_at(devices.param_at(def, i), d.params[at + 2].value + (d.params[at + 3].value - d.params[at + 2].value) * m)
+    }
+    return out
+}
+
+// A route's target, source and how far, three to each.
+_routes(p: float[]) -> float[] {
+    float[] out = []
+    for (k = 0; k < ROUTES; k++) {
+        at = MOD + k * 4
+        s = _pick(p[at])
+        t = _pick(p[at + 1])
+        if s > 0 && t > 0 && p[at + 2] != 0.0 && p[at + 3] >= 0.5 { out.push(t * 1.0)  out.push(s * 1.0)  out.push(p[at + 2] * DEPTHS[t]) }
+    }
+    return out
+}
+
+// What each source is for a voice, or for none; and each target is moved by.
+_sources(z: float[], p: float[], v: int, out: float[]) {
+    out[0] = 0.0
+    out[7] = p[WHEEL]
+    out[8] = 0.0
+    if v < 0 {
+        out[1] = 0.0
+        out[2] = 0.0
+        out[3] = _free_wave(z, p, 0)
+        out[4] = _free_wave(z, p, 1)
+        out[5] = 0.0
+        out[6] = 0.0
+        out[9] = 0.0
+        return
+    }
+    out[1] = z[v + E_LEVEL]
+    out[2] = z[v + A_LEVEL]
+    out[3] = z[v + W_VALUE]
+    out[4] = z[v + W_VALUE + 1]
+    out[5] = z[v + VELOCITY]
+    out[6] = clamp((z[v + PITCH] - 60.0) / 48.0, -1.0, 1.0)
+    out[9] = z[v + CHANCE]
+}
+_moved(rs: float[], src: float[], out: float[]) {
+    for (i = 0; i < TARGET_COUNT; i++) { out[i] = 0.0 }
+    for (i = 0; i + 2 < rs.len; i = i + 3) { t = rs[i] as int  out[t] = out[t] + rs[i + 2] * src[rs[i + 1] as int] }
+}
+
+// ── Waves ──────────────────────────────────────────────────────────────────
+
+const NOTES[] = [32.0, 16.0, 8.0, 4.0, 3.0, 2.0, 1.3333333333333333, 1.5, 1.0, 0.6666666666666666, 0.75, 0.5, 0.3333333333333333, 0.375, 0.25,
+    0.16666666666666666, 0.125]
+
+_free_wave(z: float[], p: float[], k: int) -> float {
+    shape = _pick(p[LFO + k * LFO_STRIDE])
+    if shape >= 5 { return 0.0 }         // chance is a voice's
+    return lfo_wave(shape, z[FREE + k]) * _unit(p[LFO + k * LFO_STRIDE + 6])
+}
+_wave_hz(p: float[], k: int, bpm: float) -> float {
+    at = LFO + k * LFO_STRIDE
+    if p[at + 2] >= 0.5 { return bpm / 60.0 / NOTES[_pick(p[at + 3])] }
+    return p[at + 1]
+}
+
+// ── Envelopes ──────────────────────────────────────────────────────────────
+
+// How each goes in a frame: an attack aims past the top, and the rest is as long as it
+// takes to fall by 60 dB.
+_env(p: float[], at: int, rate: float) -> float[] {
+    out = make([]float, 4)
+    out[0] = 1.0 - math.exp(-1.466337068793427 / (math.max_float(0.0001, p[at]) * rate))
+    out[1] = math.exp(-6.9077553 / (math.max_float(0.001, p[at + 1]) * rate))
+    out[2] = _unit(p[at + 2])
+    out[3] = math.exp(-6.9077553 / (math.max_float(0.001, p[at + 3]) * rate))
+    return out
+}
+_step(z: float[], s: int, e: float[]) -> float {
+    y = z[s + 1]
+    stage = z[s] as int
+    if stage == 1 { y = y + e[0] * (1.3 - y)  if y >= 1.0 { y = 1.0  z[s] = 2.0 } }
+    else if stage == 2 { y = e[2] + (y - e[2]) * e[1] }
+    else if stage == 3 { y = y * e[3]  if y < 0.0001 { y = 0.0  z[s] = 0.0 } }
+    z[s + 1] = y
+    return y
+}
+
+// ── Oscillators ────────────────────────────────────────────────────────────
+
+const SINE: int = 0
+const TRIANGLE: int = 1
+const SAW: int = 2
+const SQUARE: int = 3
+const SYNC: int = 4
+
+_saw(t: float, dt: float) -> float { return 2.0 * t - 1.0 - blep(t, dt) }
+
+// `n` frames of one whose state is at z[s], `dt` of its cycle to each; `other`, times
+// `by`, moves where in the cycle it is.
+_osc(z: float[], s: int, wave: int, shape: float, dt: float, other: float[], by: float, out: float[], n: int) {
+    p = z[s]
+    if wave == SINE {
+        for (i = 0; i < n; i++) {
+            ph = p
+            if by > 0.0 { ph = p + by * other[i] }
+            out[i] = math.sin(TAU * (ph + 0.18 * shape * math.sin(TAU * ph)))
+            p = wrap(p + dt)
+        }
+    } else if wave == TRIANGLE {
+        k = 0.5 + 0.47 * shape
+        up = 2.0 / k
+        down = 2.0 / (1.0 - k)
+        corner = (up + down) * dt
+        for (i = 0; i < n; i++) {
+            t = p
+            if by > 0.0 { t = wrap(p + by * other[i]) }
+            y = 1.0 - down * (t - k)
+            if t < k { y = -1.0 + up * t }
+            out[i] = y + corner * (blamp(t, dt) - blamp(wrap(t - k + 1.0), dt))
+            p = wrap(p + dt)
+        }
+    } else if wave == SAW {
+        mix = 0.7 * shape
+        norm = 1.0 / (1.0 + 1.1 * mix)
+        a = z[s + 1]
+        b = z[s + 2]
+        for (i = 0; i < n; i++) {
+            o = 0.0
+            if by > 0.0 { o = by * other[i] }
+            y = _saw(wrap(p + o), dt)
+            if mix > 0.0 {               // two more, a little off
+                y = y + mix * (_saw(wrap(a + o), dt * 1.0061) + _saw(wrap(b + o), dt * 0.9937))
+                a = wrap(a + dt * 1.0061)
+                b = wrap(b + dt * 0.9937)
+            }
+            out[i] = y * norm
+            p = wrap(p + dt)
+        }
+        z[s + 1] = a
+        z[s + 2] = b
+    } else if wave == SQUARE {
+        w = 0.5 - 0.45 * shape
+        for (i = 0; i < n; i++) {
+            t = p
+            if by > 0.0 { t = wrap(p + by * other[i]) }
+            y = -2.0 * w
+            if t < w { y = 2.0 - 2.0 * w }
+            out[i] = y + blep(t, dt) - blep(wrap(t - w + 1.0), dt)
+            p = wrap(p + dt)
+        }
+    } else if wave == SYNC {             // a saw begun again each time a slower one is
+        ratio = math.pow(2.0, 3.0 * shape)
+        ds = math.min_float(dt * ratio, 0.49)
+        a = z[s + 1]
+        for (i = 0; i < n; i++) {
+            p = p + dt
+            a = a + ds
+            if p >= 1.0 {
+                p = p - 1.0
+                before = 2.0 * wrap(a) - 1.0
+                a = wrap(p * ratio)
+                y = 2.0 * a - 1.0
+                out[i] = y - 0.5 * (before - y) * blep(p, dt)
+            } else {
+                if a >= 1.0 { a = a - 1.0 }
+                out[i] = _saw(a, ds)
+            }
+        }
+        z[s + 1] = a
+    } else {                             // a sine moved by itself
+        for (i = 0; i < n; i++) {
+            ph = p + 0.175 * shape * (z[s + 3] + z[s + 4])
+            if by > 0.0 { ph = ph + by * other[i] }
+            y = math.sin(TAU * ph)
+            z[s + 4] = z[s + 3]
+            z[s + 3] = y
+            out[i] = y
+            p = wrap(p + dt)
+        }
+    }
+    z[s] = p
+}
+
+// One cycle of it, to be drawn.
+osc_shape(wave: int, shape: float, n: int) -> float[] {
+    z = make([]float, 5)
+    out = make([]float, n)
+    more = make([]float, n)
+    for (i = 0; i < 4; i++) { _osc(z, 0, wave, shape, 1.0 / n, more, 0.0, out, n) }
+    return out
+}
+
+_sub(z: float[], s: int, wave: int, shape: float, dt: float, level: float, l: float[], r: float[], n: int) {
+    p = z[s]
+    norm = 1.0 / (1.0 + 0.6 * shape)
+    for (i = 0; i < n; i++) {
+        y = math.sin(TAU * p)
+        if wave == TRIANGLE { y = 1.0 - 4.0 * math.abs_float(p - 0.5) + 8.0 * dt * (blamp(p, dt) - blamp(wrap(p + 0.5), dt)) }
+        if wave == SAW { y = _saw(p, dt) }
+        if wave == SQUARE { y = -1.0  if p < 0.5 { y = 1.0 }  y = y + blep(p, dt) - blep(wrap(p + 0.5), dt) }
+        if shape > 0.0 { y = (y + shape * (0.7 * math.sin(2.0 * TAU * p) + 0.45 * math.sin(3.0 * TAU * p))) * norm }
+        l[i] = l[i] + level * y
+        r[i] = r[i] + level * y
+        p = wrap(p + dt)
+    }
+    z[s] = p
+}
+
+// ── Noise ──────────────────────────────────────────────────────────────────
+
+const PINK: int = 1
+const BROWN: int = 2
+const BREATH: int = 3
+const METAL: int = 4
+const DIGITAL: int = 5
+const CRACKLE: int = 6
+const BELLS[] = [410.6, 608.8, 739.2, 1045.4, 1080.0, 1600.0]
+
+// At z[g]: two of chance; pink's three a side; brown's; breath's two a side and its
+// flutter; metal's six; what is held, and since when; crackle's; the colour's.
+_hiss(z: float[], g: int, kind: int, c: int, rate: float, two: float[]) -> float {
+    w = random(z, g + c)
+    if kind == PINK {
+        s = g + 2 + c * 3
+        z[s] = 0.99765 * z[s] + w * 0.0990460
+        z[s + 1] = 0.963 * z[s + 1] + w * 0.2965164
+        z[s + 2] = 0.57 * z[s + 2] + w * 1.0526913
+        return (z[s] + z[s + 1] + z[s + 2] + w * 0.1848) * 0.3
+    }
+    if kind == BROWN { z[g + 8 + c] = 0.997 * z[g + 8 + c] + 0.06 * w  return z[g + 8 + c] * 1.6 }
+    if kind == BREATH {
+        _svf(z, g + 10 + c * 2, math.tan(TAU / 2.0 * 1800.0 / rate), 1.4, w, two)
+        return two[0] * 2.2 * (0.65 + 0.35 * math.sin(TAU * z[g + 14]))
+    }
+    if kind == METAL {
+        if c == 1 { return z[g + 22] }
+        y = 0.0
+        for (k = 0; k < 6; k = k + 2) {
+            z[g + 15 + k] = wrap(z[g + 15 + k] + BELLS[k] / rate)
+            z[g + 16 + k] = wrap(z[g + 16 + k] + BELLS[k + 1] / rate)
+            if (z[g + 15 + k] < 0.5) == (z[g + 16 + k] < 0.5) { y = y + 0.3 } else { y = y - 0.3 }
+        }
+        z[g + 22] = y
+        return y
+    }
+    if kind == DIGITAL {
+        if c == 0 {
+            z[g + 23] = z[g + 23] + 4000.0 / rate
+            if z[g + 23] >= 1.0 { z[g + 23] = z[g + 23] - 1.0  z[g + 21] = w  z[g + 22] = random(z, g + 1) }
+        }
+        return z[g + 21 + c]
+    }
+    if kind == CRACKLE {
+        if 0.5 + 0.5 * random(z, g + c) < 40.0 / rate { z[g + 24 + c] = 1.6 * w }
+        y = z[g + 24 + c]
+        z[g + 24 + c] = y * 0.55
+        return y
+    }
+    return w * 0.6
+}
+
+_noise(z: float[], g: int, p: float[], level: float, l: float[], r: float[], n: int, rate: float) {
+    kind = _pick(p[NOISE_TYPE])
+    colour = p[NOISE + 1]
+    dark = colour <= 0.5
+    hz = 30.0 * math.pow(2.0, (colour - 0.5) * 14.0)
+    lift = 1.0 + 2.0 * (colour - 0.5)
+    if dark { hz = 150.0 * math.pow(2.0, colour * 14.0)  lift = 1.0 }
+    a = _share(hz, rate)
+    two = make([]float, 2)
+    for (i = 0; i < n; i++) {
+        z[g + 14] = wrap(z[g + 14] + 3.3 / rate)
+        x = _hiss(z, g, kind, 0, rate, two)
+        y = _hiss(z, g, kind, 1, rate, two)
+        y = x + p[NOISE_WIDTH] * (y - x)
+        lx = _low(z, g + 26, x, a)
+        ly = _low(z, g + 27, y, a)
+        if !dark { lx = (x - lx) * lift  ly = (y - ly) * lift }
+        l[i] = l[i] + level * lx
+        r[i] = r[i] + level * ly
+    }
+}
+
+// ── Filters ────────────────────────────────────────────────────────────────
+
+_share(hz: float, rate: float) -> float { return 1.0 - math.exp(-TAU * clamp(hz, 1.0, 0.49 * rate) / rate) }
+_low(z: float[], at: int, x: float, a: float) -> float { y = z[at] + a * (x - z[at])  z[at] = y  return y }
+
+_svf(z: float[], s: int, g: float, k: float, x: float, out: float[]) -> float {
+    v3 = x - z[s + 1]
+    v1 = (z[s] + g * v3) / (1.0 + g * (g + k))
+    v2 = z[s + 1] + g * v1
+    z[s] = 2.0 * v1 - z[s]
+    z[s + 1] = 2.0 * v2 - z[s + 1]
+    out[0] = v1
+    out[1] = x - k * v1 - v2
+    return v2
+}
+
+// Four poles in a ring that bends what goes round it.
+_ladder(z: float[], s: int, g: float, k: float, x: float) -> float {
+    a = g / (1.0 + g)
+    b = 1.0 - a
+    held = b * (a * a * a * z[s] + a * a * z[s + 1] + a * z[s + 2] + z[s + 3])
+    y = dsp.tanh_((x - k * held) / (1.0 + k * a * a * a * a))
+    for (i = 0; i < 4; i++) {
+        v = a * (y - z[s + i])
+        y = v + z[s + i]
+        z[s + i] = y + v
+    }
+    return y
+}
+
+// ── A voice ────────────────────────────────────────────────────────────────
+
+_note_hz(note: float) -> float { return 440.0 * math.pow(2.0, (note - 69.0) / 12.0) }
+
+// What moves it, looked at for the next `n` frames.
+_look(z: float[], v: int, p: float[], rs: float[], src: float[], m: float[], n: int, now: Now, beat: float) {
+    rate = now.rate
+    secs = n / rate
+    for (k = 0; k < 2; k++) {
+        at = LFO + k * LFO_STRIDE
+        ph = z[v + W_PHASE + k]
+        again = p[at + 4] >= 0.5
+        next = ph
+        if p[at + 2] >= 0.5 && now.playing && !again && z[v + W_RATE + k] == 0.0 { next = wrap(beat / NOTES[_pick(p[at + 3])] + 0.000000001) }
+        else { next = wrap(ph + math.min_float(1.0, _wave_hz(p, k, now.bpm) * math.pow(2.0, z[v + W_RATE + k]) * secs)) }
+        if next < ph { z[v + W_A + k] = z[v + W_B + k]  z[v + W_B + k] = random(z, v + ROLL) }
+        z[v + W_PHASE + k] = next
+        in_ = 1.0
+        if p[at + 5] > 0.0 { in_ = math.min_float(1.0, z[v + SINCE] / p[at + 5]) }
+        shape = _pick(p[at])
+        x = z[v + W_A + k]
+        if shape == 6 { x = x + (z[v + W_B + k] - x) * (0.5 - 0.5 * math.cos(TAU / 2.0 * next)) }
+        if shape < 5 { x = lfo_wave(shape, next) }
+        z[v + W_VALUE + k] = x * _unit(p[at + 6] + z[v + W_DEPTH + k]) * in_
+    }
+    _sources(z, p, v, src)
+    _moved(rs, src, m)
+    z[v + W_RATE] = m[18]
+    z[v + W_RATE + 1] = m[19]
+    z[v + W_DEPTH] = m[20]
+    z[v + W_DEPTH + 1] = m[21]
+    z[v + SINCE] = z[v + SINCE] + secs
+
+    if p[GLIDE] > 0.0 { z[v + PITCH] = z[v + PITCH] + (z[v + TO] - z[v + PITCH]) * (1.0 - math.exp(-3.0 * secs / p[GLIDE])) } else { z[v + PITCH] = z[v + TO] }
+    base = z[v + PITCH] + m[1]
+    layers = _pick(p[UNISON]) + 1
+    detune = _unit(p[UNISON + 1] + m[17])
+    norm = 1.4142135623730951 / math.sqrt(layers * 1.0)
+    hz1 = _note_hz(base + 12.0 * (p[OSC1 + 2] - 2.0) + p[OSC1 + 3] - 12.0 + p[OSC1 + 4] * 0.01 + m[2])
+    hz2 = _note_hz(base + 12.0 * (p[OSC2 + 2] - 2.0) + p[OSC2 + 3] - 12.0 + p[OSC2 + 4] * 0.01 + m[3])
+    for (u = 0; u < layers; u++) {
+        if 0.5 + 0.5 * random(z, v + ROLL) < 2.0 * secs { z[v + STRAY_TO + u] = random(z, v + ROLL) * p[DRIFT] * 0.15 }
+        z[v + STRAY + u] = z[v + STRAY + u] + (z[v + STRAY_TO + u] - z[v + STRAY + u]) * math.min_float(1.0, 3.0 * secs)
+        x = 0.0
+        if layers > 1 { x = 2.0 * u / (layers - 1.0) - 1.0 }
+        ratio = math.pow(2.0, (x * detune * detune * 0.6 + z[v + STRAY + u]) / 12.0)
+        z[v + STEP + u] = math.min_float(0.45, hz1 * ratio / rate)
+        z[v + STEP + DEEP + u] = math.min_float(0.45, hz2 * ratio / rate)
+        side = (x * p[UNISON + 2] + 1.0) * TAU / 8.0
+        z[v + SIDE_L + u] = norm * math.cos(side)
+        z[v + SIDE_R + u] = norm * math.sin(side)
+    }
+    z[v + SHAPE] = _unit(p[OSC1 + 1] + m[4])
+    z[v + SHAPE + 1] = _unit(p[OSC2 + 1] + m[5])
+    z[v + LEVEL] = _unit(p[OSC1 + 5] + m[6])
+    z[v + LEVEL + 1] = _unit(p[OSC2 + 5] + m[7])
+    cross = _unit(p[CROSS] + m[8])
+    z[v + BY_OTHER] = cross * cross * 0.4
+    z[v + SUB_LEVEL] = _unit(p[SUB] + m[9])
+    z[v + SUB_STEP] = math.min_float(0.45, _note_hz(base + p[SUB_TUNE] - 24.0) / rate)
+    z[v + HISS] = _unit(p[NOISE] + m[10])
+
+    hard = z[v + VELOCITY]
+    octaves = p[FILTER + 4] * (z[v + PITCH] - 60.0) / 12.0 + p[FILTER + 5] * (1.0 - p[FILTER + 6] * (1.0 - hard)) * z[v + E_LEVEL] * 7.0 + m[11]
+    fc = clamp(p[FILTER + 1] * math.pow(2.0, octaves), 20.0, math.min_float(20000.0, 0.45 * rate))
+    res = _unit(p[FILTER + 2] + m[12])
+    drive = _unit(p[FILTER + 3] + m[13])
+    z[v + F_G] = math.tan(TAU / 2.0 * fc / rate)
+    z[v + F_PRE] = 1.0 + 5.0 * drive
+    if _pick(p[FILTER]) == 0 {
+        z[v + F_K] = 4.0 * res
+        z[v + F_POST] = (1.0 + 2.0 * res) / (1.0 + 1.5 * drive)
+    } else {
+        z[v + F_K] = math.max_float(0.06, 2.0 - 1.94 * res)
+        z[v + F_POST] = 1.0 / (1.0 + 1.5 * drive)
+    }
+    hz = clamp(p[HIGH_PASS] * math.pow(2.0, m[14]), 10.0, 0.45 * rate)
+    z[v + HP] = 0.0
+    if hz > 10.5 { z[v + HP] = _share(hz, rate) }
+
+    g = 0.5 * (1.0 - p[AMP_VELOCITY] * (1.0 - hard)) * clamp(1.0 + m[15], 0.0, 2.0)
+    if z[v + PRIMED] == 0.0 { z[v + GAIN] = g  z[v + PRIMED] = 1.0 }
+    z[v + GAIN_STEP] = (g - z[v + GAIN]) / n
+    side = (clamp(m[16], -1.0, 1.0) + 1.0) * TAU / 8.0
+    z[v + PAN_L] = 1.4142135623730951 * math.cos(side)
+    z[v + PAN_R] = 1.4142135623730951 * math.sin(side)
+}
+
+// Adds `n` frames of it, 16 at the most, to l and r.
+_sound(z: float[], v: int, p: float[], amp: float[], env: float[], l: float[], r: float[], n: int, rate: float, w: float[][]) {
+    bl = w[0]
+    br = w[1]
+    b1 = w[2]
+    b2 = w[3]
+    two = w[4]
+    for (i = 0; i < n; i++) { bl[i] = 0.0  br[i] = 0.0 }
+    l1 = z[v + LEVEL]
+    l2 = z[v + LEVEL + 1]
+    by = z[v + BY_OTHER]
+    for (u = 0; u < _pick(p[UNISON]) + 1; u++) {
+        if l2 > 0.0 || by > 0.0 { _osc(z, v + OSC + (DEEP + u) * 5, _pick(p[OSC2]), z[v + SHAPE + 1], z[v + STEP + DEEP + u], b1, 0.0, b2, n) }
+        if l1 > 0.0 { _osc(z, v + OSC + u * 5, _pick(p[OSC1]), z[v + SHAPE], z[v + STEP + u], b2, by, b1, n) }
+        for (i = 0; i < n; i++) {
+            x = 0.0
+            if l1 > 0.0 { x = b1[i] * l1 }
+            if l2 > 0.0 { x = x + b2[i] * l2 }
+            bl[i] = bl[i] + x * z[v + SIDE_L + u]
+            br[i] = br[i] + x * z[v + SIDE_R + u]
+        }
+    }
+    if z[v + SUB_LEVEL] > 0.0 { _sub(z, v + SUB_P, _pick(p[SUB_WAVE]), p[SUB_SHAPE], z[v + SUB_STEP], z[v + SUB_LEVEL], bl, br, n) }
+    if z[v + HISS] > 0.0 { _noise(z, v + GRAIN, p, z[v + HISS], bl, br, n, rate) }
+    kind = _pick(p[FILTER])
+    pre = z[v + F_PRE]
+    post = z[v + F_POST]
+    a = z[v + HP]
+    for (i = 0; i < n; i++) {
+        z[v + GAIN] = z[v + GAIN] + z[v + GAIN_STEP]
+        g = _step(z, v + A_STAGE, amp) * z[v + GAIN]
+        _step(z, v + E_STAGE, env)
+        for (c = 0; c < 2; c++) {
+            x = bl[i]
+            if c == 1 { x = br[i] }
+            s = v + POLES + c * 9            // the ladder's four or the filter's two; the drive's; the high-pass's two
+            if kind == 0 { x = _ladder(z, s, z[v + F_G], z[v + F_K], x * pre) * post } else {
+                if pre > 1.0 { x = _driven(z, s + 4, x * pre) }
+                low = _svf(z, s, z[v + F_G], z[v + F_K], x * post, two)
+                x = low
+                if kind == 2 { x = two[0] * z[v + F_K] }
+                if kind == 3 { x = two[1] }
+                if kind == 4 { x = low + two[1] }
+            }
+            if a > 0.0 { x = x - _low(z, s + 5, x, a)  x = x - _low(z, s + 6, x, a) }
+            if c == 0 { l[i] = l[i] + x * g * z[v + PAN_L] } else { r[i] = r[i] + x * g * z[v + PAN_R] }
+        }
+    }
+    if z[v + A_STAGE] == 0.0 { z[v + ON] = 0.0  z[v + GATE] = 0.0  z[v + E_STAGE] = 0.0  z[v + E_LEVEL] = 0.0 }
+}
+_driven(z: float[], s: int, x: float) -> float {
+    was = z[s]
+    z[s] = x
+    if math.abs_float(x - was) > 0.0001 { return (dsp.log_cosh(x) - dsp.log_cosh(was)) / (x - was) }
+    return dsp.tanh_(0.5 * (x + was))
+}
+
+// ── Keys ───────────────────────────────────────────────────────────────────
+
+const POLY: int = 0
+const MONO: int = 1
+const LIVE_KEY: int = 128
+
+_start(z: float[], i: int, p: float[], note: int, hard: float, live: float, slides: bool) {
+    v = FIRST + i * V
+    z[ORDER] = z[ORDER] + 1.0
+    if z[v + ON] == 0.0 {
+        for (k = 0; k < V; k++) { z[v + k] = 0.0 }
+        z[v + ROLL] = z[ORDER] * 7919.0
+        scatter = _pick(p[UNISON]) > 0 || p[DRIFT] > 0.0
+        for (k = 0; k < DEEP * 2; k++) {
+            s = v + OSC + k * 5
+            z[s + 1] = 0.37
+            z[s + 2] = 0.71
+            if scatter { for (j = 0; j < 3; j++) { z[s + j] = 0.5 + 0.4999999 * random(z, v + ROLL) } }
+        }
+        z[v + GRAIN] = z[ORDER] * 104729.0 + 1.0
+        z[v + GRAIN + 1] = z[ORDER] * 224737.0 + 7.0
+    }
+    z[v + ON] = 1.0
+    z[v + GATE] = 1.0
+    z[v + NOTE] = note * 1.0
+    z[v + LIVE] = live
+    z[v + VELOCITY] = hard
+    z[v + BORN] = z[ORDER]
+    z[v + TO] = note * 1.0
+    z[v + PITCH] = note * 1.0
+    if slides && z[PLAYED] > 0.0 { z[v + PITCH] = z[LAST] }
+    z[v + SINCE] = 0.0
+    z[v + A_STAGE] = 1.0
+    z[v + E_STAGE] = 1.0
+    z[v + CHANCE] = random(z, v + ROLL)
+    for (k = 0; k < 2; k++) {
+        z[v + W_PHASE + k] = z[FREE + k]
+        if p[LFO + k * LFO_STRIDE + 4] >= 0.5 { z[v + W_PHASE + k] = 0.0 }
+        z[v + W_A + k] = random(z, v + ROLL)
+        z[v + W_B + k] = random(z, v + ROLL)
+        z[v + W_RATE + k] = 0.0
+        z[v + W_DEPTH + k] = 0.0
+    }
+    z[NEWEST] = v * 1.0
+}
+_release(z: float[], v: int) {
+    z[v + GATE] = 0.0
+    if z[v + A_STAGE] > 0.0 { z[v + A_STAGE] = 3.0 }
+    if z[v + E_STAGE] > 0.0 { z[v + E_STAGE] = 3.0 }
+}
+
+// Of the keys that are down, the one that one voice plays: the last, lowest or highest.
+_chosen(z: float[], p: float[]) -> int {
+    n = z[DOWN] as int
+    if n == 0 { return -1 }
+    best = z[KEYS + n - 1] as int % LIVE_KEY
+    for (i = 0; i < n; i++) {
+        k = z[KEYS + i] as int % LIVE_KEY
+        if _pick(p[PRIORITY]) == 1 { best = math.min_int(best, k) }
+        if _pick(p[PRIORITY]) == 2 { best = math.max_int(best, k) }
+    }
+    return best
+}
+_lift(z: float[], key: int) {
+    kept = 0
+    for (i = 0; i < z[DOWN]; i++) { if z[KEYS + i] as int != key { z[KEYS + kept] = z[KEYS + i]  kept = kept + 1 } }
+    z[DOWN] = kept * 1.0
+}
+
+_down(z: float[], p: float[], h: Hit) {
+    mode = _pick(p[VOICE_MODE])
+    hard = h.velocity / 127.0
+    live = 0.0
+    key = h.pitch
+    if h.live { live = 1.0  key = key + LIVE_KEY }
+    slides = p[GLIDE] > 0.0
+    if mode == POLY {
+        // The same note's, or a free one, or the softest let go of, or the oldest.
+        pick = -1
+        for (i = 0; i < VOICES && pick < 0; i++) { v = FIRST + i * V  if z[v + ON] > 0.0 && z[v + NOTE] as int == h.pitch { pick = i } }
+        for (i = 0; i < VOICES && pick < 0; i++) { if z[FIRST + i * V + ON] == 0.0 { pick = i } }
+        if pick < 0 {
+            quiet = 2.0
+            for (i = 0; i < VOICES; i++) { v = FIRST + i * V  if z[v + GATE] == 0.0 && z[v + A_LEVEL] < quiet { quiet = z[v + A_LEVEL]  pick = i } }
+        }
+        if pick < 0 { pick = 0  for (i = 1; i < VOICES; i++) { if z[FIRST + i * V + BORN] < z[FIRST + pick * V + BORN] { pick = i } } }
+        _start(z, pick, p, h.pitch, hard, live, slides)
+        z[LAST] = h.pitch * 1.0
+        z[PLAYED] = 1.0
+        return
+    }
+    held = z[DOWN] > 0.0
+    _lift(z, key)
+    if z[DOWN] >= 16.0 { for (i = 1; i < 16; i++) { z[KEYS + i - 1] = z[KEYS + i] }  z[DOWN] = 15.0 }
+    z[KEYS + z[DOWN] as int] = key * 1.0
+    z[DOWN] = z[DOWN] + 1.0
+    note = _chosen(z, p)
+    v = FIRST
+    if z[v + ON] == 0.0 { _start(z, 0, p, note, hard, live, mode == MONO && slides) }
+    else if mode == MONO || !held {
+        z[LAST] = z[v + PITCH]
+        z[PLAYED] = 1.0
+        _start(z, 0, p, note, hard, live, slides && (mode == MONO || held))
+    } else if note != z[v + NOTE] as int { _to(z, p, note) }
+    z[v + GATE] = 1.0
+    z[LAST] = note * 1.0
+    z[PLAYED] = 1.0
+}
+_to(z: float[], p: float[], note: int) {
+    z[FIRST + NOTE] = note * 1.0
+    z[FIRST + TO] = note * 1.0
+    if p[GLIDE] <= 0.0 { z[FIRST + PITCH] = note * 1.0 }
+}
+
+_up(z: float[], p: float[], pitch: int, live: bool) {
+    if _pick(p[VOICE_MODE]) == POLY {
+        for (i = 0; i < VOICES; i++) {
+            v = FIRST + i * V
+            if z[v + ON] > 0.0 && z[v + GATE] > 0.0 && z[v + NOTE] as int == pitch && (z[v + LIVE] > 0.0) == live { _release(z, v) }
+        }
+        return
+    }
+    key = pitch
+    if live { key = key + LIVE_KEY }
+    _lift(z, key)
+    if z[FIRST + ON] == 0.0 { return }
+    note = _chosen(z, p)
+    if note < 0 { _release(z, FIRST) } else if note != z[FIRST + NOTE] as int { _to(z, p, note)  z[LAST] = note * 1.0 }
+}
+
+// ── All of it ──────────────────────────────────────────────────────────────
+
+// `keeps` is 1 for each key that the song has held since before now.
+play_synth(d: Device, z: float[], dl: float[], dr: float[], hits: Hit[], keeps: int[], l: float[], b: float[], n: int, now: Now) {
+    rate = now.rate
+    p = _values(d)
+    rs = _routes(p)
+    amp = _env(p, AMP, rate)
+    env = _env(p, ENV2, rate)
+    mode = _pick(p[VOICE_MODE])
+    first = fresh(z)
+    if first { z[MODE] = mode * 1.0 }
+    if z[MODE] as int != mode {
+        for (i = 0; i < VOICES; i++) { if z[FIRST + i * V + GATE] > 0.0 { _release(z, FIRST + i * V) } }
+        z[DOWN] = 0.0
+        z[MODE] = mode * 1.0
+    }
+    // A key that the song does not hold any more, whatever became of it, is let go.
+    if mode == POLY {
+        for (i = 0; i < VOICES; i++) { v = FIRST + i * V  if z[v + GATE] > 0.0 && z[v + LIVE] == 0.0 && keeps[z[v + NOTE] as int] == 0 { _release(z, v) } }
+    } else {
+        for (i = z[DOWN] as int - 1; i >= 0; i--) { k = z[KEYS + i] as int  if k < LIVE_KEY && keeps[k] == 0 { _up(z, p, k, false) } }
+    }
+    src = make([]float, SOURCE_COUNT)
+    m = make([]float, TARGET_COUNT)
+    w = make([]float[], 5)
+    for (i = 0; i < 5; i++) { w[i] = make([]float, EVERY) }
+    fx = make([]float, FX_PARAMS)
+    volume = 0.0
+    if p[VOLUME] > -36.0 { volume = gain_of(p[VOLUME]) }
+    dsp.set(z, 1, volume, first)
+    smooth = pole(20.0, rate)
+    fx_line = polyfx.fx_line(rate)
+    top = 0.0
+    done = 0
+    next = 0
+    while done < n {
+        while next < hits.len {
+            h = hits[next]
+            if h.at > done { break }
+            if h.velocity > 0 {
+                _down(z, p, h)
+                z[AWAKE] = 1.0
+                v = z[NEWEST] as int
+                // One begun between two looks is looked at for what is left.
+                if z[COUNT] > 0.0 { _look(z, v, p, rs, src, m, z[COUNT] as int, now, now.beat + done / rate * now.bpm / 60.0) }
+            } else { _up(z, p, h.pitch, h.live) }
+            next = next + 1
+        }
+        beat = now.beat + done / rate * now.bpm / 60.0
+        looks = z[COUNT] == 0.0
+        if looks {
+            z[COUNT] = EVERY * 1.0
+            for (i = 0; i < VOICES; i++) { v = FIRST + i * V  if z[v + ON] > 0.0 { _look(z, v, p, rs, src, m, EVERY, now, beat) } }
+        }
+        k = math.min_int(n - done, z[COUNT] as int)
+        if next < hits.len { h = hits[next]  k = math.min_int(k, h.at - done) }
+        x = l[done..done + k]
+        y = b[done..done + k]
+        for (i = 0; i < k; i++) { x[i] = 0.0  y[i] = 0.0 }
+        any = false
+        for (i = 0; i < VOICES; i++) { v = FIRST + i * V  if z[v + ON] > 0.0 { any = true  _sound(z, v, p, amp, env, x, y, k, rate, w) } }
+        for (j = 0; j < 2; j++) {
+            z[FREE + j] = wrap(z[FREE + j] + _wave_hz(p, j, now.bpm) * k / rate)
+            if now.playing && p[LFO + j * LFO_STRIDE + 2] >= 0.5 { z[FREE + j] = wrap((beat + k / rate * now.bpm / 60.0) / NOTES[_pick(p[LFO + j * LFO_STRIDE + 3])]) }
+        }
+        if z[AWAKE] > 0.0 {
+            if looks { _sources(z, p, _speaker(z), src)  _moved(rs, src, m)  for (i = 0; i < TARGET_COUNT; i++) { z[SYNTH_SAID + SAID_MOVED + i] = m[i] } }
+            _effects(z, dl, dr, fx_line, p, fx, x, y, k, Clock { rate: rate, bpm: now.bpm, beat: beat, playing: now.playing })
+            loud = 0.0
+            for (i = 0; i < k; i++) { loud = math.max_float(loud, math.max_float(math.abs_float(x[i]), math.abs_float(y[i]))) }
+            z[QUIET] = z[QUIET] + k
+            if any || loud >= 0.000002 { z[QUIET] = 0.0 }
+            // Past the longest echo there is nothing more to come.
+            if z[QUIET] > 4.5 * rate { z[AWAKE] = 0.0  for (i = 0; i < 4; i++) { z[SLOTS + i * FX_Z] = 0.0 } }
+        }
+        for (i = 0; i < k; i++) {
+            g = glide(z, 1, volume, smooth)
+            x[i] = x[i] * g
+            y[i] = y[i] * g
+            top = math.max_float(top, math.max_float(math.abs_float(x[i]), math.abs_float(y[i])))
+        }
+        z[COUNT] = z[COUNT] - k
+        done = done + k
+    }
+    _say(z, p, top)
+}
+
+// The voice that the effects go by, and the window: the newest that sounds.
+_speaker(z: float[]) -> int {
+    v = z[NEWEST] as int
+    if v >= FIRST { if z[v + ON] > 0.0 { return v } }
+    best = -1
+    for (i = 0; i < VOICES; i++) { v = FIRST + i * V  if z[v + ON] > 0.0 { if best < 0 { best = v } else if z[v + BORN] > z[best + BORN] { best = v } } }
+    return best
+}
+
+_effects(z: float[], dl: float[], dr: float[], line: int, p: float[], fx: float[], l: float[], r: float[], n: int, k: Clock) {
+    def = devices.find("synth-v2")
+    for (s = 0; s < 4; s++) {
+        base = FX + s * FX_STRIDE
+        for (i = 0; i < FX_PARAMS; i++) { fx[i] = p[base + i] }
+        by = z[SYNTH_SAID + SAID_MOVED + 22 + s]
+        if by != 0.0 { fx[2] = _unit(fx[2] + by) }
+        by = z[SYNTH_SAID + SAID_MOVED + 26 + s]
+        if by != 0.0 {
+            int i = polyfx.AMOUNTS[_pick(fx[0])]
+            r_ = devices.param_at(def, base + i)
+            fx[i] = devices.value_at(r_, devices.norm_of(r_, fx[i]) + by)
+        }
+        polyfx.run_fx(z, SLOTS + s * FX_Z, dl, dr, s * line, fx, l, r, n, k)
+    }
+}
+
+_say(z: float[], p: float[], top: float) {
+    s = SYNTH_SAID
+    z[s] = 0.0
+    for (i = 0; i < VOICES; i++) { z[s] = z[s] + z[FIRST + i * V + ON] }
+    v = _speaker(z)
+    z[s + 1] = 0.0
+    z[s + 2] = 0.0
+    if v >= 0 { z[s + 1] = z[v + A_LEVEL]  z[s + 2] = z[v + E_LEVEL] }
+    for (k = 0; k < 2; k++) {
+        z[s + SAID_LFO + k] = _free_wave(z, p, k)
+        z[s + SAID_LFO + 2 + k] = z[FREE + k]
+        if v >= 0 { z[s + SAID_LFO + k] = z[v + W_VALUE + k]  z[s + SAID_LFO + 2 + k] = z[v + W_PHASE + k] }
+    }
+    for (i = 0; i < 4; i++) { for (j = 0; j < 3; j++) { z[s + SAID_FX + i * 3 + j] = z[SLOTS + i * FX_Z + 1 + j] } }
+    z[s + SAID_LEVEL] = dsp.db_of(top)
+}

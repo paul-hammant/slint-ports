@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// routes.ae: how Synth V2's own modulation is set out: which source moves what and by
+// how much, and which macro has which parameter; the names, and what a knob is to them.
+
+exports (
+    ROUTES, MAPS, SOURCES, TARGETS, DEPTHS, MOD, FX, FX_STRIDE, VOLUME, WHEEL, MACRO, MACRO_NAMES_, MAP, PRESET_, NOISE_TYPE, SUB_SHAPE, NOISE_WIDTH,
+    LATE, SUB_TUNE, PRIORITY, SUB_WAVE, VOICE_MODE, LAST_EARLY, FX_AMOUNTS, swings, target_of, reach_of, mapped_param, map_choice, may_map, Route, routes_of
+)
+
+import core.devices
+import core.devices (ParamDef, Taper, Format)
+import core.model (Device)
+import std.math
+import std.string
+
+const ROUTES: int = 32
+const MAPS: int = 16
+const SOURCES[] = ["None", "Env 2", "Amp Env", "LFO 1", "LFO 2", "Velocity", "Key", "Mod Wheel", "Aftertouch", "Random"]
+const TARGETS[] = [
+    "None", "Pitch", "Osc 1 Pitch", "Osc 2 Pitch", "Osc 1 Shape", "Osc 2 Shape", "Osc 1 Level", "Osc 2 Level", "Cross FM", "Sub Level", "Noise Level",
+    "Cutoff", "Resonance", "Filter Drive", "High-pass", "Amp", "Pan", "Unison Detune", "LFO 1 Rate", "LFO 2 Rate", "LFO 1 Depth", "LFO 2 Depth",
+    "FX 1 Mix", "FX 2 Mix", "FX 3 Mix", "FX 4 Mix", "FX 1 Amount", "FX 2 Amount", "FX 3 Amount", "FX 4 Amount"
+]
+// How far one moves at an amount of 1: semitones of a pitch, octaves of a frequency,
+// or shares of its travel.
+const DEPTHS[] = [0.0, 24.0, 24.0, 24.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 8.0, 1.0, 1.0, 6.0, 1.0, 1.0, 1.0, 4.0, 4.0,
+    1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+const MOVED[] = ["", "", "osc1_semi", "osc2_semi", "osc1_shape", "osc2_shape", "osc1_level", "osc2_level", "cross_fm", "sub_level", "noise_level",
+    "cutoff", "resonance", "filter_drive", "high_pass", "", "", "unison_detune", "lfo1_rate", "lfo2_rate", "lfo1_depth", "lfo2_depth"]
+const FX_AMOUNTS[] = ["tape_drive", "distortion_drive", "bitcrusher_downsample", "chorus_depth", "flanger_depth", "phaser_depth", "filter_cutoff",
+    "delay_feedback", "reverb_size", "compressor_threshold", "widener_width"]
+
+// Where its parameters are among each other, in core.devices: which the engine goes by,
+// and a file's mappings.
+const MOD: int = 51                      // source, target, amount and on, for each
+const VOICE_MODE: int = 179              // and glide, the bend's range, drift
+const FX: int = 183
+const FX_STRIDE: int = 79
+const VOLUME: int = 499
+const WHEEL: int = 500
+const MACRO: int = 501
+const MACRO_NAMES_: int = 509
+const MAP: int = 517                     // macro, parameter, from and to, for each
+const PRESET_: int = 581
+const NOISE_TYPE: int = 582
+const SUB_SHAPE: int = 584
+const NOISE_WIDTH: int = 585
+const LATE: int = 586
+const SUB_TUNE: int = 602
+const PRIORITY: int = 603
+const SUB_WAVE: int = 604
+const LAST_EARLY: int = 500
+
+// Whether a source goes both ways.
+swings(source: int) -> bool { return source == 3 || source == 4 || source == 6 || source == 9 }
+
+// The target that a parameter is, 0 for none: an effect's amount is the one that its
+// kind has.
+target_of(d: Device, param: string) -> int {
+    for (i = 1; i < MOVED.len; i++) { if MOVED[i] == param { return i } }
+    if string.starts_with(param, "fx") == 0 { return 0 }
+    for (k = 0; k < 4; k++) {
+        if param == "fx${k + 1}_mix" { return 22 + k }
+        if param == "fx${k + 1}_${FX_AMOUNTS[(d.params[FX + k * FX_STRIDE].value + 0.5) as int]}" { return 26 + k }
+    }
+    return 0
+}
+
+struct Route { slot: int  source: int  target: int  amount: float  on: bool }
+routes_of(d: Device) -> Route[] {
+    Route[] out = []
+    for (k = 0; k < ROUTES; k++) {
+        at = MOD + k * 4
+        r = Route { slot: k, source: (d.params[at].value + 0.5) as int, target: (d.params[at + 1].value + 0.5) as int, amount: d.params[at + 2].value, on: d.params[at + 3].value >= 0.5 }
+        if r.source > 0 && r.target > 0 { out.push(r) }
+    }
+    return out
+}
+
+// An offset of a target as a share of its parameter's travel.
+reach_of(target: int, r: ParamDef, by: float) -> float {
+    if target == 2 || target == 3 { return by * DEPTHS[target] / (r.hi - r.lo) }
+    if r.taper == Taper.Log && target < 22 { return by * DEPTHS[target] * 0.6931471805599453 / math.log(r.hi / r.lo) }
+    return by
+}
+
+// The parameter that a mapping's two choices name, by its place, or -1.
+mapped_param(early: int, late: int) -> int {
+    if late > 0 {
+        i = NOISE_TYPE - 1 + late
+        if i > SUB_WAVE { return -1 }
+        return i
+    }
+    if early > 0 && early <= LAST_EARLY + 1 { return early - 1 }
+    return -1
+}
+// And the two that name one.
+map_choice(param: int) -> (int, int) {
+    if param <= LAST_EARLY { return param + 1, 0 }
+    return 0, param - NOISE_TYPE + 1
+}
+// Those that turn, but for the macros themselves.
+may_map(def: int, param: int) -> bool {
+    r = devices.param_at(def, param)
+    return r.format != Format.Choice && r.format != Format.Whole && r.page != devices.HIDDEN && (param < MACRO || param > PRESET_)
+}

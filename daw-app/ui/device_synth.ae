@@ -1,0 +1,210 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// device_synth.ae: the pictures of Synth V2's card, one to a page; its routes and its
+// macros' mappings as lists; and about a knob, how far its routes move it.
+
+exports ( synth_picture, synth_reach )
+
+import core.devices
+import core.devices (ParamDef)
+import core.model (Device)
+import core.routes
+import core.routes (FX, FX_STRIDE, MOD, MAP, LATE, MAPS, ROUTES)
+import engine.dsp (val, choice, on, clamp)
+import engine.lfo (lfo_wave)
+import engine.polysynth
+import scenekit.paint
+import scenekit.scene
+import scenekit.scene (element, wash, tint, line_at, circle, arc_at, text_in, text_at, text_elided, touch_area, clicked, dragged)
+import std.math
+import ui.device_sample (envelope_picture, curve_of_filter)
+import ui.icons
+import ui.routing
+import ui.studio
+import ui.studio (Studio)
+import ui.tokens
+import ui.widgets (icon_button)
+
+const WELL: int = 0x17181b
+const FAINT: int = 0x8e8f93
+
+synth_picture(_ctx: ptr, st: *Studio, d: Device, page: string, band: int, x: float, y: float, w: float, h: float, hex: int) {
+    if page == "Amp" { envelope_picture(_ctx, st, d, "amp_attack", "amp_decay", "amp_sustain", "amp_release", x, y, w, h, hex)  return }
+    if page == "Env 2" { envelope_picture(_ctx, st, d, "env2_attack", "env2_decay", "env2_sustain", "env2_release", x, y, w, h, hex)  return }
+    element(_ctx, x, y, w, h) {
+        wash(0.0, 0.0, w, h, 4.0, WELL, 1.0)
+        if page == "Osc" { _cycle(d, band, w, h, hex) }
+        if page == "Mix" { _levels(d, w, h, hex) }
+        if page == "Filter" { curve_of_filter(st, d, _kind(d), val(d, "cutoff"), val(d, "resonance"), "cutoff", "resonance", w, h, hex) }
+        if page == "LFO" { _lfo(d, band, studio.said_by(st, d), w, h, hex) }
+        if page == "FX" { _slots(st, d, band, w, h, hex) }
+        if page == "Voice" { _voices(studio.said_by(st, d), w, h, hex) }
+        if page == "Matrix" { _matrix(st, d, band, w, h, hex) }
+        if page == "Macros" || page == "Names" { _maps(st, d, w, h, hex) }
+    }
+}
+
+// The sampler's kinds of filter, for the picture they share: its own first is as steep.
+_kind(d: Device) -> int {
+    k = choice(d, "filter_type")
+    if k == 0 { return 1 }
+    if k == 1 { return 0 }
+    if k == 2 { return 3 }
+    if k == 3 { return 2 }
+    return 4
+}
+
+_cycle(_ctx: ptr, d: Device, band: int, w: float, h: float, hex: int) {
+    line_at(_ctx, 4.0, h / 2.0, w - 4.0, h / 2.0, 0.5, tokens.WHITE, 0.08)
+    n = 240
+    ys = polysynth.osc_shape(choice(d, "osc${band + 1}_wave"), val(d, "osc${band + 1}_shape"), n)
+    a = 0.35 + 0.65 * val(d, "osc${band + 1}_level")
+    for (i = 1; i < 2 * n; i++) { line_at(_ctx, w * (i - 1.0) / (2.0 * n), h / 2.0 - ys[(i - 1) % n] * a * h * 0.34, w * i / (2.0 * n), h / 2.0 - ys[i % n] * a * h * 0.34, 1.5, hex, 1.0) }
+}
+
+const HEARD[] = ["Osc 1", "Osc 2", "Sub", "Noise"]
+const HEARD_BY[] = ["osc1_level", "osc2_level", "sub_level", "noise_level"]
+_levels(_ctx: ptr, d: Device, w: float, h: float, hex: int) {
+    for (i = 0; i < 4; i++) {
+        y = 10.0 + i * (h - 16.0) / 4.0
+        text_at(_ctx, 12.0, y + 6.0, HEARD[i], 9.0, paint.BOLD, FAINT)
+        wash(_ctx, 60.0, y, w - 76.0, 12.0, 3.0, tokens.WHITE, 0.06)
+        wash(_ctx, 60.0, y, math.max_float(2.0, (w - 76.0) * val(d, HEARD_BY[i])), 12.0, 3.0, hex, 0.8)
+    }
+}
+
+_lfo(_ctx: ptr, d: Device, band: int, said: float[], w: float, h: float, hex: int) {
+    shape = choice(d, "lfo${band + 1}_shape")
+    deep = math.max_float(0.05, val(d, "lfo${band + 1}_depth"))
+    line_at(_ctx, 4.0, h / 2.0, w - 4.0, h / 2.0, 0.5, tokens.WHITE, 0.08)
+    px = 0.0
+    py = h / 2.0
+    for (i = 0; i <= 240; i++) {
+        nx = w * i / 240.0
+        ny = h / 2.0 - lfo_wave(shape, i * 0.99999 / 120.0) * deep * (h / 2.0 - 8.0)
+        if i > 0 { line_at(_ctx, px, py, nx, ny, 1.5, hex, 1.0) }
+        px = nx
+        py = ny
+    }
+    if said.len > 0 && shape < 5 { circle(_ctx, w * said[polysynth.SAID_LFO + 2 + band] / 2.0, h / 2.0 - said[polysynth.SAID_LFO + band] * (h / 2.0 - 8.0), 3.6, tokens.WHITE) }
+}
+
+// The four in their order: pressed, one is shown.
+_slots(_ctx: ptr, st: *Studio, d: Device, band: int, w: float, h: float, hex: int) {
+    wide = (w - 20.0) / 4.0
+    def = devices.find(d.kind)
+    for (i = 0; i < 4; i++) {
+        lit = on(d, "fx${i + 1}_on")
+        if i > 0 { line_at(_ctx, 10.0 + i * wide - 8.0, h / 2.0, 10.0 + i * wide, h / 2.0, 1.0, tokens.WHITE, 0.3) }
+        element(_ctx, 10.0 + i * wide, 14.0, wide - 8.0, h - 28.0) {
+            ink = 0x26272b
+            if i == band { ink = 0x3a3c43 }
+            wash(0.0, 0.0, wide - 8.0, h - 28.0, 5.0, ink, 1.0)
+            if lit { wash(0.0, h - 31.0, (wide - 8.0) * val(d, "fx${i + 1}_mix"), 3.0, 1.5, hex, 1.0) }
+            colour = 0x6a6c72
+            if lit { colour = tokens.WHITE }
+            text_in(devices.choice_text(devices.param_at(def, FX + i * FX_STRIDE), choice(d, "fx${i + 1}_type")), 10.5, paint.BOLD, paint.CENTER, colour)
+            touch_area("${d.name} effect ${i + 1}") { clicked() callback { studio.turn_band(st, d.id, i) } }
+        }
+    }
+}
+
+_voices(_ctx: ptr, said: float[], w: float, h: float, hex: int) {
+    n = 0
+    if said.len > 0 { n = said[polysynth.SAID_VOICES] as int }
+    for (i = 0; i < 16; i++) {
+        a = 0.08
+        ink = tokens.WHITE
+        if i < n { a = 0.9  ink = hex }
+        wash(_ctx, 14.0 + i * (w - 28.0) / 16.0, h / 2.0 - 12.0, (w - 28.0) / 16.0 - 6.0, 24.0, 4.0, ink, a)
+    }
+}
+
+// All of its routes: pressed, one is shown.
+_matrix(_ctx: ptr, st: *Studio, d: Device, band: int, w: float, h: float, hex: int) {
+    wide = (w - 8.0) / 4.0
+    tall = (h - 6.0) / 8.0
+    for (k = 0; k < ROUTES; k++) {
+        at = MOD + k * 4
+        s = (d.params[at].value + 0.5) as int
+        t = (d.params[at + 1].value + 0.5) as int
+        text = "–"
+        ink = 0x505157
+        if s > 0 && t > 0 {
+            text = "${routes.SOURCES[s]} › ${routes.TARGETS[t]}  ${math.floor(d.params[at + 2].value * 100.0 + 0.5) as int}%"
+            ink = 0xd0d1d4
+            if d.params[at + 3].value < 0.5 { ink = 0x6a6c72 }
+        }
+        element(_ctx, 4.0 + k / 8 * wide, 3.0 + k % 8 * tall, wide - 4.0, tall - 1.0) {
+            if k == band { wash(0.0, 0.0, wide - 4.0, tall - 1.0, 3.0, tokens.WHITE, 0.14) }
+            text_at(4.0, tall / 2.0 - 0.5, "${k + 1}", 7.6, paint.BOLD, 0x6a6c72)
+            text_elided(20.0, tall / 2.0 - 0.5, wide - 44.0, text, 8.2, paint.BOLD, ink)
+            touch_area("${d.name} route ${k + 1}") { clicked() callback { studio.turn_band(st, d.id, k) } }
+            if s > 0 && t > 0 { icon_button(wide - 20.0, 0.0, tall - 1.0, icons.CLOSE, 7.0, 1.2, FAINT, false, "${d.name} drop route ${k + 1}") callback { routing.drop_route(st, d, k) } }
+        }
+    }
+}
+
+// What its macros have, and between where: either end of a bar is dragged.
+_maps(_ctx: ptr, st: *Studio, d: Device, w: float, h: float, hex: int) {
+    wide = (w - 8.0) / 4.0
+    tall = (h - 6.0) / 4.0
+    def = devices.find(d.kind)
+    n = 0
+    for (j = 0; j < MAPS; j++) {
+        at = MAP + j * 4
+        macro = (d.params[at].value + 0.5) as int
+        i = routes.mapped_param((d.params[at + 1].value + 0.5) as int, (d.params[LATE + j].value + 0.5) as int)
+        if macro == 0 || i < 0 { continue }
+        lo = d.params[at + 2].value
+        hi = d.params[at + 3].value
+        name = "${routing.macro_label(d, macro - 1)} › ${devices.full_label(devices.param_at(def, i))}"
+        element(_ctx, 4.0 + n / 4 * wide, 3.0 + n % 4 * tall, wide - 4.0, tall - 3.0) {
+            room = wide - 24.0
+            wash(0.0, 0.0, wide - 4.0, tall - 3.0, 4.0, tokens.WHITE, 0.05)
+            wash(room * math.min_float(lo, hi), 0.0, math.max_float(1.5, room * math.abs_float(hi - lo)), tall - 3.0, 2.0, hex, 0.3)
+            text_elided(6.0, tall / 2.0 - 1.5, room - 8.0, name, 8.6, paint.BOLD, 0xd0d1d4)
+            element(0.0, 0.0, room, tall - 3.0) {
+                touch_area("${d.name} mapping ${j + 1}") {
+                    dragged() callback |phase: int, mx: float, _my: float| {
+                        v = clamp(mx / room, 0.0, 1.0)
+                        if phase == scene.DRAG_START { st.eq_held = 0  if math.abs_float(v - hi) < math.abs_float(v - lo) { st.eq_held = 1 } }
+                        if phase == scene.DRAG_MOVE { routing.set_map_range(st, d, j, st.eq_held == 1, v) }
+                        if phase == scene.DRAG_END { studio.end_gesture(st) }
+                    }
+                }
+            }
+            icon_button(room, 0.0, 16.0, icons.CLOSE, 8.0, 1.3, FAINT, false, "${d.name} drop mapping ${j + 1}") callback { routing.drop_map(st, d, j) }
+        }
+        n = n + 1
+    }
+    if n == 0 { element(_ctx, 0.0, h / 2.0 - 10.0, w, 20.0) { text_in("Right-click a knob of the synth to map it to a macro", 9.6, paint.REGULAR, paint.CENTER, FAINT) } }
+}
+
+// About a knob whose middle is at cx, cy and which is turned to `norm`: how far its
+// routes may take it, and where they have it.
+synth_reach(_ctx: ptr, st: *Studio, d: Device, r: ParamDef, cx: float, cy: float, norm: float) {
+    if d.kind != "synth-v2" { return }
+    t = routes.target_of(d, r.id)
+    if t == 0 { return }
+    lo = 0.0
+    hi = 0.0
+    for one in routes.routes_of(d) {
+        if one.target == t && one.on {
+            far = routes.reach_of(t, r, one.amount)
+            hi = hi + math.max_float(0.0, far)
+            lo = lo + math.min_float(0.0, far)
+            if routes.swings(one.source) { hi = hi + math.max_float(0.0, -far)  lo = lo + math.min_float(0.0, -far) }
+        }
+    }
+    if hi - lo < 0.001 { return }
+    arc_at(_ctx, cx, cy, 18.6, -135.0 + 270.0 * clamp(norm + lo, 0.0, 1.0), -135.0 + 270.0 * clamp(norm + hi, 0.0, 1.0), 1.4, tokens.WHITE, 0.55)
+    said = studio.said_by(st, d)
+    if said.len == 0 { return }
+    if said[polysynth.SAID_VOICES] < 1.0 { return }
+    by = routes.reach_of(t, r, said[polysynth.SAID_MOVED + t] / routes.DEPTHS[t])
+    at = (-135.0 + 270.0 * clamp(norm + by, 0.0, 1.0)) * 0.017453292519943295
+    circle(_ctx, cx + 15.8 * math.sin(at), cy - 15.8 * math.cos(at), 2.0, tokens.WHITE)
+}

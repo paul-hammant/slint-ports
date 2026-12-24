@@ -63,6 +63,7 @@ play_sampler(kit: Kit, d: Device, z: float[], sounds: Source[], hits: Hit[], kee
         v = VOICES + i * VOICE
         if voices.is_on(z, v) && z[v + HELD] > 0.0 && z[v + LIVE] == 0.0 && keeps[z[v + NOTE] as int] == 0 { _up(d, z, z[v + NOTE] as int, count, 0.0) }
     }
+    for (i = z[DOWN] as int - 1; i >= 0; i--) { k = z[KEYS + i] as int  if k < 128 && keeps[k] == 0 { _lift(z, k) } }
     Manner[] ms = []
     if d.kind == "sampler-steam" { ms.push(_sampler_manner(d, now)) }
     if d.kind == "pad-sampler" { ms.push(_pad_manner(d, 0, now)) }
@@ -257,7 +258,7 @@ _sampler_down(d: Device, z: float[], count: int, m: Manner, sounds: Source[], h:
     if z[PLAYED] > 0.0 { glide = z[LAST] }
     if !on(d, "voicing") {               // one at a time
         limit = 1
-        _press(z, h.pitch)
+        _press(z, h.pitch, h.live)
         for (i = 0; i < count; i++) {
             v = VOICES + i * VOICE
             if voices.is_going(z, v) {
@@ -277,14 +278,15 @@ _up(d: Device, z: float[], pitch: int, count: int, live: float) {
         mode = choice(d, "mode")
         if !on(d, "voicing") {
             n = z[DOWN] as int
-            top = n > 0 && z[KEYS + n - 1] as int == pitch
+            top = n > 0 && z[KEYS + n - 1] as int % 128 == pitch
             _lift(z, pitch)
             n = z[DOWN] as int
             if top && n > 0 && mode != SLICE {           // back to the key that is down still
                 for (i = 0; i < count; i++) {
                     v = VOICES + i * VOICE
                     if voices.is_on(z, v) && z[v + STAGE] != RELEASE && z[v + NOTE] as int == pitch {
-                        voices.move_to(z, v, z[KEYS + n - 1] as int, z[KEYS + n - 1] - val(d, "root"))
+                        back = z[KEYS + n - 1] as int % 128
+                        voices.move_to(z, v, back, back - val(d, "root"))
                         return
                     }
                 }
@@ -298,16 +300,17 @@ _up(d: Device, z: float[], pitch: int, count: int, live: float) {
     }
 }
 
-// The keys that are down, the last one last.
-_press(z: float[], pitch: int) {
+// The keys that are down, the last one last; 128 more for one of a keyboard's.
+_press(z: float[], pitch: int, live: bool) {
     _lift(z, pitch)
     n = z[DOWN] as int
     if n == MOST_KEYS { for (i = 1; i < n; i++) { z[KEYS + i - 1] = z[KEYS + i] }  n = n - 1 }
     z[KEYS + n] = pitch * 1.0
+    if live { z[KEYS + n] = pitch + 128.0 }
     z[DOWN] = n + 1.0
 }
 _lift(z: float[], pitch: int) {
     kept = 0
-    for (i = 0; i < z[DOWN]; i++) { if z[KEYS + i] as int != pitch { z[KEYS + kept] = z[KEYS + i]  kept = kept + 1 } }
+    for (i = 0; i < z[DOWN]; i++) { if z[KEYS + i] as int % 128 != pitch { z[KEYS + kept] = z[KEYS + i]  kept = kept + 1 } }
     z[DOWN] = kept * 1.0
 }

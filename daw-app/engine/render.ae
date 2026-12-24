@@ -24,6 +24,7 @@ import engine.dsp
 import engine.dsp (Now)
 import engine.effects
 import engine.lfo
+import engine.polysynth
 import engine.sampler
 import engine.sampler (Hit)
 import engine.voices
@@ -145,22 +146,16 @@ note_hz(pitch: int) -> float { return 440.0 * math.pow(2.0, (pitch - 69) / 12.0)
 // One period over phase 0 to 1. `dt` is the phase a sample covers: the jumps
 // of a saw or a square are rounded over it, or they would alias.
 waveform(wave: int, phase: float, dt: float) -> float {
-    if wave == 0 { return 2.0 * phase - 1.0 - _blep(phase, dt) }
+    if wave == 0 { return 2.0 * phase - 1.0 - dsp.blep(phase, dt) }
     if wave == 1 {
         v = 1.0
         if phase >= 0.5 { v = -1.0 }
         half = phase + 0.5
         if half >= 1.0 { half = half - 1.0 }
-        return v + _blep(phase, dt) - _blep(half, dt)
+        return v + dsp.blep(phase, dt) - dsp.blep(half, dt)
     }
     if wave == 2 { return 1.0 - 4.0 * math.abs_float(phase - 0.5) }
     return math.sin(phase * TAU)
-}
-
-_blep(t: float, dt: float) -> float {
-    if t < dt { x = t / dt  return x + x - x * x - 1.0 }
-    if t > 1.0 - dt { x = (t - 1.0) / dt  return x * x + x + x + 1.0 }
-    return 0.0
 }
 
 // ── What is played live ────────────────────────────────────────────────────
@@ -335,6 +330,12 @@ _play_own(p: *Project, r: *Renderer, t: Track, from: long, l: float[], b: float[
     z = r.memory[mi].z
     keeps = make([]int, 128)
     hits = _hits(p, r, t, from, n, keeps)
+    if d.kind == "synth-v2" {
+        if hits.len == 0 && !polysynth.synth_rings(z) { return }
+        polysynth.play_synth(d, z, r.memory[mi].dl, r.memory[mi].dr, hits, keeps, l, b, n, now)
+        if polysynth.synth_rings(z) { r.ringing = true }
+        return
+    }
     // Nothing struck and nothing sounding is nothing to do.
     if hits.len == 0 && !sampler.rings(d.kind, z) { return }
     Source[] sounds = []

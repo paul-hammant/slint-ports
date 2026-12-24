@@ -31,10 +31,12 @@ import ui.device_chain (chain_face, name_menu, CHAIN_W)
 import ui.device_curve (curve_picture)
 import ui.device_face (face)
 import ui.device_live (live_face, has_live_face)
+import ui.device_synth (synth_picture, synth_reach)
 import ui.device_touch (eq_picture, step_picture)
 import ui.icons
 import ui.device_sample (sample_picture, pads_picture, envelope_picture, filter_picture, wave_picture, PADS_W)
 import ui.lanes (offer)
+import ui.routing
 import ui.sampling
 import ui.studio
 import ui.studio (Studio)
@@ -91,7 +93,7 @@ _frame(_ctx: ptr, x: float, w: float) -> ptr {
 
 // The knob, its value and its name.
 _knob_cell(_ctx: ptr, st: *Studio, track: long, x: float, y: float, d: Device, r: ParamDef, hex: int) {
-    v = model.param_value(d, r.id, r.start)
+    v, owner = routing.shown_value(d, r, model.param_value(d, r.id, r.start))
     id = d.id
     param = r.id
     if r.format == Format.Choice {
@@ -101,6 +103,7 @@ _knob_cell(_ctx: ptr, st: *Studio, track: long, x: float, y: float, d: Device, r
         origin = 0.0
         if r.lo < 0.0 && r.hi > 0.0 { origin = devices.norm_of(r, 0.0) }
         by, slot = _macro_on(st, track, id, param)
+        if owner != "" { by = owner  slot = 0 }
         turned = knob(_ctx, x + 15.0, y, 34.0, devices.norm_of(r, v), origin, hex, "${d.name} ${r.label}",
             |norm: float, phase: int| {
                 if by != "" { studio.say(st, "${r.label} is moved by ${by}")  studio.changed(st)  return }
@@ -110,10 +113,11 @@ _knob_cell(_ctx: ptr, st: *Studio, track: long, x: float, y: float, d: Device, r
             || { studio.set_param(st, id, param, r.start)  studio.end_gesture(st) })
         if devices.may_move(devices.find(d.kind), r) { offer(turned, st, track, automation.param_target(d, param)) }
         if slot >= 0 { circle(_ctx, x + 51.0, y + 3.0, 2.6, hex) }
+        synth_reach(_ctx, st, d, r, x + 32.0, y + 17.0, devices.norm_of(r, v))
         _reach(_ctx, st, track, d, param, x + 32.0, y + 17.0, devices.norm_of(r, v))
         element(_ctx, x - 4.0, y + 37.0, CELL + 8.0, 14.0) { text_in(devices.value_text(r, v), 9.6, paint.BOLD, paint.CENTER, tokens.TEXT) }
     }
-    element(_ctx, x - 4.0, y + 52.0, CELL + 8.0, 14.0) { text_in(r.label, 9.4, paint.REGULAR, paint.CENTER, 0xa6a8ad) }
+    element(_ctx, x - 4.0, y + 52.0, CELL + 8.0, 14.0) { text_in(routing.label_of(d, r), 9.4, paint.REGULAR, paint.CENTER, 0xa6a8ad) }
 }
 
 // The macro that has a knob, by name and which, or -1.
@@ -234,6 +238,7 @@ _shown(d: Device, def: int, page: string, band: int) -> int[] {
     int[] out = []
     for (k = 0; k < devices.param_count(def); k++) {
         r = devices.param_at(def, k)
+        if string.starts_with(r.page, page) == 0 { continue }
         n = devices.page_number(r)
         if devices.page_name(r) == page && (n == 0 || n == band + 1) && r.page != devices.HIDDEN && devices.applies(d, r) { out.push(k) }
     }
@@ -277,29 +282,33 @@ _strip(_ctx: ptr, st: *Studio, d: Device, def: int, w: float) {
 _card(_ctx: ptr, st: *Studio, t: Track, d: Device, at: int, count: int, x: float, hex: int) -> float {
     track = t.id
     def = devices.find(d.kind)
-    pages = devices.pages_of(def)
+    laid = studio.laid_out(st, def)
+    pages = laid.pages
     page = ""
+    many = 0
     turned = studio.page_of(st, d.id)
-    if turned < pages.len { page = pages[turned] }
-    many = devices.page_bands(def, page)
+    if turned < pages.len { page = pages[turned]  many = laid.bands[turned] }
     band = math.min_int(studio.band_of(st, d.id), math.max_int(many - 1, 0))
     shown = _shown(d, def, page, band)
     // As wide as its widest page, so that turning one moves nothing.
     n = shown.len
     most = 0
-    for p in pages { more = _shown(d, def, p, 0)  n = math.max_int(n, more.len)  most = math.max_int(most, devices.page_bands(def, p)) }
+    for bands in laid.bands { if bands <= 16 { most = math.max_int(most, bands) } }
+    synth = d.kind == "synth-v2"
+    // Those with many are as wide as they are told to be.
+    if !synth && d.kind != "shaper" && d.kind != "drum-rack" && d.kind != "character-eq" { for p in pages { more = _shown(d, def, p, 0)  n = math.max_int(n, more.len) } }
     drawn = d.kind == "channeleq" || d.kind == "character-eq"      // a curve to be dragged
     rows = 2
     plays = devices.sample_slots(def) > 0
-    if drawn || plays || d.kind == "lfo" || d.kind == "shaper" { rows = 1 }
+    if drawn || plays || synth || d.kind == "lfo" || d.kind == "shaper" { rows = 1 }
     cols = (n + rows - 1) / rows
     w = math.max_float(190.0, cols * CELL + 24.0)
     if d.kind == "channeleq" { w = 500.0 }
     if d.kind == "character-eq" { w = 580.0 }
     if d.kind == "shaper" { w = 612.0 }
-    if d.kind == "sampler-steam" { w = 800.0 }
+    if d.kind == "sampler-steam" || synth { w = 800.0 }
     left = 0.0                           // of the rack's pads
-    if d.kind == "drum-rack" { left = PADS_W  w = w + left }
+    if d.kind == "drum-rack" { left = PADS_W  w = 11.0 * CELL + 24.0 + left }
     if d.kind == "lfo" { w = 400.0 }
     if links.is_head(d) { w = CHAIN_W }
     if d.kind == "spectrum" { w = 560.0  rows = 1  cols = 8 }
@@ -339,16 +348,17 @@ _card(_ctx: ptr, st: *Studio, t: Track, d: Device, at: int, count: int, x: float
         for (k = 0; k < pages.len; k++) {
             text_button(inner, 10.0 + k * wide, top - 21.0, wide - 3.0, 14.0, pages[k], 9.0, pages[k] == page, "${d.name} page ${pages[k]}") callback { studio.turn_page(st, id, k) }
         }
-        for (k = 0; k < many; k++) {
+        for (k = 0; k < many && many <= 16; k++) {
             text_button(inner, w - 10.0 - (most - k) * 18.0, top - 21.0, 16.0, 14.0, "${k + 1}", 9.0, k == band, "${d.name} band ${k + 1}") callback { studio.turn_band(st, id, k) }
         }
     }
-    if drawn { eq_picture(inner, st, d, 10.0, from, w - 20.0, tall, hex) }
+    if synth { synth_picture(inner, st, d, page, band, 10.0, from, w - 20.0, tall, hex) }
+    else if drawn { eq_picture(inner, st, d, 10.0, from, w - 20.0, tall, hex) }
     else if plays {
         pre = ""
         if d.kind == "drum-rack" { pre = "p${band + 1}_" }
         if page == "Filter" { filter_picture(inner, st, d, 10.0, from, w - 20.0, tall, hex) }
-        else if page == "Amp" { envelope_picture(inner, st, d, "amp", 10.0, from, w - 20.0, tall, hex) }
+        else if page == "Amp" { envelope_picture(inner, st, d, "ampAttack", "ampDecay", "ampSustain", "ampRelease", 10.0, from, w - 20.0, tall, hex) }
         else if page == "Mod" { wave_picture(inner, d, 10.0, from, w - 20.0, tall, hex) }
         else { sample_picture(inner, st, t, d, pre, 10.0 + left, from, w - 20.0 - left, tall, hex) }
         if page == "Sample" { _slice_cells(inner, st, d, 12.0 + shown.len * CELL, top, hex) }

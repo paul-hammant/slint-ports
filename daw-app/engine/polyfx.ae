@@ -1,0 +1,606 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// polyfx.ae: the four effects that Synth V2 ends in, one after another: each any of
+// eleven. They are the synth's own, simpler than the devices of the same names.
+
+exports ( run_fx, fx_line, FX_Z, FX_PARAMS, FX_REDUCED, FX_PHASE, FX_CUTOFF, AMOUNTS, Clock )
+
+import engine.dsp
+import engine.dsp (TAU, clamp, wrap, blend, gain_of, db_of, put, tap, tap_between, random)
+import std.math
+
+// Where the song is, for those that follow it.
+struct Clock { rate: float  bpm: float  beat: float  playing: bool }
+
+// A slot's parameters, as core.devices has them: which it is, whether it is on, its
+// mix, and each one's own from here.
+const FX_PARAMS: int = 79
+const TAPE: int = 3
+const DIST: int = 9
+const CRUSH: int = 14
+const CHORUS: int = 18
+const FLANGE: int = 25
+const PHASE: int = 32
+const FILTER: int = 39
+const DELAY: int = 49
+const REVERB: int = 60
+const COMP: int = 68
+const WIDE: int = 75
+// The one of each that its "Amount" is.
+const AMOUNTS[] = [3, 9, 15, 19, 26, 33, 40, 55, 61, 68, 75]
+
+// A slot's rings, on either side: four seconds of a delay are the most there is.
+fx_line(rate: float) -> int { return math.ceil(4.1 * rate) as int + 8 }
+
+// In a slot's part of z: which effect it was, from 1, and what it says: how much a
+// compressor takes, where a wave is, where a filter is; a wave's phase, where the ring
+// is and chance's place; and each one's own from OWN.
+const FX_Z: int = 128
+const IS: int = 0
+const FX_REDUCED: int = 1
+const FX_PHASE: int = 2
+const FX_CUTOFF: int = 3
+const WAVE: int = 4
+const RING: int = 5
+const DICE: int = 6
+const OWN: int = 8
+
+const NOTES[] = [32.0, 16.0, 8.0, 4.0, 3.0, 2.0, 1.3333333333333333, 1.5, 1.0, 0.6666666666666666, 0.75, 0.5, 0.3333333333333333, 0.375, 0.25,
+    0.16666666666666666, 0.125]
+const DELAYS[] = [0.125, 0.16666666666666666, 0.25, 0.375, 0.3333333333333333, 0.5, 0.75, 0.6666666666666666, 1.0, 1.5, 2.0, 3.0, 4.0]
+
+// `n` frames of l and r, 16 at the most, through the slot whose state begins at z[b] and
+// its rings at `base` of dl and dr. `p` is its parameters.
+run_fx(z: float[], b: int, dl: float[], dr: float[], base: int, p: float[], l: float[], r: float[], n: int, k: Clock) {
+    if p[1] < 0.5 { z[b + IS] = 0.0  return }
+    which = (p[0] + 0.5) as int
+    if z[b + IS] as int != which + 1 {       // another, or on again: from nothing
+        for (i = 0; i < FX_Z; i++) { z[b + i] = 0.0 }
+        for (i = base; i < base + fx_line(k.rate); i++) { dl[i] = 0.0  dr[i] = 0.0 }
+        z[b + IS] = which + 1.0
+        z[b + DICE] = 31337.0 + which
+    }
+    mix = p[2]
+    wl = make([]float, n)
+    wr = make([]float, n)
+    for (i = 0; i < n; i++) { wl[i] = l[i]  wr[i] = r[i] }
+    if which == 0 { _tape(z, b, dl, dr, base, p, wl, wr, n, k.rate) }
+    if which == 1 { _distort(z, b, p, wl, wr, n, k.rate) }
+    if which == 2 { _crush(z, b, p, wl, wr, n) }
+    if which == 3 { _chorus(z, b, dl, dr, base, p, wl, wr, n, k) }
+    if which == 4 { _flange(z, b, dl, dr, base, p, wl, wr, n, k) }
+    if which == 5 { _phase(z, b, p, wl, wr, n, k) }
+    if which == 6 { _filter(z, b, p, wl, wr, n, k) }
+    if which == 7 { _delay(z, b, dl, dr, base, p, wl, wr, n, k) }
+    if which == 8 { _reverb(z, b, dl, dr, base, p, wl, wr, n, k.rate) }
+    if which == 9 { _compress(z, b, p, wl, wr, n, k.rate) }
+    if which == 10 { _widen(z, b, p, wl, wr, n, k.rate) }
+    for (i = 0; i < n; i++) { l[i] = blend(l[i], wl[i], mix)  r[i] = blend(r[i], wr[i], mix) }
+}
+
+// Its share of each frame, for a one-pole.
+_share(hz: float, rate: float) -> float { return 1.0 - math.exp(-TAU * clamp(hz, 1.0, 0.49 * rate) / rate) }
+_low(z: float[], at: int, x: float, a: float) -> float { y = z[at] + a * (x - z[at])  z[at] = y  return y }
+_high(z: float[], at: int, x: float, a: float) -> float { return x - _low(z, at, x, a) }
+_sine(p: float) -> float { return math.sin(TAU * p) }
+// So many frames before the next to be put in, 1 for the last.
+_back(xs: float[], base: int, size: int, w: int, d: float) -> float {
+    if d < 2.0 { return tap_between(xs, base, size, w, d - 1.0) }
+    return tap(xs, base, size, w, d - 1.0)
+}
+
+// How fast a wave goes, in Hz: by itself, or by the song, whose place it then has.
+_wave_rate(z: float[], b: int, hz: float, follows: float, note: float, k: Clock) -> float {
+    if follows < 0.5 { return hz }
+    q = NOTES[(note + 0.5) as int]
+    if k.playing { z[b + WAVE] = wrap(k.beat / q) }
+    return k.bpm / 60.0 / q
+}
+
+// ── Bent ───────────────────────────────────────────────────────────────────
+
+const SOFT: int = 0
+const FUZZ: int = 1
+const TUBE: int = 2
+const HARD: int = 3
+
+_curve(kind: int, x: float) -> float {
+    if kind == FUZZ { c = clamp(x, -1.0, 1.0)  return c - c * c * c / 3.0 }
+    if kind == TUBE { if x >= 0.0 { return dsp.tanh_(x) } return dsp.tanh_(1.6 * x) / 1.6 }
+    if kind == HARD { return clamp(x, -1.0, 1.0) }
+    return dsp.tanh_(x)
+}
+// What each is the slope of.
+_under(kind: int, x: float) -> float {
+    a = math.abs_float(x)
+    if kind == FUZZ { if a <= 1.0 { return 0.5 * x * x - x * x * x * x / 12.0 } return 5.0 / 12.0 + (a - 1.0) * 2.0 / 3.0 }
+    if kind == TUBE { if x >= 0.0 { return dsp.log_cosh(x) } return dsp.log_cosh(1.6 * x) / 2.56 }
+    if kind == HARD { if a <= 1.0 { return 0.5 * x * x } return a - 0.5 }
+    return dsp.log_cosh(x)
+}
+// Bent as a sound that went straight here from its last frame would be.
+_bent(z: float[], at: int, kind: int, x: float) -> float {
+    was = z[at]
+    z[at] = x
+    if math.abs_float(x - was) > 0.0001 { return (_under(kind, x) - _under(kind, was)) / (x - was) }
+    return _curve(kind, 0.5 * (x + was))
+}
+
+const TAPE_TOP[] = [18000.0, 11000.0, 6500.0]
+const TAPE_WOW[] = [0.05, 0.4, 0.8]
+const TAPE_FLUTTER[] = [0.004, 0.015, 0.03]
+
+_tape(z: float[], b: int, dl: float[], dr: float[], base: int, p: float[], l: float[], r: float[], n: int, rate: float) {
+    drive = p[TAPE]
+    warmth = p[TAPE + 1]
+    press = p[TAPE + 2]
+    hiss = p[TAPE + 3] * p[TAPE + 3] * 0.02
+    mode = (p[TAPE + 4] + 0.5) as int
+    out = gain_of(p[TAPE + 5])
+    push = 1.0 + 6.0 * drive * drive
+    ease = 1.0 / math.sqrt(push) * (1.0 + 0.5 * press)
+    bump = _share(110.0, rate)
+    a1 = _share(TAPE_TOP[mode] * (1.0 - 0.35 * warmth), rate)
+    a2 = _share(TAPE_TOP[mode] * 1.3, rate)
+    a3 = _share(6000.0, rate)
+    follow = 1.0 - math.exp(-1.0 / (0.05 * rate))
+    dc = 1.0 - TAU * 10.0 / rate
+    rest = dsp.tanh_(0.08 * drive)
+    size = fx_line(rate)
+    e = b + OWN                          // the level, two phases; then each side's eight
+    x = make([]float, 2)
+    for (i = 0; i < n; i++) {
+        z[e] = z[e] + follow * (0.5 * (math.abs_float(l[i]) + math.abs_float(r[i])) - z[e])
+        g = push / (1.0 + 3.0 * press * z[e] * push)
+        sway = TAPE_WOW[mode] * _sine(z[e + 1]) + TAPE_FLUTTER[mode] * _sine(z[e + 2])
+        z[e + 1] = wrap(z[e + 1] + 0.55 / rate)
+        z[e + 2] = wrap(z[e + 2] + 6.3 / rate)
+        ms = 1.0 + TAPE_WOW[mode] + TAPE_FLUTTER[mode] + sway
+        x[0] = l[i]
+        x[1] = r[i]
+        w = z[b + RING] as int
+        for (c = 0; c < 2; c++) {
+            s = e + 4 + c * 8
+            v = _bent(z, s, SOFT, x[c] * g + 0.08 * drive) - rest
+            v = dsp.dc_block(z, s + 1, v, dc) * ease
+            v = v + warmth * 0.8 * _low(z, s + 3, v, bump)
+            x[c] = _low(z, s + 5, _low(z, s + 4, v, a1), a2)
+        }
+        put(dl, base, size, w, x[0])
+        w = put(dr, base, size, w, x[1])
+        z[b + RING] = w * 1.0
+        l[i] = _back(dl, base, size, w, ms * 0.001 * rate)
+        r[i] = _back(dr, base, size, w, ms * 0.001 * rate)
+        if hiss > 0.0 {
+            l[i] = l[i] + hiss * _high(z, e + 10, random(z, b + DICE), a3)
+            r[i] = r[i] + hiss * _high(z, e + 18, random(z, b + DICE), a3)
+        }
+        l[i] = l[i] * out
+        r[i] = r[i] * out
+    }
+}
+
+const PUSHES[] = [40.0, 90.0, 30.0, 40.0]
+
+_distort(z: float[], b: int, p: float[], l: float[], r: float[], n: int, rate: float) {
+    mode = (p[DIST + 4] + 0.5) as int
+    bias = 0.6 * p[DIST + 2]
+    g = 1.0 + PUSHES[mode] * p[DIST] * p[DIST]
+    out = gain_of(p[DIST + 3]) / (0.6 + 0.4 * math.sqrt(g))
+    if mode == FUZZ { out = out * 1.5 }
+    a1 = _share(p[DIST + 1], rate)
+    a2 = _share(p[DIST + 1] * 1.5, rate)
+    dc = 1.0 - TAU * 10.0 / rate
+    rest = _curve(mode, bias)
+    for (c = 0; c < 2; c++) {
+        s = b + OWN + c * 6
+        for (i = 0; i < n; i++) {
+            x = l[i]
+            if c == 1 { x = r[i] }
+            y = dsp.dc_block(z, s + 1, _bent(z, s, mode, x * g + bias) - rest, dc)
+            y = _low(z, s + 4, _low(z, s + 3, y, a1), a2) * out
+            if c == 0 { l[i] = y } else { r[i] = y }
+        }
+    }
+}
+
+_crush(z: float[], b: int, p: float[], l: float[], r: float[], n: int) {
+    levels = math.pow(2.0, p[CRUSH] - 1.0)
+    s = b + OWN                          // what is held, how long it has been, and is to be
+    for (i = 0; i < n; i++) {
+        z[s + 2] = z[s + 2] + 1.0
+        if z[s + 2] >= z[s + 3] {
+            z[s + 2] = z[s + 2] - z[s + 3]
+            z[s + 3] = math.max_float(1.0, p[CRUSH + 1] * (1.0 + p[CRUSH + 3] * 0.5 * random(z, b + DICE)))
+            for (c = 0; c < 2; c++) {
+                x = l[i]
+                if c == 1 { x = r[i] }
+                x = x + p[CRUSH + 2] * 0.5 / levels * (random(z, b + DICE) + random(z, b + DICE))
+                z[s + c] = clamp(math.floor(x * levels + 0.5) / levels, -1.0 - 1.0 / levels, 1.0 + 1.0 / levels)
+            }
+        }
+        l[i] = z[s]
+        r[i] = z[s + 1]
+    }
+}
+
+// ── Moved ──────────────────────────────────────────────────────────────────
+
+_chorus(z: float[], b: int, dl: float[], dr: float[], base: int, p: float[], l: float[], r: float[], n: int, k: Clock) {
+    rate = k.rate
+    hz = _wave_rate(z, b, p[CHORUS], p[CHORUS + 5], p[CHORUS + 6], k)
+    count = (p[CHORUS + 2] + 1.5) as int
+    norm = 1.0 / math.sqrt(count * 1.0)
+    size = fx_line(rate)
+    s = b + OWN                          // what each side gives back
+    z[b + FX_PHASE] = z[b + WAVE]
+    for (i = 0; i < n; i++) {
+        w = z[b + RING] as int
+        put(dl, base, size, w, l[i] + z[s] * p[CHORUS + 4])
+        w = put(dr, base, size, w, r[i] + z[s + 1] * p[CHORUS + 4])
+        z[b + RING] = w * 1.0
+        l[i] = 0.0
+        r[i] = 0.0
+        for (v = 0; v < count; v++) {
+            at = (0.007 + 0.004 * v) * rate
+            off = z[b + WAVE] + v * 1.0 / count
+            l[i] = l[i] + norm * _back(dl, base, size, w, at + p[CHORUS + 1] * rate * (0.5 + 0.5 * _sine(off)))
+            r[i] = r[i] + norm * _back(dr, base, size, w, at + p[CHORUS + 1] * rate * (0.5 + 0.5 * _sine(off + 0.25 * p[CHORUS + 3])))
+        }
+        z[s] = clamp(l[i], -2.0, 2.0)
+        z[s + 1] = clamp(r[i], -2.0, 2.0)
+        z[b + WAVE] = wrap(z[b + WAVE] + hz / rate)
+    }
+}
+
+const JET: int = 1
+const THROUGH: int = 2
+
+_flange(z: float[], b: int, dl: float[], dr: float[], base: int, p: float[], l: float[], r: float[], n: int, k: Clock) {
+    rate = k.rate
+    hz = _wave_rate(z, b, p[FLANGE], p[FLANGE + 5], p[FLANGE + 6], k)
+    mode = (p[FLANGE + 4] + 0.5) as int
+    depth = math.max_float(1.0, p[FLANGE + 1] * rate)
+    back = p[FLANGE + 2]
+    near = 0.00025 * rate
+    if mode == JET { near = 0.0001 * rate  back = clamp(back * 1.05, -0.95, 0.95) }
+    if mode == THROUGH { near = 0.0 }
+    // Half of the ring for what is swept, and half for what it is heard against.
+    size = fx_line(rate) / 2
+    s = b + OWN
+    z[b + FX_PHASE] = z[b + WAVE]
+    for (i = 0; i < n; i++) {
+        w = z[b + RING] as int
+        put(dl, base + size, size, w, l[i])
+        put(dr, base + size, size, w, r[i])
+        put(dl, base, size, w, l[i] + clamp(z[s], -1.5, 1.5) * back)
+        w = put(dr, base, size, w, r[i] + clamp(z[s + 1], -1.5, 1.5) * back)
+        z[b + RING] = w * 1.0
+        m1 = 0.5 + 0.5 * _sine(z[b + WAVE])
+        m2 = 0.5 + 0.5 * _sine(z[b + WAVE] + 0.5 * p[FLANGE + 3])
+        if mode == JET { m1 = m1 * m1  m2 = m2 * m2 }
+        z[s] = _back(dl, base, size, w, 1.0 + near + depth * m1)
+        z[s + 1] = _back(dr, base, size, w, 1.0 + near + depth * m2)
+        x = l[i]
+        y = r[i]
+        if mode == THROUGH { x = _back(dl, base + size, size, w, 1.0 + 0.5 * depth)  y = _back(dr, base + size, size, w, 1.0 + 0.5 * depth) }
+        l[i] = 0.5 * (x + z[s])
+        r[i] = 0.5 * (y + z[s + 1])
+        z[b + WAVE] = wrap(z[b + WAVE] + hz / rate)
+    }
+}
+
+const STAGES[] = [2, 4, 6, 12]
+
+_phase(z: float[], b: int, p: float[], l: float[], r: float[], n: int, k: Clock) {
+    hz = _wave_rate(z, b, p[PHASE], p[PHASE + 5], p[PHASE + 6], k)
+    count = STAGES[(p[PHASE + 3] + 0.5) as int]
+    s = b + OWN                          // what is given back, a countdown and how much each turns; then the stages
+    z[b + FX_PHASE] = z[b + WAVE]
+    for (i = 0; i < n; i++) {
+        if z[s + 2] == 0.0 {
+            z[s + 2] = 8.0
+            for (c = 0; c < 2; c++) {
+                f = 800.0 * math.pow(2.0, 3.5 * p[PHASE + 1] * _sine(z[b + WAVE] + 0.25 * p[PHASE + 4] * c))
+                t = math.tan(TAU / 2.0 * math.min_float(f / k.rate, 0.45))
+                z[s + 3 + c] = (t - 1.0) / (t + 1.0)
+            }
+        }
+        z[s + 2] = z[s + 2] - 1.0
+        for (c = 0; c < 2; c++) {
+            dry = l[i]
+            if c == 1 { dry = r[i] }
+            x = dry + p[PHASE + 2] * z[s + c]
+            a = z[s + 3 + c]
+            for (j = 0; j < count; j++) {
+                at = s + 5 + c * 24 + j * 2
+                y = a * x + z[at] - a * z[at + 1]
+                z[at] = x
+                z[at + 1] = y
+                x = y
+            }
+            z[s + c] = clamp(x, -2.0, 2.0)
+            if c == 0 { l[i] = 0.5 * (dry + x) } else { r[i] = 0.5 * (dry + x) }
+        }
+        z[b + WAVE] = wrap(z[b + WAVE] + hz / k.rate)
+    }
+}
+
+// A filter's low, and its middle and high in out[0] and out[1]; `k` is 1 over its Q.
+_svf(z: float[], s: int, g: float, k: float, x: float, out: float[]) -> float {
+    v3 = x - z[s + 1]
+    v1 = (z[s] + g * v3) / (1.0 + g * (g + k))
+    v2 = z[s + 1] + g * v1
+    z[s] = 2.0 * v1 - z[s]
+    z[s + 1] = 2.0 * v2 - z[s + 1]
+    out[0] = v1
+    out[1] = x - k * v1 - v2
+    return v2
+}
+
+_filter(z: float[], b: int, p: float[], l: float[], r: float[], n: int, k: Clock) {
+    rate = k.rate
+    type_ = (p[FILTER] + 0.5) as int
+    steep = type_ % 2 == 1
+    kind = type_ / 2                     // low, high, band, notch
+    damp = 2.0 - 1.94 * p[FILTER + 2]
+    q = damp
+    if steep { q = math.max_float(damp, 0.3) }
+    driven = p[FILTER + 3] > 0.01
+    push = gain_of(p[FILTER + 3])
+    hz = _wave_rate(z, b, p[FILTER + 6], p[FILTER + 8], p[FILTER + 9], k)
+    shape = (p[FILTER + 7] + 0.5) as int
+    quick = 1.0 - math.exp(-1.0 / (0.005 * rate))
+    slow = 1.0 - math.exp(-1.0 / (0.15 * rate))
+    s = b + OWN                          // the level, a countdown, g, the last phase, two of chance; two drives; the filters
+    two = make([]float, 2)
+    for (i = 0; i < n; i++) {
+        level = 0.5 * (math.abs_float(l[i]) + math.abs_float(r[i]))
+        a = slow
+        if level > z[s] { a = quick }
+        z[s] = z[s] + a * (level - z[s])
+        if z[s + 1] == 0.0 {
+            z[s + 1] = 16.0
+            ph = z[b + WAVE]
+            if ph < z[s + 3] { z[s + 4] = z[s + 5]  z[s + 5] = random(z, b + DICE) }
+            z[s + 3] = ph
+            z[b + FX_PHASE] = ph
+            v = _sine(ph)
+            if shape == 1 { v = 1.0 - 4.0 * math.abs_float(wrap(ph + 0.25) - 0.5) }
+            if shape == 2 { v = 2.0 * ph - 1.0 }
+            if shape == 3 { v = 1.0  if ph >= 0.5 { v = -1.0 } }
+            if shape == 4 { v = z[s + 4] }
+            if shape == 5 { v = z[s + 4] + (z[s + 5] - z[s + 4]) * (0.5 - 0.5 * math.cos(TAU / 2.0 * ph)) }
+            st = p[FILTER + 5] * v + p[FILTER + 4] * math.min_float(1.0, 2.0 * z[s])
+            fc = clamp(p[FILTER + 1] * math.pow(2.0, st / 12.0), 20.0, math.min_float(20000.0, 0.45 * rate))
+            z[b + FX_CUTOFF] = fc
+            z[s + 2] = math.tan(TAU / 2.0 * fc / rate)
+        }
+        z[s + 1] = z[s + 1] - 1.0
+        for (c = 0; c < 2; c++) {
+            x = l[i]
+            if c == 1 { x = r[i] }
+            if driven { x = _bent(z, s + 6 + c, SOFT, x * push) / math.sqrt(push) }
+            for (j = 0; j < 1 + type_ % 2; j++) {
+                low = _svf(z, s + 8 + c * 4 + j * 2, z[s + 2], q, x, two)
+                x = low
+                if kind == 1 { x = two[1] }
+                if kind == 2 { x = two[0] * damp }
+                if kind == 3 { x = low + two[1] }
+            }
+            if c == 0 { l[i] = x } else { r[i] = x }
+        }
+        z[b + WAVE] = wrap(z[b + WAVE] + hz / rate)
+    }
+}
+
+// ── Again ──────────────────────────────────────────────────────────────────
+
+const DELAY_TOP[] = [4500.0, 18000.0, 3200.0]
+const DIGITAL: int = 1
+
+_delay(z: float[], b: int, dl: float[], dr: float[], base: int, p: float[], l: float[], r: float[], n: int, k: Clock) {
+    rate = k.rate
+    follows = p[DELAY] >= 0.5
+    left = p[DELAY + 4]
+    right = p[DELAY + 5]
+    if follows { left = DELAYS[(p[DELAY + 2] + 0.5) as int] * 60.0 / k.bpm  right = DELAYS[(p[DELAY + 3] + 0.5) as int] * 60.0 / k.bpm }
+    if p[DELAY + 1] >= 0.5 { right = left }
+    left = clamp(left, 0.001, 4.0) * rate
+    right = clamp(right, 0.001, 4.0) * rate
+    again = p[DELAY + 6]
+    mode = (p[DELAY + 7] + 0.5) as int
+    grit = p[DELAY + 8]
+    top = _share(DELAY_TOP[mode], rate)
+    foot = _share(90.0, rate)
+    push = 1.5 + 4.0 * grit
+    sway = p[DELAY + 9] * 0.0025 * rate
+    turn = 0.45 / rate
+    if mode == DIGITAL { foot = _share(20.0, rate)  push = 1.0 + 4.0 * grit }
+    if mode == 0 { sway = p[DELAY + 9] * 0.004 * rate  turn = 0.7 / rate }
+    // From one in the middle, to two, to one that goes from side to side.
+    wide = math.min_float(1.0, p[DELAY + 10])
+    cross = clamp(p[DELAY + 10] - 1.0, 0.0, 1.0)
+    slew = 1.0 - math.exp(-1.0 / (0.08 * rate))
+    size = fx_line(rate)
+    s = b + OWN                          // the times, and whether they are known; then each side's three
+    if z[s + 2] == 0.0 { z[s] = left  z[s + 1] = right  z[s + 2] = 1.0 }
+    x = make([]float, 2)
+    for (i = 0; i < n; i++) {
+        m = sway * _sine(z[b + WAVE])
+        z[b + WAVE] = wrap(z[b + WAVE] + turn)
+        mid = 0.5 * (l[i] + r[i])
+        a = mid + wide * (l[i] - mid)
+        e = mid + wide * (r[i] - mid)
+        z[s] = z[s] + slew * (left - z[s])
+        z[s + 1] = z[s + 1] + slew * (right - z[s + 1])
+        w = z[b + RING] as int
+        x[0] = _back(dl, base, size, w, z[s] + m)
+        x[1] = _back(dr, base, size, w, z[s + 1] - m)
+        mid = 0.5 * (x[0] + x[1])
+        l[i] = mid + wide * (x[0] - mid)
+        r[i] = mid + wide * (x[1] - mid)
+        for (c = 0; c < 2; c++) {
+            y = _high(z, s + 5 + c * 3, _low(z, s + 4 + c * 3, x[c], top), foot)
+            if mode != DIGITAL || grit > 0.0 { y = _bent(z, s + 6 + c * 3, SOFT, y * push) / push }
+            if mode == 2 { y = y + 0.0004 * random(z, b + DICE) }
+            x[c] = y
+        }
+        put(dl, base, size, w, blend(a, 0.5 * (a + e), cross) + again * blend(x[0], x[1], cross))
+        w = put(dr, base, size, w, (1.0 - cross) * e + again * blend(x[1], x[0], cross))
+        z[b + RING] = w * 1.0
+    }
+}
+
+const LENGTHS[] = [29.7, 37.1, 41.1, 43.7, 53.0, 61.3, 67.9, 73.3]
+const SCALES[] = [0.45, 1.0, 0.6, 0.38]
+const SMEARS[] = [4.7, 3.6, 12.7, 9.3]
+const SMEARED[] = [0.6, 0.7, 0.78, 0.55]
+const PLATE: int = 2
+const SPRING: int = 3
+
+// Eight lines that feed each other, four on each side's ring.
+_reverb(z: float[], b: int, dl: float[], dr: float[], base: int, p: float[], l: float[], r: float[], n: int, rate: float) {
+    mode = (p[REVERB] + 0.5) as int
+    scale = SCALES[mode] * (0.35 + 1.15 * p[REVERB + 1])
+    top = 1200.0
+    if mode == PLATE { top = 1800.0 }
+    dull = _share(top * math.pow(2.0, (1.0 - p[REVERB + 4]) * 4.0), rate)
+    len = make([]float, 8)
+    keep = make([]float, 8)
+    for (j = 0; j < 8; j++) { len[j] = LENGTHS[j] * scale * 0.001 * rate  keep[j] = math.pow(10.0, -3.0 * len[j] / (p[REVERB + 2] * rate)) }
+    low = _share(p[REVERB + 6], rate)
+    high = _share(p[REVERB + 7], rate)
+    high2 = _share(p[REVERB + 7] * 1.4, rate)
+    if mode == SPRING { high2 = _share(4200.0, rate) }
+    before = math.max_float(1.0, p[REVERB + 3] * rate)
+    g = SMEARED[mode]
+    sway = 0.0
+    if mode == 1 || mode == PLATE { sway = 0.0004 * rate }
+    // The rings: before it, four lines, four smears.
+    first = math.ceil(0.11 * rate) as int + 8
+    line = math.ceil(0.17 * rate) as int + 8
+    small = math.ceil(0.03 * rate) as int + 8
+    lines = base + first
+    smears = lines + 4 * line
+    s = b + OWN                          // three places; 8 dull; 6 cuts; the spring's 24
+    in_ = make([]float, 2)
+    y = make([]float, 8)
+    out = make([]float, 2)
+    for (i = 0; i < n; i++) {
+        w0 = put(dl, base, first, z[s] as int, 0.5 * (l[i] + r[i]))
+        z[s] = w0 * 1.0
+        m = _back(dl, base, first, w0, before)
+        side = 0.25 * (l[i] - r[i])
+        in_[0] = m + side
+        in_[1] = m - side
+        w2 = z[s + 2] as int
+        for (j = 0; j < 4; j++) {
+            d = math.max_float(1.0, SMEARS[j] * (0.5 + 0.5 * scale) * 0.001 * rate)
+            old = _back(dl, smears + j * small, small, w2, d)
+            v = in_[0] + g * old
+            put(dl, smears + j * small, small, w2, v)
+            in_[0] = old - g * v
+            old = _back(dr, smears + j * small, small, w2, d + 7.0)
+            v = in_[1] + g * old
+            put(dr, smears + j * small, small, w2, v)
+            in_[1] = old - g * v
+        }
+        z[s + 2] = ((w2 + 1) % small) * 1.0
+        if mode == SPRING {
+            x = 0.5 * (in_[0] + in_[1])
+            for (j = 0; j < 12; j++) {
+                at = s + 17 + j * 2
+                v = -0.62 * x + z[at] + 0.62 * z[at + 1]
+                z[at] = x
+                z[at + 1] = v
+                x = v
+            }
+            in_[0] = 0.5 * in_[0] + x
+            in_[1] = 0.5 * in_[1] + x
+        }
+        m = sway * _sine(z[b + WAVE])
+        z[b + WAVE] = wrap(z[b + WAVE] + 0.7 / rate)
+        w1 = z[s + 1] as int
+        sum = 0.0
+        for (j = 0; j < 8; j++) {
+            d = len[j]
+            if j == 0 { d = d + m }
+            if j == 5 { d = d - m }
+            if j < 4 { v = _back(dl, lines + j * line, line, w1, d) } else { v = _back(dr, lines + (j - 4) * line, line, w1, d) }
+            y[j] = _low(z, s + 3 + j, v, dull) * keep[j]
+            sum = sum + y[j]
+        }
+        out[0] = 0.0
+        out[1] = 0.0
+        for (j = 0; j < 8; j++) {
+            v = y[j] - sum * 0.25 + in_[j % 2]
+            if j < 4 { put(dl, lines + j * line, line, w1, v) } else { put(dr, lines + (j - 4) * line, line, w1, v) }
+            if j / 2 % 2 == 1 { out[j % 2] = out[j % 2] - y[j] } else { out[j % 2] = out[j % 2] + y[j] }
+        }
+        z[s + 1] = ((w1 + 1) % line) * 1.0
+        mid = 0.5 * (out[0] + out[1])
+        side = 0.5 * (out[0] - out[1]) * p[REVERB + 5]
+        l[i] = 0.35 * _low(z, s + 13, _low(z, s + 12, _high(z, s + 11, mid + side, low), high), high2)
+        r[i] = 0.35 * _low(z, s + 16, _low(z, s + 15, _high(z, s + 14, mid - side, low), high), high2)
+    }
+}
+
+// ── Loudness and width ─────────────────────────────────────────────────────
+
+const OPTO: int = 1
+const PUNCH: int = 2
+const SMOOTH: int = 3
+
+_compress(z: float[], b: int, p: float[], l: float[], r: float[], n: int, rate: float) {
+    style = (p[COMP + 6] + 0.5) as int
+    knee = p[COMP + 4]
+    slope = 1.0 / p[COMP + 1] - 1.0
+    a = p[COMP + 2]
+    d = p[COMP + 3]
+    if style == PUNCH { a = a * 0.5 }
+    if style == SMOOTH { a = a * 1.5  d = d * 1.5 }
+    up = 1.0 - math.exp(-1.0 / (a * rate))
+    down = 1.0 - math.exp(-1.0 / (d * rate))
+    span = 0.025
+    if style == OPTO { span = 0.01 }
+    mean = 1.0 - math.exp(-1.0 / (span * rate))
+    out = gain_of(p[COMP + 5])
+    s = b + OWN                          // what is taken, in dB, and the mean of the sound's power
+    for (i = 0; i < n; i++) {
+        top = math.max_float(math.abs_float(l[i]), math.abs_float(r[i]))
+        level = db_of(math.max_float(top, 0.000001))
+        if style == OPTO || style == SMOOTH {
+            z[s + 1] = z[s + 1] + mean * (top * top - z[s + 1])
+            level = 0.5 * db_of(math.max_float(z[s + 1], 0.000000000001))
+        }
+        over = level - p[COMP]
+        to = 0.0
+        if knee > 0.0 && math.abs_float(over) <= 0.5 * knee { t = over + 0.5 * knee  to = slope * t * t / (2.0 * knee) } else if over > 0.0 { to = slope * over }
+        k = down
+        if style == OPTO { k = down / (1.0 - 0.08 * math.max_float(z[s], -12.0)) }       // the slower the more it takes
+        if to < z[s] { k = up }
+        z[s] = z[s] + k * (to - z[s])
+        g = gain_of(z[s]) * out
+        l[i] = l[i] * g
+        r[i] = r[i] * g
+    }
+    z[b + FX_REDUCED] = z[s]
+}
+
+// Its sides wider or narrower, but for the bass.
+_widen(z: float[], b: int, p: float[], l: float[], r: float[], n: int, rate: float) {
+    mid = gain_of(p[WIDE + 1])
+    side = gain_of(p[WIDE + 2]) * p[WIDE]
+    a = _share(p[WIDE + 3], rate)
+    s = b + OWN
+    for (i = 0; i < n; i++) {
+        m = 0.5 * (l[i] + r[i]) * mid
+        x = 0.5 * (l[i] - r[i])
+        x = (x - _low(z, s + 1, _low(z, s, x, a), a)) * side
+        l[i] = m + x
+        r[i] = m - x
+    }
+}

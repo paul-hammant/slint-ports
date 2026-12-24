@@ -48,6 +48,11 @@ AGPL-3.0-or-later, see [LICENSE](LICENSE). The Inter typeface is under the
   - Listening: tuner, and spectrum (as a line, a landscape, or over its past).
 
   Each has all of the original's parameters, but for the echo's own-placed heads.
+- Synth V2, the original's large synth: two oscillators up to eight deep, a sub, seven kinds
+  of noise, a filter, two envelopes, two waves, 32 routes, eight macros and four effects,
+  with its 100 sounds. Right-click a knob to have one of the synth's own sources move it, or
+  a macro take it; the Matrix and Macros pages list what does. An instrument track has the
+  simple synth until it is given this or a sampler.
 - Samplers, each in place of an instrument track's synth: the Sampler plays a sound over the
   keys, whole, looped or in slices cut by the beat, by its hits or by hand, with envelopes,
   a filter, a wave, glide and stretching to a note's length; the Pad Sampler has up to eight
@@ -62,7 +67,7 @@ AGPL-3.0-or-later, see [LICENSE](LICENSE). The Inter typeface is under the
 - LFO: right-click a knob to have an LFO move it, by as much as its card says; an arc about
   the knob shows how far. One LFO moves any number of knobs on its track, and a knob takes
   three. They go by the song, or by themselves.
-- Presets: the original's 449, from the name on a device's card or the arrows beside it. A
+- Presets: the original's 549, from the name on a device's card or the arrows beside it. A
   star says it has been changed since. As in the original, there are none of your own to
   save.
 - Sidechain: a compressor (plain, glue or character), a shaper or an echo's ducking can go by another track,
@@ -77,8 +82,7 @@ AGPL-3.0-or-later, see [LICENSE](LICENSE). The Inter typeface is under the
 ## Not ported
 
 The bends and other controllers of a keyboard; choosing a keyboard or channel for a
-track; MIDI on other than Linux; AU, VST3 and CLAP plugins; the larger
-synth; the large windows the character
+track; MIDI on other than Linux; AU, VST3 and CLAP plugins; the large windows the character
 devices, the spectrum and the shaper open into, with their meters; automation of a shaper's
 points; a search in the choice of a
 lane, and the value of a point under the pointer; groups and warping; Smart Fill, the

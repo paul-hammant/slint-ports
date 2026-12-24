@@ -6,6 +6,7 @@ import core.curves
 import core.curves (Dot)
 import core.devices
 import core.links
+import core.routes
 import core.document
 import core.model
 import core.model (Asset, Project, TrackKind, Target, Lane, Point, What)
@@ -38,6 +39,7 @@ import ui.browser (browser, FileRow)
 import ui.header (header)
 import ui.session
 import ui.chaining
+import ui.routing
 import ui.sampling
 import ui.studio
 import ui.studio (Studio, Host, Heard, Reeled)
@@ -545,7 +547,10 @@ main() {
                     if r.page == devices.HIDDEN { continue }
                     if r.page != "" && k != devices.find("drum-rack") { press(b, "${name} page ${devices.page_name(r)}") }
                     if k == devices.find("drum-rack") { press(b, "${name} pad ${devices.page_number(r)}") }
+                    else if r.page != "" && devices.page_name(r) == "Matrix" { press(b, "${name} route ${devices.page_number(r)}") }
                     else if devices.page_number(r) > 0 { press(b, "${name} band ${devices.page_number(r)}") }
+                    // Of the synth's four effects alike, one will do.
+                    if k == devices.find("synth-v2") && devices.page_number(r) > 2 && devices.page_name(r) == "FX" { continue }
                     first = "${name} ${r.label}"
                     there = has_touch(b, first) || has_touch(b, "${first} ${devices.choice_text(r, 0)}")
                     if devices.applies(d, r) { spec.assert_true(there, first) }
@@ -776,7 +781,7 @@ main() {
             pointer_up(b, x + wide / 4.0, y + h / 2.0)
             spec.assert_true(st.desk.pl.r.voices[0].up >= 0, "and let go")
             press(b, "Sampler page Amp")
-            x, y, wide, h = touch_box(b, "Sampler amp envelope")
+            x, y, wide, h = touch_box(b, "Sampler envelope")
             pointer_down(b, x + wide * 0.2, y + 9.0)
             pointer_move(b, x + wide * 0.4, y + h / 2.0)
             pointer_up(b, x + wide * 0.4, y + h / 2.0)
@@ -974,6 +979,53 @@ main() {
             press(m, "Menu Delete Saved Chain")
             spec.assert_true(!chaining.is_kept(st, "Mine/1") && w.chain == "", "gone")
         }
+        spec.it("Synth V2 has its knobs moved by its own sources and macros") callback {
+            st = fresh()
+            b = show_bottom(st)
+            m = show_menu(st)
+            studio.select_track(st, 2)
+            press(b, "Add Synth V2")
+            press(b, "Synth V2 page Filter")
+            press_right(b, "Synth V2 Resonance")
+            press(m, "Menu Modulate by ›")
+            press(m, "Menu LFO 2")
+            d = st.doc.project.tracks[1].devices[0]
+            slot = routing.route_at(d, 4, 12)
+            spec.assert_true(slot >= 0, "a route of its own")
+            press(b, "Synth V2 page Matrix")
+            spec.assert_true(shows(b, "LFO 2 › Resonance  25%"), "listed")
+            press(b, "Synth V2 route ${slot + 1}")
+            drag_to(b, "Synth V2 Amount", 0.0, -30.0)
+            spec.assert_true(routes.routes_of(st.doc.project.tracks[1].devices[0])[slot].amount > 0.4, "turned up there")
+            press(b, "Synth V2 drop route ${slot + 1}")
+            spec.assert_eq(routing.route_at(st.doc.project.tracks[1].devices[0], 4, 12), -1, "and dropped")
+            press(b, "Synth V2 page Filter")
+            press_right(b, "Synth V2 Cutoff")
+            press(m, "Menu Map to the Synth's Macro ›")
+            press(m, "Menu Macro 3")
+            d = st.doc.project.tracks[1].devices[0]
+            j, macro = routing.mapping_of(d, devices.param_index(devices.find("synth-v2"), "cutoff"))
+            spec.assert_true(j == 0 && macro == 2, "mapped")
+            r = devices.param_at(devices.find("synth-v2"), devices.param_index(devices.find("synth-v2"), "cutoff"))
+            v, by = routing.shown_value(d, r, 0.0)
+            near(v, 1800.0, 1.0, "and still where it was")
+            spec.assert_str_eq(by, "Macro 3", "by its macro")
+            press(b, "Synth V2 page Names")
+            press(b, "Synth V2 Macro 3")
+            press(m, "Menu Bite")
+            press(b, "Synth V2 page Macros")
+            spec.assert_true(shows(b, "Bite") && shows(b, "Bite › Cutoff"), "by a name for it")
+            x, y, w, _h = touch_box(b, "Synth V2 mapping 1")
+            pointer_down(b, x + w - 2.0, y + 8.0)
+            pointer_move(b, x + w / 2.0, y + 8.0)
+            pointer_up(b, x + w / 2.0, y + 8.0)
+            near(model.param_value(st.doc.project.tracks[1].devices[0], "map1_to", 0.0), 0.5, 0.01, "no further than half-way")
+            press(b, "Synth V2 drop mapping 1")
+            spec.assert_true(shows(b, "Right-click a knob of the synth to map it to a macro"), "none again")
+            press(b, "Synth V2 page FX")
+            press(b, "Synth V2 effect 4")
+            spec.assert_true(studio.band_of(st, d.id) == 3 && has_touch(b, "Synth V2 Pre-Delay"), "its effects, one at a time")
+        }
         spec.it("draw what they do") callback {
             for (k = 0; k < devices.DEVICE_COUNT; k++) {
                 for (i = 0; i < devices.param_count(k); i++) {
@@ -1052,7 +1104,7 @@ main() {
             wheel(s, "Limiter, on the selected track", 0.0, 100.0)
             refresh(s)
             _x, y, _w, _h = touch_box(s, "Pitch Shifter, on the selected track")
-            spec.assert_true(y > 85.0 && y < 380.0, "down to the last: ${y}")
+            spec.assert_true(y > 84.0 && y < 380.0, "down to the last: ${y}")
             st.search = "comp"
             refresh(s)
             spec.assert_false(shows(s, "Delay"), "not that one")

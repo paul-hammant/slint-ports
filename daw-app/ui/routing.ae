@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// routing.ae: Synth V2's own modulation as the window sets it: a source put to a knob
+// or taken from it, and a macro given one.
+
+exports ( put_route, drop_route, route_at, mapping_of, macro_label, map_macro, drop_map, set_map_range, label_of, shown_value )
+
+import core.command (Command, SetDeviceParam, Batch)
+import core.devices
+import core.devices (ParamDef)
+import core.model (Device, Param)
+import core.routes
+import core.routes (MOD, MAP, LATE, MACRO, MACRO_NAMES_, ROUTES, MAPS)
+import std.string
+import ui.studio
+import ui.studio (Studio)
+
+const START_AMOUNT: float = 0.25
+
+_whole(d: Device, i: int) -> int { return (d.params[i].value + 0.5) as int }
+
+// The route from a source to a target, by its slot, or -1.
+route_at(d: Device, source: int, target: int) -> int {
+    for r in routes.routes_of(d) { if r.source == source && r.target == target { return r.slot } }
+    return -1
+}
+
+// In the first slot that is free; false when there is none.
+put_route(st: *Studio, d: Device, source: int, target: int) -> bool {
+    for (k = 0; k < ROUTES; k++) {
+        if _whole(d, MOD + k * 4) == 0 || _whole(d, MOD + k * 4 + 1) == 0 {
+            _write(st, d, MOD + k * 4, [source * 1.0, target * 1.0, START_AMOUNT, 1.0], "Modulate")
+            return true
+        }
+    }
+    studio.say(st, "All ${ROUTES} of its routes are taken")
+    studio.changed(st)
+    return false
+}
+drop_route(st: *Studio, d: Device, slot: int) { _write(st, d, MOD + slot * 4, [0.0, 0.0, 0.0, 1.0], "Remove Modulation") }
+
+_write(st: *Studio, d: Device, from: int, vs: float[], label: string) {
+    Command[] parts = []
+    for (i = 0; i < vs.len; i++) { parts.push(SetDeviceParam { device: d.id, param: d.params[from + i].id, value: vs[i] }) }
+    studio.run(st, Batch { label: label, commands: parts })
+    studio.end_gesture(st)
+}
+
+// ── Its macros ─────────────────────────────────────────────────────────────
+
+// The mapping that has a parameter, by its slot, and of which macro, from 0: or -1.
+mapping_of(d: Device, param: int) -> (int, int) {
+    for (j = 0; j < MAPS; j++) {
+        macro = _whole(d, MAP + j * 4)
+        if macro > 0 && routes.mapped_param(_whole(d, MAP + j * 4 + 1), _whole(d, LATE + j)) == param { return j, macro - 1 }
+    }
+    return -1, -1
+}
+macro_label(d: Device, i: int) -> string { def = devices.find(d.kind)  return devices.choice_text(devices.param_at(def, MACRO_NAMES_ + i), _whole(d, MACRO_NAMES_ + i)) }
+
+// From one end of its travel to the other; the macro's first turns it to where the knob
+// is, so that nothing changes yet.
+map_macro(st: *Studio, d: Device, macro: int, param: int) {
+    def = devices.find(d.kind)
+    at, _was = mapping_of(d, param)
+    first = true
+    for (j = 0; j < MAPS; j++) {
+        if _whole(d, MAP + j * 4) == macro + 1 { first = false }
+        if at < 0 && _whole(d, MAP + j * 4) == 0 { at = j }
+    }
+    if at < 0 { studio.say(st, "All ${MAPS} of its mappings are taken")  studio.changed(st)  return }
+    early, late = routes.map_choice(param)
+    Command[] parts = []
+    if first { parts.push(SetDeviceParam { device: d.id, param: d.params[MACRO + macro].id, value: devices.norm_of(devices.param_at(def, param), d.params[param].value) }) }
+    vs = [macro + 1.0, early * 1.0, 0.0, 1.0]
+    for (i = 0; i < 4; i++) { parts.push(SetDeviceParam { device: d.id, param: d.params[MAP + at * 4 + i].id, value: vs[i] }) }
+    parts.push(SetDeviceParam { device: d.id, param: d.params[LATE + at].id, value: late * 1.0 })
+    studio.run(st, Batch { label: "Map to a Macro", commands: parts })
+    studio.end_gesture(st)
+}
+drop_map(st: *Studio, d: Device, slot: int) {
+    Command[] parts = []
+    vs = [0.0, 0.0, 0.0, 1.0]
+    for (i = 0; i < 4; i++) { parts.push(SetDeviceParam { device: d.id, param: d.params[MAP + slot * 4 + i].id, value: vs[i] }) }
+    parts.push(SetDeviceParam { device: d.id, param: d.params[LATE + slot].id, value: 0.0 })
+    studio.run(st, Batch { label: "Remove Mapping", commands: parts })
+    studio.end_gesture(st)
+}
+set_map_range(st: *Studio, d: Device, slot: int, upper: bool, v: float) {
+    i = MAP + slot * 4 + 2
+    if upper { i = i + 1 }
+    studio.set_param(st, d.id, d.params[i].id, v)
+}
+
+// What a dial of any device is called on its card: a macro of this one by its name.
+label_of(d: Device, r: ParamDef) -> string {
+    if d.kind != "synth-v2" || string.length(r.id) != 6 || string.starts_with(r.id, "macro") == 0 { return r.label }
+    return macro_label(d, devices.param_index(devices.find(d.kind), r.id) - MACRO)
+}
+
+// Where a dial is, and the macro that has it, "" for none.
+shown_value(d: Device, r: ParamDef, v: float) -> (float, string) {
+    if d.kind != "synth-v2" { return v, "" }
+    j, macro = mapping_of(d, devices.param_index(devices.find(d.kind), r.id))
+    if j < 0 { return v, "" }
+    from = d.params[MAP + j * 4 + 2].value
+    return devices.value_at(r, from + (d.params[MAP + j * 4 + 3].value - from) * d.params[MACRO + macro].value), macro_label(d, macro)
+}

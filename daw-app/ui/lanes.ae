@@ -10,10 +10,12 @@ exports ( master_target, track_rows, master_row, lane_pill, extra_headers, offer
 
 import core.automation
 import core.command (SetLane)
+import core.devices
 import core.document
 import core.links
+import core.routes
 import core.model
-import core.model (Project, TrackKind, Lane, Target, Point, What)
+import core.model (Device, Project, TrackKind, Lane, Target, Point, What)
 import scenekit.menu
 import scenekit.menu (MenuItem)
 import scenekit.paint
@@ -24,6 +26,7 @@ import ui.auto
 import ui.auto (Auto, Row, Doing)
 import ui.chaining
 import ui.icons
+import ui.routing
 import ui.studio
 import ui.studio (Studio)
 import ui.tokens
@@ -578,10 +581,18 @@ offer(_ctx: ptr, st: *Studio, track: long, t: Target) {
                 items.push(menu.item(1 + i, "Move by ${name}", "", _moves(st, at, by[i], t)))
             }
             items.push(menu.item(-1, "Move by a New LFO", "", false))
+            if t.kind == "synth-v2" {
+                d = _device_of(st, at, t.device)
+                items.push(menu.rule())
+                if routes.target_of(d, t.param) > 0 { items.push(menu.item(ROUTE_, "Modulate by ›", "", false)) }
+                if routes.may_map(devices.find(d.kind), devices.param_index(devices.find(d.kind), t.param)) { items.push(menu.item(OWN_, "Map to the Synth's Macro ›", "", false)) }
+            }
             if _head_over(st, at, t.device) >= 0 { items.push(menu.item(MACROS_, "Map to a Macro ›", "", false)) }
         }
         studio.open_menu(st, items, mx + x, my + y) callback |i: int| {
             if i == 0 { studio.automate(st, track, t)  return }
+            if i == ROUTE_ { _pick_source(st, _device_of(st, at, t.device), t.param, mx + x, my + y)  return }
+            if i == OWN_ { _pick_own(st, _device_of(st, at, t.device), t.param, mx + x, my + y)  return }
             if i == MACROS_ { _pick_macro(st, at, t, mx + x, my + y)  return }
             if i < 0 { studio.link_new(st, track, t.device, t.param)  return }
             if _moves(st, at, by[i - 1], t) { studio.unlink(st, by[i - 1], t.device, t.param) } else { studio.link(st, by[i - 1], t.device, t.param) }
@@ -589,6 +600,30 @@ offer(_ctx: ptr, st: *Studio, track: long, t: Target) {
     }
 }
 const MACROS_: int = 1000
+const ROUTE_: int = 1001
+const OWN_: int = 1002
+_device_of(st: *Studio, track: int, device: long) -> Device {
+    ds = st.doc.project.tracks[track].devices
+    for d in ds { if d.id == device { return d } }
+    return ds[0]
+}
+// Synth V2's own sources, those that a knob has marked: pressed again, one is let go.
+_pick_source(st: *Studio, d: Device, param: string, x: float, y: float) {
+    target = routes.target_of(d, param)
+    MenuItem[] items = []
+    for (i = 1; i < routes.SOURCES.len; i++) { items.push(menu.item(i, routes.SOURCES[i], "", routing.route_at(d, i, target) >= 0)) }
+    studio.open_menu(st, items, x, y) callback |i: int| {
+        slot = routing.route_at(d, i, target)
+        if slot >= 0 { routing.drop_route(st, d, slot) } else { routing.put_route(st, d, i, target) }
+    }
+}
+_pick_own(st: *Studio, d: Device, param: string, x: float, y: float) {
+    at = devices.param_index(devices.find(d.kind), param)
+    slot, now = routing.mapping_of(d, at)
+    MenuItem[] items = []
+    for (i = 0; i < 8; i++) { items.push(menu.item(i, routing.macro_label(d, i), "", i == now)) }
+    studio.open_menu(st, items, x, y) callback |i: int| { if i == now { routing.drop_map(st, d, slot) } else { routing.map_macro(st, d, i, at) } }
+}
 // The head of the chain that a device is in, by its place.
 _head_over(st: *Studio, track: int, device: long) -> int {
     ds = st.doc.project.tracks[track].devices

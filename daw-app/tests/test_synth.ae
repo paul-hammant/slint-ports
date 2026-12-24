@@ -1,0 +1,263 @@
+// Synth V2, by what comes out of it: its oscillators, its filter, how it is played,
+// what moves what, and its effects.
+import core.devices
+import core.model
+import core.model (Device)
+import core.presets
+import core.routes
+import engine.dsp (Now)
+import engine.polysynth
+import engine.sampler (Hit)
+import std.math
+import std.spec
+import tests.bench (RATE, TAU, SECOND, near, fresh, with, loud, at_hz, peak, db)
+
+const A3: int = 57                       // 220 Hz
+
+// One with a single plain voice: one oscillator, open, held at its top, nothing after.
+_plain(wave: int) -> Device {
+    d = fresh("synth-v2")
+    ids = ["osc1_wave", "osc1_shape", "osc1_level", "osc2_level", "sub_level", "unison_voices", "drift", "filter_type", "cutoff", "resonance", "filter_drive",
+        "key_track", "filter_env", "amp_sustain", "amp_velocity", "amp_attack", "amp_release", "volume", "mod1_amount", "fx1_on", "fx2_on", "fx3_on", "fx4_on"]
+    to = [wave * 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 20000.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0, 0.0005, 0.02, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for (i = 0; i < ids.len; i++) { d = with(d, ids[i], to[i]) }
+    return d
+}
+_hit(at: int, pitch: int, velocity: int) -> Hit { return Hit { at: at, pitch: pitch, velocity: velocity, live: true } }
+_note(pitch: int, long_: int) -> Hit[] {
+    Hit[] hs = []
+    hs.push(_hit(0, pitch, 127))
+    if long_ > 0 { hs.push(_hit(long_, pitch, 0)) }
+    return hs
+}
+_now() -> Now { return Now { rate: RATE, bpm: 120.0, beat: 0.0, playing: true } }
+
+_play(d: Device, hits: Hit[], n: int, size: int) -> (float[], float[], float[]) {
+    z = make([]float, polysynth.SYNTH_Z)
+    dl = make([]float, polysynth.synth_line(RATE))
+    dr = make([]float, polysynth.synth_line(RATE))
+    keeps = make([]int, 128)
+    l = make([]float, n)
+    b = make([]float, n)
+    done = 0
+    while done < n {
+        k = math.min_int(size, n - done)
+        Hit[] now = []
+        for h in hits { if h.at >= done && h.at < done + k { now.push(_hit(h.at - done, h.pitch, h.velocity)) } }
+        t = _now()
+        t.beat = done / RATE * 2.0
+        polysynth.play_synth(d, z, dl, dr, now, keeps, l[done..done + k], b[done..done + k], k, t)
+        done = done + k
+    }
+    return l, b, z[polysynth.SYNTH_SAID..polysynth.SYNTH_SAID + polysynth.SYNTH_SAYS]
+}
+_heard(d: Device, hits: Hit[], n: int) -> float[] { l, _b, _s = _play(d, hits, n, 256)  return l }
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "the synth") {
+        spec.it("sounds in every one of its presets, the same in blocks of any size") callback {
+            def = devices.find("synth-v2")
+            spec.assert_eq(presets.preset_count(def), 100, "a hundred")
+            for (k = 0; k < presets.preset_count(def); k++) {
+                d = devices.new_device(1, def)
+                d.params = presets.loaded(d, k)
+                p = presets.preset_at(def, k)
+                hits = _note(60, 5000)
+                hits.push(_hit(5003, 64, 90))
+                a, _b, _s = _play(d, hits, 8000, 256)
+                c, _b, _s = _play(d, hits, 8000, 77)
+                far = 0.0
+                for (i = 0; i < 8000; i++) { far = math.max_float(far, math.abs_float(a[i] - c[i])) }
+                spec.assert_true(far < 0.000001, "${p.name}: ${far} apart")
+                top = peak(a, 0, 8000)
+                spec.assert_true(top > 0.002 && top < 4.0, "${p.name}: ${top}")
+            }
+        }
+        spec.it("stays within reason with any dial at either end") callback {
+            def = devices.find("synth-v2")
+            // One effect of the four is enough.
+            for (j = 0; j < devices.param_count(def); j++) {
+                if j >= routes.FX + routes.FX_STRIDE && j < routes.VOLUME { continue }
+                r = devices.param_at(def, j)
+                for v in [r.lo, r.hi] {
+                    d = with(fresh("synth-v2"), "fx1_on", 1.0)
+                    for (t = 0; t < 11; t++) { if j >= routes.FX + 3 && j < routes.FX + routes.FX_STRIDE && devices.applies(with(d, "fx1_type", t * 1.0), r) { d = with(d, "fx1_type", t * 1.0)  break } }
+                    d.params[j].value = v
+                    l = _heard(d, _note(60, 1200), 2000)
+                    top = peak(l, 0, 2000)
+                    spec.assert_true(top >= 0.0 && top < 12.0, "${devices.full_label(r)} at ${v}: ${top}")
+                }
+            }
+        }
+        spec.it("plays at the pitch of its key, whatever the wave, tuned as it is told") callback {
+            for (wave = 0; wave < 6; wave++) {
+                l = _heard(_plain(wave), _note(A3, 0), SECOND)
+                here = at_hz(l, 220.0, 9600, SECOND)
+                spec.assert_true(here > 0.15 && at_hz(l, 207.7, 9600, SECOND) < here * 0.02, "wave ${wave}: ${here}")
+            }
+            d = with(with(with(_plain(0), "osc1_octave", 3.0), "osc1_semi", 7.0), "osc1_fine", 50.0)
+            hz = 220.0 * math.pow(2.0, 1.0 - 5.0 / 12.0 + 0.5 / 12.0)
+            near(at_hz(_heard(d, _note(A3, 0), SECOND), hz, 9600, SECOND), 0.5, 0.01, "an octave up, five semitones down, half of one up")
+        }
+        spec.it("has no more of what is not its own high up") callback {
+            // Around 5 kHz a saw's harmonics past the top would come back down as others.
+            l = _heard(_plain(2), _note(111, 0), SECOND)
+            hz = 440.0 * math.pow(2.0, 42.0 / 12.0)
+            own = at_hz(l, hz, 9600, SECOND)
+            stray = at_hz(l, 48000.0 - 8.0 * hz, 9600, SECOND)
+            spec.assert_true(db(stray / own) < -35.0, "${db(stray / own)} dB")
+        }
+        spec.it("rises, falls, holds and goes by its envelope") callback {
+            d = with(with(with(with(_plain(0), "amp_attack", 0.1), "amp_decay", 0.2), "amp_sustain", 0.4), "amp_release", 0.1)
+            l = _heard(d, _note(69, 24000), 36000)
+            spec.assert_true(loud(l, 0, 960) < 0.1 && loud(l, 4560, 5040) > 0.42, "up in a tenth of a second")
+            near(loud(l, 20000, 24000) / 0.5, 0.4, 0.01, "to where it holds")
+            near(loud(l, 26160, 26640) / loud(l, 20000, 24000), 0.0316, 0.012, "half-way through its release, 30 dB down")
+            spec.assert_true(loud(l, 29500, 36000) < 0.0003, "and gone")
+        }
+        spec.it("shuts its filter by the cutoff, the key and the second envelope") callback {
+            for kind in [0.0, 1.0, 3.0] {
+                d = with(with(_plain(2), "filter_type", kind), "cutoff", 500.0)
+                l = _heard(d, _note(A3, 0), SECOND)
+                low = at_hz(l, 220.0, 9600, SECOND)
+                high = at_hz(l, 3520.0, 9600, SECOND) * 16.0
+                if kind == 3.0 { spec.assert_true(high > low * 2.0, "the lows gone") } else { spec.assert_true(db(high / low) < -28.0, "type ${kind}: ${db(high / low)} dB") }
+            }
+            d = with(with(with(with(_plain(2), "cutoff", 200.0), "filter_env", 1.0), "env2_decay", 0.1), "env2_sustain", 0.0)
+            l = _heard(d, _note(A3, 0), SECOND)
+            spec.assert_true(at_hz(l, 2200.0, 480, 1920) > 6.0 * at_hz(l, 2200.0, 30000, SECOND), "open, and then shut")
+        }
+        spec.it("has a second oscillator, a sub two octaves down at most, and seven kinds of noise") callback {
+            d = with(with(with(_plain(0), "osc2_level", 1.0), "osc2_wave", 0.0), "osc2_octave", 3.0)
+            d = with(with(d, "osc2_fine", 0.0), "sub_level", 1.0)
+            l = _heard(d, _note(A3, 0), SECOND)
+            spec.assert_true(at_hz(l, 220.0, 9600, SECOND) > 0.4 && at_hz(l, 440.0, 9600, SECOND) > 0.4 && at_hz(l, 110.0, 9600, SECOND) > 0.4, "all three")
+            for (kind = 0; kind < 7; kind++) {
+                d = with(with(with(_plain(0), "osc1_level", 0.0), "noise_level", 1.0), "noise_type", kind * 1.0)
+                l = _heard(d, _note(60, 0), SECOND)
+                spec.assert_true(loud(l, 9600, SECOND) > 0.005, "noise ${kind}: ${loud(l, 9600, SECOND)}")
+            }
+        }
+        spec.it("is as wide and as thick as its unison") callback {
+            d = with(with(with(_plain(2), "unison_voices", 6.0), "unison_detune", 0.6), "unison_spread", 1.0)
+            l, r, _s = _play(d, _note(A3, 0), SECOND, 256)
+            side = make([]float, SECOND)
+            for (i = 0; i < SECOND; i++) { side[i] = l[i] - r[i] }
+            spec.assert_true(loud(side, 9600, SECOND) > 0.1, "wide")
+            l, r, _s = _play(with(d, "unison_spread", 0.0), _note(A3, 0), 9600, 256)
+            near(l[9000], r[9000], 0.0000001, "or not")
+        }
+    }
+    spec.describe(fw, "its keys") {
+        spec.it("sound together, one at a time, or one that goes on") callback {
+            hits = _note(57, 0)
+            hits.push(_hit(24000, 69, 127))
+            hits.push(_hit(48000, 69, 0))
+            l = _heard(_plain(0), hits, 72000)
+            spec.assert_true(at_hz(l, 220.0, 28800, 48000) > 0.45 && at_hz(l, 440.0, 28800, 48000) > 0.45, "both")
+            for mode in [1.0, 2.0] {
+                l = _heard(with(_plain(0), "voice_mode", mode), hits, 72000)
+                spec.assert_true(at_hz(l, 220.0, 28800, 48000) < 0.01 && at_hz(l, 440.0, 28800, 48000) > 0.45, "the second alone")
+                spec.assert_true(at_hz(l, 220.0, 52800, 72000) > 0.45, "then the first, that is down still")
+            }
+            l = _heard(with(with(_plain(0), "voice_mode", 1.0), "note_priority", 1.0), hits, 48000)
+            spec.assert_true(at_hz(l, 220.0, 28800, 48000) > 0.45, "or the lowest, whatever else is down")
+        }
+        spec.it("slide by Glide") callback {
+            hits = _note(57, 0)
+            hits.push(_hit(24000, 69, 127))
+            l = _heard(with(with(_plain(0), "voice_mode", 2.0), "glide", 0.2), hits, 72000)
+            spec.assert_true(at_hz(l, 440.0, 24000, 26400) < 0.15 && at_hz(l, 440.0, 60000, 72000) > 0.4, "not there at once")
+        }
+        spec.it("beyond the sixteenth take another's voice") callback {
+            Hit[] hits = []
+            for (i = 0; i < 20; i++) { hits.push(_hit(i * 100, 40 + i, 100)) }
+            _l, _b, said = _play(_plain(0), hits, 4800, 256)
+            near(said[polysynth.SAID_VOICES], 16.0, 0.0, "sixteen")
+        }
+        spec.it("is asleep when all of it is over") callback {
+            d = with(with(_plain(0), "fx4_on", 1.0), "fx4_reverb_decay", 0.3)
+            z = make([]float, polysynth.SYNTH_Z)
+            dl = make([]float, polysynth.synth_line(RATE))
+            dr = make([]float, polysynth.synth_line(RATE))
+            keeps = make([]int, 128)
+            l = make([]float, 4800)
+            b = make([]float, 4800)
+            Hit[] none_ = []
+            polysynth.play_synth(d, z, dl, dr, _note(60, 100), keeps, l, b, 4800, _now())
+            spec.assert_true(polysynth.synth_rings(z), "awake")
+            for (i = 0; i < 80; i++) { polysynth.play_synth(d, z, dl, dr, none_, keeps, l, b, 4800, _now()) }
+            spec.assert_true(!polysynth.synth_rings(z) && peak(l, 0, 4800) < 0.0001, "and not")
+        }
+    }
+    spec.describe(fw, "its routes") {
+        spec.it("are read as they are set") callback {
+            d = with(with(with(with(fresh("synth-v2"), "mod5_source", 3.0), "mod5_target", 11.0), "mod5_amount", -0.5), "mod5_on", 0.0)
+            rs = routes.routes_of(d)
+            found = false
+            for r in rs { if r.slot == 4 { found = r.source == 3 && r.target == 11 && r.amount == -0.5 && !r.on } }
+            spec.assert_true(found, "the fifth")
+            spec.assert_eq(routes.target_of(d, "cutoff"), 11, "a knob's target")
+            spec.assert_eq(routes.target_of(with(d, "fx2_type", 7.0), "fx2_delay_feedback"), 27, "an effect's amount is by its kind")
+            spec.assert_eq(routes.target_of(d, "amp_attack"), 0, "some have none")
+        }
+        spec.it("move pitch by a wave, loudness by the key's force, cutoff by the note") callback {
+            d = with(with(with(with(_plain(0), "mod1_source", 3.0), "mod1_target", 1.0), "mod1_amount", 0.5), "lfo1_shape", 4.0)
+            d = with(with(with(d, "lfo1_rate", 1.0), "lfo1_retrigger", 1.0), "lfo1_depth", 1.0)
+            l = _heard(d, _note(69, 0), SECOND)
+            spec.assert_true(at_hz(l, 880.0, 2400, 21600) > 0.45 && at_hz(l, 220.0, 26400, 45600) > 0.45, "an octave up, and then down")
+            d = with(with(with(_plain(0), "mod1_source", 5.0), "mod1_target", 15.0), "mod1_amount", -1.0)
+            spec.assert_true(loud(_heard(d, _note(69, 0), 9600), 4800, 9600) < 0.001, "struck as hard as can be, not at all")
+        }
+        spec.it("say what they come to") callback {
+            d = with(with(with(_plain(0), "mod1_source", 5.0), "mod1_target", 11.0), "mod1_amount", 0.5)
+            _l, _b, said = _play(d, _note(69, 0), 4800, 256)
+            near(said[polysynth.SAID_MOVED + 11], 4.0, 0.0001, "four octaves")
+        }
+        spec.it("and its macros hold what they are given") callback {
+            cutoff = devices.param_index(devices.find("synth-v2"), "cutoff")
+            early, late = routes.map_choice(cutoff)
+            d = with(with(with(with(_plain(2), "map1_macro", 2.0), "map1_param", early * 1.0), "map1_from", 0.2), "map1_to", 0.9)
+            shut = _heard(d, _note(A3, 0), 24000)
+            open = _heard(with(d, "macro2", 1.0), _note(A3, 0), 24000)
+            spec.assert_true(at_hz(open, 2200.0, 9600, 24000) > 50.0 * at_hz(shut, 2200.0, 9600, 24000), "from one end to the other")
+            spec.assert_true(late == 0 && routes.mapped_param(early, late) == cutoff, "by its name")
+            for (i = 0; i < 605; i++) { a, b = routes.map_choice(i)  if a > 0 || b > 0 { spec.assert_eq(routes.mapped_param(a, b), i, "parameter ${i}") } }
+        }
+    }
+    spec.describe(fw, "its effects") {
+        spec.it("each do something, and nothing with no Mix") callback {
+            dry = _heard(_plain(2), _note(A3, 12000), 24000)
+            for (t = 0; t < 11; t++) {
+                d = with(with(_plain(2), "fx2_on", 1.0), "fx2_type", t * 1.0)
+                wet = _heard(with(d, "fx2_mix", 1.0), _note(A3, 12000), 24000)
+                none_ = _heard(with(d, "fx2_mix", 0.0), _note(A3, 12000), 24000)
+                far = 0.0
+                same = 0.0
+                for (i = 0; i < 24000; i++) { far = math.max_float(far, math.abs_float(wet[i] - dry[i]))  same = math.max_float(same, math.abs_float(none_[i] - dry[i])) }
+                name = devices.choice_text(devices.param_at(devices.find("synth-v2"), routes.FX), t)
+                if t == 10 { spec.assert_true(same < 0.0000001, "${name}") } else { spec.assert_true(far > 0.01 && same < 0.0000001, "${name}: ${far} and ${same}") }
+            }
+        }
+        spec.it("echo by the song, and ring on") callback {
+            d = with(with(with(with(_plain(0), "fx1_on", 1.0), "fx1_type", 7.0), "fx1_delay_note_l", 8.0), "fx1_mix", 0.5)
+            l = _heard(d, _note(69, 2400), 72000)
+            spec.assert_true(loud(l, 6000, 20000) < 0.001 && loud(l, 24500, 26000) > 0.1, "a quarter note after")
+            d = with(with(with(_plain(0), "fx1_on", 1.0), "fx1_type", 8.0), "fx1_reverb_decay", 2.0)
+            l = _heard(d, _note(69, 2400), 96000)
+            fall = db(loud(l, 72000, 76800) / loud(l, 24000, 28800))
+            near(fall, -30.0, 9.0, "a second later, half of 60 dB down")
+        }
+        spec.it("squeeze, crush and widen as they say") callback {
+            d = with(with(with(_plain(0), "fx1_on", 1.0), "fx1_type", 9.0), "fx1_compressor_threshold", -30.0)
+            _l, _b, said = _play(d, _note(69, 0), 24000, 256)
+            near(said[7], -(1.0 - 1.0 / 4.0) * (30.0 + db(0.5)), 1.5, "what it takes, and says")
+            d = with(with(with(_plain(0), "fx1_on", 1.0), "fx1_type", 2.0), "fx1_bitcrusher_bits", 3.0)
+            l = _heard(with(d, "fx1_bitcrusher_downsample", 1.0), _note(69, 0), 9600)
+            for (i = 4800; i < 9600; i = i + 7) { x = l[i] * 4.0  near(x - math.floor(x + 0.5), 0.0, 0.01, "in quarters") }
+        }
+    }
+    return spec.run_summary(fw)
+}

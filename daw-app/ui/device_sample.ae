@@ -6,7 +6,7 @@
 // part of it that is heard, its slices and where it is; the rack's pads; and the
 // pictures of an envelope and a filter, to be dragged.
 
-exports ( sample_picture, pads_picture, envelope_picture, filter_picture, wave_picture, filter_db, PADS_W )
+exports ( sample_picture, pads_picture, envelope_picture, filter_picture, curve_of_filter, wave_picture, filter_db, PADS_W )
 
 import core.devices
 import core.model
@@ -219,16 +219,16 @@ const PADDING: float = 8.0
 // Of the width, for the attack, the decay, the sustain and the release at their longest.
 const SHARES[] = [0.25, 0.25, 0.18, 0.32]
 
-// An envelope whose parameters' names begin with `pre`: its corners are dragged.
-envelope_picture(_ctx: ptr, st: *Studio, d: Device, pre: string, x: float, y: float, w: float, h: float, hex: int) {
+// An envelope by its four parameters: its corners are dragged.
+envelope_picture(_ctx: ptr, st: *Studio, d: Device, attack: string, decay: string, sustain: string, release: string, x: float, y: float, w: float, h: float, hex: int) {
     u = w - 2.0 * PADDING
     top = PADDING
     foot = h - PADDING
-    level = foot - val(d, "${pre}Sustain") * (foot - top)
-    xa = PADDING + _norm(d, "${pre}Attack") * u * SHARES[0]
-    xd = xa + _norm(d, "${pre}Decay") * u * SHARES[1]
+    level = foot - val(d, sustain) * (foot - top)
+    xa = PADDING + _norm(d, attack) * u * SHARES[0]
+    xd = xa + _norm(d, decay) * u * SHARES[1]
     xs = xd + u * SHARES[2]
-    xr = xs + _norm(d, "${pre}Release") * u * SHARES[3]
+    xr = xs + _norm(d, release) * u * SHARES[3]
     element(_ctx, x, y, w, h) {
         wash(0.0, 0.0, w, h, 4.0, WELL, 1.0)
         line_at(PADDING, foot, xa, top, 1.6, hex, 1.0)
@@ -239,7 +239,7 @@ envelope_picture(_ctx: ptr, st: *Studio, d: Device, pre: string, x: float, y: fl
         circle(xd, level, 4.0, hex)
         circle(xr, foot, 4.0, hex)
         id = d.id
-        touch_area("${d.name} ${pre} envelope") {
+        touch_area("${d.name} envelope") {
             dragged() callback |phase: int, mx: float, my: float| {
                 if phase == scene.DRAG_START {
                     st.eq_held = 0
@@ -249,12 +249,12 @@ envelope_picture(_ctx: ptr, st: *Studio, d: Device, pre: string, x: float, y: fl
                 }
                 if phase == scene.DRAG_END { studio.end_gesture(st)  return }
                 Param[] vs = []
-                if st.eq_held == 0 { vs.push(Param { id: "${pre}Attack", value: _value(d, "${pre}Attack", (mx - PADDING) / (u * SHARES[0])) }) }
+                if st.eq_held == 0 { vs.push(Param { id: attack, value: _value(d, attack, (mx - PADDING) / (u * SHARES[0])) }) }
                 if st.eq_held == 1 {
-                    vs.push(Param { id: "${pre}Decay", value: _value(d, "${pre}Decay", (mx - xa) / (u * SHARES[1])) })
-                    vs.push(Param { id: "${pre}Sustain", value: clamp((foot - my) / (foot - top), 0.0, 1.0) })
+                    vs.push(Param { id: decay, value: _value(d, decay, (mx - xa) / (u * SHARES[1])) })
+                    vs.push(Param { id: sustain, value: clamp((foot - my) / (foot - top), 0.0, 1.0) })
                 }
-                if st.eq_held == 2 { vs.push(Param { id: "${pre}Release", value: _value(d, "${pre}Release", (mx - xs) / (u * SHARES[3])) }) }
+                if st.eq_held == 2 { vs.push(Param { id: release, value: _value(d, release, (mx - xs) / (u * SHARES[3])) }) }
                 studio.set_params(st, id, vs)
             }
         }
@@ -273,7 +273,8 @@ _fall(_ctx: ptr, x0: float, y0: float, x1: float, y1: float, hex: int) {
     }
 }
 
-// What the sampler's filter makes of a frequency, in dB.
+// What a filter makes of a frequency, in dB: 0 LP 12, 1 LP 24, 2 HP 12, 3 BP 12, 4 a
+// notch.
 filter_db(kind: int, cutoff: float, resonance: float, hz: float) -> float {
     k = 1.0 / (0.7071 * math.pow(28.0, resonance))
     x = hz / cutoff
@@ -282,36 +283,40 @@ filter_db(kind: int, cutoff: float, resonance: float, hz: float) -> float {
     if kind == 1 { under = under * under }
     if kind == 2 { over = x * x * x * x }
     if kind == 3 { over = x * x }
+    if kind == 4 { over = (1.0 - x * x) * (1.0 - x * x) }
     return 4.342944819032518 * math.log(math.max_float(0.000000000001, over / under))
 }
 
-// Dragged along for its cutoff, and up for its resonance.
 filter_picture(_ctx: ptr, st: *Studio, d: Device, x: float, y: float, w: float, h: float, hex: int) {
     ink = hex
     if !on(d, "filterOn") { ink = 0x6a6c72 }
-    cut_ = val(d, "cutoff")
-    much = val(d, "resonance")
     element(_ctx, x, y, w, h) {
         wash(0.0, 0.0, w, h, 4.0, WELL, 1.0)
-        for hz in [100.0, 1000.0, 10000.0] { at = w * math.log(hz / 20.0) / math.log(1000.0)  line_at(at, 2.0, at, h - 2.0, 0.5, tokens.WHITE, 0.07) }
-        px = 0.0
-        py = 0.0
-        for (i = 0; i <= 120; i++) {
-            nx = w * i / 120.0
-            ny = clamp(h * 0.5 - filter_db(choice(d, "filterType"), cut_, much, 20.0 * math.pow(1000.0, i / 120.0)) / 24.0 * h * 0.45, 2.0, h - 2.0)
-            if i > 0 { line_at(px, py, nx, ny, 1.5, ink, 1.0) }
-            px = nx
-            py = ny
-        }
-        circle(w * math.log(cut_ / 20.0) / math.log(1000.0), h * 0.5 - much * h * 0.45, 4.5, ink)
-        id = d.id
+        curve_of_filter(st, d, choice(d, "filterType"), val(d, "cutoff"), val(d, "resonance"), "cutoff", "resonance", w, h, ink)
+    }
+}
+// Dragged along for its cutoff, and up for its resonance, which are those parameters.
+curve_of_filter(_ctx: ptr, st: *Studio, d: Device, kind: int, cut_: float, much: float, along: string, up: string, w: float, h: float, ink: int) {
+    for hz in [100.0, 1000.0, 10000.0] { at = w * math.log(hz / 20.0) / math.log(1000.0)  line_at(_ctx, at, 2.0, at, h - 2.0, 0.5, tokens.WHITE, 0.07) }
+    px = 0.0
+    py = 0.0
+    for (i = 0; i <= 120; i++) {
+        nx = w * i / 120.0
+        ny = clamp(h * 0.5 - filter_db(kind, cut_, much, 20.0 * math.pow(1000.0, i / 120.0)) / 24.0 * h * 0.45, 2.0, h - 2.0)
+        if i > 0 { line_at(_ctx, px, py, nx, ny, 1.5, ink, 1.0) }
+        px = nx
+        py = ny
+    }
+    circle(_ctx, w * math.log(cut_ / 20.0) / math.log(1000.0), h * 0.5 - much * h * 0.45, 4.5, ink)
+    id = d.id
+    element(_ctx, 0.0, 0.0, w, h) {
         touch_area("${d.name} filter curve") {
             dragged() callback |phase: int, mx: float, my: float| {
                 if phase == scene.DRAG_END { studio.end_gesture(st) }
                 if phase != scene.DRAG_MOVE { return }
                 Param[] vs = []
-                vs.push(Param { id: "cutoff", value: 20.0 * math.pow(1000.0, clamp(mx / w, 0.0, 1.0)) })
-                vs.push(Param { id: "resonance", value: clamp((h * 0.5 - my) / (h * 0.45), 0.0, 1.0) })
+                vs.push(Param { id: along, value: 20.0 * math.pow(1000.0, clamp(mx / w, 0.0, 1.0)) })
+                vs.push(Param { id: up, value: clamp((h * 0.5 - my) / (h * 0.45), 0.0, 1.0) })
                 studio.set_params(st, id, vs)
             }
         }

@@ -13,7 +13,7 @@ exports (
     run, undo, redo, end_gesture, say,
     select_track, select_clip, selected_track, set_gain, set_flag, toggle_flag, add_track, delete_selected,
     place_clip, split_at, split_at_playhead, duplicate_selected, add_midi_clip, set_send_level, add_return, add_device,
-    set_param, set_param_norm, set_params, link, unlink, set_link, link_new, said_by, load_preset, step_preset, listen_to, may_listen, page_of, turn_page, band_of, turn_band, layer_of, turn_layer, read_file, make_halves, view_of, toggle_play, rewind, seek, playhead, tap_tempo, tempo_drag, toggle_loop,
+    set_param, set_param_norm, set_params, link, unlink, set_link, link_new, said_by, load_preset, step_preset, listen_to, may_listen, page_of, turn_page, band_of, turn_band, laid_out, Laid, layer_of, turn_layer, read_file, make_halves, view_of, toggle_play, rewind, seek, playhead, tap_tempo, tempo_drag, toggle_loop,
     open_menu, close_menu, ask, answer, cancel_ask, rename_track, edit_tempo,
     new_song, open_song, open_from, save_song, save_as, import_audio, import_at, export_mix, adopt, title,
     track_now, master_now, bpm_now,  is_automated, put_lane, automate, power_lane, toggle_arm_lanes, toggle_lanes, keep_writing, master_h, open_extras, EXTRA_H,
@@ -92,6 +92,8 @@ struct Kept { name: string  devices: Device[] }
 
 struct Held { asset: long  sound: Sound  halves: Sound[] }
 
+// A kind of device's pages, and how many bands each is of.
+struct Laid { def: int  pages: string[]  bands: int[] }
 struct Page { device: long  at: int  band: int  layer: int }
 struct Studio {
     doc: *Document
@@ -137,6 +139,7 @@ struct Studio {
     pages: Page[]        // the page each device's card is at, if not its first
     kept: Kept[]         // see chaining.ae, which reads them
     chains_read: bool
+    laid: Laid[]         // those that have been shown: to be found once
     seen: *Seen          // what the devices have said: see readouts.ae
     eq_held: int         // the band of an equaliser, or the point of a line, that is being dragged
     pressed: Dot         // and where a line was pressed
@@ -693,6 +696,14 @@ _links_now(st: *Studio, source: long) -> Link[] {
     t, j = model.find_device(st.doc.project, source)
     if t >= 0 { for k in st.doc.project.tracks[t].devices[j].links { out.push(k) } }
     return out
+}
+laid_out(st: *Studio, def: int) -> Laid {
+    for l in st.laid { if l.def == def { return l } }
+    pages = devices.pages_of(def)
+    int[] bands = []
+    for p in pages { bands.push(devices.page_bands(def, p)) }
+    st.laid.push(Laid { def: def, pages: pages, bands: bands })
+    return st.laid[st.laid.len - 1]
 }
 _page(st: *Studio, device: long) -> Page {
     for p in st.pages { if p.device == device { return p } }
