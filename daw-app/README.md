@@ -26,6 +26,9 @@ instruments and effects, and recording. It is a port of
 *A drum loop made at 100 to the minute in a song at 112. The pins hold two of its hits to
 the beat, one of them early.*
 
+![The same window in light colours](screenshots/light.png)
+*The light theme, from the gear menu.*
+
 ## A slice of the engine
 
 One slice of a drum loop at a moment in the song, going quiet as it runs out. The original,

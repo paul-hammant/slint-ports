@@ -8,7 +8,7 @@
 
 exports (
     begin, pump, scan, toggle_record, start, stop, is_recording, arm, stop_play, Growing, growing,
-    input_label, input_menu, pick_input, pick_microphone, settings_menu, count_menu, take_menu_items, pick_take, TAKES_FROM
+    input_label, input_menu, pick_input, pick_microphone, settings_menu, set_light, count_menu, take_menu_items, pick_take, TAKES_FROM
 )
 
 import core.command
@@ -196,14 +196,20 @@ settings_menu(st: *Studio, x: float, y: float) {
     m.push(menu.item(PAIRS_FROM, "Recording offset…", "${taper.fixed(st.prefs.offset, 1)} ms", false))
     m.push(menu.rule())
     for ms in prefs.CARDS { m.push(menu.item(CARDS_FROM + ms, "Sound card: ${ms} ms at a time", _card_note(ms), st.prefs.card == ms)) }
+    m.push(menu.rule())
+    m.push(menu.item(LIGHT, "Light theme", "", st.prefs.light))
     ports = st.ports
     studio.open_menu(st, m, x, y) callback |id: int| {
         if id >= 0 && id < PAIRS_FROM { _switch_keyboard(st, ports[id].id) }
         if id == PAIRS_FROM { _ask_offset(st) }
+        if id == LIGHT { set_light(st, !st.prefs.light) }
         if id >= CARDS_FROM && id < MICS_FROM { _pick_card(st, id - CARDS_FROM) }
         if id >= MICS_FROM { pick_microphone(st, mics[id - MICS_FROM].id) }
     }
 }
+
+const LIGHT: int = -3
+set_light(st: *Studio, on: bool) { st.prefs.light = on  _keep(st)  studio.changed(st) }
 
 // Less is sooner heard; more is safer from gaps.
 _card_note(ms: int) -> string {

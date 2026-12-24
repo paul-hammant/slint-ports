@@ -10,7 +10,7 @@ OUT="$ROOT/build/shots"; mkdir -p "$OUT"
 LIBS=(--lib . --lib "$ROOT/scene-kit" --lib "$ROOT/vendor/aether-ui" --lib "$ROOT/vendor/aether-ui/tests/lib" --lib "$ROOT/vendor/aether")
 
 shots() {  # shots part port
-    if [ "${REBUILD:-1}" = 1 ] && ! (cd "$ROOT/$1" && ae build main.ae "${LIBS[@]}" -DAETHER_UI_WITH_DRIVER -o "$OUT/$1" &&
+    if [ "${REBUILD:-1}" = 1 ] && ! (cd "$ROOT/$1" && ae build main.ae --units=auto "${LIBS[@]}" -DAETHER_UI_WITH_DRIVER -o "$OUT/$1" &&
           ae build tests/shots.ae --quick "${LIBS[@]}" -o "$OUT/$1-shots") >"$OUT/$1.build.log" 2>&1; then
         echo "FAIL $1 does not build"; grep -A4 '^error' "$OUT/$1.build.log" | head -20; return 1
     fi

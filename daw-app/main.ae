@@ -17,8 +17,10 @@ import engine.desk
 import engine.player
 import engine.render
 import engine.runner
+import scenekit.light
 import scenekit.menu
 import scenekit.menu (menu_layer, Skin)
+import scenekit.paint
 import scenekit.question
 import scenekit.scene
 import scenekit.scene (Surface, surface, surface_widget)
@@ -80,7 +82,7 @@ main() {
                 top = surface(1200, _px(tokens.HEADER_H, z)) callback |root: ptr| { header(root, st) }
                 ui.style_height(surface_widget(top), _px(tokens.HEADER_H, z))
                 ui.fill_width(surface_widget(top))
-                watchers.live(st.watchers, top, z, true)
+                _live(st, top, z, true)
                 hstack(tokens.GUTTER) {
                     weight(1)
                     side = zstack() { width(_px(tokens.BROWSER_W, z))  _browser(st, z) }
@@ -88,24 +90,25 @@ main() {
                     lanes = surface(900, 300) callback |root: ptr| { timeline(root, st) }
                     ui.style_weight(surface_widget(lanes), 1)
                     st.lanes_surface = lanes
-                    watchers.live(st.watchers, lanes, z, true)
+                    _live(st, lanes, z, true)
                 }
                 low = surface(1200, _px(tokens.BOTTOM_H, z)) callback |root: ptr| { bottom_panel(root, st) }
                 ui.style_height(surface_widget(low), _px(tokens.BOTTOM_H, z))
                 ui.fill_width(surface_widget(low))
-                watchers.live(st.watchers, low, z, true)
+                _live(st, low, z, true)
                 status = text(st.status)
-                ui.style_text_color(status, 0.6, 0.6, 0.63)
+                _native(st, 0x9999a1, |r: float, g: float, b: float| { ui.style_text_color(status, r, g, b) })
                 ui.style_font_size(status, 8.5)
                 studio.watch(st, || { ui.set_text(status, st.status) }, false)
             }
             over = surface(1200, 700) callback |root: ptr| { menu_layer(root, st.menu, _skin(), || { studio.changed(st) }) }
-            watchers.live(st.watchers, over, z, false)
+            _live(st, over, z, false)
             shown = surface_widget(over)
             ui.set_hidden(shown, 1)
             studio.watch(st, || { ui.set_hidden(shown, _is(!menu.is_shown(st.menu))) }, false)
         }
         st.menu.window = whole
+        _native(st, tokens.WINDOW, |r: float, g: float, b: float| { ui.style_bg_color(whole, r, g, b, 1.0) })
         studio.watch(st, || { question.show_asked(st.asking, |s: string| { studio.answer(st, s) }, || { studio.cancel_ask(st) }) }, false)
 
         _menus(st)
@@ -128,13 +131,32 @@ main() {
     end_sound()
 }
 
+// A surface that is drawn again when anything changes, in the colours that are chosen.
+_live(st: *Studio, s: @keep *Surface, z: float, always: bool) {
+    studio.watch(st, || { scene.set_light(s, st.prefs.light) }, false)
+    scene.set_light(s, st.prefs.light)
+    watchers.live(st.watchers, s, z, always)
+}
+// The same colours for what the toolkit draws: its part of the window, in thousandths.
+_native(st: *Studio, hex: int, put_: @keep fn) {
+    all = light.turned()
+    paint_ = || {
+        c = hex
+        if st.prefs.light { c = light.inked(all, hex, 1.0) }
+        r, g, b = paint.rgb(c)
+        call(put_, r, g, b)
+    }
+    studio.watch(st, || { call(paint_) }, false)
+    call(paint_)
+}
+
 // The browser, with a native field over its place for one.
 _browser(_ctx: ptr, st: *Studio, z: float) {
     list = surface(_ctx, _px(tokens.BROWSER_W, z), 300) callback |root: ptr| { browser(root, st, || { return host.sound_files(st.files_dir) }) }
-    watchers.live(st.watchers, list, z, false)
+    _live(st, list, z, false)
     find = textfield(_ctx, "Search") callback |s: string| { st.search = s  studio.changed(st) }
-    ui.style_bg_color(find, 0.145, 0.149, 0.169, 1.0)
-    ui.style_text_color(find, 0.9, 0.9, 0.91)
+    _native(st, tokens.FIELD, |r: float, g: float, b: float| { ui.style_bg_color(find, r, g, b, 1.0) })
+    _native(st, tokens.TEXT, |r: float, g: float, b: float| { ui.style_text_color(find, r, g, b) })
     ui.style_font_size(find, 9.0)
     ui.style_corner_radius(find, 10.0)
     ui.set_width(find, _px(tokens.BROWSER_W - 16, z))
@@ -144,7 +166,7 @@ _browser(_ctx: ptr, st: *Studio, z: float) {
 }
 
 _skin() -> Skin {
-    return Skin { ground: tokens.POPUP, line: tokens.POPUP_LINE, ink: tokens.WHITE, dim: 0x9a9ba0, hot: tokens.ACCENT, hot_ink: tokens.WHITE, width: 178.0, size: 10.0, row: 19.5 }
+    return Skin { ground: tokens.POPUP, line: tokens.POPUP_LINE, ink: tokens.WHITE, dim: 0x9a9ba0, hot: tokens.ACCENT, hot_ink: tokens.WHITE | tokens.KEEP, width: 178.0, size: 10.0, row: 19.5 }
 }
 
 _px(units: int, z: float) -> int { return (units * z + 0.5) as int }

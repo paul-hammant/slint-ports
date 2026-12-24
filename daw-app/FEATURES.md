@@ -82,6 +82,8 @@ And how, where it is not plain from the window. Back to [the README](README.md).
   song waits for it, so that every track stays together, live and in a file.
 - Undo and redo, and the original's `.dsproj` project format. Opening a project
   that uses something this port lacks says so, because saving would lose it.
+- A light theme, in the menu under the gear: every colour is written for the dark, and turned
+  as it is drawn, by the original's own rule.
 - WAV import, and export of the mix or the loop as 16 or 24-bit WAV; of each track by
   itself, dry of any return, into a new folder (File menu); and of a MIDI clip as a
   Standard MIDI File, at the song's tempo as it changes (the clip's menu).
@@ -90,7 +92,7 @@ And how, where it is not plain from the window. Back to [the README](README.md).
 
 MIDI on other than Linux; AU, VST3 and CLAP plugins; the large windows the character
 devices, the spectrum and the shaper open into, with their meters; Smart Fill, the
-assistant and MCP; MP3 and Ableton export; the settings panel and the light theme.
+assistant and MCP; MP3 and Ableton export; the settings panel, for which there is the menu under the gear.
 
 ## Sound and time
 
