@@ -36,6 +36,7 @@ import ui.lanes (offer, lane_pill)
 import ui.selection
 import ui.session
 import ui.sampling
+import ui.smart_fill (mark_drag, marked_range, fill_box, toggle_smart)
 import ui.studio
 import ui.studio (Studio, Clipboard)
 import ui.tokens
@@ -74,6 +75,7 @@ timeline(_ctx: ptr, st: *Studio) {
         tint(tokens.LANE_X - 0.5, TOP, 0.5, h - TOP, tokens.SEPARATOR, 1.0)
         element(0.0, h - foot, tokens.LANE_X, foot) { _master_row(st) }
         tint(0.0, h - foot - 0.5, w, 0.5, 0x5a5b60, 1.0)
+        fill_box(st, tokens.LANE_X, LANES)
     }
 }
 
@@ -84,7 +86,8 @@ _header_row(_ctx: ptr, st: *Studio, w: float) {
         studio.changed(st)
     }
     right = w - 306.0
-    _minimap(_ctx, st, 200.0, 5.0, right - 254.0)
+    _minimap(_ctx, st, 200.0, 5.0, right - 328.0)
+    pill(_ctx, right - 118.0, 5.0, 66.0, 18.0, "Smart Fill", icons.MARQUEE, 8.25, st.fill.on, "Smart Fill") callback { toggle_smart(st) }
     words = "Show automation lanes"
     if st.auto.shown { words = "Hide automation lanes" }
     icon_button(_ctx, right - 44.0, 3.5, 20.0, icons.AUTOMATION, 12.0, 1.2, 0x8e8f93, st.auto.shown, words) callback { studio.toggle_lanes(st) }
@@ -191,6 +194,7 @@ _lanes(_ctx: ptr, st: *Studio) {
             for (i = 0; i < p.tracks.len; i++) {
                 if studio.row_shown(st, i) { _clips(st, i, w)  _growing(st, i, w) }
             }
+            marked_range(st)
             if st.auto.shown { lanes.track_rows(st, w) }
         }
     }
@@ -227,8 +231,12 @@ _lane(_ctx: ptr, st: *Studio, i: int, w: float) {
         if kind == TrackKind.Group { _in_brief(st, t, w) }
         mx, my = menu.window_xy(0.0, 0.0)
         touch_area("Lane ${id}") {
-            clicked() callback { studio.select_track(st, id) }
-            double_clicked() callback { if kind == TrackKind.Instrument { _new_clip(st, id) } }
+            if st.fill.on && (kind == TrackKind.Instrument || kind == TrackKind.Audio) {
+                dragged() callback |phase: int, px: float, _y: float| { mark_drag(st, t, phase, px) }
+            } else {
+                clicked() callback { studio.select_track(st, id) }
+                double_clicked() callback { if kind == TrackKind.Instrument { _new_clip(st, id) } }
+            }
             right_clicked() callback |x: float, py: float| { _lane_menu(st, id, kind, x + mx, py + my) }
         }
     }

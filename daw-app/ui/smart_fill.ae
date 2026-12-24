@@ -1,0 +1,214 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// smart_fill.ae: Smart Fill, a way of working the timeline. While it is on, a drag over what is
+// empty in a track marks it, and a box opens there: Create fills it with a part from the
+// library, and Record records into it.
+
+exports ( mark_drag, marked_range, fill_box, toggle_smart, close_smart, create_part, record_part )
+
+import core.command (AddMidiClip, SetLoop, Batch)
+import core.library
+import core.library (Pattern)
+import core.model
+import core.model (Track, TrackKind, MidiClip)
+import scenekit.menu
+import scenekit.menu (MenuItem)
+import scenekit.paint
+import scenekit.scene
+import scenekit.scene (element, rectangle, bordered, text_at, text_in, path_icon, wash, touch_area, clicked, right_clicked, hovering, height_of)
+import ui.icons
+import ui.session
+import ui.studio
+import ui.studio (Studio)
+import ui.tokens
+import ui.widgets (icon_button, switch_)
+
+const WIDE: float = 329.0
+const HIGH: float = 57.0
+const CREATE: int = 0
+const RECORD: int = 1
+
+toggle_smart(st: *Studio) { st.fill.on = !st.fill.on  st.fill.open = false  studio.changed(st) }
+// Whether there was one to close. The mode stays on.
+close_smart(st: *Studio) -> bool {
+    was = st.fill.open
+    st.fill.open = false
+    if was { studio.changed(st) }
+    return was
+}
+
+// ── The mark ───────────────────────────────────────────────────────────────
+
+// A drag along the lane of a track, `px` from its left.
+mark_drag(st: *Studio, t: Track, phase: int, px: float) {
+    f = st.fill
+    long at = studio.snap_to(st, studio.x_to_tick(st, px))
+    if at < 0 { at = 0 }
+    if phase == scene.DRAG_START {
+        studio.select_track(st, t.id)
+        f.open = false
+        f.track = t.id
+        f.from = at
+    }
+    f.start = f.from
+    f.end = at
+    if at < f.from { f.start = at  f.end = f.from }
+    f.marking = phase != scene.DRAG_END
+    if phase == scene.DRAG_END && f.end > f.start {
+        f.open = true
+        f.looping = false
+        f.part = 0
+        f.genre = 0
+        f.tab = CREATE
+        if t.kind == TrackKind.Audio { f.tab = RECORD }
+    }
+    studio.changed(st)
+}
+
+// Drawn over the lanes.
+marked_range(_ctx: ptr, st: *Studio) {
+    f = st.fill
+    i = model.track_index(st.doc.project, f.track)
+    if !f.open && !f.marking || i < 0 { return }
+    x = studio.tick_to_x(st, f.start)
+    y = studio.row_top(st, i) - st.scroll_y
+    w = (f.end - f.start) * st.px_per_tick
+    wash(_ctx, x, y, w, st.row_h - 1.0, 2.5, tokens.ACCENT, 0.22)
+    bordered(_ctx, x, y, w, st.row_h - 1.0, 2.5, 1.0, tokens.ACCENT, 1.0)
+}
+
+// ── The box ────────────────────────────────────────────────────────────────
+
+// Under what is marked, or over it where there is no room. `left` and `top` are where the
+// lanes begin in this surface.
+fill_box(_ctx: ptr, st: *Studio, left: float, top: float) {
+    f = st.fill
+    p = st.doc.project
+    i = model.track_index(p, f.track)
+    if !f.open || i < 0 { return }
+    t = p.tracks[i]
+    x = left + studio.tick_to_x(st, f.start) + ((f.end - f.start) * st.px_per_tick - WIDE) / 2.0
+    if x > left + st.lanes_w - WIDE - 6.0 { x = left + st.lanes_w - WIDE - 6.0 }
+    if x < left + 6.0 { x = left + 6.0 }
+    row = top + studio.row_top(st, i) - st.scroll_y
+    y = row + st.row_h + 4.0
+    if y + HIGH > height_of(_ctx) - 4.0 { y = row - HIGH - 5.0 }
+    if y < 4.0 { y = 4.0 }
+    touch_area(_ctx, "Behind Smart Fill") {
+        clicked() callback { close_smart(st) }
+        right_clicked() callback |_x: float, _y: float| { close_smart(st) }
+    }
+    wash(_ctx, x + 1.0, y + 3.0, WIDE, HIGH, 8.5, 0x000000, 0.4)
+    rectangle(_ctx, x, y, WIDE, HIGH, 8.5, tokens.POPUP) {
+        bordered(0.0, 0.0, WIDE, HIGH, 8.5, 0.6, tokens.POPUP_LINE, 1.0)
+        touch_area("Smart Fill box") { clicked() callback { return } }
+        chip = paint.text_width(t.name, 8.9) + 30.0
+        wash(8.5, 7.6, chip, 18.7, 9.35, 0x1f2a26, 1.0)
+        bordered(8.5, 7.6, chip, 18.7, 9.35, 0.75, 0x3b6f5c, 1.0)
+        kind = icons.KEYS
+        if t.kind == TrackKind.Audio { kind = icons.WAVE }
+        path_icon(kind, 14.5, 11.95, 10.0, 1.1, 0x6fd3ad)
+        text_at(28.5, 17.0, t.name, 8.9, paint.BOLD, 0xe5e5e8)
+        wash(WIDE - 132.0, 7.6, 102.0, 18.7, 9.35, 0x2a2b30, 1.0)
+        _tab(st, WIDE - 130.3, "Create", CREATE, t.kind == TrackKind.Instrument)
+        _tab(st, WIDE - 81.0, "Record", RECORD, true)
+        icon_button(WIDE - 24.0, 8.0, 18.0, icons.CLOSE, 10.0, 1.4, 0x8e8f93, false, "Close Smart Fill") callback { close_smart(st) }
+        if f.tab == CREATE { _create_row(st) } else { _record_row(st) }
+    }
+}
+
+_tab(_ctx: ptr, st: *Studio, x: float, name: string, tab: int, may: bool) {
+    element(_ctx, x, 9.3, 49.3, 15.3) {
+        ink = 0xa0a1a5
+        if !may { ink = 0x55565a } else if hovering("Smart Fill: ${name}") { ink = 0xe5e5e8 }
+        if st.fill.tab == tab { wash(0.0, 0.0, 49.3, 15.3, 7.65, tokens.ACCENT, 1.0)  ink = tokens.ON_ACCENT }
+        text_in(name, 9.35, paint.BOLD, paint.CENTER, ink)
+        if may { touch_area("Smart Fill: ${name}") { clicked() callback { st.fill.tab = tab  studio.changed(st) } } }
+    }
+}
+
+_create_row(_ctx: ptr, st: *Studio) {
+    f = st.fill
+    kind = "Type"
+    if f.part > 0 { kind = library.PARTS[f.part - 1] }
+    genre = "Genre"
+    if f.genre > 0 { genre = library.GENRES[f.genre] }
+    _choice(_ctx, 14.0, kind, f.part > 0, "Part type") callback |x: float, y: float| {
+        MenuItem[] m = []
+        m.push(menu.item(0, "Any", "", st.fill.part == 0))
+        for (i = 0; i < library.PARTS.len; i++) { m.push(menu.item(i + 1, library.PARTS[i], "", st.fill.part == i + 1)) }
+        studio.open_menu(st, m, x, y) callback |i: int| { st.fill.part = i  studio.changed(st) }
+    }
+    _choice(_ctx, 38.0 + paint.text_width(kind, 8.9), genre, f.genre > 0, "Part genre") callback |x: float, y: float| {
+        MenuItem[] m = []
+        for (i = 0; i < library.GENRES.len; i++) { m.push(menu.item(i, library.GENRES[i], "", st.fill.genre == i)) }
+        studio.open_menu(st, m, x, y) callback |i: int| { st.fill.genre = i  studio.changed(st) }
+    }
+    _press(_ctx, WIDE - 69.5, "Create", "Create the part", tokens.ACCENT, tokens.ON_ACCENT) callback { create_part(st) }
+}
+
+_choice(_ctx: ptr, x: float, text: string, lit: bool, label: string, open: @keep fn) {
+    w = paint.text_width(text, 8.9)
+    element(_ctx, x, 33.0, w + 13.0, 17.0) {
+        ink = 0x8e8f93
+        if lit || hovering(label) { ink = 0xd3d3d6 }
+        text_at(0.0, 8.5, text, 8.9, paint.REGULAR, ink)
+        path_icon(icons.CHEVRON_DOWN, w + 3.5, 5.0, 7.0, 1.4, ink)
+        mx, my = menu.window_xy(0.0, 18.0)
+        touch_area(label) { clicked() callback { call(open, mx, my) } }
+    }
+}
+
+_press(_ctx: ptr, x: float, text: string, label: string, fill: int, ink: int, press: @keep fn) {
+    element(_ctx, x, 33.0, 61.0, 17.0) {
+        shade = fill
+        if hovering(label) { shade = paint.mix(0xffffff, fill, 0.15) }
+        wash(0.0, 0.0, 61.0, 17.0, 8.5, shade, 1.0)
+        text_in(text, 9.35, paint.BOLD, paint.CENTER, ink)
+        touch_area(label) { clicked() callback { call(press) } }
+    }
+}
+
+_record_row(_ctx: ptr, st: *Studio) {
+    text_at(_ctx, 14.0, 41.5, "Count-in", 9.35, paint.REGULAR, 0xa0a1a5)
+    switch_(_ctx, 57.0, 36.0, st.prefs.bars > 0, tokens.ACCENT, "Smart Fill count-in") callback {
+        if st.prefs.bars > 0 { st.prefs.bars = 0 } else { st.prefs.bars = 1 }
+        studio.keep_prefs(st)
+        studio.changed(st)
+    }
+    text_at(_ctx, 94.0, 41.5, "Loop", 9.35, paint.REGULAR, 0xa0a1a5)
+    switch_(_ctx, 120.0, 36.0, st.fill.looping, tokens.ACCENT, "Smart Fill loop") callback { st.fill.looping = !st.fill.looping  studio.changed(st) }
+    _press(_ctx, WIDE - 69.5, "Record", "Record the part", tokens.RECORD_RED, tokens.ON_ACCENT) callback { record_part(st) }
+}
+
+// ── What it does ───────────────────────────────────────────────────────────
+
+// The first of a set of such parts, over exactly what is marked. Any kind is chords.
+create_part(st: *Studio) {
+    f = st.fill
+    p = st.doc.project
+    part = library.CHORDS
+    if f.part > 0 { part = f.part - 1 }
+    ps = library.create_set(part, f.genre, p.key_root, p.key_minor, 0, f.end - f.start, model.ticks_per_bar(p))
+    id = p.next_id
+    m = MidiClip { id: id, name: library.PARTS[part], start: f.start, length: f.end - f.start, notes: ps[0].notes }
+    if studio.run(st, Batch { label: "Smart Fill", commands: [AddMidiClip { track: f.track, clip: m }] }) {
+        close_smart(st)
+        studio.select_clip(st, id)
+    }
+}
+
+// From where it is marked; round and round it, with Loop.
+record_part(st: *Studio) {
+    f = st.fill
+    i = model.track_index(st.doc.project, f.track)
+    if i < 0 { return }
+    if !st.doc.project.tracks[i].arm { session.arm(st, f.track) }
+    if f.looping { studio.run(st, SetLoop { on: true, start: f.start, end: f.end }) }
+    studio.select_track(st, f.track)
+    studio.seek(st, f.start)
+    close_smart(st)
+    if !session.is_recording(st) { session.toggle_record(st) }
+}

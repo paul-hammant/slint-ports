@@ -6,6 +6,7 @@ import core.curves
 import core.curves (Dot)
 import core.devices
 import core.keymap
+import core.library
 import core.links
 import core.routes
 import core.document
@@ -311,6 +312,15 @@ pull(s: *Surface, x: float, y: float, by: float) {
     pointer_move(s, x + by / 2.0, y)
     pointer_move(s, x + by, y)
     pointer_up(s, x + by, y)
+}
+
+// Across a lane, from one place to another, letting an open box go first.
+fill_drag(t: *Surface, lane: string, from: float, to: float) {
+    if has_touch(t, "Close Smart Fill") { press(t, "Close Smart Fill") }
+    x, y, _w, _h = touch_box(t, lane)
+    pointer_down(t, x + from, y + 12.0)
+    pointer_move(t, x + to, y + 12.0)
+    pointer_up(t, x + to, y + 12.0)
 }
 
 main() {
@@ -1694,6 +1704,65 @@ main() {
             press(g, "Setting Input device")
             press(m, "Menu USB Mic")
             spec.assert_contains(w.kept, "microphone=usb", "which one")
+        }
+    }
+    spec.describe(fw, "Smart Fill") {
+        spec.it("fills what is marked on a track with a part, in one step") callback {
+            st = fresh()
+            t = show_timeline(st)
+            m = show_menu(st)
+            bar = 3840 * st.px_per_tick
+            press(t, "Smart Fill")
+            fill_drag(t, "Lane 2", bar * 2.0 + 1.0, bar * 6.0 + 1.0)
+            spec.assert_true(has_touch(t, "Create the part") && shows(t, "Instrument"), "the box")
+            press(t, "Part type")
+            press(m, "Menu Bass")
+            press(t, "Part genre")
+            press(m, "Menu House")
+            spec.assert_true(shows(t, "Bass") && shows(t, "House"), "as chosen")
+            press(t, "Create the part")
+            c = st.doc.project.tracks[1].midi[0]
+            spec.assert_true(c.start == 3840 * 2 && c.length == 3840 * 4 && c.name == "Bass" && st.clip == c.id, "just there")
+            want = library.create_set(library.BASS, 11, -1, false, 0, 3840 * 4, 3840)
+            spec.assert_true(c.notes.len == want[0].notes.len && c.notes[0].pitch == want[0].notes[0].pitch, "a part from the library")
+            spec.assert_true(!has_touch(t, "Create the part") && st.fill.on, "the box is away, and it is still on")
+            spec.assert_str_eq(document.undo_label(st.doc), "Smart Fill", "one step")
+            studio.undo(st)
+            spec.assert_eq(st.doc.project.tracks[1].midi.len, 0, "undone")
+        }
+        spec.it("is put away by Escape, a click outside or its cross, and marks nothing while it is off") callback {
+            st = fresh()
+            t = show_timeline(st)
+            bar = 3840 * st.px_per_tick
+            fill_drag(t, "Lane 2", 0.0, bar * 2.0)
+            spec.assert_false(st.fill.open, "off")
+            press(t, "Smart Fill")
+            for one in ["", "Behind Smart Fill", "Close Smart Fill"] {
+                fill_drag(t, "Lane 2", bar * 4.0 + 1.0, bar * 2.0 + 1.0)
+                spec.assert_true(st.fill.open && st.fill.start == 3840 * 2, "backwards too")
+                if one == "" { spec.assert_true(pressed(st, "Escape", 0, false), "Escape") } else { press(t, one) }
+                spec.assert_false(st.fill.open, one)
+            }
+            fill_drag(t, "Lane 2", bar + 1.0, bar + 2.0)
+            spec.assert_false(st.fill.open, "nor a press alone")
+        }
+        spec.it("records into it") callback {
+            st = fresh()
+            t = show_timeline(st)
+            bar = 3840 * st.px_per_tick
+            press(t, "Smart Fill")
+            fill_drag(t, "Lane 1", bar * 2.0 + 1.0, bar * 4.0 + 1.0)
+            spec.assert_true(has_touch(t, "Record the part") && !has_touch(t, "Smart Fill: Create"), "sound is only recorded")
+            fill_drag(t, "Lane 2", bar * 2.0 + 1.0, bar * 4.0 + 1.0)
+            press(t, "Smart Fill: Record")
+            press(t, "Smart Fill count-in")
+            spec.assert_eq(st.prefs.bars, 1, "a bar counted in")
+            press(t, "Smart Fill count-in")
+            press(t, "Smart Fill loop")
+            press(t, "Record the part")
+            p = st.doc.project
+            spec.assert_true(p.loop_on && p.loop_start == 3840 * 2 && p.loop_end == 3840 * 4, "round it")
+            spec.assert_true(p.tracks[1].arm && session.is_recording(st) && !st.fill.open, "and it is under way")
         }
     }
     spec.describe(fw, "the keys") {

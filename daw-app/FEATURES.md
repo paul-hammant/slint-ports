@@ -7,6 +7,9 @@ And how, where it is not plain from the window. Back to [the README](README.md).
 - Timeline: audio, instrument and return tracks; clips moved, trimmed, faded, split,
   duplicated, cut, copied and pasted; markers, named, coloured, reordered and copied, which take
   the clips and automation under them along when that is set; loop, snapping, zoom.
+- Smart Fill: while it is on, drag over a gap in a track to fill it with chords, a bass, a
+  lead or an arp in the feel of a genre, in the song's key and note for note as the original
+  has them (`core/library.ae`); or to record into it, round and round if you like.
 - Piano roll: draw, move, resize, velocity, quantise.
 - Mixer: faders, pan, sends, mute, solo, meters.
 - Warping: a clip of sound opened in the Clip tab follows the song's tempo, from its own,
@@ -112,8 +115,15 @@ And how, where it is not plain from the window. Back to [the README](README.md).
 
 ## Not ported
 
-MIDI on other than Linux; AU, VST3 and CLAP plugins; Smart Fill, the assistant and MCP;
-the settings' pages for plugins, downloads and privacy; more than one clip selected at a time.
+- Timeline: more than one clip selected at a time, and the marquee tool; clips looped, joined,
+  or bounced to sound, and tracks bounced; Smart Fill's description of a part, which is the
+  assistant's to write.
+- Clips of notes: the Patterns, Shape and Scale tabs, and the drums' step sequencer; notes
+  painted; a new key taking the notes with it.
+- Playing the computer's own keys as a keyboard; MIDI on other than Linux.
+- AU, VST3 and CLAP plugins.
+- The assistant, and MCP.
+- The settings' pages for plugins, downloads and privacy.
 
 ## Sound and time
 
