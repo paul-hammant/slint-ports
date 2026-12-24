@@ -31,7 +31,9 @@ import ui.device_face (face)
 import ui.device_live (live_face, has_live_face)
 import ui.device_touch (eq_picture, step_picture)
 import ui.icons
+import ui.device_sample (sample_picture, pads_picture, envelope_picture, filter_picture, wave_picture, PADS_W)
 import ui.lanes (offer)
+import ui.sampling
 import ui.studio
 import ui.studio (Studio)
 import ui.tokens
@@ -59,9 +61,10 @@ device_panel(_ctx: ptr, st: *Studio) {
                 }
             }
             x = 8.0 - st.chain_x
-            if t.kind == TrackKind.Instrument { x = x + _synth_card(st, t.synth, st.doc.project.tracks[i], x, hex) + 8.0 }
+            own = t.devices.len > 0 && devices.is_instrument(devices.find(t.devices[0].kind))
+            if t.kind == TrackKind.Instrument && !own { x = x + _synth_card(st, t.synth, st.doc.project.tracks[i], x, hex) + 8.0 }
             for (k = 0; k < t.devices.len; k++) { x = x + _card(st, t, t.devices[k], k, t.devices.len, x, hex) + 8.0 }
-            _add_card(st, x)
+            _add_card(st, x, t.kind == TrackKind.Instrument)
         }
     }
 }
@@ -86,7 +89,7 @@ _knob_cell(_ctx: ptr, st: *Studio, track: long, x: float, y: float, d: Device, r
         if r.lo < 0.0 && r.hi > 0.0 { origin = devices.norm_of(r, 0.0) }
         turned = knob(_ctx, x + 15.0, y, 34.0, devices.norm_of(r, v), origin, hex, "${d.name} ${r.label}",
             |norm: float, phase: int| {
-                studio.set_param_norm(st, id, param, norm)
+                sampling.set_dial(st, d, param, devices.value_at(r, norm))
                 if phase == scene.DRAG_END { studio.end_gesture(st) }
             },
             || { studio.set_param(st, id, param, r.start)  studio.end_gesture(st) })
@@ -171,7 +174,7 @@ _choice(_ctx: ptr, st: *Studio, track: long, x: float, y: float, d: Device, r: P
             ink = 0x8d8e92
             if on { wash(0.0, 0.0, w, 17.0, 8.5, hex, 1.0)  ink = 0x17181b }
             text_in(name, 8.6, paint.BOLD, paint.CENTER, ink)
-            hit = touch_area("${d.name} ${r.label} ${name}") { clicked() callback { studio.set_param(st, id, param, i * 1.0) } }
+            hit = touch_area("${d.name} ${r.label} ${name}") { clicked() callback { sampling.set_dial(st, d, param, i * 1.0) } }
             if devices.may_move(devices.find(d.kind), r) { offer(hit, st, track, automation.param_target(d, param)) }
         }
     }
@@ -192,7 +195,7 @@ _chooser(_ctx: ptr, st: *Studio, track: long, x: float, y: float, d: Device, r: 
             clicked() callback {
                 MenuItem[] items = []
                 for (i = 0; i < n; i++) { items.push(menu.item(i, devices.choice_text(r, i), "", i == now)) }
-                studio.open_menu(st, items, mx, my) callback |i: int| { studio.set_param(st, id, param, i * 1.0)  studio.end_gesture(st) }
+                studio.open_menu(st, items, mx, my) callback |i: int| { sampling.set_dial(st, d, param, i * 1.0)  studio.end_gesture(st) }
             }
         }
         if devices.may_move(devices.find(d.kind), r) { offer(hit, st, track, automation.param_target(d, param)) }
@@ -261,12 +264,16 @@ _card(_ctx: ptr, st: *Studio, t: Track, d: Device, at: int, count: int, x: float
     for p in pages { more = _shown(d, def, p, 0)  n = math.max_int(n, more.len)  most = math.max_int(most, devices.page_bands(def, p)) }
     drawn = d.kind == "channeleq" || d.kind == "character-eq"      // a curve to be dragged
     rows = 2
-    if drawn || d.kind == "lfo" || d.kind == "shaper" { rows = 1 }
+    plays = devices.sample_slots(def) > 0
+    if drawn || plays || d.kind == "lfo" || d.kind == "shaper" { rows = 1 }
     cols = (n + rows - 1) / rows
     w = math.max_float(190.0, cols * CELL + 24.0)
     if d.kind == "channeleq" { w = 500.0 }
     if d.kind == "character-eq" { w = 580.0 }
     if d.kind == "shaper" { w = 612.0 }
+    if d.kind == "sampler-steam" { w = 800.0 }
+    left = 0.0                           // of the rack's pads
+    if d.kind == "drum-rack" { left = PADS_W  w = w + left }
     if d.kind == "lfo" { w = 400.0 }
     if d.kind == "spectrum" { w = 560.0  rows = 1  cols = 8 }
     id = d.id
@@ -274,8 +281,9 @@ _card(_ctx: ptr, st: *Studio, t: Track, d: Device, at: int, count: int, x: float
     power = switch_(box, 8.0, 7.5, d.enabled, hex, "${d.name} on") callback { studio.run(st, SetDeviceEnabled { device: id, enabled: !d.enabled }) }
     offer(power, st, track, automation.on_target(d))
     text_at(box, 34.0, 13.0, d.name, 10.2, paint.BOLD, tokens.BRIGHT)
-    if at > 0 { icon_button(box, w - 62.0, 4.0, 18.0, icons.CHEVRON_LEFT, 11.0, 1.4, 0x8e8f93, false, "Move ${d.name} left") callback { studio.run(st, MoveDevice { device: id, index: at - 1 }) } }
-    if at < count - 1 { icon_button(box, w - 44.0, 4.0, 18.0, icons.CHEVRON_RIGHT, 11.0, 1.4, 0x8e8f93, false, "Move ${d.name} right") callback { studio.run(st, MoveDevice { device: id, index: at + 1 }) } }
+    fixed = devices.is_instrument(def) || at > 0 && devices.is_instrument(devices.find(t.devices[0].kind)) && at == 1
+    if at > 0 && !fixed { icon_button(box, w - 62.0, 4.0, 18.0, icons.CHEVRON_LEFT, 11.0, 1.4, 0x8e8f93, false, "Move ${d.name} left") callback { studio.run(st, MoveDevice { device: id, index: at - 1 }) } }
+    if at < count - 1 && !devices.is_instrument(def) { icon_button(box, w - 44.0, 4.0, 18.0, icons.CHEVRON_RIGHT, 11.0, 1.4, 0x8e8f93, false, "Move ${d.name} right") callback { studio.run(st, MoveDevice { device: id, index: at + 1 }) } }
     icon_button(box, w - 24.0, 4.0, 18.0, icons.CLOSE, 10.0, 1.4, 0x8e8f93, false, "Remove ${d.name}") callback { studio.run(st, RemoveDevice { device: id }) }
     inner = box
     if !d.enabled { inner = faded(box, 0.5) }
@@ -286,7 +294,8 @@ _card(_ctx: ptr, st: *Studio, t: Track, d: Device, at: int, count: int, x: float
     if presets.preset_count(def) == 0 { from = 40.0 }
     tall = top - 10.0 - from
     if presets.preset_count(def) > 0 { _strip(inner, st, d, def, w) }
-    if pages.len > 0 {
+    if left > 0.0 { pads_picture(inner, st, t, d, 10.0, from - 4.0, hex) }
+    else if pages.len > 0 {
         tall = tall - 14.0
         wide = (w - 20.0 - most * 18.0) / pages.len
         for (k = 0; k < pages.len; k++) {
@@ -297,15 +306,50 @@ _card(_ctx: ptr, st: *Studio, t: Track, d: Device, at: int, count: int, x: float
         }
     }
     if drawn { eq_picture(inner, st, d, 10.0, from, w - 20.0, tall, hex) }
+    else if plays {
+        pre = ""
+        if d.kind == "drum-rack" { pre = "p${band + 1}_" }
+        if page == "Filter" { filter_picture(inner, st, d, 10.0, from, w - 20.0, tall, hex) }
+        else if page == "Amp" { envelope_picture(inner, st, d, "amp", 10.0, from, w - 20.0, tall, hex) }
+        else if page == "Mod" { wave_picture(inner, d, 10.0, from, w - 20.0, tall, hex) }
+        else { sample_picture(inner, st, t, d, pre, 10.0 + left, from, w - 20.0 - left, tall, hex) }
+        if page == "Sample" { _slice_cells(inner, st, d, 12.0 + shown.len * CELL, top, hex) }
+    }
     else if d.kind == "shaper" { curve_picture(inner, st, d, turned, 10.0, from, w - 20.0, tall, hex) }
     else if d.kind == "trance-gate" { step_picture(inner, st, d, 10.0, from, w - 20.0, tall, hex) }
     else if has_live_face(d.kind) { live_face(inner, st, d, 10.0, from, w - 20.0, tall, hex) }
     else { face(inner, d, 10.0, from, w - 20.0, tall, hex) }
     for (k = 0; k < shown.len; k++) {
-        _knob_cell(inner, st, track, 12.0 + (k % cols) * CELL, top + (k / cols) * 74.0, d, devices.param_at(def, shown[k]), hex)
+        _knob_cell(inner, st, track, 12.0 + left + (k % cols) * CELL, top + (k / cols) * 74.0, d, devices.param_at(def, shown[k]), hex)
     }
     if d.kind == "lfo" { _links(inner, st, t, d, top + 72.0, w, hex) }
     return w
+}
+
+// The dials of the slice that is shown.
+const CUT_NAMES[] = ["Slice Gain", "Slice Pan", "Slice Pitch"]
+_slice_cells(_ctx: ptr, st: *Studio, d: Device, x: float, y: float, hex: int) {
+    if model.param_value(d, "mode", 0.0) != 2.0 || d.samples.len == 0 { return }
+    cuts = d.samples[0].slices
+    if cuts.len == 0 { return }
+    i = math.min_int(studio.band_of(st, d.id), cuts.len - 1)
+    // As a pad's are: the first three of the pad sampler's.
+    def = devices.find("pad-sampler")
+    for (k = 0; k < 3; k++) {
+        r = devices.param_at(def, k)
+        v = cuts[i].gain
+        if k == 1 { v = cuts[i].pan }
+        if k == 2 { v = cuts[i].pitch }
+        at = x + k * CELL
+        knob(_ctx, at + 15.0, y, 34.0, devices.norm_of(r, v), devices.norm_of(r, 0.0), hex, "${d.name} ${CUT_NAMES[k]}",
+            |norm: float, phase: int| {
+                sampling.set_cut(st, d, i, k, devices.value_at(r, norm))
+                if phase == scene.DRAG_END { studio.end_gesture(st) }
+            },
+            || { sampling.set_cut(st, d, i, k, 0.0)  studio.end_gesture(st) })
+        element(_ctx, at - 4.0, y + 37.0, CELL + 8.0, 14.0) { text_in(devices.value_text(r, v), 9.6, paint.BOLD, paint.CENTER, tokens.TEXT) }
+        element(_ctx, at - 4.0, y + 52.0, CELL + 8.0, 14.0) { text_in(CUT_NAMES[k], 9.4, paint.REGULAR, paint.CENTER, 0xa6a8ad) }
+    }
 }
 
 // ── The synth ──────────────────────────────────────────────────────────────
@@ -394,15 +438,21 @@ _set_synth(st: *Studio, t: Track, which: int, v: float) {
 
 const ADD_ROWS: int = 9
 
-_add_card(_ctx: ptr, st: *Studio, x: float) {
-    cols = (devices.DEVICE_COUNT + ADD_ROWS - 1) / ADD_ROWS
+// Every device there is; the instruments where one can go.
+_add_card(_ctx: ptr, st: *Studio, x: float, plays: bool) {
+    int[] those = []
+    for (i = 0; i < devices.DEVICE_COUNT; i++) { if plays || !devices.is_instrument(i) { those.push(i) } }
+    cols = (those.len + ADD_ROWS - 1) / ADD_ROWS
     box = _frame(_ctx, x, cols * 138.0 + 12.0)
     text_at(box, 12.0, 13.0, "Add device", 10.2, paint.BOLD, tokens.SECONDARY)
-    for (i = 0; i < devices.DEVICE_COUNT; i++) {
+    for (k = 0; k < those.len; k++) {
+        i = those[k]
         name = devices.name_of(i)
-        element(box, 6.0 + i / ADD_ROWS * 138.0, 38.0 + i % ADD_ROWS * 24.0, 138.0, 22.0) {
+        icon = icons.EFFECT
+        if devices.is_instrument(i) { icon = icons.KEYS }
+        element(box, 6.0 + k / ADD_ROWS * 138.0, 38.0 + k % ADD_ROWS * 24.0, 138.0, 22.0) {
             if hovering("Add ${name}") { wash(0.0, 0.0, 138.0, 22.0, 4.0, tokens.WHITE, 0.07) }
-            path_icon(icons.EFFECT, 6.0, 5.0, 12.0, 1.2, tokens.TERTIARY)
+            path_icon(icon, 6.0, 5.0, 12.0, 1.2, tokens.TERTIARY)
             text_at(24.0, 11.0, name, 9.5, paint.BOLD, tokens.TEXT)
             touch_area("Add ${name}") { clicked() callback { studio.add_device(st, i) } }
         }

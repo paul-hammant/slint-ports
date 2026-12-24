@@ -1,0 +1,313 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// sampler.ae: the instruments that play sounds from files: the Sampler, a sound over
+// the keys, whole or in slices; the Pad Sampler, up to eight that take turns; and the
+// Drum Rack, sixteen of those on the keys from 36.
+
+exports (
+    Hit, play_sampler, sampler_state, RACK_NOTE, PADS, LAYERS, PAD_STRIDE, SAMPLER_SAID, HEADS, rings
+)
+
+import core.model (Device, Sample, Slice)
+import core.slices
+import engine.dsp
+import engine.dsp (Now, val, on, choice, gain_of, wrap)
+import engine.voices
+import engine.voices (Kit, Source, Region, Manner, VOICE, HELD, NOTE, AGE, SLOT, POOL, LIVE, LEVEL, GLIDE, STAGE, RELEASE)
+import std.math
+
+// A key down so many frames on, or up at velocity 0.
+struct Hit { at: int  pitch: int  velocity: int  live: bool }
+
+const RACK_NOTE: int = 36
+const PADS: int = 16
+const LAYERS: int = 8
+const PAD_STRIDE: int = 11               // a pad's parameters, as core.devices has them
+const PER_PAD: int = 4
+const HEADS: int = 8                     // the newest voices that say where they are
+
+// In z: 1 the last note's pitch, once 2 is 1; 3 the free wave; 4 how many notes there
+// have been; 5 how many keys are down, and from 8 which; from 24 whose turn it is on
+// each pad; what it says, from SAID; and the voices.
+const LAST: int = 1
+const PLAYED: int = 2
+const FREE: int = 3
+const NOTES: int = 4
+const DOWN: int = 5
+const KEYS: int = 8
+const MOST_KEYS: int = 16
+const TURN: int = 24
+const SAMPLER_SAID: int = 40
+const VOICES: int = 96
+
+_most(kind: string) -> int { if kind == "drum-rack" { return 96 } return 40 }
+sampler_state(kind: string) -> int { return VOICES + _most(kind) * VOICE }
+// Whether anything of it is still to be heard.
+rings(kind: string, z: float[]) -> bool { return voices.any_on(z, VOICES, _most(kind)) }
+
+// How long a choice of Warp makes a sound, in frames: a whole note and down.
+_lasts(warp: int, now: Now) -> float {
+    if warp == 0 { return 0.0 }
+    return 8.0 / (1 << warp) * 60.0 / now.bpm * now.rate
+}
+_gain(db: float) -> float { if db <= -59.95 { return 0.0 } return gain_of(db) }
+
+// `sounds` has one for each of d.samples, in their order; `keeps` is 1 for each key
+// that the song has held since before now.
+play_sampler(kit: Kit, d: Device, z: float[], sounds: Source[], hits: Hit[], keeps: int[], l: float[], b: float[], n: int, now: Now) {
+    count = _most(d.kind)
+    // A key that the song does not hold any more, whatever became of it, is let go.
+    for (i = 0; i < count; i++) {
+        v = VOICES + i * VOICE
+        if voices.is_on(z, v) && z[v + HELD] > 0.0 && z[v + LIVE] == 0.0 && keeps[z[v + NOTE] as int] == 0 { _up(d, z, z[v + NOTE] as int, count, 0.0) }
+    }
+    Manner[] ms = []
+    if d.kind == "sampler-steam" { ms.push(_sampler_manner(d, now)) }
+    if d.kind == "pad-sampler" { ms.push(_pad_manner(d, 0, now)) }
+    if d.kind == "drum-rack" { for (k = 0; k < PADS; k++) { ms.push(_pad_manner(d, k * PAD_STRIDE + 1, now)) } }
+    done = 0
+    for h in hits {
+        if h.at > done { _sound(kit, d, z, count, ms, sounds, l[done..h.at], b[done..h.at], h.at - done)  done = h.at }
+        live = 0.0
+        if h.live { live = 1.0 }
+        if h.velocity > 0 { _down(d, z, count, ms, sounds, h) } else { _up(d, z, h.pitch, count, live) }
+    }
+    if n > done { _sound(kit, d, z, count, ms, sounds, l[done..n], b[done..n], n - done) }
+    if d.kind == "drum-rack" {           // a pad that is switched off fades
+        for (i = 0; i < count; i++) {
+            v = VOICES + i * VOICE
+            if voices.is_on(z, v) && dsp.param(d, z[v + POOL] as int * PAD_STRIDE) < 0.5 && z[v + STAGE] != RELEASE { voices.let_go(z, v, true) }
+        }
+    }
+    if d.kind == "sampler-steam" { z[FREE] = wrap(z[FREE] + n * val(d, "lfoRate") / now.rate) }
+    _say(d, z, count, sounds)
+}
+
+_sound(kit: Kit, d: Device, z: float[], count: int, ms: Manner[], sounds: Source[], l: float[], b: float[], n: int) {
+    for (i = 0; i < count; i++) {
+        v = VOICES + i * VOICE
+        if voices.is_on(z, v) {
+            k = _which(d, z[v + SLOT] as int)
+            if k >= 0 { voices.sound(kit, z, v, ms[z[v + POOL] as int], sounds[k], l, b, n) } else { z[v] = 0.0 }
+        }
+    }
+}
+_which(d: Device, slot: int) -> int {
+    for (i = 0; i < d.samples.len; i++) { if d.samples[i].slot == slot { return i } }
+    return -1
+}
+
+// Where the newest of them are in their sounds; or for each pad how loud, where, and
+// which of its sounds.
+_say(d: Device, z: float[], count: int, sounds: Source[]) {
+    if d.kind == "sampler-steam" {
+        upto = z[NOTES] + 1.0
+        for (h = 0; h < HEADS; h++) {
+            best = -1
+            for (i = 0; i < count; i++) {
+                v = VOICES + i * VOICE
+                if voices.is_going(z, v) && z[v + AGE] < upto && (best < 0 || z[v + AGE] > z[best + AGE]) { best = v }
+            }
+            z[SAMPLER_SAID + h] = -1.0
+            if best >= 0 { upto = z[best + AGE]  z[SAMPLER_SAID + h] = _place(d, z, best, sounds) } else { upto = -1.0 }
+        }
+        return
+    }
+    pads = 1
+    if d.kind == "drum-rack" { pads = PADS }
+    for (k = 0; k < pads; k++) {
+        at = SAMPLER_SAID + k * 3
+        z[at] = 0.0
+        z[at + 1] = -1.0
+        z[at + 2] = -1.0
+        best = -1
+        for (i = 0; i < count; i++) {
+            v = VOICES + i * VOICE
+            if voices.is_going(z, v) && z[v + POOL] as int == k {
+                z[at] = math.max_float(z[at], z[v + LEVEL])
+                if best < 0 || z[v + AGE] > z[best + AGE] { best = v }
+            }
+        }
+        if best >= 0 { z[at + 1] = _place(d, z, best, sounds)  z[at + 2] = (z[best + SLOT] as int % LAYERS) * 1.0 }
+    }
+}
+_place(d: Device, z: float[], v: int, sounds: Source[]) -> float {
+    k = _which(d, z[v + SLOT] as int)
+    if k < 0 { return -1.0 }
+    return voices.place_of(z, v, sounds[k].sound.frames)
+}
+
+_sampler_manner(d: Device, now: Now) -> Manner {
+    m = voices.manner(now.rate, val(d, "ampAttack"), val(d, "ampDecay"), val(d, "ampSustain"), val(d, "ampRelease"),
+        val(d, "filterAttack"), val(d, "filterDecay"), val(d, "filterSustain"), val(d, "filterRelease"))
+    m.gain = _gain(val(d, "volume"))
+    m.pan = val(d, "pan")
+    m.transpose = val(d, "transpose") + val(d, "fineTune") / 100.0
+    m.glide_ms = val(d, "glide")
+    m.touch = val(d, "velocity")
+    if on(d, "filterOn") { m.filter = choice(d, "filterType") }
+    m.cutoff = val(d, "cutoff")
+    m.resonance = val(d, "resonance")
+    m.drive = val(d, "drive")
+    m.track = val(d, "keyTrack")
+    m.sweep = val(d, "envDepth")
+    m.wave = choice(d, "lfoShape")
+    m.wave_rate = val(d, "lfoRate")
+    m.wave_much = val(d, "lfoAmount")
+    m.wave_fade = val(d, "lfoFadeIn")
+    m.wave_phase = val(d, "lfoPhase")
+    m.wave_on = choice(d, "lfoTarget")
+    m.fade_in = val(d, "fadeIn") / 100.0
+    m.fade_out = val(d, "fadeOut") / 100.0
+    m.lasts = _lasts(choice(d, "warp"), now)
+    return m
+}
+
+// Of the ten parameters of a pad from `at`.
+const GAIN: int = 0
+const PAN: int = 1
+const TRANSPOSE: int = 2
+const FADE_IN: int = 3
+const FADE_OUT: int = 4
+const START: int = 5
+const END: int = 6
+const REVERSE: int = 7
+const GATE: int = 8
+const WARP: int = 9
+_pad_manner(d: Device, at: int, now: Now) -> Manner {
+    m = voices.manner(now.rate, 0.5, 0.0, 1.0, 30.0, 0.0, 0.0, 0.0, 0.0)
+    m.gain = _gain(dsp.param(d, at + GAIN))
+    m.pan = dsp.param(d, at + PAN)
+    m.transpose = dsp.param(d, at + TRANSPOSE)
+    m.fade_in = dsp.param(d, at + FADE_IN) / 100.0
+    m.fade_out = dsp.param(d, at + FADE_OUT) / 100.0
+    m.lasts = _lasts((dsp.param(d, at + WARP) + 0.5) as int, now)
+    return m
+}
+
+// ── Keys ───────────────────────────────────────────────────────────────────
+
+const SLICE: int = 2
+const TOGGLE: int = 2
+
+_down(d: Device, z: float[], count: int, ms: Manner[], sounds: Source[], h: Hit) {
+    if d.kind == "sampler-steam" { _sampler_down(d, z, count, ms[0], sounds, h)  return }
+    pad = 0
+    at = 0
+    if d.kind == "drum-rack" {
+        pad = h.pitch - RACK_NOTE
+        if pad < 0 || pad >= PADS { return }
+        at = pad * PAD_STRIDE + 1
+        if dsp.param(d, at - 1) < 0.5 { return }
+    }
+    // The sounds of a pad take turns.
+    have = 0
+    for q in d.samples { if q.slot / LAYERS == pad { have = have + 1 } }
+    if have == 0 { return }
+    turn = z[TURN + pad] as int % have
+    z[TURN + pad] = turn + 1.0
+    k = 0
+    for (i = 0; i < d.samples.len; i++) { if d.samples[i].slot / LAYERS == pad { if turn == 0 { k = i }  turn = turn - 1 } }
+    a = dsp.param(d, at + START)
+    e = dsp.param(d, at + END)
+    z[NOTES] = z[NOTES] + 1.0
+    voices.begin(z, VOICES, count, pad, PER_PAD, ms[pad], sounds[k], Region {
+        slot: d.samples[k].slot, start: math.min_float(a, e), end: math.max_float(a, e), loop: false, loop_start: 0.0,
+        back: dsp.param(d, at + REVERSE) >= 0.5, whole: dsp.param(d, at + GATE) < 0.5, gain: 1.0, pan: 0.0, pitch: 0.0
+    }, h.pitch, h.velocity, h.live, 0.0, 0.0, 0.0, z[NOTES])
+}
+
+_sampler_down(d: Device, z: float[], count: int, m: Manner, sounds: Source[], h: Hit) {
+    if d.samples.len == 0 { return }
+    mode = choice(d, "mode")
+    way = choice(d, "playMode")
+    // Pressed again, it stops.
+    if mode > 0 && way == TOGGLE {
+        stopped = false
+        for (i = 0; i < count; i++) {
+            v = VOICES + i * VOICE
+            if voices.is_on(z, v) && z[v + STAGE] != RELEASE && z[v + NOTE] as int == h.pitch { voices.let_go(z, v, true)  stopped = true }
+        }
+        if stopped { return }
+    }
+    a = math.min_float(val(d, "start"), val(d, "end"))
+    e = math.max_float(val(d, "start"), val(d, "end"))
+    r = Region { slot: 0, start: a, end: e, loop: false, loop_start: 0.0, back: on(d, "reverse"), whole: mode > 0 && way != 1, gain: 1.0, pan: 0.0, pitch: 0.0 }
+    pitch = h.pitch - val(d, "root")
+    if mode == 0 { r.loop = on(d, "loop")  r.loop_start = dsp.clamp(val(d, "loopStart"), a, e) }
+    if mode == SLICE {
+        pitch = 0.0
+        i = h.pitch - choice(d, "sliceKey")
+        cuts = d.samples[0].slices
+        if i < 0 || i >= math.max_int(1, cuts.len) { return }
+        if cuts.len > 0 {
+            r.start = cuts[i].start
+            r.end = slices.end_of(cuts, i)
+            r.gain = _gain(cuts[i].gain)
+            r.pan = cuts[i].pan
+            r.pitch = cuts[i].pitch
+        }
+    }
+    phase = z[FREE] + h.at * val(d, "lfoRate") / m.rate
+    if on(d, "lfoKeyTrigger") { phase = 0.0 }
+    limit = choice(d, "voices")
+    glide = pitch + r.pitch
+    if z[PLAYED] > 0.0 { glide = z[LAST] }
+    if !on(d, "voicing") {               // one at a time
+        limit = 1
+        _press(z, h.pitch)
+        for (i = 0; i < count; i++) {
+            v = VOICES + i * VOICE
+            if voices.is_going(z, v) {
+                if on(d, "legato") && z[v + STAGE] != RELEASE && mode != SLICE { voices.move_to(z, v, h.pitch, pitch)  z[LAST] = pitch  return }
+                glide = z[v + GLIDE]
+            }
+        }
+    }
+    z[NOTES] = z[NOTES] + 1.0
+    voices.begin(z, VOICES, count, 0, limit, m, sounds[0], r, h.pitch, h.velocity, h.live, pitch, glide, phase, z[NOTES])
+    z[LAST] = pitch + r.pitch
+    z[PLAYED] = 1.0
+}
+
+_up(d: Device, z: float[], pitch: int, count: int, live: float) {
+    if d.kind == "sampler-steam" {
+        mode = choice(d, "mode")
+        if !on(d, "voicing") {
+            n = z[DOWN] as int
+            top = n > 0 && z[KEYS + n - 1] as int == pitch
+            _lift(z, pitch)
+            n = z[DOWN] as int
+            if top && n > 0 && mode != SLICE {           // back to the key that is down still
+                for (i = 0; i < count; i++) {
+                    v = VOICES + i * VOICE
+                    if voices.is_on(z, v) && z[v + STAGE] != RELEASE && z[v + NOTE] as int == pitch {
+                        voices.move_to(z, v, z[KEYS + n - 1] as int, z[KEYS + n - 1] - val(d, "root"))
+                        return
+                    }
+                }
+            }
+        }
+        if mode > 0 && choice(d, "playMode") == TOGGLE { return }
+    }
+    for (i = 0; i < count; i++) {
+        v = VOICES + i * VOICE
+        if voices.is_on(z, v) && z[v + HELD] > 0.0 && z[v + NOTE] as int == pitch && z[v + LIVE] == live { voices.let_go(z, v, false) }
+    }
+}
+
+// The keys that are down, the last one last.
+_press(z: float[], pitch: int) {
+    _lift(z, pitch)
+    n = z[DOWN] as int
+    if n == MOST_KEYS { for (i = 1; i < n; i++) { z[KEYS + i - 1] = z[KEYS + i] }  n = n - 1 }
+    z[KEYS + n] = pitch * 1.0
+    z[DOWN] = n + 1.0
+}
+_lift(z: float[], pitch: int) {
+    kept = 0
+    for (i = 0; i < z[DOWN]; i++) { if z[KEYS + i] as int != pitch { z[KEYS + kept] = z[KEYS + i]  kept = kept + 1 } }
+    z[DOWN] = kept * 1.0
+}

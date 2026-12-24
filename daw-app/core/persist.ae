@@ -11,7 +11,8 @@
 exports ( to_json, from_json, left_out, save, FORMAT, PROJECT_FILE, EXTENSION )
 
 import core.model
-import core.model (Project, Track, TrackKind, Clip, MidiClip, Note, Device, Link, Param, Send, Section, Asset, Synth, Lane, Target, Point, What)
+import core.slices
+import core.model (Project, Track, TrackKind, Clip, MidiClip, Note, Device, Link, Sample, Slice, Param, Send, Section, Asset, Synth, Lane, Target, Point, What)
 import core.automation
 import core.devices
 import core.tempo
@@ -145,7 +146,9 @@ _device(d: Device) -> ptr {
     json.set(g, "id", json.str(d.kind))
     json.set(g, "name", json.str(d.name))
     json.set(g, "vendor", json.str("Device"))
-    json.set(g, "kind", json.str("effect"))
+    kind = "effect"
+    if devices.is_instrument(devices.find(d.kind)) { kind = "instrument" }
+    json.set(g, "kind", json.str(kind))
     json.set(o, "plugin", g)
     json.set(o, "enabled", _b(d.enabled))
     ps = json.obj()
@@ -165,6 +168,29 @@ _device(d: Device) -> ptr {
             json.push(ks, g)
         }
         json.set(o, "links", ks)
+    }
+    if d.samples.len > 0 {
+        ss = json.arr()
+        for q in d.samples {
+            g = json.obj()
+            json.set(g, "slot", json.from_int(q.slot))
+            json.set(g, "asset", json.from_int(q.asset))
+            json.set(g, "name", json.str(q.name))
+            if q.slices.len > 0 {
+                cuts = json.arr()
+                for c in q.slices {
+                    e = json.obj()
+                    json.set(e, "start", json.num(c.start))
+                    json.set(e, "gain", json.num(c.gain))
+                    json.set(e, "pan", json.num(c.pan))
+                    json.set(e, "pitch", json.num(c.pitch))
+                    json.push(cuts, e)
+                }
+                json.set(g, "slices", cuts)
+            }
+            json.push(ss, g)
+        }
+        json.set(o, "samples", ss)
     }
     if d.preset != "" { json.set(o, "preset", json.str(d.preset)) }
     return o
@@ -230,7 +256,8 @@ _track(t: Track) -> ptr {
     json.set(o, "midi_clips", midi)
     json.set(o, "synth", _synth(t.synth))
     devs = json.arr()
-    for d in t.devices { json.push(devs, _device(d)) }
+    // The original keeps the instrument apart from the chain.
+    for d in t.devices { if devices.is_instrument(devices.find(d.kind)) { json.set(o, "instrument_plugin", _device(d)) } else { json.push(devs, _device(d)) } }
     json.set(o, "devices", devs)
     sends = json.arr()
     for s in t.sends {
@@ -399,6 +426,43 @@ _read_lanes(a: ptr, master: bool) -> Lane[] {
     return out
 }
 
+// A device of the file; false for one this port has not got.
+_read_device(d: ptr, ours: bool) -> (Device, bool) {
+    g = _get(d, "plugin")
+    def = devices.find(_str(g, "id"))
+    if def >= 0 {
+        Param[] params = []
+        vs = _get(d, "params")
+        for (j = 0; j < devices.param_count(def); j++) {
+            r = devices.param_at(def, j)
+            v = r.start
+            if vs != null { v = _num(vs, r.id, r.start) }
+            // A delay this port wrote before it could follow the song did not.
+            if ours && r.id == "sync" && devices.kind_of(def) == "delay" && _get(vs, "sync") == null { v = 0.0 }
+            params.push(Param { id: r.id, value: v })
+        }
+        Link[] ks = []
+        all = _get(d, "links")
+        for (j = 0; j < _len(all); j++) {
+            e = _at(all, j)
+            moved = _str(_get(e, "param"), "builtin")
+            if moved != "" { ks.push(Link { target: _long(e, "target", 0), param: moved, lo: _num(e, "min", 0.0), hi: _num(e, "max", 0.0) }) }
+        }
+        Sample[] ss = []
+        held = _get(d, "samples")
+        for (j = 0; j < _len(held); j++) {
+            e = _at(held, j)
+            Slice[] cuts = []
+            cs = _get(e, "slices")
+            for (k = 0; k < _len(cs); k++) { q = _at(cs, k)  cuts.push(Slice { start: _num(q, "start", 0.0), gain: _num(q, "gain", 0.0), pan: _num(q, "pan", 0.0), pitch: _num(q, "pitch", 0.0) }) }
+            slot = _int(e, "slot", 0)
+            if slot >= 0 && slot < devices.sample_slots(def) && slices.fault(cuts) == "" { ss.push(Sample { slot: slot, asset: _long(e, "asset", 0), name: _str(e, "name"), slices: cuts }) }
+        }
+        return Device { id: _long(d, "id", 0), kind: devices.kind_of(def), name: devices.name_of(def), enabled: _bool(d, "enabled"), params: params, key: _long(d, "sidechain", 0), preset: _str(d, "preset"), links: ks, samples: ss }, true
+    }
+    return devices.new_device(0, 0), false
+}
+
 // `ours`: the file was written by this port.
 _read_track(o: ptr, ours: bool) -> Track {
     kind = TrackKind.Audio
@@ -445,31 +509,12 @@ _read_track(o: ptr, ours: bool) -> Track {
         }
         t.midi.push(MidiClip { id: _long(m, "id", 0), name: _str(m, "name"), start: _long(m, "start", 0), length: _long(m, "length", 1), disabled: _bool(m, "disabled"), notes: notes })
     }
+    one, ok = _read_device(_get(o, "instrument_plugin"), ours)
+    if ok && devices.is_instrument(devices.find(one.kind)) { t.devices.push(one) }
     ds = _get(o, "devices")
     for (i = 0; i < _len(ds); i++) {
-        d = _at(ds, i)
-        g = _get(d, "plugin")
-        def = devices.find(_str(g, "id"))
-        if def >= 0 {
-            Param[] params = []
-            vs = _get(d, "params")
-            for (j = 0; j < devices.param_count(def); j++) {
-                r = devices.param_at(def, j)
-                v = r.start
-                if vs != null { v = _num(vs, r.id, r.start) }
-                // A delay this port wrote before it could follow the song did not.
-                if ours && r.id == "sync" && devices.kind_of(def) == "delay" && _get(vs, "sync") == null { v = 0.0 }
-                params.push(Param { id: r.id, value: v })
-            }
-            Link[] ks = []
-            all = _get(d, "links")
-            for (j = 0; j < _len(all); j++) {
-                e = _at(all, j)
-                moved = _str(_get(e, "param"), "builtin")
-                if moved != "" { ks.push(Link { target: _long(e, "target", 0), param: moved, lo: _num(e, "min", 0.0), hi: _num(e, "max", 0.0) }) }
-            }
-            t.devices.push(Device { id: _long(d, "id", 0), kind: devices.kind_of(def), name: devices.name_of(def), enabled: _bool(d, "enabled"), params: params, key: _long(d, "sidechain", 0), preset: _str(d, "preset"), links: ks })
-        }
+        d, ok = _read_device(_at(ds, i), ours)
+        if ok && !devices.is_instrument(devices.find(d.kind)) { t.devices.push(d) }
     }
     ss = _get(o, "sends")
     for (i = 0; i < _len(ss); i++) {
@@ -545,7 +590,7 @@ _past_every_id(p: *Project) {
 
 // ── What is not kept ───────────────────────────────────────────────────────
 
-const KNOWN: string = " id kind name links color gain pan trim width mono mute solo arm monitor clips midi_clips synth devices sends automation asset start source_offset source_length takes fades disabled length notes plugin enabled params transport master_gain master_mute tracks assets next_id sections input output state instrument_plugin master_automation "
+const KNOWN: string = " id kind name links samples slot slices color gain pan trim width mono mute solo arm monitor clips midi_clips synth devices sends automation asset start source_offset source_length takes fades disabled length notes plugin enabled params transport master_gain master_mute tracks assets next_id sections input output state instrument_plugin master_automation "
 
 _note(out: string, what: string) -> string {
     if string.contains(out, what) == 1 { return out }
@@ -570,7 +615,8 @@ _unknown(o: ptr, out: string) -> string {
         k, v, _e = json.object_entry(o, i)
         lost = string.contains(KNOWN, " ${k} ") == 0
         // Known to be there, and still not kept.
-        if k == "instrument_plugin" || k == "output" { lost = true }
+        if k == "output" { lost = true }
+        if k == "instrument_plugin" { lost = !devices.is_instrument(devices.find(_str(_get(v, "plugin"), "id"))) }
         if k == "output" && json.type(v) == json.JSON_NUMBER { lost = true }
         if lost && _says(v) { found = _note(found, string.replace_all(k, "_", " ")) }
     }

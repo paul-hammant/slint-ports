@@ -15,7 +15,7 @@
 exports (
     Desk, Guard, Growth, Finished, new_desk, turn, open_guard, mutex_guard,
     score, play, stop, toggle, locate, count_from, is_playing, playhead, heard, listening,
-    frames_of, ticks_of, level_of, readings, click, set_click, let_go, load_sound,
+    frames_of, ticks_of, level_of, readings, click, set_click, let_go, press, load_sound, load_halves,
     ports, listen, has_microphone, set_microphone, close_microphone, channels,
     is_recording, records_notes, record, put_on_tape, stop_recording, growth
 )
@@ -77,7 +77,7 @@ turn(d: *Desk, ns: long) -> int { _in(d)  n = _turn(d, ns)  _out(d)  return n }
 _turn(d: *Desk, ns: long) -> int {
     player.pump(d.pl, d.song, ns)
     if player.listening(d.pl, d.song) || recorder.is_on(d.pl.rec) { return LIVE_WAIT }
-    if player.is_playing(d.pl) || d.pl.r.voices.len > 0 { return PLAY_WAIT }
+    if player.is_playing(d.pl) || d.pl.r.voices.len > 0 || d.pl.r.ringing { return PLAY_WAIT }
     return IDLE_WAIT
 }
 
@@ -116,6 +116,13 @@ load_sound(d: *Desk, asset: long, s: @keep Sound) {
     _out(d)
 }
 
+load_halves(d: *Desk, asset: long, hs: @keep Sound[]) {
+    _shared(|| { return hs.len })
+    _in(d)
+    render.load_halves(d.pl.r, asset, hs)
+    _out(d)
+}
+
 // ── The transport ──────────────────────────────────────────────────────────
 
 play(d: *Desk) { _in(d)  player.play(d.pl)  _out(d) }
@@ -139,6 +146,7 @@ readings(d: *Desk, id: long, kind: string) -> float[] { _in(d)  out = render.rea
 level_of(d: *Desk, id: long) -> (float, float) { _in(d)  l, r = render.level_of(d.pl.r, id)  _out(d)  return l, r }
 click(d: *Desk) -> bool { _in(d)  on = d.pl.r.click  _out(d)  return on }
 set_click(d: *Desk, on: bool) { _in(d)  d.pl.r.click = on  _out(d) }
+press(d: *Desk, track: long, pitch: int, velocity: int) { _in(d)  render.press(d.pl.r, track, pitch, velocity)  _out(d) }
 let_go(d: *Desk) { _in(d)  render.let_go(d.pl.r)  _out(d) }
 
 // ── What it hears ──────────────────────────────────────────────────────────

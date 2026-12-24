@@ -1,0 +1,194 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// sampling.ae: sounds got into an instrument and out of it, cut up there, and struck
+// from the window.
+
+exports (
+    slot_shown, sample_shown, load, load_from, take_out, use_file, step_layer, cut, uncut, move_cut, set_cut, strike, send_to_sampler, note_of,
+    set_dial
+)
+
+import core.command (Command, AddAsset, AddTrack, AddDevice, SetDeviceSample, SetDeviceParam, Batch)
+import core.devices
+import core.model
+import core.model (Project, Device, Sample, Slice, Asset, Track, TrackKind)
+import core.slices
+import engine.desk
+import engine.sampler (RACK_NOTE, LAYERS)
+import soundkit.wav (Sound)
+import std.math
+import std.path
+import std.string
+import ui.studio
+import ui.studio (Studio)
+
+const STRUCK: int = 110
+
+// The slot that a card is showing: of a rack, its pad's; of a pad, which of its sounds.
+slot_shown(st: *Studio, d: Device) -> int {
+    if d.kind == "sampler-steam" { return 0 }
+    layer = math.min_int(studio.layer_of(st, d.id), LAYERS - 1)
+    if d.kind == "drum-rack" { return studio.band_of(st, d.id) * LAYERS + layer }
+    return layer
+}
+// And what is in it: false when that is nothing.
+sample_shown(st: *Studio, d: Device) -> (Sample, bool) {
+    i = model.sample_in(d, slot_shown(st, d))
+    if i >= 0 { return d.samples[i], true }
+    Slice[] none_ = []
+    return Sample { slot: 0, asset: 0, name: "", slices: none_ }, false
+}
+
+// The next of a pad's sounds that there is, or the first place for another.
+step_layer(st: *Studio, d: Device, by: int) {
+    pad = slot_shown(st, d) / LAYERS * LAYERS
+    int[] stops = []
+    free = false
+    at = 0
+    for (k = 0; k < LAYERS; k++) {
+        there = model.sample_in(d, pad + k) >= 0
+        if there || !free {
+            if pad + k == slot_shown(st, d) { at = stops.len }
+            stops.push(k)
+        }
+        if !there { free = true }
+    }
+    studio.turn_layer(st, d.id, stops[(at + by + stops.len) % stops.len])
+}
+
+load(st: *Studio, d: Device) {
+    f = st.host.choose_file
+    string from = call(f, "Load a sound")
+    if from != "" { load_from(st, d, from) }
+}
+
+load_from(st: *Studio, d: Device, from: string) {
+    s, name = studio.read_file(st, from)
+    if s.frames == 0 { return }
+    long id = st.doc.project.next_id
+    slot = slot_shown(st, d)
+    cuts = _cuts(st, d, s)
+    Command[] parts = []
+    parts.push(AddAsset { asset: Asset { id: id, path: from, relative: "", rate: s.rate * 1.0, channels: s.channels, frames: s.frames as long } })
+    parts.push(SetDeviceSample { device: d.id, slot: slot, there: true, sample: Sample { slot: slot, asset: id, name: name, slices: cuts } })
+    studio.hold_sound(st, id, s)
+    if studio.run(st, Batch { label: "Load Sample", commands: parts }) { studio.make_halves(st) }
+}
+
+// A file pressed in the browser: into the instrument of the track that is selected, if
+// that plays files, and otherwise a clip at the playhead.
+use_file(st: *Studio, from: string) {
+    i = studio.selected_track(st)
+    if i >= 0 {
+        ds = st.doc.project.tracks[i].devices
+        if ds.len > 0 { if devices.sample_slots(devices.find(ds[0].kind)) > 0 { load_from(st, ds[0], from)  return } }
+    }
+    studio.import_at(st, from, st.track, studio.playhead(st))
+}
+
+take_out(st: *Studio, d: Device) {
+    q, there = sample_shown(st, d)
+    if there { studio.run(st, SetDeviceSample { device: d.id, slot: q.slot, there: false, sample: q })  studio.end_gesture(st) }
+}
+
+// ── Slices ─────────────────────────────────────────────────────────────────
+
+const SLICING: float = 2.0
+
+// How the sampler would cut a sound as it is set; not at all, but in Slice.
+_cuts(st: *Studio, d: Device, s: Sound) -> Slice[] {
+    if d.kind != "sampler-steam" || model.param_value(d, "mode", 0.0) != SLICING { Slice[] none_ = []  return none_ }
+    if model.param_value(d, "chop", 0.0) >= 0.5 { return slices.by_hits(s, model.param_value(d, "sensitivity", 50.0)) }
+    return slices.by_beat(s.frames as long, s.rate * 1.0, st.doc.project.bpm, model.param_value(d, "division", 2.0) as int)
+}
+
+// A dial of a device turned; one that says how a sound is cut up cuts it again.
+set_dial(st: *Studio, d: Device, id: string, v: float) {
+    again = d.kind == "sampler-steam" && d.samples.len > 0 && (id == "chop" || id == "division" || id == "sensitivity" || id == "mode" && v == SLICING)
+    if again { if id == "mode" && d.samples[0].slices.len > 0 { again = false } }
+    if !again { studio.set_param(st, d.id, id, v)  return }
+    was = model.copy_device(d)
+    was.params[devices.param_index(devices.find(d.kind), id)].value = v
+    q = d.samples[0]
+    q.slices = _cuts(st, was, studio.asset_sound(st, q.asset))
+    Command[] parts = []
+    parts.push(SetDeviceParam { device: d.id, param: id, value: v })
+    parts.push(SetDeviceSample { device: d.id, slot: 0, there: true, sample: q })
+    studio.run(st, Batch { label: "Slice Sample", commands: parts })
+}
+
+_recut(st: *Studio, d: Device, ss: Slice[]) {
+    if d.samples.len == 0 { return }
+    q = d.samples[0]
+    q.slices = ss
+    studio.run(st, SetDeviceSample { device: d.id, slot: 0, there: true, sample: q })
+}
+cut(st: *Studio, d: Device, x: float) {
+    if d.samples.len == 0 { return }
+    ss = slices.with_cut(d.samples[0].slices, x)
+    _recut(st, d, ss)
+    studio.end_gesture(st)
+    studio.turn_band(st, d.id, slices.slice_at(ss, x))
+}
+uncut(st: *Studio, d: Device, i: int) {
+    if d.samples.len == 0 || i <= 0 { return }
+    _recut(st, d, slices.without_cut(d.samples[0].slices, i))
+    studio.end_gesture(st)
+    studio.turn_band(st, d.id, i - 1)
+}
+move_cut(st: *Studio, d: Device, i: int, x: float) { if d.samples.len > 0 { _recut(st, d, slices.moved_cut(d.samples[0].slices, i, x)) } }
+// The gain, pan or pitch of one: `which` 0, 1 or 2.
+set_cut(st: *Studio, d: Device, i: int, which: int, v: float) {
+    q = model.copy_device(d)
+    if q.samples.len == 0 { return }
+    ss = q.samples[0].slices
+    if i >= ss.len { return }
+    if which == 0 { ss[i].gain = v }
+    if which == 1 { ss[i].pan = v }
+    if which == 2 { ss[i].pitch = v }
+    _recut(st, d, ss)
+}
+
+// ── Heard from the window ──────────────────────────────────────────────────
+
+strike(st: *Studio, track: long, note: int, down: bool) {
+    if down { desk.press(st.desk, track, note, STRUCK) } else { desk.press(st.desk, track, note, 0) }
+}
+// The key that plays what a card shows.
+note_of(st: *Studio, d: Device) -> int {
+    if d.kind == "drum-rack" { return RACK_NOTE + studio.band_of(st, d.id) }
+    if d.kind == "pad-sampler" { return 60 }
+    if model.param_value(d, "mode", 0.0) == SLICING { return math.min_int(127, model.param_value(d, "sliceKey", 60.0) as int + studio.band_of(st, d.id)) }
+    return model.param_value(d, "root", 60.0) as int
+}
+
+// An audio clip's file on a new instrument track, under the clip's, in a sampler that
+// plays the part of it that the clip does.
+send_to_sampler(st: *Studio, clip: long) {
+    p = st.doc.project
+    i, j = model.find_clip(p, clip)
+    if i < 0 { return }
+    c = p.tracks[i].clips[j]
+    a = model.asset_of(p, c.asset)
+    if a < 0 { studio.say(st, "The clip's sound is missing")  studio.changed(st)  return }
+    long id = p.next_id
+    name = c.name
+    if name == "" { name = "Sampler" }
+    d = devices.new_device(id + 1, devices.find("sampler-steam"))
+    def = devices.find(d.kind)
+    whole = p.assets[a].frames * 1.0
+    d.params[devices.param_index(def, "start")].value = math.min_float(1.0, c.source_offset / whole)
+    d.params[devices.param_index(def, "end")].value = math.min_float(1.0, (c.source_offset + c.source_length) / whole)
+    Slice[] uncut_ = []
+    d.samples.push(Sample { slot: 0, asset: c.asset, name: name, slices: uncut_ })
+    t = model.new_track(id, TrackKind.Instrument, name, model.next_track_color(p))
+    t.devices.push(d)
+    if studio.run(st, AddTrack { index: i + 1, track: t }) {
+        studio.make_halves(st)
+        studio.select_track(st, id)
+        st.tab = 1
+        studio.changed(st)
+    }
+}

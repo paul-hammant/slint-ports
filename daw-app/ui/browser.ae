@@ -16,6 +16,7 @@ import core.model (TrackKind)
 import std.math
 import std.string
 import ui.icons
+import ui.sampling
 import ui.studio
 import ui.studio (Studio)
 import ui.tokens
@@ -50,9 +51,21 @@ _devices(_ctx: ptr, st: *Studio, w: float, h: float) {
     tint(_ctx, 0.0, 84.0, w, 0.5, tokens.SEPARATOR, 1.0)
     y = 90.0
     if st.browser_tab == 0 {
+        shown = 0
         if _matches(st, "Synth") {
             _row(_ctx, w, y, "Synth", icons.KEYS, 0, "Synth, on a new instrument track") callback { studio.add_track(st, TrackKind.Instrument)  st.tab = 1  studio.changed(st) }
-        } else { _nothing(_ctx, w) }
+            y = y + 20.0
+            shown = 1
+        }
+        for (k = 0; k < devices.DEVICE_COUNT; k++) {
+            name = devices.name_of(k)
+            if devices.is_instrument(k) && _matches(st, name) {
+                _row(_ctx, w, y, name, icons.KEYS, 0, "${name}, on a new instrument track") callback { studio.add_track(st, TrackKind.Instrument)  studio.add_device(st, k) }
+                y = y + 20.0
+                shown = shown + 1
+            }
+        }
+        if shown == 0 { _nothing(_ctx, w) }
         return
     }
     clipped(_ctx, 0.0, 85.0, w, h - 86.0) callback |box: ptr| { within(box) { _effects(st, w) } }
@@ -75,7 +88,7 @@ _effects(_ctx: ptr, st: *Studio, w: float) {
     for (g = 0; g < devices.DEVICE_COUNT; g++) {
         first = true
         for (k = 0; k < g; k++) { if devices.group_of(k) == devices.group_of(g) { first = false } }
-        if first {
+        if first && !devices.is_instrument(g) {
             group = devices.group_of(g)
             headed = false
             for (k = 0; k < devices.DEVICE_COUNT; k++) {
@@ -132,7 +145,7 @@ _files(_ctx: ptr, st: *Studio, w: float, h: float, list: @keep fn) {
                         if f.folder { icon = icons.FOLDER }
                         _row(w, y, f.name, icon, 0, "File ${f.name}") callback {
                             if f.folder { st.files_dir = f.path  st.files_y = 0.0  studio.changed(st) }
-                            else { studio.import_at(st, f.path, st.track, studio.playhead(st)) }
+                            else { sampling.use_file(st, f.path) }
                         }
                     }
                     y = y + 20.0

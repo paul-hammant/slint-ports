@@ -13,7 +13,7 @@ exports (
     run, undo, redo, end_gesture, say,
     select_track, select_clip, selected_track, set_gain, set_flag, toggle_flag, add_track, delete_selected,
     place_clip, split_at, split_at_playhead, duplicate_selected, add_midi_clip, set_send_level, add_return, add_device,
-    set_param, set_param_norm, set_params, link, unlink, set_link, link_new, said_by, load_preset, step_preset, listen_to, may_listen, page_of, turn_page, band_of, turn_band, view_of, toggle_play, rewind, seek, playhead, tap_tempo, tempo_drag, toggle_loop,
+    set_param, set_param_norm, set_params, link, unlink, set_link, link_new, said_by, load_preset, step_preset, listen_to, may_listen, page_of, turn_page, band_of, turn_band, layer_of, turn_layer, read_file, make_halves, view_of, toggle_play, rewind, seek, playhead, tap_tempo, tempo_drag, toggle_loop,
     open_menu, close_menu, ask, answer, cancel_ask, rename_track, edit_tempo,
     new_song, open_song, open_from, save_song, save_as, import_audio, import_at, export_mix, adopt, title,
     track_now, master_now, bpm_now,  is_automated, put_lane, automate, power_lane, toggle_arm_lanes, toggle_lanes, keep_writing, master_h, open_extras, EXTRA_H,
@@ -24,7 +24,7 @@ exports (
 import core.automation
 import core.command
 import core.command (Command, AddTrack, RemoveTrack, RenameTrack, SetTrackGain, SetTrackPan, SetTrackFlag, SetMasterGain,
-    AddAsset, AddClip, AddMidiClip, SetMidiNotes, ResizeMidiClip, SetTempo, SetTempoMap, SetLoop, AddDevice, SetDeviceParam, SetDeviceParams, SetDeviceKey, SetDeviceLinks, SetSend, Batch, Flag, SetLane, SetTrackTrim, SetTrackWidth, SetTrackMono, SetDeviceEnabled, SetSynth)
+    AddAsset, AddClip, AddMidiClip, SetMidiNotes, ResizeMidiClip, SetTempo, SetTempoMap, SetLoop, AddDevice, RemoveDevice, SetDeviceParam, SetDeviceParams, SetDeviceKey, SetDeviceLinks, SetSend, Batch, Flag, SetLane, SetTrackTrim, SetTrackWidth, SetTrackMono, SetDeviceEnabled, SetSynth)
 import core.devices
 import core.links
 import core.curves (Dot)
@@ -47,6 +47,7 @@ import core.prefs
 import core.presets
 import core.prefs (Prefs)
 import engine.render
+import engine.voices
 import soundkit.keyboard (Port)
 import soundkit.microphone (Input)
 import soundkit.wav
@@ -82,9 +83,9 @@ struct Host {
 struct Heard { input: Input  error: string }
 struct Reeled { tape: ptr  path: string  error: string }
 
-struct Held { asset: long  sound: Sound }
+struct Held { asset: long  sound: Sound  halves: Sound[] }
 
-struct Page { device: long  at: int  band: int }
+struct Page { device: long  at: int  band: int  layer: int }
 struct Studio {
     doc: *Document
     desk: *Desk          // the engine, on its own thread: it has a copy of the song
@@ -577,12 +578,27 @@ add_midi_clip(st: *Studio, track: long, at: long) {
 
 // ── Devices ────────────────────────────────────────────────────────────────
 
+// To the selected track; an instrument in place of the one it has, or on a track of its
+// own where that is no instrument track.
 add_device(st: *Studio, def: int) {
     p = st.doc.project
     d = devices.new_device(p.next_id, def)
     st.tab = 1
     st.mixer = false
-    run(st, AddDevice { track: st.track, index: -1, device: d })
+    if !devices.is_instrument(def) { run(st, AddDevice { track: st.track, index: -1, device: d })  return }
+    i = selected_track(st)
+    if i < 0 { return }
+    if p.tracks[i].kind != TrackKind.Instrument {
+        t = model.new_track(p.next_id + 1, TrackKind.Instrument, d.name, model.next_track_color(p))
+        t.devices.push(d)
+        if run(st, AddTrack { index: -1, track: t }) { select_track(st, t.id) }
+        return
+    }
+    Command[] parts = []
+    ds = p.tracks[i].devices
+    if ds.len > 0 { if devices.is_instrument(devices.find(ds[0].kind)) { parts.push(RemoveDevice { device: ds[0].id }) } }
+    parts.push(AddDevice { track: st.track, index: 0, device: d })
+    run(st, Batch { label: "Load ${d.name}", commands: parts })
 }
 
 set_param(st: *Studio, device: long, id: string, v: float) {
@@ -669,17 +685,18 @@ _links_now(st: *Studio, source: long) -> Link[] {
     if t >= 0 { for k in st.doc.project.tracks[t].devices[j].links { out.push(k) } }
     return out
 }
-page_of(st: *Studio, device: long) -> int {
-    for p in st.pages { if p.device == device { return p.at } }
-    return 0
+_page(st: *Studio, device: long) -> Page {
+    for p in st.pages { if p.device == device { return p } }
+    return Page { device: device, at: 0, band: 0, layer: 0 }
 }
-// And which of its bands, on a page that is of several.
-band_of(st: *Studio, device: long) -> int {
-    for p in st.pages { if p.device == device { return p.band } }
-    return 0
-}
-turn_page(st: *Studio, device: long, at: int) { _turn(st, Page { device: device, at: at, band: band_of(st, device) }) }
-turn_band(st: *Studio, device: long, band: int) { _turn(st, Page { device: device, at: page_of(st, device), band: band }) }
+page_of(st: *Studio, device: long) -> int { p = _page(st, device)  return p.at }
+// And which of its bands, on a page that is of several; or of its pads, or slices.
+band_of(st: *Studio, device: long) -> int { p = _page(st, device)  return p.band }
+// And of a pad's sounds.
+layer_of(st: *Studio, device: long) -> int { p = _page(st, device)  return p.layer }
+turn_page(st: *Studio, device: long, at: int) { p = _page(st, device)  p.at = at  _turn(st, p) }
+turn_band(st: *Studio, device: long, band: int) { p = _page(st, device)  p.band = band  _turn(st, p) }
+turn_layer(st: *Studio, device: long, layer: int) { p = _page(st, device)  p.layer = layer  _turn(st, p) }
 _turn(st: *Studio, to: Page) {
     found = false
     for (i = 0; i < st.pages.len; i++) { if st.pages[i].device == to.device { st.pages[i] = to  found = true } }
@@ -956,6 +973,7 @@ open_from(st: *Studio, dir: string) {
         if far.frames > 0 { hold_sound(st, a.id, far) } else { missing = missing + 1 }
     }
     adopt(st, p, dir)
+    make_halves(st)
     lost = persist.left_out(text)
     if missing > 0 { say(st, "${missing} audio files are missing") }
     if lost != "" { say(st, "This port does not know, and would not save: ${lost}") }
@@ -992,13 +1010,10 @@ import_audio(st: *Studio) {
 // A file into the project, and a clip of it on `track` (a new audio track when
 // that is not one).
 import_at(st: *Studio, from: string, track: long, at: long) {
-    f = st.host.read_sound
-    Sound s = call(f, from)
-    if s.frames == 0 { say(st, "${path.basename(from)} is not a sound file this reads")  changed(st)  return }
+    s, name = read_file(st, from)
+    if s.frames == 0 { return }
     p = st.doc.project
     long id = p.next_id
-    name = path.basename(from)
-    if string.ends_with(string.to_lower(name), ".wav") == 1 { name = string.substring(name, 0, string.length(name) - 4) }
     Command[] parts = []
     parts.push(AddAsset { asset: Asset { id: id, path: from, relative: "", rate: s.rate * 1.0, channels: s.channels, frames: s.frames as long } })
     long to = track
@@ -1014,9 +1029,35 @@ import_at(st: *Studio, from: string, track: long, at: long) {
     if run(st, Batch { label: "Import Audio", commands: parts }) { select_clip(st, id + 1) }
 }
 
+// A file's sound and what to call it; of one that cannot be read it says so, and there
+// are no frames.
+read_file(st: *Studio, from: string) -> (Sound, string) {
+    f = st.host.read_sound
+    Sound s = call(f, from)
+    name = path.basename(from)
+    if s.frames == 0 { say(st, "${name} is not a sound file this reads")  changed(st)  return s, "" }
+    if string.ends_with(string.to_lower(name), ".wav") == 1 { name = string.substring(name, 0, string.length(name) - 4) }
+    return s, name
+}
+
+// The halves of each sound that an instrument plays, where they are not made yet: a
+// minute of sound at the most, for they take a while.
+make_halves(st: *Studio) {
+    for t in st.doc.project.tracks { for d in t.devices { for q in d.samples {
+        for (i = 0; i < st.sounds.len; i++) {
+            h = st.sounds[i]
+            if h.asset == q.asset && h.halves.len == 0 && h.sound.frames > 0 && h.sound.frames < 60 * h.sound.rate {
+                st.sounds[i].halves = voices.halves(h.sound)
+                desk.load_halves(st.desk, h.asset, voices.halves(h.sound))
+            }
+        }
+    } } }
+}
+
 // A file's sound, to be drawn here and played there.
 hold_sound(st: *Studio, id: long, s: @keep Sound) {
-    st.sounds.push(Held { asset: id, sound: s })
+    Sound[] none_ = []
+    st.sounds.push(Held { asset: id, sound: s, halves: none_ })
     desk.load_sound(st.desk, id, s)
 }
 
@@ -1038,7 +1079,7 @@ export_mix(st: *Studio, bits: int, loop_only: bool) {
     if out == "" { return }
     // A renderer of its own: the one that is playing goes on undisturbed.
     r = render.new_renderer(st.desk.rate)
-    for h in st.sounds { render.load_sound(r, h.asset, h.sound) }
+    for h in st.sounds { render.load_sound(r, h.asset, h.sound)  render.load_halves(r, h.asset, h.halves) }
     l, b = render.render_song(r, p, from, to)
     w = st.host.write_sound
     string err = call(w, out, l, b, l.len, r.rate, bits)

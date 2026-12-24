@@ -1,0 +1,344 @@
+// The samplers: a sound read at a pitch, stretched to a length, cut up, shaped, and
+// played by the keys of a song or a keyboard.
+import core.command
+import core.command (Command, AddDevice, MoveDevice, SetDeviceSample, RemoveAsset, AddAsset)
+import core.devices
+import core.document
+import core.model
+import core.model (Project, Device, Sample, Slice, Track, TrackKind, MidiClip, Note, Asset)
+import core.persist
+import core.presets
+import core.slices
+import engine.dsp (Now)
+import engine.render
+import engine.render (Renderer)
+import engine.sampler
+import engine.sampler (Hit)
+import engine.voices
+import soundkit.wav (Sound)
+import std.math
+import std.spec
+import tests.bench (RATE, TAU, SECOND, near, fresh, with, tone, hiss, loud, at_hz, peak, db)
+
+const DEV: long = 60
+const FILE: long = 50
+
+_mono(xs: float[]) -> Sound { return Sound { rate: 48000, channels: 1, frames: xs.len, samples: xs } }
+_sample(slot: int, asset: long) -> Sample { Slice[] none_ = []  return Sample { slot: slot, asset: asset, name: "x", slices: none_ } }
+
+// An instrument with that sound, on the second track of a song.
+_song(kind: string, s: Sound) -> (*Project, *Renderer) {
+    p = model.default_project()
+    d = devices.new_device(DEV, devices.find(kind))
+    p.assets.push(Asset { id: FILE, path: "x.wav", relative: "", rate: s.rate * 1.0, channels: s.channels, frames: s.frames as long })
+    d.samples.push(_sample(0, FILE))
+    p.tracks[1].devices.push(d)
+    p.next_id = 100
+    r = render.new_renderer(48000)
+    render.load_sound(r, FILE, s)
+    render.load_halves(r, FILE, voices.halves(s))
+    return p, r
+}
+_put(p: *Project, id: string, v: float) { d = p.tracks[1].devices[0]  d.params[devices.param_index(devices.find(d.kind), id)].value = v }
+// At 120, 960 ticks are 24000 frames.
+_note(p: *Project, pitch: int, start: long, length: long) {
+    Note[] ns = []
+    ns.push(Note { id: 1, pitch: pitch, start: 0, length: length, velocity: 127 })
+    long id = p.next_id
+    p.next_id = id + 1
+    p.tracks[1].midi.push(MidiClip { id: id, name: "", start: start, length: length, disabled: false, notes: ns })
+}
+_play(p: *Project, r: *Renderer, n: int, size: int) -> (float[], float[]) {
+    l = make([]float, n)
+    b = make([]float, n)
+    done = 0
+    while done < n {
+        k = math.min_int(size, n - done)
+        render.render_block(r, p, done, k, l[done..done + k], b[done..done + k])
+        done = done + k
+    }
+    return l, b
+}
+// A note a second long.
+_plays(kind: string, s: Sound, pitch: int) -> (*Project, *Renderer) { p, r = _song(kind, s)  _note(p, pitch, 0, 1920)  return p, r }
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "a sound at a pitch") {
+        spec.it("is the very sound at its own") callback {
+            xs = hiss(20000)
+            p, r = _plays("sampler-steam", _mono(xs), 60)
+            _put(p, "ampAttack", 0.0)
+            l, b = _play(p, r, 20000, 512)
+            for (i = 100; i < 19000; i = i + 13) { near(l[i], xs[i], 0.0000001, "frame ${i}") }
+            near(l[500], b[500], 0.000000001, "on both sides")
+        }
+        spec.it("is as high as the key, and no higher sound comes back lower") callback {
+            for key in [48, 55, 67, 72, 84, 96] {
+                p, r = _plays("sampler-steam", _mono(tone(440.0, 0.3, SECOND * 4)), key)
+                l, _b = _play(p, r, 24000, 512)
+                hz = 440.0 * math.pow(2.0, (key - 60) / 12.0)
+                near(db(at_hz(l, hz, 4800, 24000) / 0.3), 0.0, 0.35, "key ${key}")
+                near(db(loud(l, 4800, 24000) / 0.3), 0.0, 0.35, "and nothing else")
+                // Too high for the rate: it is to be gone, not folded back.
+                p, r = _plays("sampler-steam", _mono(tone(15000.0, 0.3, SECOND * 4)), key)
+                l, _b = _play(p, r, 24000, 512)
+                if key > 70 { spec.assert_true(db(loud(l, 4800, 20000) / 0.3) < -20.0, "15 kHz at key ${key}: ${db(loud(l, 4800, 20000) / 0.3)}") }
+            }
+        }
+        spec.it("of a file at another rate is the same") callback {
+            xs = make([]float, 44100)
+            for (i = 0; i < 44100; i++) { xs[i] = 0.3 * math.sin(TAU * 440.0 * i / 44100.0) }
+            p, r = _plays("sampler-steam", Sound { rate: 44100, channels: 1, frames: 44100, samples: xs }, 60)
+            l, _b = _play(p, r, 40000, 512)
+            near(at_hz(l, 440.0, 4800, 40000), 0.3, 0.002, "440 Hz still")
+        }
+        spec.it("stretched, keeps its pitch and lasts as long as it is told") callback {
+            p, r = _plays("sampler-steam", _mono(tone(440.0, 0.3, SECOND / 2)), 60)
+            _put(p, "warp", 2.0)             // a half note, a second
+            l, _b = _play(p, r, 60000, 512)
+            near(at_hz(l, 440.0, 6000, 42000), 0.3, 0.02, "440 Hz")
+            spec.assert_true(loud(l, 44000, 47000) > 0.2 && loud(l, 51000, 60000) < 0.001, "for a second, from half of one")
+            p, r = _plays("sampler-steam", _mono(tone(440.0, 0.3, SECOND / 2)), 67)
+            _put(p, "warp", 2.0)
+            l, _b = _play(p, r, 48000, 512)
+            near(at_hz(l, 659.255, 6000, 42000), 0.3, 0.03, "a fifth up, as long")
+        }
+        spec.it("goes round its loop without a click") callback {
+            p, r = _song("sampler-steam", _mono(tone(480.0, 0.3, 9600)))
+            _note(p, 60, 0, 3840)
+            for id in ["loop"] { _put(p, id, 1.0) }
+            _put(p, "mode", 0.0)
+            _put(p, "loopStart", 0.5)
+            l, _b = _play(p, r, 90000, 512)
+            near(at_hz(l, 480.0, 48000, 90000), 0.3, 0.003, "still there, ten times as long")
+            far = 0.0
+            for (i = 100; i < 89000; i++) { far = math.max_float(far, math.abs_float(l[i + 1] - l[i])) }
+            spec.assert_true(far < 0.3 * TAU * 480.0 / RATE * 1.05, "and smooth: ${far}")
+        }
+    }
+    spec.describe(fw, "the sampler") {
+        spec.it("makes the same sound in blocks of any size, however it is set") callback {
+            def = devices.find("sampler-steam")
+            for (k = -1; k < presets.preset_count(def); k++) {
+                float[] first = []
+                for size in [512, 77] {
+                    p, r = _song("sampler-steam", _mono(hiss(30000)))
+                    d = p.tracks[1].devices[0]
+                    if k >= 0 { p.tracks[1].devices[0].params = presets.loaded(d, k) } else { _put(p, "voicing", 1.0)  _put(p, "warp", 3.0)  _put(p, "lfoAmount", 0.5)  _put(p, "lfoKeyTrigger", 0.0) }
+                    _note(p, 60, 0, 700)
+                    _note(p, 67, 300, 500)
+                    _note(p, 61, 1000, 300)
+                    l, _b = _play(p, r, 40000, size)
+                    if size == 512 { first = l } else {
+                        far = 0.0
+                        for (i = 0; i < 40000; i++) { far = math.max_float(far, math.abs_float(l[i] - first[i])) }
+                        spec.assert_true(far < 0.0000001, "preset ${k}: ${far} apart")
+                        top = peak(l, 0, 40000)
+                        spec.assert_true(top > 0.001 && top < 4.0, "and it sounds: ${top}")
+                    }
+                }
+            }
+        }
+        spec.it("plays to the end by itself, or for as long as the key is down, or till it is pressed again") callback {
+            for way in [0.0, 1.0, 2.0] {
+                p, r = _song("sampler-steam", _mono(tone(440.0, 0.3, 40000)))
+                _put(p, "playMode", way)
+                _note(p, 60, 0, 240)         // 6000 frames
+                if way == 2.0 { _note(p, 60, 960, 240) }
+                l, _b = _play(p, r, 45000, 512)
+                if way == 1.0 { spec.assert_true(loud(l, 12000, 40000) < 0.001, "let go") } else { near(loud(l, 12000, 23000), 0.3, 0.01, "goes on") }
+                if way == 2.0 { spec.assert_true(loud(l, 30000, 40000) < 0.001, "stopped by the second") }
+            }
+        }
+        spec.it("shapes a held note by its envelope, and lets it go") callback {
+            p, r = _plays("sampler-steam", _mono(tone(1000.0, 0.3, SECOND * 2)), 60)
+            for one in [0] { _put(p, "mode", 0.0)  _put(p, "ampAttack", 100.0)  _put(p, "ampDecay", 100.0)  _put(p, "ampSustain", 0.5)  _put(p, "ampRelease", 100.0) }
+            l, _b = _play(p, r, 60000, 512)
+            near(loud(l, 2350, 2450), 0.15, 0.01, "half-way up")
+            near(loud(l, 20000, 40000), 0.15, 0.002, "sustained")
+            spec.assert_true(loud(l, 53000, 60000) < 0.002, "gone")
+        }
+        spec.it("plays one note at a time, sliding from the last, or as many as it may") callback {
+            p, r = _song("sampler-steam", _mono(tone(440.0, 0.3, SECOND * 2)))
+            _note(p, 60, 0, 1920)
+            _note(p, 72, 960, 960)
+            l, _b = _play(p, r, 48000, 512)
+            spec.assert_true(at_hz(l, 440.0, 30000, 47000) < 0.01 && at_hz(l, 880.0, 30000, 47000) > 0.29, "mono: the second alone")
+            _put(p, "voicing", 1.0)
+            render.reset(r)
+            l, _b = _play(p, r, 48000, 512)
+            spec.assert_true(at_hz(l, 440.0, 30000, 47000) > 0.29 && at_hz(l, 880.0, 30000, 47000) > 0.29, "poly: both")
+            _put(p, "voicing", 0.0)
+            _put(p, "legato", 1.0)
+            _put(p, "glide", 400.0)
+            render.reset(r)
+            l, _b = _play(p, r, 48000, 512)
+            spec.assert_true(at_hz(l, 880.0, 24500, 27000) < 0.15 && at_hz(l, 880.0, 44000, 48000) > 0.25, "slid there")
+        }
+        spec.it("plays a slice to a key, each as it is set") callback {
+            xs = make([]float, 40000)
+            for (i = 0; i < 40000; i++) { hz = 500.0 * (1 + i / 10000)  xs[i] = 0.3 * math.sin(TAU * hz * i / RATE) }
+            p, r = _song("sampler-steam", _mono(xs))
+            _put(p, "mode", 2.0)
+            Slice[] cuts = []
+            for (k = 0; k < 4; k++) { cuts.push(Slice { start: k * 0.25, gain: 0.0, pan: 0.0, pitch: 0.0 }) }
+            cuts[2].gain = -6.0
+            cuts[2].pan = 1.0
+            p.tracks[1].devices[0].samples[0].slices = cuts
+            _note(p, 62, 0, 1920)
+            l, b = _play(p, r, 20000, 512)
+            near(at_hz(b, 1500.0, 1000, 9000), 0.15, 0.003, "the third, softer")
+            spec.assert_true(peak(l, 0, 20000) < 0.0001, "and to one side")
+            near(peak(b, 10500, 20000), 0.0, 0.0001, "no further than its end")
+        }
+        spec.it("filters by its cutoff, its envelope and its wave") callback {
+            xs = hiss(SECOND)
+            p, r = _plays("sampler-steam", _mono(xs), 60)
+            plain, _b = _play(p, r, 40000, 512)
+            _put(p, "filterOn", 1.0)
+            _put(p, "cutoff", 300.0)
+            render.reset(r)
+            low, _b = _play(p, r, 40000, 512)
+            spec.assert_true(loud(low, 4800, 40000) < loud(plain, 4800, 40000) * 0.2, "duller")
+            _put(p, "envDepth", 1.0)
+            _put(p, "filterDecay", 800.0)
+            render.reset(r)
+            swept, _b = _play(p, r, 40000, 512)
+            spec.assert_true(loud(swept, 200, 2000) > 3.0 * loud(low, 200, 2000), "open at first")
+            near(loud(swept, 36000, 40000) / loud(low, 36000, 40000), 1.0, 0.15, "and shut in the end")
+        }
+        spec.it("says where its notes are") callback {
+            p, r = _plays("sampler-steam", _mono(tone(440.0, 0.3, SECOND)), 60)
+            _play(p, r, 12000, 500)
+            said = render.readings(r, DEV, "sampler-steam")
+            near(said[0], 0.25, 0.001, "a quarter through")
+            near(said[1], -1.0, 0.0, "and there is no other")
+        }
+    }
+    spec.describe(fw, "the drum rack") {
+        spec.it("has a pad to a key, each by its own dials") callback {
+            p, r = _song("drum-rack", _mono(tone(500.0, 0.3, 24000)))
+            render.load_sound(r, 51, _mono(tone(900.0, 0.3, 24000)))
+            p.tracks[1].devices[0].samples.push(_sample(8, 51))
+            _put(p, "p2_gain", -6.0)
+            _note(p, 36, 0, 100)
+            _note(p, 37, 0, 100)
+            _note(p, 50, 0, 100)
+            l, _b = _play(p, r, 24000, 512)
+            near(at_hz(l, 500.0, 4800, 19200), 0.3, 0.003, "the first pad")
+            near(at_hz(l, 900.0, 4800, 19200), 0.15, 0.003, "the second, softer")
+            _put(p, "p1_on", 0.0)
+            render.reset(r)
+            l, _b = _play(p, r, 24000, 512)
+            spec.assert_true(at_hz(l, 500.0, 4800, 19200) < 0.001 && at_hz(l, 900.0, 4800, 19200) > 0.14, "the first off")
+        }
+        spec.it("lets the sounds of a pad take turns") callback {
+            p, r = _song("pad-sampler", _mono(tone(500.0, 0.3, 10000)))
+            render.load_sound(r, 51, _mono(tone(900.0, 0.3, 10000)))
+            p.tracks[1].devices[0].samples.push(_sample(5, 51))
+            for (k = 0; k < 3; k++) { _note(p, 40 + k, k * 960, 100) }
+            l, _b = _play(p, r, 72000, 512)
+            near(at_hz(l, 500.0, 1000, 9000), 0.3, 0.003, "one")
+            near(at_hz(l, 900.0, 25000, 33000), 0.3, 0.003, "the other")
+            near(at_hz(l, 500.0, 49000, 57000), 0.3, 0.003, "and the one")
+        }
+    }
+    spec.describe(fw, "an instrument in a song") {
+        spec.it("is played by a key pressed in the window, and rings out") callback {
+            p, r = _song("drum-rack", _mono(tone(500.0, 0.3, 24000)))
+            r.still = true
+            l = make([]float, 512)
+            b = make([]float, 512)
+            render.press(r, p.tracks[1].id, 36, 110)
+            render.render_block(r, p, 0, 512, l, b)
+            render.press(r, p.tracks[1].id, 36, 0)
+            for (i = 0; i < 25; i++) { render.render_block(r, p, 0, 512, l, b) }
+            spec.assert_true(r.voices.len == 0 && r.ringing && peak(l, 0, 512) > 0.1, "let go, and heard still")
+            for (i = 0; i < 40; i++) { render.render_block(r, p, 0, 512, l, b) }
+            spec.assert_true(!r.ringing, "till it is over")
+        }
+        spec.it("lets go of a note that the song has left, or has no more") callback {
+            p, r = _plays("sampler-steam", _mono(tone(440.0, 0.3, SECOND * 4)), 60)
+            _put(p, "mode", 0.0)
+            _play(p, r, 9600, 512)
+            MidiClip[] none_ = []
+            p.tracks[1].midi = none_
+            l = make([]float, 9600)
+            b = make([]float, 9600)
+            render.render_block(r, p, 9600, 9600, l, b)
+            spec.assert_true(peak(l, 6000, 9600) < 0.001, "taken out while it sounded")
+        }
+        spec.it("goes first, on an instrument track, and is the only one") callback {
+            p, _r = _song("sampler-steam", _mono(hiss(100)))
+            d = document.new_document(p)
+            t = p.tracks[1].id
+            other = devices.new_device(70, devices.find("drum-rack"))
+            spec.assert_contains(document.execute(d, AddDevice { track: t, index: 0, device: other }, 0), "already", "one")
+            spec.assert_contains(document.execute(d, AddDevice { track: p.tracks[0].id, index: 0, device: other }, 0), "instrument track", "not with the audio")
+            echo = devices.new_device(71, devices.find("delay"))
+            spec.assert_contains(document.execute(d, AddDevice { track: t, index: 0, device: echo }, 0), "goes first", "nothing before it")
+            spec.assert_str_eq(document.execute(d, AddDevice { track: t, index: -1, device: echo }, 0), "", "but after it")
+            spec.assert_contains(document.execute(d, MoveDevice { device: 71, index: 0 }, 0), "goes first", "nor moved there")
+            spec.assert_contains(document.execute(d, MoveDevice { device: DEV, index: 1 }, 0), "goes first", "nor it away")
+        }
+        spec.it("has its sounds put in, taken out and undone, and keeps their files") callback {
+            p, _r = _song("drum-rack", _mono(hiss(100)))
+            d = document.new_document(p)
+            put_ = SetDeviceSample { device: DEV, slot: 9, there: true, sample: _sample(9, FILE) }
+            spec.assert_str_eq(document.execute(d, put_, 0), "", "in")
+            spec.assert_eq(d.project.tracks[1].devices[0].samples.len, 2, "two")
+            spec.assert_str_eq(document.execute(d, SetDeviceSample { device: DEV, slot: 0, there: false, sample: _sample(0, 0) }, 0), "", "out")
+            spec.assert_eq(d.project.tracks[1].devices[0].samples[0].slot, 9, "the other")
+            spec.assert_contains(document.execute(d, RemoveAsset { asset: FILE }, 0), "still plays", "its file stays")
+            document.undo(d)
+            spec.assert_eq(d.project.tracks[1].devices[0].samples[0].slot, 0, "back, and in order")
+            spec.assert_contains(document.execute(d, SetDeviceSample { device: DEV, slot: 128, there: true, sample: _sample(128, FILE) }, 0), "no place", "past the last")
+            spec.assert_contains(document.execute(d, SetDeviceSample { device: DEV, slot: 3, there: true, sample: _sample(3, 999) }, 0), "no file", "one that is not there")
+        }
+        spec.it("is kept in the file as the original keeps it") callback {
+            p, _r = _song("sampler-steam", _mono(hiss(100)))
+            p.tracks[1].devices.push(devices.new_device(61, devices.find("delay")))
+            Slice[] cuts = []
+            cuts.push(Slice { start: 0.0, gain: 0.0, pan: 0.0, pitch: 0.0 })
+            cuts.push(Slice { start: 0.5, gain: -3.0, pan: 0.25, pitch: 7.0 })
+            p.tracks[1].devices[0].samples[0].slices = cuts
+            text = persist.to_json(p)
+            spec.assert_contains(text, "\"instrument_plugin\"", "apart from the chain")
+            spec.assert_str_eq(persist.left_out(text), "", "and nothing of it is lost")
+            q, err = persist.from_json(text)
+            spec.assert_ok(err, "read")
+            ds = q.tracks[1].devices
+            spec.assert_true(ds.len == 2 && ds[0].kind == "sampler-steam" && ds[1].kind == "delay", "first again")
+            c = ds[0].samples[0].slices[1]
+            spec.assert_true(ds[0].samples[0].asset == FILE && c.start == 0.5 && c.gain == -3.0 && c.pan == 0.25 && c.pitch == 7.0, "with its sound, and how that is cut")
+        }
+    }
+    spec.describe(fw, "slices") {
+        spec.it("are cut by the beat") callback {
+            cuts = slices.by_beat(96000, 48000.0, 120.0, 2)
+            spec.assert_eq(cuts.len, 4, "two seconds, in quarters")
+            near(cuts[1].start, 0.25, 0.0001, "half a second each")
+        }
+        spec.it("or where the sound is struck") callback {
+            xs = make([]float, 48000)
+            for at in [0, 12000, 30000] { for (i = 0; i < 4000; i++) { xs[at + i] = 0.8 * math.exp(-i / 800.0) * math.sin(0.3 * i) } }
+            cuts = slices.by_hits(_mono(xs), 50.0)
+            spec.assert_eq(cuts.len, 3, "three of them")
+            near(cuts[1].start, 0.25, 0.003, "the second")
+            near(cuts[2].start, 0.625, 0.003, "the third")
+        }
+        spec.it("are made, moved and taken away by hand") callback {
+            Slice[] none_ = []
+            a = slices.with_cut(none_, 0.4)
+            a = slices.with_cut(a, 0.2)
+            spec.assert_true(a.len == 3 && a[1].start == 0.2 && a[2].start == 0.4, "in order")
+            spec.assert_eq(slices.slice_at(a, 0.3), 1, "which one a place is in")
+            b = slices.moved_cut(a, 1, 0.9)
+            near(b[1].start, 0.399, 0.00001, "no further than the next")
+            spec.assert_eq(slices.without_cut(a, 1).len, 2, "one less")
+            spec.assert_eq(slices.without_cut(a, 0).len, 3, "never the first")
+        }
+    }
+    return spec.run_summary(fw)
+}

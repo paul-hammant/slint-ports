@@ -13,7 +13,7 @@ exports (
     AddClip, RemoveClip, MoveClip, TrimClip, SetClipEnabled, SetClipGain, SetClipTake, SetClipFades,
     AddMidiClip, RemoveMidiClip, MoveMidiClip, ResizeMidiClip, SetMidiNotes,
     SetTempo, SetTempoMap, SetTimeSignature, SetLoop, SetProjectKey, SetSynth,
-    AddDevice, RemoveDevice, MoveDevice, SetDeviceEnabled, SetDeviceParam, SetDeviceParams, SetDeviceKey, SetDeviceLinks, SetSend, ClearSend, SetLane, Batch,
+    AddDevice, RemoveDevice, MoveDevice, SetDeviceEnabled, SetDeviceParam, SetDeviceParams, SetDeviceKey, SetDeviceLinks, SetDeviceSample, SetSend, ClearSend, SetLane, Batch,
     Flag, apply, label, coalesce_key, split_clip, duplicate_track, delete_clip, move_clip, MIN_CLIP
 )
 
@@ -21,9 +21,10 @@ import core.automation
 import core.devices
 import core.links
 import core.model
+import core.slices
 import core.tempo
 import core.tempo (TempoPoint)
-import core.model (Project, Track, TrackKind, Clip, MidiClip, Note, Device, Link, Param, Send, Section, Asset, Synth, Lane, Target)
+import core.model (Project, Track, TrackKind, Clip, MidiClip, Note, Device, Link, Sample, Slice, Param, Send, Section, Asset, Synth, Lane, Target)
 import std.string
 
 const MIN_CLIP: long = 60           // a sixty-fourth note
@@ -80,6 +81,8 @@ struct SetDeviceParams { device: long  params: Param[]  preset: string }
 struct SetDeviceKey { device: long  key: long }
 // All that an LFO moves.
 struct SetDeviceLinks { device: long  links: Link[] }
+// A sound in one of its slots, or none.
+struct SetDeviceSample { device: long  slot: int  there: bool  sample: Sample }
 struct SetSend { track: long  target: long  level: float }
 struct ClearSend { track: long  target: long }
 // A target's lane of automation, on a track or the master (0): there, or gone.
@@ -94,7 +97,7 @@ type Command = AddTrack | RemoveTrack | RenameTrack | MoveTrack | SetTrackColor
     | AddClip | RemoveClip | MoveClip | TrimClip | SetClipEnabled | SetClipGain | SetClipTake | SetClipFades
     | AddMidiClip | RemoveMidiClip | MoveMidiClip | ResizeMidiClip | SetMidiNotes
     | SetTempo | SetTempoMap | SetTimeSignature | SetLoop | SetProjectKey | SetSynth
-    | AddDevice | RemoveDevice | MoveDevice | SetDeviceEnabled | SetDeviceParam | SetDeviceParams | SetDeviceKey | SetDeviceLinks
+    | AddDevice | RemoveDevice | MoveDevice | SetDeviceEnabled | SetDeviceParam | SetDeviceParams | SetDeviceKey | SetDeviceLinks | SetDeviceSample
     | SetSend | ClearSend | SetLane | Batch
 
 // What Edit > Undo calls it.
@@ -146,6 +149,7 @@ label(c: Command) -> string {
         SetDeviceParams -> "Load Preset"
         SetDeviceKey -> "Sidechain Change"
         SetDeviceLinks -> "Modulation Change"
+        SetDeviceSample -> _sample_label(c)
         SetSend -> "Send Level Change"
         ClearSend -> "Remove Send"
         SetLane -> _lane_label(c)
@@ -153,6 +157,7 @@ label(c: Command) -> string {
     }
 }
 
+_sample_label(c: SetDeviceSample) -> string { if c.there { return "Sample Change" } return "Remove Sample" }
 _flag_label(f: Flag, on: bool) -> string {
     if f == Flag.Mute { if on { return "Mute Track" } return "Unmute Track" }
     if f == Flag.Solo { if on { return "Solo Track" } return "Unsolo Track" }
@@ -187,6 +192,7 @@ coalesce_key(c: Command) -> string {
         SetLoop -> "loop"
         SetSynth -> "synth:${c.track}"
         SetDeviceParam -> "param:${c.device}:${c.param}"
+        SetDeviceSample -> "sample:${c.device}:${c.slot}:${c.there}:${c.sample.asset}:${c.sample.slices.len}"
         SetDeviceLinks -> "links:${c.device}:${c.links.len}"
         SetSend -> "send:${c.track}:${c.target}"
         SetLane -> "lane:${c.track}:${c.written}:${automation.key_of(c.target)}"
@@ -263,6 +269,7 @@ apply(p: *Project, c: Command) -> Command! {
         SetDeviceParams -> { return _set_device_params(p, c) }
         SetDeviceKey -> { return _set_device_key(p, c) }
         SetDeviceLinks -> { return _set_device_links(p, c) }
+        SetDeviceSample -> { return _set_device_sample(p, c) }
         SetSend -> { return _set_send(p, c) }
         ClearSend -> { return _clear_send(p, c) }
         SetLane -> { return _set_lane(p, c) }
@@ -460,6 +467,7 @@ _remove_asset(p: *Project, c: RemoveAsset) -> Command! {
     i = model.asset_of(p, c.asset)
     if i < 0 { return _refused("no file ${c.asset}") }
     for t in p.tracks { for k in t.clips { if k.asset == c.asset { return _refused("a clip still plays this file") } } }
+    for t in p.tracks { for d in t.devices { for q in d.samples { if q.asset == c.asset { return _refused("${d.name} still plays this file") } } } }
     a = p.assets[i]
     Asset[] out = []
     for (k = 0; k < p.assets.len; k++) { if k != i { out.push(p.assets[k]) } }
@@ -704,10 +712,19 @@ _add_device(p: *Project, c: AddDevice) -> Command! {
     if i < 0 { return _refused("no track ${c.track}") }
     di, _dj = model.find_device(p, c.device.id)
     if di >= 0 { return _refused("there is already a device ${c.device.id}") }
+    // An instrument goes first, on a track that has none.
+    first = _has_instrument(p.tracks[i])
+    if devices.is_instrument(devices.find(c.device.kind)) {
+        if p.tracks[i].kind != TrackKind.Instrument { return _refused("${c.device.name} goes on an instrument track") }
+        if first { return _refused("the track has an instrument already") }
+        if c.index != 0 { return _refused("an instrument goes first") }
+    } else if first && c.index == 0 { return _refused("the instrument goes first") }
     _insert_device(p, i, c.index, c.device)
     _saw(p, c.device.id)
     return _done(RemoveDevice { device: c.device.id })
 }
+
+_has_instrument(t: Track) -> bool { return t.devices.len > 0 && devices.is_instrument(devices.find(t.devices[0].kind)) }
 
 _remove_device(p: *Project, c: RemoveDevice) -> Command! {
     i, j = model.find_device(p, c.device)
@@ -721,6 +738,7 @@ _move_device(p: *Project, c: MoveDevice) -> Command! {
     i, j = model.find_device(p, c.device)
     if i < 0 { return _refused("no device ${c.device}") }
     if c.index < 0 || c.index >= p.tracks[i].devices.len { return _refused("no such place in the chain") }
+    if _has_instrument(p.tracks[i]) && (j == 0 || c.index == 0) { return _refused("the instrument goes first") }
     d = p.tracks[i].devices[j]
     _take_device(p, i, j)
     _insert_device(p, i, c.index, d)
@@ -801,6 +819,33 @@ _set_device_links(p: *Project, c: SetDeviceLinks) -> Command! {
     for k in d.links { old.push(k) }
     p.tracks[i].devices[j].links = c.links
     return _done(SetDeviceLinks { device: c.device, links: old })
+}
+
+_set_device_sample(p: *Project, c: SetDeviceSample) -> Command! {
+    i, j = model.find_device(p, c.device)
+    if i < 0 { return _refused("no device ${c.device}") }
+    d = p.tracks[i].devices[j]
+    if c.slot < 0 || c.slot >= devices.sample_slots(devices.find(d.kind)) { return _refused("${d.name} has no place ${c.slot} for a sound") }
+    if c.there {
+        if c.sample.slot != c.slot { return _refused("a sound for another place") }
+        if model.asset_of(p, c.sample.asset) < 0 { return _refused("no file ${c.sample.asset}") }
+        why = slices.fault(c.sample.slices)
+        if why != "" { return _refused(why) }
+    }
+    Slice[] uncut = []
+    old = Sample { slot: c.slot, asset: 0, name: "", slices: uncut }
+    at = model.sample_in(d, c.slot)
+    if at < 0 && !c.there { return _refused("there is nothing there") }
+    if at >= 0 { old = d.samples[at] }
+    Sample[] out = []
+    put_ = !c.there
+    for q in d.samples {
+        if !put_ && q.slot >= c.slot { out.push(c.sample)  put_ = true }
+        if q.slot != c.slot { out.push(q) }
+    }
+    if !put_ { out.push(c.sample) }
+    p.tracks[i].devices[j].samples = out
+    return _done(SetDeviceSample { device: c.device, slot: c.slot, there: at >= 0, sample: old })
 }
 
 _set_send(p: *Project, c: SetSend) -> Command! {

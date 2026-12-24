@@ -1,0 +1,347 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// device_sample.ae: what the samplers' cards show and are played by: a sound with the
+// part of it that is heard, its slices and where it is; the rack's pads; and the
+// pictures of an envelope and a filter, to be dragged.
+
+exports ( sample_picture, pads_picture, envelope_picture, filter_picture, wave_picture, filter_db, PADS_W )
+
+import core.devices
+import core.model
+import core.model (Device, Track, Slice, Param)
+import core.slices
+import engine.dsp (val, on, choice, clamp)
+import engine.sampler (RACK_NOTE, PADS, LAYERS)
+import scenekit.paint
+import scenekit.scene
+import scenekit.scene (element, wash, tint, line_at, circle, text_in, text_at, text_elided, touch_area, dragged, double_clicked, clicked, hovering)
+import soundkit.wav
+import std.math
+import ui.icons
+import ui.sampling
+import ui.studio
+import ui.studio (Studio)
+import ui.tokens
+import ui.widgets (icon_button, text_button)
+
+const WELL: int = 0x17181b
+const FAINT: int = 0x8e8f93
+
+// ── A sound ────────────────────────────────────────────────────────────────
+
+// What of it is held while it is dragged: a flag, a slice's beginning, or a key.
+const START: int = 0
+const END: int = 1
+const FADE_IN: int = 2
+const FADE_OUT: int = 3
+const LOOP: int = 4
+const CUT: int = 100
+const KEY: int = 1000
+const NEAR: float = 6.0
+
+// `pre` is what its parameters' names begin with: a pad's.
+sample_picture(_ctx: ptr, st: *Studio, t: Track, d: Device, pre: string, x: float, y: float, w: float, h: float, hex: int) {
+    q, there = sampling.sample_shown(st, d)
+    element(_ctx, x, y, w, h) {
+        wash(0.0, 0.0, w, h, 4.0, WELL, 1.0)
+        if !there {
+            element(0.0, h / 2.0 - 9.0, w, 18.0) { text_in("Click to load a sound, or pick one under Files", 9.6, paint.REGULAR, paint.CENTER, FAINT) }
+            touch_area("${d.name} sound") { clicked() callback { sampling.load(st, d) } }
+            if d.kind != "sampler-steam" { _turns(st, d, 6.0) }
+            return
+        }
+        s = studio.asset_sound(st, q.asset)
+        a = val(d, "${pre}start")
+        e = val(d, "${pre}end")
+        n = (w / 2.0) as int
+        pk = wav.peaks(s, 0, s.frames as long, n)
+        for (i = 0; i < n; i++) {
+            tall = math.max_float(1.0, pk[i] * (h - 26.0))
+            ink = 0.9
+            u = (i + 0.5) / n
+            if u < math.min_float(a, e) || u > math.max_float(a, e) { ink = 0.25 }
+            tint(i * 2.0, 8.0 + h / 2.0 - tall / 2.0, 1.4, tall, hex, ink)
+        }
+        slicing = d.kind == "sampler-steam" && choice(d, "mode") == 2
+        cuts = q.slices
+        shown = math.min_int(studio.band_of(st, d.id), math.max_int(0, cuts.len - 1))
+        if slicing {
+            for (i = 0; i < cuts.len; i++) {
+                line_at(cuts[i].start * w, 16.0, cuts[i].start * w, h, 1.0, tokens.WHITE, 0.5)
+                if i == shown { tint(cuts[i].start * w, 16.0, (slices.end_of(cuts, i) - cuts[i].start) * w, h - 16.0, tokens.WHITE, 0.1) }
+            }
+        } else {
+            lo = math.min_float(a, e)
+            hi = math.max_float(a, e)
+            fi = _flag_at(d, pre, FADE_IN)
+            fo = _flag_at(d, pre, FADE_OUT)
+            line_at(lo * w, h, fi * w, 18.0, 1.0, tokens.WHITE, 0.5)
+            line_at(fo * w, 18.0, hi * w, h, 1.0, tokens.WHITE, 0.5)
+            line_at(a * w, 16.0, a * w, h, 1.6, tokens.WHITE, 1.0)
+            line_at(e * w, 16.0, e * w, h, 1.6, tokens.WHITE, 1.0)
+            circle(fi * w, 19.0, 2.6, tokens.WHITE)
+            circle(fo * w, 19.0, 2.6, tokens.WHITE)
+            if _looped(d) { v = _flag_at(d, pre, LOOP)  line_at(v * w, 16.0, v * w, h, 1.4, 0x4fc48a, 1.0) }
+        }
+        for at in _heads(studio.said_by(st, d), d, q.slot) { line_at(at * w, 16.0, at * w, h, 1.0, tokens.RECORD_RED, 1.0) }
+        touch_area("${d.name} sound") {
+            dragged() callback |phase: int, mx: float, my: float| { _on_drag(st, t, d, pre, slicing, cuts, phase, clamp(mx / w, 0.0, 1.0), my, w) }
+            double_clicked() callback { if slicing && st.pressed.x > 0.0 { sampling.cut(st, d, st.pressed.x) } }
+        }
+        from = 6.0
+        if d.kind != "sampler-steam" { from = _turns(st, d, 6.0) }
+        text_elided(from, 8.0, w - from - 150.0, q.name, 9.0, paint.BOLD, 0xd0d1d4)
+        if slicing {
+            text_at(w - 200.0, 8.0, "${shown + 1} of ${math.max_int(1, cuts.len)}", 8.6, paint.BOLD, FAINT)
+            text_button(w - 140.0, 1.0, 56.0, 14.0, "Join slice", 8.6, false, "${d.name} join slice") callback { sampling.uncut(st, d, shown) }
+        }
+        text_button(w - 74.0, 1.0, 34.0, 14.0, "Load…", 8.6, false, "${d.name} load a sound") callback { sampling.load(st, d) }
+        icon_button(w - 20.0, 1.0, 15.0, icons.CLOSE, 8.0, 1.3, FAINT, false, "${d.name} take the sound out") callback { sampling.take_out(st, d) }
+    }
+}
+
+// Which of a pad's sounds, and the way to the others; how far across it goes.
+_turns(_ctx: ptr, st: *Studio, d: Device, x: float) -> float {
+    slot = sampling.slot_shown(st, d)
+    have = 0
+    for q in d.samples { if q.slot / LAYERS == slot / LAYERS { have = have + 1 } }
+    icon_button(_ctx, x, 1.0, 15.0, icons.CHEVRON_LEFT, 9.0, 1.3, FAINT, false, "${d.name} previous sound") callback { sampling.step_layer(st, d, -1) }
+    element(_ctx, x + 14.0, 1.0, 30.0, 15.0) { text_in("${slot % LAYERS + 1}/${math.max_int(have, slot % LAYERS + 1)}", 8.6, paint.BOLD, paint.CENTER, 0xa6a8ad) }
+    icon_button(_ctx, x + 43.0, 1.0, 15.0, icons.CHEVRON_RIGHT, 9.0, 1.3, FAINT, false, "${d.name} next sound") callback { sampling.step_layer(st, d, 1) }
+    return x + 64.0
+}
+
+_looped(d: Device) -> bool { return d.kind == "sampler-steam" && choice(d, "mode") == 0 && on(d, "loop") }
+
+// Where a flag is, 0 to 1 of the sound.
+_flag_at(d: Device, pre: string, which: int) -> float {
+    a = val(d, "${pre}start")
+    e = val(d, "${pre}end")
+    if which == START { return a }
+    if which == END { return e }
+    if which == FADE_IN { return a + (e - a) * val(d, "${pre}fadeIn") / 100.0 }
+    if which == FADE_OUT { return e - (e - a) * val(d, "${pre}fadeOut") / 100.0 }
+    return clamp(val(d, "loopStart"), math.min_float(a, e), math.max_float(a, e))
+}
+
+_heads(said: float[], d: Device, slot: int) -> float[] {
+    float[] out = []
+    if d.kind == "sampler-steam" { for v in said { if v >= 0.0 { out.push(v) } }  return out }
+    at = slot / LAYERS * 3
+    if at + 2 < said.len { if said[at + 1] >= 0.0 && said[at + 2] as int == slot % LAYERS { out.push(said[at + 1]) } }
+    return out
+}
+
+// The nearest thing to take hold of, or else the key that plays it.
+_taken(d: Device, pre: string, slicing: bool, cuts: Slice[], u: float, my: float, w: float) -> int {
+    best = KEY
+    far = NEAR
+    if slicing { for (i = 1; i < cuts.len; i++) { off = math.abs_float(cuts[i].start - u) * w  if off < far { far = off  best = CUT + i } }  return best }
+    for k in [START, END, LOOP] {
+        if k != LOOP || _looped(d) { off = math.abs_float(_flag_at(d, pre, k) - u) * w  if off < far { far = off  best = k } }
+    }
+    // The fades by their dots, which are at the top.
+    if my < 28.0 { for k in [FADE_IN, FADE_OUT] { off = math.abs_float(_flag_at(d, pre, k) - u) * w  if off <= far { far = off  best = k } } }
+    return best
+}
+
+_on_drag(st: *Studio, t: Track, d: Device, pre: string, slicing: bool, cuts: Slice[], phase: int, u: float, my: float, w: float) {
+    if phase == scene.DRAG_START {
+        st.eq_held = _taken(d, pre, slicing, cuts, u, my, w)
+        st.pressed.x = u
+        if st.eq_held == KEY {
+            if slicing { studio.turn_band(st, d.id, slices.slice_at(cuts, u)) }
+            sampling.strike(st, t.id, sampling.note_of(st, d), true)
+        }
+        return
+    }
+    if st.eq_held == KEY {
+        if phase == scene.DRAG_END { sampling.strike(st, t.id, sampling.note_of(st, d), false) }
+        return
+    }
+    if phase == scene.DRAG_MOVE {
+        k = st.eq_held
+        a = val(d, "${pre}start")
+        e = val(d, "${pre}end")
+        span = math.max_float(0.0001, e - a)
+        if k >= CUT { sampling.move_cut(st, d, k - CUT, u) }
+        if k == START { studio.set_param(st, d.id, "${pre}start", math.min_float(u, e - 0.001)) }
+        if k == END { studio.set_param(st, d.id, "${pre}end", math.max_float(u, a + 0.001)) }
+        if k == FADE_IN { studio.set_param(st, d.id, "${pre}fadeIn", clamp((u - a) / span * 100.0, 0.0, 100.0)) }
+        if k == FADE_OUT { studio.set_param(st, d.id, "${pre}fadeOut", clamp((e - u) / span * 100.0, 0.0, 100.0)) }
+        if k == LOOP { studio.set_param(st, d.id, "loopStart", clamp(u, a, e)) }
+    }
+    if phase == scene.DRAG_END { studio.end_gesture(st) }
+}
+
+// ── Pads ───────────────────────────────────────────────────────────────────
+
+const PADS_W: float = 222.0
+const PAD: float = 50.0
+
+// Four by four, the first at the foot on the left, as on a drum machine.
+pads_picture(_ctx: ptr, st: *Studio, t: Track, d: Device, x: float, y: float, hex: int) {
+    said = studio.said_by(st, d)
+    lit = studio.band_of(st, d.id)
+    for (i = 0; i < PADS; i++) {
+        name = ""
+        for q in d.samples { if q.slot / LAYERS == i && name == "" { name = q.name } }
+        element(_ctx, x + i % 4 * (PAD + 2.0), y + (3 - i / 4) * (PAD + 2.0), PAD, PAD) {
+            ink = 0x2a2b30
+            if name != "" { ink = 0x3a3c43 }
+            if !on(d, "p${i + 1}_on") { ink = 0x1d1e21 }
+            wash(0.0, 0.0, PAD, PAD, 5.0, ink, 1.0)
+            if said.len > i * 3 { if said[i * 3] > 0.0 { wash(0.0, 0.0, PAD, PAD, 5.0, hex, 0.65 * said[i * 3]) } }
+            if i == lit { wash(0.0, PAD - 3.0, PAD, 3.0, 1.5, hex, 1.0) }
+            text_at(5.0, 9.0, devices.note_name(RACK_NOTE + i), 8.0, paint.BOLD, FAINT)
+            text_elided(5.0, 28.0, PAD - 8.0, name, 8.6, paint.BOLD, 0xd8d9dc)
+            touch_area("${d.name} pad ${i + 1}") {
+                dragged() callback |phase: int, _mx: float, _my: float| {
+                    if phase == scene.DRAG_START {
+                        if studio.band_of(st, d.id) != i { studio.turn_layer(st, d.id, 0)  studio.turn_band(st, d.id, i) }
+                        sampling.strike(st, t.id, RACK_NOTE + i, true)
+                    }
+                    if phase == scene.DRAG_END { sampling.strike(st, t.id, RACK_NOTE + i, false) }
+                }
+            }
+        }
+    }
+}
+
+// ── What shapes it ─────────────────────────────────────────────────────────
+
+_norm(d: Device, id: string) -> float { def = devices.find(d.kind)  return devices.norm_of(devices.param_at(def, devices.param_index(def, id)), val(d, id)) }
+_value(d: Device, id: string, norm: float) -> float { def = devices.find(d.kind)  return devices.value_at(devices.param_at(def, devices.param_index(def, id)), norm) }
+
+const PADDING: float = 8.0
+// Of the width, for the attack, the decay, the sustain and the release at their longest.
+const SHARES[] = [0.25, 0.25, 0.18, 0.32]
+
+// An envelope whose parameters' names begin with `pre`: its corners are dragged.
+envelope_picture(_ctx: ptr, st: *Studio, d: Device, pre: string, x: float, y: float, w: float, h: float, hex: int) {
+    u = w - 2.0 * PADDING
+    top = PADDING
+    foot = h - PADDING
+    level = foot - val(d, "${pre}Sustain") * (foot - top)
+    xa = PADDING + _norm(d, "${pre}Attack") * u * SHARES[0]
+    xd = xa + _norm(d, "${pre}Decay") * u * SHARES[1]
+    xs = xd + u * SHARES[2]
+    xr = xs + _norm(d, "${pre}Release") * u * SHARES[3]
+    element(_ctx, x, y, w, h) {
+        wash(0.0, 0.0, w, h, 4.0, WELL, 1.0)
+        line_at(PADDING, foot, xa, top, 1.6, hex, 1.0)
+        _fall(xa, top, xd, level, hex)
+        line_at(xd, level, xs, level, 1.6, hex, 1.0)
+        _fall(xs, level, xr, foot, hex)
+        circle(xa, top, 4.0, hex)
+        circle(xd, level, 4.0, hex)
+        circle(xr, foot, 4.0, hex)
+        id = d.id
+        touch_area("${d.name} ${pre} envelope") {
+            dragged() callback |phase: int, mx: float, my: float| {
+                if phase == scene.DRAG_START {
+                    st.eq_held = 0
+                    if math.abs_float(mx - xd) + math.abs_float(my - level) < math.abs_float(mx - xa) + math.abs_float(my - top) { st.eq_held = 1 }
+                    if mx > xs { st.eq_held = 2 }
+                    return
+                }
+                if phase == scene.DRAG_END { studio.end_gesture(st)  return }
+                Param[] vs = []
+                if st.eq_held == 0 { vs.push(Param { id: "${pre}Attack", value: _value(d, "${pre}Attack", (mx - PADDING) / (u * SHARES[0])) }) }
+                if st.eq_held == 1 {
+                    vs.push(Param { id: "${pre}Decay", value: _value(d, "${pre}Decay", (mx - xa) / (u * SHARES[1])) })
+                    vs.push(Param { id: "${pre}Sustain", value: clamp((foot - my) / (foot - top), 0.0, 1.0) })
+                }
+                if st.eq_held == 2 { vs.push(Param { id: "${pre}Release", value: _value(d, "${pre}Release", (mx - xs) / (u * SHARES[3])) }) }
+                studio.set_params(st, id, vs)
+            }
+        }
+    }
+}
+_fall(_ctx: ptr, x0: float, y0: float, x1: float, y1: float, hex: int) {
+    px = x0
+    py = y0
+    for (i = 1; i <= 24; i++) {
+        t = i / 24.0
+        nx = x0 + (x1 - x0) * t
+        ny = y0 + (y1 - y0) * (1.0 - math.exp(-5.0 * t)) / (1.0 - math.exp(-5.0))
+        line_at(_ctx, px, py, nx, ny, 1.6, hex, 1.0)
+        px = nx
+        py = ny
+    }
+}
+
+// What the sampler's filter makes of a frequency, in dB.
+filter_db(kind: int, cutoff: float, resonance: float, hz: float) -> float {
+    k = 1.0 / (0.7071 * math.pow(28.0, resonance))
+    x = hz / cutoff
+    under = (1.0 - x * x) * (1.0 - x * x) + k * k * x * x
+    over = 1.0
+    if kind == 1 { under = under * under }
+    if kind == 2 { over = x * x * x * x }
+    if kind == 3 { over = x * x }
+    return 4.342944819032518 * math.log(math.max_float(0.000000000001, over / under))
+}
+
+// Dragged along for its cutoff, and up for its resonance.
+filter_picture(_ctx: ptr, st: *Studio, d: Device, x: float, y: float, w: float, h: float, hex: int) {
+    ink = hex
+    if !on(d, "filterOn") { ink = 0x6a6c72 }
+    cut_ = val(d, "cutoff")
+    much = val(d, "resonance")
+    element(_ctx, x, y, w, h) {
+        wash(0.0, 0.0, w, h, 4.0, WELL, 1.0)
+        for hz in [100.0, 1000.0, 10000.0] { at = w * math.log(hz / 20.0) / math.log(1000.0)  line_at(at, 2.0, at, h - 2.0, 0.5, tokens.WHITE, 0.07) }
+        px = 0.0
+        py = 0.0
+        for (i = 0; i <= 120; i++) {
+            nx = w * i / 120.0
+            ny = clamp(h * 0.5 - filter_db(choice(d, "filterType"), cut_, much, 20.0 * math.pow(1000.0, i / 120.0)) / 24.0 * h * 0.45, 2.0, h - 2.0)
+            if i > 0 { line_at(px, py, nx, ny, 1.5, ink, 1.0) }
+            px = nx
+            py = ny
+        }
+        circle(w * math.log(cut_ / 20.0) / math.log(1000.0), h * 0.5 - much * h * 0.45, 4.5, ink)
+        id = d.id
+        touch_area("${d.name} filter curve") {
+            dragged() callback |phase: int, mx: float, my: float| {
+                if phase == scene.DRAG_END { studio.end_gesture(st) }
+                if phase != scene.DRAG_MOVE { return }
+                Param[] vs = []
+                vs.push(Param { id: "cutoff", value: 20.0 * math.pow(1000.0, clamp(mx / w, 0.0, 1.0)) })
+                vs.push(Param { id: "resonance", value: clamp((h * 0.5 - my) / (h * 0.45), 0.0, 1.0) })
+                studio.set_params(st, id, vs)
+            }
+        }
+    }
+}
+
+// Three turns of the sampler's own wave, coming in as it does.
+wave_picture(_ctx: ptr, d: Device, x: float, y: float, w: float, h: float, hex: int) {
+    shape = choice(d, "lfoShape")
+    much = math.max_float(0.04, val(d, "lfoAmount"))
+    secs = 3.0 / val(d, "lfoRate")
+    fade = val(d, "lfoFadeIn") / 1000.0
+    element(_ctx, x, y, w, h) {
+        wash(0.0, 0.0, w, h, 4.0, WELL, 1.0)
+        line_at(4.0, h / 2.0, w - 4.0, h / 2.0, 0.5, tokens.WHITE, 0.08)
+        px = 0.0
+        py = h / 2.0
+        for (i = 0; i <= 240; i++) {
+            p = i / 80.0 + val(d, "lfoPhase")
+            p = p - math.floor(p)
+            v = math.sin(p * 6.283185307179586)
+            if shape == 1 { v = 1.0 - 4.0 * math.abs_float(p + 0.25 - math.floor(p + 0.25) - 0.5) }
+            if shape == 2 { v = 1.0  if p >= 0.5 { v = -1.0 } }
+            if shape == 3 { v = 2.0 * p - 1.0 }
+            if fade > 0.0 { v = v * math.min_float(1.0, i / 240.0 * secs / fade) }
+            nx = w * i / 240.0
+            ny = h / 2.0 - v * much * h * 0.42
+            if i > 0 { line_at(px, py, nx, ny, 1.5, hex, 1.0) }
+            px = nx
+            py = ny
+        }
+    }
+}

@@ -227,7 +227,6 @@ auto_filter(d: Device, z: float[], l: float[], b: float[], n: int, now: Now) {
 }
 const SEMITONE: float = 0.05776226504666211
 
-_log_cosh(x: float) -> float { a = math.abs_float(x)  return a + math.log(1.0 + math.exp(-2.0 * a)) - 0.6931471805599453 }
 
 _filtered(z: float[], c: int, dry: float, steep: bool, drive: float, driven: float) -> float {
     x = dry
@@ -236,7 +235,7 @@ _filtered(z: float[], c: int, dry: float, steep: bool, drive: float, driven: flo
         // The curve's mean between this frame and the last, which folds back far less.
         was = z[10 + c]
         v = dsp.tanh_(0.5 * (u + was))
-        if math.abs_float(u - was) > 0.001 { v = (_log_cosh(u) - _log_cosh(was)) / (u - was) }
+        if math.abs_float(u - was) > 0.001 { v = (dsp.log_cosh(u) - dsp.log_cosh(was)) / (u - was) }
         x = blend(dry, v / drive, driven)
     }
     z[10 + c] = u
@@ -261,7 +260,7 @@ bend(mode: int, x: float, lean: float) -> float {
 _area(mode: int, x: float, lean: float) -> float {
     a = math.abs_float(x)
     if mode == 1 {
-        if x >= 0.0 { return 0.5 * _log_cosh(2.0 * a) }
+        if x >= 0.0 { return 0.5 * dsp.log_cosh(2.0 * a) }
         return 0.6366197723675814 * (x * math.atan(3.0 * x) - math.log(1.0 + 9.0 * x * x) / 6.0)
     }
     if mode == 2 {
@@ -270,7 +269,7 @@ _area(mode: int, x: float, lean: float) -> float {
         return a - math.log(1.0 + a) - v
     }
     if mode == 3 { if a <= 1.0 { return 0.5 * x * x }  return a - 0.5 }
-    return _log_cosh(x)
+    return dsp.log_cosh(x)
 }
 
 // In z: 1 to 6 glide, 7 the ring's place, 8 a countdown, 9 the mode; then the tone's

@@ -12,10 +12,11 @@
 // A device that sees ahead lets its sound out late. The rest then wait for it, so
 // that all of the song stays together: everything is heard `latency` late.
 
-exports ( Renderer, new_renderer, load_sound, render_block, render_song, reset, latency, level_of, readings, BLOCK, note_hz, waveform, key, pedal, let_go, listens )
+exports ( Renderer, new_renderer, load_sound, load_halves, render_block, render_song, reset, latency, level_of, readings, BLOCK, note_hz, waveform, key, press, pedal, let_go, listens )
 
 import core.model
 import core.automation
+import core.devices
 import core.links
 import core.links (Moved)
 import core.model (Project, Track, TrackKind, Clip, MidiClip, Device, Synth, Lane)
@@ -23,6 +24,10 @@ import engine.dsp
 import engine.dsp (Now)
 import engine.effects
 import engine.lfo
+import engine.sampler
+import engine.sampler (Hit)
+import engine.voices
+import engine.voices (Kit, Source)
 import soundkit.wav
 import soundkit.wav (Sound)
 import std.math
@@ -46,10 +51,12 @@ const OF_OWN: int = 4                // what a track plays, waiting for what its
 const OF_KEY: int = 5                // what one of them does listen to, waiting for the track
 const OF_SEND: int = 6               // and a send: this and up, one each
 
-struct Loaded { asset: long  sound: Sound }
+// A file's sound, and for one that an instrument plays its halves: see voices.
+struct Loaded { asset: long  sound: Sound  halves: Sound[] }
 // A key held down on a keyboard, or ringing on: when it went down and up by the
-// renderer's own count of frames, up -1 while it is held.
-struct Voice { track: long  pitch: int  velocity: int  down: long  up: long  held: bool }
+// renderer's own count of frames, up -1 while it is held. One that was `asked` for is
+// on its track whether or not that listens.
+struct Voice { track: long  pitch: int  velocity: int  down: long  up: long  held: bool  asked: bool }
 
 struct Level { id: long  l: float  r: float }
 
@@ -67,16 +74,20 @@ struct Renderer {
     ear_channels: int
     ear_from: int        // and the frame of it the piece being made begins at
     still: bool          // the song stands still: only what is live is heard
+    kit: Kit             // what the samplers read with
+    ringing: bool        // one of them still sounds
     recorded: bool       // a file is being made: nothing live is in it
 }
 
 new_renderer(rate: int) -> *Renderer {
     r = heap.new(Renderer)
     r.rate = rate
+    r.kit = Kit { sinc: voices.sinc_table(), rate: rate * 1.0 }
     return r
 }
 
-load_sound(r: *Renderer, asset: long, s: Sound) { r.loaded.push(Loaded { asset: asset, sound: s }) }
+load_sound(r: *Renderer, asset: long, s: Sound) { Sound[] none_ = []  r.loaded.push(Loaded { asset: asset, sound: s, halves: none_ }) }
+load_halves(r: *Renderer, asset: long, hs: Sound[]) { for (i = 0; i < r.loaded.len; i++) { if r.loaded[i].asset == asset { r.loaded[i].halves = hs } } }
 
 // Forget every tail and echo: playback starts from silence.
 reset(r: *Renderer) {
@@ -167,7 +178,13 @@ key(r: *Renderer, p: *Project, pitch: int, velocity: int) {
         }
     }
     if velocity <= 0 { return }
-    for t in p.tracks { if listens(t) { r.voices.push(Voice { track: t.id, pitch: pitch, velocity: velocity, down: r.count, up: -1 }) } }
+    for t in p.tracks { if listens(t) { r.voices.push(Voice { track: t.id, pitch: pitch, velocity: velocity, down: r.count, up: -1, held: false, asked: false }) } }
+}
+
+// The same on one track, for a pad pressed in the window; velocity 0 lets it go.
+press(r: *Renderer, track: long, pitch: int, velocity: int) {
+    for (i = 0; i < r.voices.len; i++) { if r.voices[i].asked && r.voices[i].track == track && r.voices[i].pitch == pitch && r.voices[i].up < 0 { r.voices[i].up = r.count } }
+    if velocity > 0 { r.voices.push(Voice { track: track, pitch: pitch, velocity: velocity, down: r.count, up: -1, held: false, asked: true }) }
 }
 
 pedal(r: *Renderer, down: bool) {
@@ -188,8 +205,8 @@ _tend(r: *Renderer, p: *Project) {
         k = v
         i = model.track_index(p, v.track)
         if i >= 0 {
-            if k.up < 0 && !listens(p.tracks[i]) { k.up = r.count }
-            if k.up < 0 || (r.count - k.up) / (r.rate * 1.0) < p.tracks[i].synth.release { left.push(k) }
+            if k.up < 0 && !k.asked && !listens(p.tracks[i]) { k.up = r.count }
+            if k.up < 0 || k.up == r.count || (r.count - k.up) / (r.rate * 1.0) < p.tracks[i].synth.release { left.push(k) }
         }
     }
     r.voices = left
@@ -266,6 +283,70 @@ _play_midi(p: *Project, r: *Renderer, t: Track, from: long, l: float[], b: float
     z = r.memory[mi].z
     if sounded || math.abs_float(z[0]) > 0.00001 { _svf(z, 0, l, n, s.cutoff, 0.7 + s.resonance * 6.0, 0, rate) }
     for (i = 0; i < n; i++) { b[i] = l[i] }
+}
+
+// The instrument that a track has in place of the synth.
+_own_instrument(t: Track) -> bool { return t.devices.len > 0 && devices.is_instrument(devices.find(t.devices[0].kind)) }
+
+// What the keys of a track do in the `n` frames from `from`, those that come up before
+// those that go down; and which of them the song has held since before.
+_hits(p: *Project, r: *Renderer, t: Track, from: long, n: int, keeps: int[]) -> Hit[] {
+    Hit[] ups = []
+    Hit[] downs = []
+    if !r.still {
+        for m in t.midi {
+            if m.disabled { continue }
+            for o in m.notes {
+                if o.start >= m.length { continue }
+                long end = o.start + o.length
+                if end > m.length { end = m.length }
+                long on = _first_frame(p, r, m.start + o.start)
+                if on >= from + n { continue }
+                long off = _first_frame(p, r, m.start + end)
+                if on >= from && off > on { downs.push(Hit { at: (on - from) as int, pitch: o.pitch, velocity: math.max_int(1, o.velocity), live: false }) }
+                if off >= from && off < from + n && off > on { ups.push(Hit { at: (off - from) as int, pitch: o.pitch, velocity: 0, live: false }) }
+                if on < from && off > from { keeps[o.pitch] = 1 }
+            }
+        }
+    }
+    if !r.recorded {
+        for v in r.voices {
+            if v.track == t.id {
+                if v.down >= r.count && v.down < r.count + n { downs.push(Hit { at: (v.down - r.count) as int, pitch: v.pitch, velocity: v.velocity, live: true }) }
+                if v.up >= r.count && v.up < r.count + n { ups.push(Hit { at: (v.up - r.count) as int, pitch: v.pitch, velocity: 0, live: true }) }
+            }
+        }
+    }
+    for h in downs { ups.push(h) }
+    for (k = 1; k < ups.len; k++) {      // by their time; those at one as they are
+        one = ups[k]
+        i = k
+        while i > 0 && ups[i - 1].at > one.at { ups[i] = ups[i - 1]  i = i - 1 }
+        ups[i] = one
+    }
+    return ups
+}
+_first_frame(p: *Project, r: *Renderer, tick: long) -> long { return math.ceil(model.ticks_to_seconds(p, tick) * r.rate - 0.0001) as long }
+_play_own(p: *Project, r: *Renderer, t: Track, from: long, l: float[], b: float[], n: int, now: Now) {
+    d = t.devices[0]
+    if !d.enabled { return }
+    room = effects.room_for(d.kind, now.rate)
+    mi = _memory(r, d.id, OF_DEVICE, room.state, room.line)
+    z = r.memory[mi].z
+    keeps = make([]int, 128)
+    hits = _hits(p, r, t, from, n, keeps)
+    // Nothing struck and nothing sounding is nothing to do.
+    if hits.len == 0 && !sampler.rings(d.kind, z) { return }
+    Source[] sounds = []
+    for q in d.samples {
+        float[] silence = []
+        Sound[] none_ = []
+        s = voices.source(0, Sound { rate: r.rate, channels: 1, frames: 0, samples: silence }, none_)
+        for (i = 0; i < r.loaded.len; i++) { if r.loaded[i].asset == q.asset { s = voices.source(q.asset, r.loaded[i].sound, r.loaded[i].halves) } }
+        sounds.push(s)
+    }
+    sampler.play_sampler(r.kit, d, z, sounds, hits, keeps, l, b, n, now)
+    if sampler.rings(d.kind, z) { r.ringing = true }
 }
 
 // A state-variable filter over `x`: low-pass, high-pass or band-pass.
@@ -541,6 +622,7 @@ _cut_at_points(p: *Project, r: *Renderer, l: Lane, from: long, a: long, b: long)
 render_block(r: *Renderer, p: *Project, from: long, n: int, out_l: float[], out_r: float[]) {
     Level[] quiet = []
     r.levels = quiet
+    r.ringing = false
     r.ear_from = 0
     moving = _any_links(p)
     if !moving && (r.still || !automation.any_active(p)) { _piece(r, p, from, n, from, from + n, out_l, out_r)  return }
@@ -631,7 +713,7 @@ _piece(r: *Renderer, p: *Project, from: long, n: int, start: long, end_: long, o
         kind = t.kind
         if kind == TrackKind.Audio && !r.still { _play_clips(p, r, ti, from, l, b, n) }
         if kind == TrackKind.Audio && t.monitor && !r.recorded { _play_input(r, t, l, b, n) }
-        if kind == TrackKind.Instrument { _play_midi(p, r, t, from, l, b, n) }
+        if kind == TrackKind.Instrument { if _own_instrument(t) { _play_own(p, r, t, from, l, b, n, now) } else { _play_midi(p, r, t, from, l, b, n) } }
         if kind != TrackKind.Return { _wait(r, t.id, OF_OWN, late.before[ti], l, b, n) }
         _run_devices(r, p, ti, t, now, late, ls, rs, n)
 

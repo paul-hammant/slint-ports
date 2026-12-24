@@ -1,0 +1,562 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// voices.ae: a sound played at a pitch: what the sampler, the pad sampler and the
+// drum rack are made of. A voice is VOICE floats of a device's state. It reads its
+// sound as smoothly as a sinc of sixteen points does, or stretches it to a length by
+// grains; and has two envelopes, a filter and a wave of its own.
+
+exports (
+    Source, Kit, Region, Manner, VOICE, sinc_table, halves, source, manner, clear_voices, begin, move_to, let_go, sound, place_of, is_on, is_going,
+    any_on, ON, HELD, NOTE, AGE, SLOT, POOL, LIVE, LEVEL, GLIDE, STAGE, RELEASE
+)
+
+import engine.dsp
+import engine.dsp (TAU, clamp, wrap, blend)
+import soundkit.wav (Sound)
+import std.math
+
+// ── Reading between the frames ─────────────────────────────────────────────
+
+const TAPS: int = 16
+const PHASES: int = 128
+const CUTS[] = [1.0, 0.80, 0.67, 0.56, 0.47, 0.40, 0.33, 0.28, 0.24, 0.20]
+const ROW: int = 2064                    // (PHASES + 1) * TAPS
+
+_bessel(x: float) -> float {
+    sum = 1.0
+    term = 1.0
+    for (k = 1; k < 32; k++) { term = term * (x / (2.0 * k)) * (x / (2.0 * k))  sum = sum + term }
+    return sum
+}
+
+// For each of the CUTS, a low-pass at 129 places between two frames: read faster, a
+// sound has to lose its highs, or they would come back as something else.
+sinc_table() -> float[] {
+    out = make([]float, CUTS.len * ROW)
+    top = _bessel(7.5)
+    for (k = 0; k < CUTS.len; k++) {
+        for (p = 0; p <= PHASES; p++) {
+            at = k * ROW + p * TAPS
+            sum = 0.0
+            for (j = 0; j < TAPS; j++) {
+                x = j - 7.0 - p * 1.0 / PHASES
+                v = CUTS[k]
+                if math.abs_float(x) > 0.000000000001 { v = math.sin(TAU / 2.0 * CUTS[k] * x) / (TAU / 2.0 * x) }
+                w = x / 8.0
+                if math.abs_float(w) >= 1.0 { v = 0.0 } else { v = v * _bessel(7.5 * math.sqrt(1.0 - w * w)) / top }
+                out[at + j] = v
+                sum = sum + v
+            }
+            for (j = 0; j < TAPS; j++) { out[at + j] = out[at + j] / sum }
+        }
+    }
+    return out
+}
+
+const OCTAVES: int = 4
+
+// The sound at half the rate, and half that, and so on: what is read when it is
+// played that much higher. Not to be made while something waits for it.
+halves(s: Sound) -> Sound[] {
+    Sound[] out = []
+    h = make([]float, 32)                // one side of it; all but every other one is nothing
+    sum = 0.5
+    for (j = 1; j < 32; j = j + 2) {
+        w = j / 32.0
+        h[j] = math.sin(TAU / 4.0 * j) / (TAU / 2.0 * j) * _bessel(8.0 * math.sqrt(1.0 - w * w)) / _bessel(8.0)
+        sum = sum + 2.0 * h[j]
+    }
+    was = s
+    ch = s.channels
+    for (level = 0; level < OCTAVES && was.frames > 1; level++) {
+        n = (was.frames + 1) / 2
+        xs = was.samples
+        ys = make([]float, n * ch)
+        for (m = 0; m < n; m++) {
+            for (c = 0; c < ch; c++) {
+                acc = 0.5 * xs[2 * m * ch + c]
+                for (j = 1; j < 32; j = j + 2) {
+                    a = 2 * m - j
+                    b = 2 * m + j
+                    if a >= 0 { acc = acc + h[j] * xs[a * ch + c] }
+                    if b < was.frames { acc = acc + h[j] * xs[b * ch + c] }
+                }
+                ys[m * ch + c] = acc / sum
+            }
+        }
+        was = Sound { rate: s.rate, channels: ch, frames: n, samples: ys }
+        out.push(was)
+    }
+    return out
+}
+
+// A sound to be played, `id` its file, and its halves, if they have been made.
+struct Source { id: long  sound: Sound  halves: Sound[] }
+struct Kit { sinc: float[]  rate: float }
+
+source(id: long, s: Sound, hs: Sound[]) -> Source { return Source { id: id, sound: s, halves: hs } }
+
+// One frame at `pos` of it, through the CUTS' `k`th, to y. Nothing is outside it.
+_read(sinc: float[], k: int, s: Sound, pos: float, y: float[]) {
+    fl = math.floor(pos)
+    i = fl as int
+    ch = s.channels
+    right = 1
+    if ch < 2 { right = 0 }
+    xs = s.samples
+    if fl == pos && k == 0 {             // on a frame: as it is
+        y[0] = 0.0
+        y[1] = 0.0
+        if i >= 0 && i < s.frames { y[0] = xs[i * ch]  y[1] = xs[i * ch + right] }
+        return
+    }
+    ph = (pos - fl) * PHASES
+    p = ph as int
+    f = ph - p
+    c = k * ROW + p * TAPS
+    a = 0.0
+    b = 0.0
+    first = i - 7
+    j0 = 0
+    j1 = TAPS
+    if first < 0 { j0 = -first }
+    if first + TAPS > s.frames { j1 = s.frames - first }
+    for (j = j0; j < j1; j++) {
+        w = sinc[c + j] + f * (sinc[c + TAPS + j] - sinc[c + j])
+        q = (first + j) * ch
+        a = a + w * xs[q]
+        b = b + w * xs[q + right]
+    }
+    y[0] = a
+    y[1] = b
+}
+
+// ── How a device plays ─────────────────────────────────────────────────────
+
+// The same for all of its voices; the envelopes' as one frame of them goes.
+struct Manner {
+    rate: float
+    gain: float
+    pan: float
+    transpose: float         // semitones
+    glide_ms: float
+    touch: float             // how much the velocity matters, 0 to 1
+    rise: float              // each frame of an attack
+    decay: float
+    sustain: float
+    release: float
+    filter: int              // -1 for none, 0 LP 12, 1 LP 24, 2 HP 12, 3 BP 12
+    cutoff: float
+    resonance: float
+    drive: float
+    track: float
+    sweep: float             // -1 to 1, of the filter's envelope: four octaves
+    f_rise: float
+    f_decay: float
+    f_sustain: float
+    f_release: float
+    wave: int                // sine, triangle, square, saw
+    wave_rate: float
+    wave_much: float
+    wave_fade: float         // ms
+    wave_phase: float
+    wave_on: int             // pitch, cutoff, pan, volume
+    fade_in: float           // of what is played, 0 to 1
+    fade_out: float
+    lasts: float             // frames to stretch it to, 0 to let it be
+}
+
+_rise(ms: float, rate: float) -> float { if ms <= 0.05 { return 1.0 } return 1000.0 / (ms * rate) }
+_fall(ms: float, rate: float) -> float { if ms <= 0.05 { return 0.0 } return math.exp(-5000.0 / (ms * rate)) }
+
+// One with no filter and no wave, whose envelopes are these, in ms.
+manner(rate: float, a: float, d: float, s: float, r: float, fa: float, fd: float, fs: float, fr: float) -> Manner {
+    return Manner {
+        rate: rate, gain: 1.0, pan: 0.0, transpose: 0.0, glide_ms: 0.0, touch: 1.0,
+        rise: _rise(a, rate), decay: _fall(d, rate), sustain: s, release: _fall(r, rate),
+        filter: -1, cutoff: 20000.0, resonance: 0.0, drive: 0.0, track: 0.0, sweep: 0.0,
+        f_rise: _rise(fa, rate), f_decay: _fall(fd, rate), f_sustain: fs, f_release: _fall(fr, rate),
+        wave: 0, wave_rate: 1.0, wave_much: 0.0, wave_fade: 0.0, wave_phase: 0.0, wave_on: 0,
+        fade_in: 0.0, fade_out: 0.0, lasts: 0.0
+    }
+}
+
+// What of a sound a note plays: from a frame to a frame, 0 to 1 of it.
+struct Region { slot: int  start: float  end: float  loop: bool  loop_start: float  back: bool  whole: bool  gain: float  pan: float  pitch: float }
+
+// ── A voice ────────────────────────────────────────────────────────────────
+
+const VOICE: int = 64
+const ON: int = 0
+const HELD: int = 1
+const NOTE: int = 2
+const AGE: int = 3
+const SLOT: int = 4
+const POOL: int = 5                      // the pad it is of
+const LIVE: int = 6                      // from a keyboard, not from the song
+const FILE: int = 7
+const FROM: int = 8                      // the frames of the sound it plays
+const TO: int = 9
+const BACK: int = 10                     // the other way round
+const WHOLE: int = 11                    // to its end, whatever the key does
+const AT: int = 12                       // how far through that it is, in frames
+const STOP: int = 13                     // where it ends, or goes back
+const AGAIN: int = 14                    // to where, or -1
+const FADE_IN: int = 15
+const FADE_OUT: int = 16
+const DONE: int = 17
+const TOUCH: int = 18                    // its gain, by how hard it was struck and its slice's
+const PAN: int = 19
+const PITCH: int = 20                    // where it is to be
+const GLIDE: int = 21                    // and is
+const STAGE: int = 22                    // 1 attack, 2 decay, 3 sustain, 4 release
+const LEVEL: int = 23
+const F_STAGE: int = 24
+const F_LEVEL: int = 25
+const PHASE: int = 26
+const TIME: int = 27                     // ms since it began
+const DYING: int = 28                    // frames left of one whose place is wanted
+const COUNT: int = 29
+const STEP: int = 30                     // these five as of the last look at what moves them
+const OCT: int = 31
+const CUT: int = 32
+const GAIN_L: int = 33
+const GAIN_R: int = 34
+const G: int = 35
+const K: int = 36
+const STATES: int = 37                   // the filter's, eight; its drive's, four
+const STRETCH: int = 49                  // how fast it goes through a stretched sound, 0 for one that is not
+const GRAINS: int = 50                   // where each of the two is, and its age or -1
+const HOP: int = 54
+const READ: int = 55                     // how fast its grains go
+
+const RELEASE: int = 4
+const EVERY: int = 16
+const SEAM: float = 256.0                // a loop's end is faded into what is before its beginning
+const DYING_FOR: float = 96.0
+
+is_on(z: float[], v: int) -> bool { return z[v + ON] > 0.0 }
+// Sounding, and not on its way out for another.
+is_going(z: float[], v: int) -> bool { return z[v + ON] > 0.0 && z[v + DYING] == 0.0 }
+any_on(z: float[], base: int, count: int) -> bool { for (i = 0; i < count; i++) { if z[base + i * VOICE] > 0.0 { return true } } return false }
+
+clear_voices(z: float[], base: int, count: int) { for (i = 0; i < count; i++) { z[base + i * VOICE] = 0.0 } }
+
+// One to begin with, in a pool that sounds at most `limit` at once: over that the
+// oldest goes, one let go of before one that is held.
+_room(z: float[], base: int, count: int, pool: int, limit: int) -> int {
+    while true {
+        n = 0
+        worst = -1
+        for (i = 0; i < count; i++) {
+            v = base + i * VOICE
+            if is_going(z, v) && z[v + POOL] as int == pool {
+                n = n + 1
+                better = worst < 0
+                if worst >= 0 {
+                    free = z[v + STAGE] == 4.0
+                    other = z[worst + STAGE] == 4.0
+                    better = free && !other || free == other && z[v + AGE] < z[worst + AGE]
+                }
+                if better { worst = v }
+            }
+        }
+        if n < limit { break }
+        z[worst + DYING] = DYING_FOR
+    }
+    oldest = base
+    for (i = 0; i < count; i++) {
+        v = base + i * VOICE
+        if !is_on(z, v) { return v }
+        if z[v + AGE] < z[oldest + AGE] { oldest = v }
+    }
+    return oldest
+}
+
+// A note at `pitch` semitones from the sound's own, gliding there from `glide`; its
+// wave at `phase`. -1 where there is nothing to play.
+begin(z: float[], base: int, count: int, pool: int, limit: int, m: Manner, s: Source, r: Region, note: int, velocity: int, live: bool,
+    pitch: float, glide: float, phase: float, age: float) -> int {
+    from = math.floor(math.max_float(0.0, r.start) * s.sound.frames)
+    to = math.floor(math.min_float(1.0, r.end) * s.sound.frames)
+    len = to - from
+    if len < 1.0 { return -1 }
+    v = _room(z, base, count, pool, limit)
+    for (i = 0; i < VOICE; i++) { z[v + i] = 0.0 }
+    z[v + ON] = 1.0
+    z[v + HELD] = 1.0
+    z[v + NOTE] = note * 1.0
+    z[v + AGE] = age
+    z[v + SLOT] = r.slot * 1.0
+    z[v + POOL] = pool * 1.0
+    if live { z[v + LIVE] = 1.0 }
+    z[v + FILE] = s.id * 1.0
+    z[v + FROM] = from
+    z[v + TO] = to
+    if r.back { z[v + BACK] = 1.0 }
+    if r.whole { z[v + WHOLE] = 1.0 }
+    z[v + STOP] = len
+    z[v + AGAIN] = -1.0
+    if r.loop {
+        begins = clamp(math.floor(r.loop_start * s.sound.frames), from, to)
+        again = begins - from
+        stop = len
+        if r.back { again = 0.0  stop = to - begins }
+        if stop - again >= 2.0 * SEAM { z[v + STOP] = stop  z[v + AGAIN] = again }
+    }
+    // Half a millisecond of each at the least, or it would click.
+    least = 0.0005 * s.sound.rate
+    a = math.max_float(least, m.fade_in * len)
+    b = math.max_float(least, m.fade_out * len)
+    if a + b > len { k = len / (a + b)  a = a * k  b = b * k }
+    z[v + FADE_IN] = a
+    z[v + FADE_OUT] = b
+    hard = velocity / 127.0
+    z[v + TOUCH] = (1.0 - m.touch * (1.0 - hard * hard)) * r.gain
+    z[v + PAN] = r.pan
+    z[v + PITCH] = pitch + r.pitch
+    z[v + GLIDE] = z[v + PITCH]
+    if m.glide_ms > 0.0 { z[v + GLIDE] = glide }
+    z[v + STAGE] = 1.0
+    z[v + F_STAGE] = 1.0
+    z[v + PHASE] = wrap(phase)
+    z[v + GRAINS + 1] = -1.0
+    z[v + GRAINS + 3] = -1.0
+    if m.lasts > 0.0 { z[v + STRETCH] = len / m.lasts }
+    return v
+}
+
+// Another note, without beginning again.
+move_to(z: float[], v: int, note: int, pitch: float) {
+    z[v + NOTE] = note * 1.0
+    z[v + HELD] = 1.0
+    z[v + PITCH] = pitch
+    if z[v + STAGE] == 4.0 { z[v + STAGE] = 1.0 }
+}
+
+// The key is up; `now` for one that would go on to its end.
+let_go(z: float[], v: int, now: bool) {
+    z[v + HELD] = 0.0
+    if z[v + WHOLE] > 0.0 && !now { return }
+    z[v + STAGE] = 4.0
+    z[v + F_STAGE] = 4.0
+}
+
+// Where in its sound it is, 0 to 1.
+place_of(z: float[], v: int, frames: int) -> float { return clamp(_source_at(z, v, z[v + AT]) / frames, 0.0, 1.0) }
+
+_source_at(z: float[], v: int, at: float) -> float {
+    if z[v + BACK] > 0.0 { return z[v + TO] - 1.0 - at }
+    return z[v + FROM] + at
+}
+_round(z: float[], v: int, at: float) -> float {
+    if z[v + AGAIN] < 0.0 || at < z[v + STOP] { return at }
+    long_ = z[v + STOP] - z[v + AGAIN]
+    past = at - z[v + STOP]
+    return z[v + AGAIN] + past - math.floor(past / long_) * long_
+}
+
+_envelope(z: float[], s: int, rise: float, decay: float, sustain: float, release: float) -> float {
+    l = z[s + 1]
+    stage = z[s] as int
+    if stage == 1 { l = l + rise  if l >= 1.0 { l = 1.0  z[s] = 2.0 } }
+    else if stage == 2 { l = sustain + (l - sustain) * decay  if math.abs_float(l - sustain) < 0.00001 { l = sustain  z[s] = 3.0 } }
+    else if stage == 3 { l = sustain }
+    else if stage == 4 { l = l * release  if l < 0.00001 { l = 0.0  z[s] = 0.0 } }
+    z[s + 1] = l
+    return l
+}
+
+_wave(shape: int, p: float) -> float {
+    if shape == 0 { return math.sin(TAU * p) }
+    if shape == 1 { return 1.0 - 4.0 * math.abs_float(wrap(p + 0.25) - 0.5) }
+    if shape == 2 { if p < 0.5 { return 1.0 } return -1.0 }
+    return 2.0 * p - 1.0
+}
+
+// What moves a voice, looked at every sixteen frames of its own.
+_look(z: float[], v: int, m: Manner, s: Source) {
+    if m.glide_ms > 0.0 {
+        k = math.exp(-5.0 * EVERY * 1000.0 / (m.glide_ms * m.rate))
+        z[v + GLIDE] = z[v + PITCH] + (z[v + GLIDE] - z[v + PITCH]) * k
+    } else { z[v + GLIDE] = z[v + PITCH] }
+    w = 0.0
+    if m.wave_much > 0.0 {
+        w = _wave(m.wave, wrap(z[v + PHASE] + m.wave_phase)) * m.wave_much
+        if m.wave_fade > 0.0 { w = w * math.min_float(1.0, z[v + TIME] / m.wave_fade) }
+    }
+    z[v + PHASE] = wrap(z[v + PHASE] + m.wave_rate * EVERY / m.rate)
+    z[v + TIME] = z[v + TIME] + EVERY * 1000.0 / m.rate
+    pitch = z[v + GLIDE] + m.transpose
+    if m.wave_on == 0 { pitch = pitch + w * 12.0 * m.wave_much }
+    own = s.sound.rate / m.rate
+    ratio = math.pow(2.0, clamp(pitch, -60.0, 60.0) / 12.0) * own
+    z[v + READ] = ratio
+    z[v + STEP] = ratio
+    if z[v + STRETCH] > 0.0 { z[v + STEP] = z[v + STRETCH] }
+    // Far up it reads one of the halves, no faster than two at a time if it can.
+    oct = 0
+    while ratio > 2.0 && oct < s.halves.len { ratio = ratio * 0.5  oct = oct + 1 }
+    z[v + OCT] = oct * 1.0
+    cut = 0
+    if ratio > 1.000000001 { while cut < CUTS.len - 1 && CUTS[cut] > 0.95 / ratio + 0.000001 { cut = cut + 1 } }
+    z[v + CUT] = cut * 1.0
+    if m.filter >= 0 {
+        st = m.sweep * 48.0 * z[v + F_LEVEL] + m.track * (z[v + NOTE] - 60.0)
+        if m.wave_on == 1 { st = st + w * 48.0 }
+        z[v + G] = math.tan(TAU / 2.0 * clamp(m.cutoff * math.pow(2.0, st / 12.0) / m.rate, 0.0002, 0.49))
+        z[v + K] = 1.0 / (0.7071 * math.pow(28.0, m.resonance))
+    }
+    pan = m.pan + z[v + PAN]
+    if m.wave_on == 2 { pan = pan + w }
+    pan = clamp(pan, -1.0, 1.0)
+    g = m.gain * z[v + TOUCH]
+    if m.wave_on == 3 { g = g * (1.0 - 0.5 * m.wave_much + 0.5 * w) }
+    z[v + GAIN_L] = g
+    z[v + GAIN_R] = g
+    if pan > 0.0 { z[v + GAIN_L] = g * math.cos(pan * TAU / 4.0) }
+    if pan < 0.0 { z[v + GAIN_R] = g * math.cos(pan * TAU / 4.0) }
+}
+
+_at_source(sinc: float[], z: float[], v: int, s: Source, at: float, y: float[]) {
+    pos = _source_at(z, v, at)
+    oct = z[v + OCT] as int
+    if oct == 0 { _read(sinc, z[v + CUT] as int, s.sound, pos, y) } else { _read(sinc, z[v + CUT] as int, s.halves[oct - 1], pos / (1 << oct), y) }
+}
+
+// Adds `n` frames of a voice to l and b.
+sound(kit: Kit, z: float[], v: int, m: Manner, s: Source, l: float[], b: float[], n: int) {
+    if z[v + FILE] != s.id || z[v + TO] > s.sound.frames { z[v + ON] = 0.0  return }
+    sinc = kit.sinc
+    y = make([]float, 2)
+    y2 = make([]float, 2)
+    grain = 2.0 * math.floor(0.02135 * m.rate + 0.5)
+    push = 1.0 + 15.0 * m.drive * m.drive
+    ease = 1.0 / math.sqrt(push)
+    for (i = 0; i < n; i++) {
+        if z[v + COUNT] == 0.0 { z[v + COUNT] = EVERY * 1.0  _look(z, v, m, s) }
+        z[v + COUNT] = z[v + COUNT] - 1.0
+        at = z[v + AT]
+        y[0] = 0.0
+        y[1] = 0.0
+        looped = z[v + AGAIN] >= 0.0
+        if z[v + STRETCH] > 0.0 { _stretched(sinc, z, v, s, grain, y, y2) }
+        else if z[v + DONE] == 0.0 {
+            _at_source(sinc, z, v, s, at, y)
+            into = at - (z[v + STOP] - SEAM)
+            if looped && into > 0.0 {
+                _at_source(sinc, z, v, s, at - (z[v + STOP] - z[v + AGAIN]), y2)
+                k = math.min_float(1.0, into / SEAM)
+                y[0] = blend(y[0], y2[0], k)
+                y[1] = blend(y[1], y2[1], k)
+            }
+        }
+        g = 1.0
+        if at < z[v + FADE_IN] { g = at / z[v + FADE_IN] }
+        if !looped { g = math.min_float(g, math.max_float(0.0, (z[v + TO] - z[v + FROM] - at) / z[v + FADE_OUT])) }
+        g = g * _envelope(z, v + STAGE, m.rise, m.decay, m.sustain, m.release)
+        _envelope(z, v + F_STAGE, m.f_rise, m.f_decay, m.f_sustain, m.f_release)
+        if z[v + DYING] > 0.0 {
+            g = g * z[v + DYING] / DYING_FOR
+            z[v + DYING] = z[v + DYING] - 1.0
+            if z[v + DYING] == 0.0 { z[v + ON] = 0.0 }
+        }
+        if m.filter >= 0 {
+            for (c = 0; c < 2; c++) {
+                x = y[c]
+                if m.drive > 0.0001 { x = _driven(z, v + STATES + 8 + c, x * push) * ease }
+                x = _filtered(z, v + STATES + c * 4, z[v + G], z[v + K], m.filter, x)
+                if m.filter == 1 { x = _filtered(z, v + STATES + c * 4 + 2, z[v + G], z[v + K], 0, x) }
+                y[c] = x
+            }
+        }
+        l[i] = l[i] + g * z[v + GAIN_L] * y[0]
+        b[i] = b[i] + g * z[v + GAIN_R] * y[1]
+        at = at + z[v + STEP]
+        if at >= z[v + STOP] { if looped { at = _round(z, v, at) } else { at = z[v + STOP]  z[v + DONE] = 1.0 } }
+        z[v + AT] = at
+        over = z[v + DONE] > 0.0 && (z[v + STRETCH] == 0.0 || z[v + GRAINS + 1] < 0.0 && z[v + GRAINS + 3] < 0.0)
+        if z[v + STAGE] == 0.0 || over { z[v + ON] = 0.0 }
+        if z[v + ON] == 0.0 { return }
+    }
+}
+
+// What tanh would be of a sound that went straight from the last frame to this.
+_driven(z: float[], s: int, x: float) -> float {
+    was = z[s]
+    z[s] = x
+    if math.abs_float(x - was) > 0.0001 { return (dsp.log_cosh(x) - dsp.log_cosh(was)) / (x - was) }
+    return dsp.tanh_(0.5 * (x + was))
+}
+
+_filtered(z: float[], s: int, g: float, k: float, kind: int, x: float) -> float {
+    v3 = x - z[s + 1]
+    v1 = (z[s] + g * v3) / (1.0 + g * (g + k))
+    v2 = z[s + 1] + g * v1
+    z[s] = 2.0 * v1 - z[s]
+    z[s + 1] = 2.0 * v2 - z[s + 1]
+    if kind == 2 { return x - k * v1 - v2 }
+    if kind == 3 { return v1 }
+    return v2
+}
+
+// ── Stretched ──────────────────────────────────────────────────────────────
+// Two grains, each half over the other, go through the sound at the note's pitch,
+// from places that move at the speed of the stretch.
+
+_stretched(sinc: float[], z: float[], v: int, s: Source, grain: float, y: float[], y2: float[]) {
+    if z[v + HOP] <= 0.0 && z[v + DONE] == 0.0 {
+        z[v + HOP] = grain / 2.0
+        free = v + GRAINS
+        if z[free + 1] >= 0.0 && (z[free + 3] < 0.0 || z[free + 3] > z[free + 1]) { free = free + 2 }
+        z[free] = _goes_on(z, v, s, z[v + AT], grain)
+        z[free + 1] = 0.0
+    }
+    z[v + HOP] = z[v + HOP] - 1.0
+    for (at = v + GRAINS; at < v + GRAINS + 4; at = at + 2) {
+        if z[at + 1] >= 0.0 {
+            w = math.sin(TAU / 2.0 * z[at + 1] / grain)
+            o = _round(z, v, z[at])
+            if o < z[v + STOP] {
+                _at_source(sinc, z, v, s, o, y2)
+                y[0] = y[0] + w * w * y2[0]
+                y[1] = y[1] + w * w * y2[1]
+            }
+            z[at] = z[at] + z[v + READ]
+            z[at + 1] = z[at + 1] + 1.0
+            if z[at + 1] >= grain { z[at + 1] = -1.0 }
+        }
+    }
+}
+
+const POINTS: int = 96
+
+// The place near `want` from which the sound best goes on from the grain there is.
+_goes_on(z: float[], v: int, s: Source, want: float, grain: float) -> float {
+    g = v + GRAINS
+    if z[g + 1] < 0.0 { g = g + 2 }
+    if z[g + 1] < 0.0 { return want }
+    step = 3.0 * math.max_float(0.25, z[v + READ])
+    was = make([]float, POINTS)
+    for (i = 0; i < POINTS; i++) { was[i] = _left(z, v, s.sound, z[g] + i * step) }
+    span = (grain / 4.0) as int
+    best = 0
+    top = _alike(z, v, s.sound, was, want, step)
+    for (o = -span; o <= span; o = o + 8) { x = _alike(z, v, s.sound, was, want + o, step)  if x > top { top = x  best = o } }
+    near = best
+    for (o = near - 7; o <= near + 7; o++) { x = _alike(z, v, s.sound, was, want + o, step)  if x > top { top = x  best = o } }
+    return math.max_float(0.0, want + best)
+}
+_left(z: float[], v: int, s: Sound, at: float) -> float {
+    i = math.floor(_source_at(z, v, _round(z, v, at))) as int
+    if i < 0 || i >= s.frames { return 0.0 }
+    return s.samples[i * s.channels]
+}
+_alike(z: float[], v: int, s: Sound, was: float[], from: float, step: float) -> float {
+    xy = 0.0
+    yy = 0.000000001
+    for (i = 0; i < POINTS; i++) { x = _left(z, v, s, from + i * step)  xy = xy + x * was[i]  yy = yy + x * x }
+    return xy / math.sqrt(yy)
+}

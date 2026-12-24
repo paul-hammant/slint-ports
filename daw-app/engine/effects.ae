@@ -8,6 +8,7 @@
 
 exports ( Room, room_for, latency, listens, readings, run )
 
+import core.devices
 import core.model (Device)
 import engine.character
 import engine.circuits
@@ -22,6 +23,7 @@ import engine.modulation
 import engine.notes
 import engine.pitch
 import engine.restore
+import engine.sampler
 import engine.shaper
 import engine.space
 import engine.spectrum
@@ -58,6 +60,7 @@ room_for(kind: string, rate: float) -> Room {
     if kind == "pitch-corrector" { return Room { state: notes.CORRECTOR_Z, line: notes.corrector_line(rate) } }
     if kind == "tuner" { return Room { state: notes.TUNER_Z, line: notes.tuner_line(rate) } }
     if kind == "spectrum" { return Room { state: spectrum.SPECTRUM_Z, line: spectrum.spectrum_line(rate) } }
+    if devices.is_instrument(devices.find(kind)) { return Room { state: sampler.sampler_state(kind), line: 0 } }
     if kind == "shaper" { return Room { state: shaper.SHAPER_Z, line: shaper.shaper_line(rate) } }
     if kind == "lfo" { return Room { state: lfo.LFO_Z, line: 0 } }
     if kind == "delay" { return Room { state: space.DELAY_Z, line: space.delay_line(rate) } }
@@ -90,6 +93,9 @@ latency(d: Device, rate: float) -> int {
 // is, and how much.
 readings(kind: string) -> (int, int) {
     if kind == "tuner" || kind == "pitch-corrector" { return notes.SAID, notes.SAYS }
+    if kind == "sampler-steam" { return sampler.SAMPLER_SAID, sampler.HEADS }
+    if kind == "pad-sampler" { return sampler.SAMPLER_SAID, 3 }
+    if kind == "drum-rack" { return sampler.SAMPLER_SAID, 3 * sampler.PADS }
     if kind == "lfo" { return lfo.LFO_SAID, lfo.LFO_SAYS }
     if kind == "spectrum" { return spectrum.LEVELS, 3 * spectrum.BANDS }
     return 0, 0
@@ -107,6 +113,7 @@ listens(d: Device) -> bool {
 
 // `n` frames of l and b, in place. `kl` and `kr` are what a device that can listen
 // to another track hears, or l and b themselves.
+// An instrument makes its sound before this: see render. What is done to one here is nothing.
 run(d: Device, z: float[], dl: float[], dr: float[], kl: float[], kr: float[], l: float[], b: float[], n: int, now: Now) {
     if d.kind == "utility" { tone.utility(d, z, l, b, n, now) }
     if d.kind == "auto-filter" { tone.auto_filter(d, z, l, b, n, now) }

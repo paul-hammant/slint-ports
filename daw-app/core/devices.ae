@@ -8,18 +8,18 @@
 
 exports (
     ParamDef, Taper, Format, DEVICE_COUNT, find, kind_of, name_of, group_of, param_count, param_at, param_index,
-    new_device, norm_of, value_at, value_text, choice_text, applies, may_move, pages_of, page_name, page_number, page_bands, full_label, HIDDEN, has_key
+    new_device, norm_of, value_at, value_text, choice_text, applies, may_move, pages_of, page_name, page_number, page_bands, full_label, note_name, is_instrument, sample_slots, HIDDEN, has_key
 )
 
 import core.model
-import core.model (Device, Param, Link)
+import core.model (Device, Param, Link, Sample)
 import core.taper
 import std.math
 import std.string
 
 // Bent is for a range from nothing whose first part matters the most.
 enum Taper { Linear, Log, Bent }
-enum Format { Percent, Db, Hertz, Millis, Seconds, Degrees, Times, Plain, Whole, Rate, Ratio, Choice }
+enum Format { Percent, Db, Hertz, Millis, Seconds, Degrees, Times, Plain, Whole, Rate, Ratio, Choice, Share, Semis, Cents, Note, Pan }
 
 // A choice's `names` are its values, " | " between them; its value is the index.
 // `only` says when it means anything: "sync 1" is while the device's sync is 1,
@@ -30,14 +30,14 @@ enum Format { Percent, Db, Hertz, Millis, Seconds, Degrees, Times, Plain, Whole,
 const HIDDEN: string = "-"
 struct ParamDef { id: string  label: string  lo: float  hi: float  start: float  taper: Taper  format: Format  names: string  only: string  page: string }
 
-const DEVICE_COUNT: int = 39
+const DEVICE_COUNT: int = 42
 const KINDS[] = [
     "utility", "auto-filter", "distortion", "delay", "compressor", "limiter", "gate", "glue-compressor",
     "transient-shaper", "tremolo", "autopanner", "chorus", "flanger", "phaser", "ring-mod", "bitcrusher",
     "soft-clipper", "widener", "dehummer", "deesser", "reverb", "pitch-shifter", "channeleq",
     "tapesaturation", "multiband-compressor", "trance-gate", "echo", "mastering-limiter", "grains",
     "denoiser", "declipper", "character-compressor", "character-eq", "character-mod", "pitch-corrector",
-    "tuner", "spectrum", "shaper", "lfo"
+    "tuner", "spectrum", "shaper", "lfo", "sampler-steam", "pad-sampler", "drum-rack"
 ]
 const NAMES[] = [
     "Utility", "Auto Filter", "Distortion", "Delay", "Compressor", "Limiter", "Gate", "Glue Compressor",
@@ -45,7 +45,7 @@ const NAMES[] = [
     "Soft Clipper", "Stereo Widener", "De-Hummer", "De-Esser", "Reverb", "Pitch Shifter", "Channel EQ",
     "Tape Saturation", "Multiband Comp", "Trance Gate", "Echo", "Mastering Limiter", "Grains", "De-Noiser",
     "De-Clipper", "Character Comp", "Character EQ", "Character Mod", "Pitch Corrector", "Tuner", "Spectrum",
-    "Shaper", "LFO"
+    "Shaper", "LFO", "Sampler", "Pad Sampler", "Drum Rack"
 ]
 const GROUPS[] = [
     "Dynamics and utility", "EQ and filter", "Saturation", "Time and space", "Dynamics and utility",
@@ -54,12 +54,14 @@ const GROUPS[] = [
     "Saturation", "Dynamics and utility", "Restoration", "Restoration", "Time and space", "Pitch",
     "EQ and filter", "Saturation", "Dynamics and utility", "Modulation", "Time and space",
     "Dynamics and utility", "Time and space", "Restoration", "Restoration", "Dynamics and utility",
-    "EQ and filter", "Modulation", "Pitch", "Analysers", "Analysers", "Modulation", "Modulation"
+    "EQ and filter", "Modulation", "Pitch", "Analysers", "Analysers", "Modulation", "Modulation",
+    "Instruments", "Instruments", "Instruments"
 ]
 // Where each one's parameters begin in PARAMS, and where the last one's end.
 const FIRST[] = [
     0, 12, 29, 36, 75, 86, 93, 101, 112, 120, 127, 134, 143, 152, 161, 168, 173, 180, 185, 190, 196, 212,
-    216, 260, 267, 300, 332, 378, 395, 420, 426, 430, 476, 698, 727, 734, 737, 750, 1139, 1145
+    216, 260, 267, 300, 332, 378, 395, 420, 426, 430, 476, 698, 727, 734, 737, 750, 1139, 1145, 1192, 1202,
+    1378
 ]
 
 // What only a hand sets, whatever moves the rest: most would change how late a
@@ -71,7 +73,12 @@ const BY_HAND[] = [
     "mastering-limiter delta_monitor", "mastering-limiter dither_bits", "mastering-limiter dither_shape",
     "mastering-limiter lookahead", "mastering-limiter ms_mode", "mastering-limiter oversampling",
     "mastering-limiter style", "mastering-limiter true_peak", "mastering-limiter unity_monitor",
-    "pitch-corrector key_follow", "shaper pitch_on"
+    "pitch-corrector key_follow", "shaper pitch_on",
+    "sampler-steam mode", "sampler-steam playMode", "sampler-steam voicing", "sampler-steam voices",
+    "sampler-steam warp", "sampler-steam root", "sampler-steam legato", "sampler-steam filterOn",
+    "sampler-steam filterType", "sampler-steam lfoShape", "sampler-steam lfoTarget", "sampler-steam lfoKeyTrigger",
+    "sampler-steam loop", "sampler-steam sliceKey", "sampler-steam chop", "sampler-steam sensitivity",
+    "sampler-steam division"
 ]
 
 const PARAMS[] = [
@@ -1257,7 +1264,243 @@ const PARAMS[] = [
     ParamDef { id: "rate", label: "Rate", lo: 0.01, hi: 40.0, start: 1.0, taper: Taper.Log, format: Format.Hertz, names: "", only: "sync 0", page: "" },
     ParamDef { id: "rateSync", label: "Rate", lo: 0.0, hi: 19.0, start: 8.0, taper: Taper.Linear, format: Format.Choice, names: "8/1 | 4/1 | 2/1 | 1/1 | 1/2. | 1/2 | 1/2T | 1/4. | 1/4 | 1/4T | 1/8. | 1/8 | 1/8T | 1/16. | 1/16 | 1/16T | 1/32 | 1/64. | 1/64 | 1/64T", only: "sync 1", page: "" },
     ParamDef { id: "depth", label: "Depth", lo: 0.0, hi: 100.0, start: 100.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "" },
-    ParamDef { id: "phase", label: "Phase", lo: 0.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "" }
+    ParamDef { id: "phase", label: "Phase", lo: 0.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "" },
+
+    ParamDef { id: "mode", label: "Mode", lo: 0.0, hi: 2.0, start: 1.0, taper: Taper.Linear, format: Format.Choice, names: "Classic | One Shot | Slice", only: "", page: "Sample" },
+    ParamDef { id: "playMode", label: "Play", lo: 0.0, hi: 2.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Trigger | Gate | Toggle", only: "mode 1 2", page: "Sample" },
+    ParamDef { id: "voicing", label: "Voicing", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Mono | Poly", only: "", page: "Sample" },
+    ParamDef { id: "voices", label: "Voices", lo: 1.0, hi: 32.0, start: 8.0, taper: Taper.Linear, format: Format.Whole, names: "", only: "voicing 1", page: "Sample" },
+    ParamDef { id: "warp", label: "Warp", lo: 0.0, hi: 4.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Re-pitch | Whole note | Half note | Quarter note | Eighth note", only: "", page: "Sample" },
+    ParamDef { id: "root", label: "Root", lo: 0.0, hi: 127.0, start: 60.0, taper: Taper.Linear, format: Format.Note, names: "", only: "mode 0 1", page: "Sample" },
+    ParamDef { id: "reverse", label: "Reverse", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Sample" },
+    ParamDef { id: "loop", label: "Loop", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "mode 0", page: "Sample" },
+    ParamDef { id: "sliceKey", label: "First Key", lo: 0.0, hi: 127.0, start: 60.0, taper: Taper.Linear, format: Format.Note, names: "", only: "mode 2", page: "Sample" },
+    ParamDef { id: "chop", label: "Chop", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Beat | Transient", only: "mode 2", page: "Sample" },
+    ParamDef { id: "division", label: "Division", lo: 0.0, hi: 5.0, start: 2.0, taper: Taper.Linear, format: Format.Choice, names: "1/1 | 1/2 | 1/4 | 1/8 | 1/16 | 1/32", only: "mode 2, chop 0", page: "Sample" },
+    ParamDef { id: "sensitivity", label: "Sensitivity", lo: 0.0, hi: 100.0, start: 50.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "mode 2, chop 1", page: "Sample" },
+    ParamDef { id: "start", label: "Start", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Share, names: "", only: "mode 0 1", page: "Range" },
+    ParamDef { id: "end", label: "End", lo: 0.0, hi: 1.0, start: 1.0, taper: Taper.Linear, format: Format.Share, names: "", only: "mode 0 1", page: "Range" },
+    ParamDef { id: "fadeIn", label: "Fade In", lo: 0.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "Range" },
+    ParamDef { id: "fadeOut", label: "Fade Out", lo: 0.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "Range" },
+    ParamDef { id: "loopStart", label: "Loop Start", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Share, names: "", only: "mode 0, loop 1", page: "Range" },
+    ParamDef { id: "transpose", label: "Coarse", lo: -24.0, hi: 24.0, start: 0.0, taper: Taper.Linear, format: Format.Semis, names: "", only: "", page: "Pitch" },
+    ParamDef { id: "fineTune", label: "Fine", lo: -100.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Cents, names: "", only: "", page: "Pitch" },
+    ParamDef { id: "glide", label: "Glide", lo: 0.0, hi: 2000.0, start: 0.0, taper: Taper.Bent, format: Format.Millis, names: "", only: "", page: "Pitch" },
+    ParamDef { id: "bendRange", label: "Bend", lo: 0.0, hi: 24.0, start: 2.0, taper: Taper.Linear, format: Format.Whole, names: "", only: "", page: "Pitch" },
+    ParamDef { id: "legato", label: "Legato", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "voicing 0", page: "Pitch" },
+    ParamDef { id: "filterOn", label: "Filter", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Filter" },
+    ParamDef { id: "filterType", label: "Type", lo: 0.0, hi: 3.0, start: 1.0, taper: Taper.Linear, format: Format.Choice, names: "LP 12 | LP 24 | HP 12 | BP 12", only: "", page: "Filter" },
+    ParamDef { id: "cutoff", label: "Cutoff", lo: 20.0, hi: 20000.0, start: 20000.0, taper: Taper.Log, format: Format.Hertz, names: "", only: "", page: "Filter" },
+    ParamDef { id: "resonance", label: "Resonance", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Share, names: "", only: "", page: "Filter" },
+    ParamDef { id: "drive", label: "Drive", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Share, names: "", only: "", page: "Filter" },
+    ParamDef { id: "keyTrack", label: "Key Track", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Share, names: "", only: "", page: "Filter" },
+    ParamDef { id: "envDepth", label: "Envelope", lo: -1.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Share, names: "", only: "", page: "Filter" },
+    ParamDef { id: "filterAttack", label: "Attack", lo: 0.0, hi: 2000.0, start: 0.0, taper: Taper.Bent, format: Format.Millis, names: "", only: "", page: "Filter" },
+    ParamDef { id: "filterDecay", label: "Decay", lo: 0.0, hi: 2000.0, start: 300.0, taper: Taper.Bent, format: Format.Millis, names: "", only: "", page: "Filter" },
+    ParamDef { id: "filterSustain", label: "Sustain", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Share, names: "", only: "", page: "Filter" },
+    ParamDef { id: "filterRelease", label: "Release", lo: 0.0, hi: 4000.0, start: 200.0, taper: Taper.Bent, format: Format.Millis, names: "", only: "", page: "Filter" },
+    ParamDef { id: "ampAttack", label: "Attack", lo: 0.0, hi: 2000.0, start: 2.0, taper: Taper.Bent, format: Format.Millis, names: "", only: "", page: "Amp" },
+    ParamDef { id: "ampDecay", label: "Decay", lo: 0.0, hi: 2000.0, start: 120.0, taper: Taper.Bent, format: Format.Millis, names: "", only: "", page: "Amp" },
+    ParamDef { id: "ampSustain", label: "Sustain", lo: 0.0, hi: 1.0, start: 1.0, taper: Taper.Linear, format: Format.Share, names: "", only: "", page: "Amp" },
+    ParamDef { id: "ampRelease", label: "Release", lo: 0.0, hi: 4000.0, start: 48.0, taper: Taper.Bent, format: Format.Millis, names: "", only: "", page: "Amp" },
+    ParamDef { id: "volume", label: "Gain", lo: -60.0, hi: 12.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "", only: "", page: "Amp" },
+    ParamDef { id: "pan", label: "Pan", lo: -1.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Pan, names: "", only: "", page: "Amp" },
+    ParamDef { id: "velocity", label: "Velocity", lo: 0.0, hi: 1.0, start: 1.0, taper: Taper.Linear, format: Format.Share, names: "", only: "", page: "Amp" },
+    ParamDef { id: "lfoShape", label: "Shape", lo: 0.0, hi: 3.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Sine | Triangle | Square | Saw", only: "", page: "Mod" },
+    ParamDef { id: "lfoRate", label: "Rate", lo: 0.05, hi: 20.0, start: 2.0, taper: Taper.Log, format: Format.Hertz, names: "", only: "", page: "Mod" },
+    ParamDef { id: "lfoAmount", label: "Amount", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Share, names: "", only: "", page: "Mod" },
+    ParamDef { id: "lfoFadeIn", label: "Fade In", lo: 0.0, hi: 4000.0, start: 0.0, taper: Taper.Bent, format: Format.Millis, names: "", only: "", page: "Mod" },
+    ParamDef { id: "lfoPhase", label: "Phase", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Share, names: "", only: "", page: "Mod" },
+    ParamDef { id: "lfoTarget", label: "Target", lo: 0.0, hi: 3.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Pitch | Cutoff | Pan | Volume", only: "", page: "Mod" },
+    ParamDef { id: "lfoKeyTrigger", label: "Key Trigger", lo: 0.0, hi: 1.0, start: 1.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Mod" },
+
+    ParamDef { id: "gain", label: "Gain", lo: -60.0, hi: 12.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "", only: "", page: "" },
+    ParamDef { id: "pan", label: "Pan", lo: -1.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Pan, names: "", only: "", page: "" },
+    ParamDef { id: "transpose", label: "Transpose", lo: -24.0, hi: 24.0, start: 0.0, taper: Taper.Linear, format: Format.Semis, names: "", only: "", page: "" },
+    ParamDef { id: "fadeIn", label: "Fade In", lo: 0.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "" },
+    ParamDef { id: "fadeOut", label: "Fade Out", lo: 0.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "" },
+    ParamDef { id: "start", label: "Start", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Share, names: "", only: "", page: "" },
+    ParamDef { id: "end", label: "End", lo: 0.0, hi: 1.0, start: 1.0, taper: Taper.Linear, format: Format.Share, names: "", only: "", page: "" },
+    ParamDef { id: "reverse", label: "Reverse", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "" },
+    ParamDef { id: "gate", label: "Gate", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "" },
+    ParamDef { id: "warp", label: "Warp", lo: 0.0, hi: 4.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Re-pitch | Whole note | Half note | Quarter note | Eighth note", only: "", page: "" },
+
+    ParamDef { id: "p1_on", label: "On", lo: 0.0, hi: 1.0, start: 1.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Pad#1" },
+    ParamDef { id: "p1_gain", label: "Gain", lo: -60.0, hi: 12.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "", only: "", page: "Pad#1" },
+    ParamDef { id: "p1_pan", label: "Pan", lo: -1.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Pan, names: "", only: "", page: "Pad#1" },
+    ParamDef { id: "p1_transpose", label: "Transpose", lo: -24.0, hi: 24.0, start: 0.0, taper: Taper.Linear, format: Format.Semis, names: "", only: "", page: "Pad#1" },
+    ParamDef { id: "p1_fadeIn", label: "Fade In", lo: 0.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "Pad#1" },
+    ParamDef { id: "p1_fadeOut", label: "Fade Out", lo: 0.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "Pad#1" },
+    ParamDef { id: "p1_start", label: "Start", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Share, names: "", only: "", page: "Pad#1" },
+    ParamDef { id: "p1_end", label: "End", lo: 0.0, hi: 1.0, start: 1.0, taper: Taper.Linear, format: Format.Share, names: "", only: "", page: "Pad#1" },
+    ParamDef { id: "p1_reverse", label: "Reverse", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Pad#1" },
+    ParamDef { id: "p1_gate", label: "Gate", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Pad#1" },
+    ParamDef { id: "p1_warp", label: "Warp", lo: 0.0, hi: 4.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Re-pitch | Whole note | Half note | Quarter note | Eighth note", only: "", page: "Pad#1" },
+    ParamDef { id: "p2_on", label: "On", lo: 0.0, hi: 1.0, start: 1.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Pad#2" },
+    ParamDef { id: "p2_gain", label: "Gain", lo: -60.0, hi: 12.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "", only: "", page: "Pad#2" },
+    ParamDef { id: "p2_pan", label: "Pan", lo: -1.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Pan, names: "", only: "", page: "Pad#2" },
+    ParamDef { id: "p2_transpose", label: "Transpose", lo: -24.0, hi: 24.0, start: 0.0, taper: Taper.Linear, format: Format.Semis, names: "", only: "", page: "Pad#2" },
+    ParamDef { id: "p2_fadeIn", label: "Fade In", lo: 0.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "Pad#2" },
+    ParamDef { id: "p2_fadeOut", label: "Fade Out", lo: 0.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "Pad#2" },
+    ParamDef { id: "p2_start", label: "Start", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Share, names: "", only: "", page: "Pad#2" },
+    ParamDef { id: "p2_end", label: "End", lo: 0.0, hi: 1.0, start: 1.0, taper: Taper.Linear, format: Format.Share, names: "", only: "", page: "Pad#2" },
+    ParamDef { id: "p2_reverse", label: "Reverse", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Pad#2" },
+    ParamDef { id: "p2_gate", label: "Gate", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Pad#2" },
+    ParamDef { id: "p2_warp", label: "Warp", lo: 0.0, hi: 4.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Re-pitch | Whole note | Half note | Quarter note | Eighth note", only: "", page: "Pad#2" },
+    ParamDef { id: "p3_on", label: "On", lo: 0.0, hi: 1.0, start: 1.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Pad#3" },
+    ParamDef { id: "p3_gain", label: "Gain", lo: -60.0, hi: 12.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "", only: "", page: "Pad#3" },
+    ParamDef { id: "p3_pan", label: "Pan", lo: -1.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Pan, names: "", only: "", page: "Pad#3" },
+    ParamDef { id: "p3_transpose", label: "Transpose", lo: -24.0, hi: 24.0, start: 0.0, taper: Taper.Linear, format: Format.Semis, names: "", only: "", page: "Pad#3" },
+    ParamDef { id: "p3_fadeIn", label: "Fade In", lo: 0.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "Pad#3" },
+    ParamDef { id: "p3_fadeOut", label: "Fade Out", lo: 0.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "Pad#3" },
+    ParamDef { id: "p3_start", label: "Start", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Share, names: "", only: "", page: "Pad#3" },
+    ParamDef { id: "p3_end", label: "End", lo: 0.0, hi: 1.0, start: 1.0, taper: Taper.Linear, format: Format.Share, names: "", only: "", page: "Pad#3" },
+    ParamDef { id: "p3_reverse", label: "Reverse", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Pad#3" },
+    ParamDef { id: "p3_gate", label: "Gate", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Pad#3" },
+    ParamDef { id: "p3_warp", label: "Warp", lo: 0.0, hi: 4.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Re-pitch | Whole note | Half note | Quarter note | Eighth note", only: "", page: "Pad#3" },
+    ParamDef { id: "p4_on", label: "On", lo: 0.0, hi: 1.0, start: 1.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Pad#4" },
+    ParamDef { id: "p4_gain", label: "Gain", lo: -60.0, hi: 12.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "", only: "", page: "Pad#4" },
+    ParamDef { id: "p4_pan", label: "Pan", lo: -1.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Pan, names: "", only: "", page: "Pad#4" },
+    ParamDef { id: "p4_transpose", label: "Transpose", lo: -24.0, hi: 24.0, start: 0.0, taper: Taper.Linear, format: Format.Semis, names: "", only: "", page: "Pad#4" },
+    ParamDef { id: "p4_fadeIn", label: "Fade In", lo: 0.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "Pad#4" },
+    ParamDef { id: "p4_fadeOut", label: "Fade Out", lo: 0.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "Pad#4" },
+    ParamDef { id: "p4_start", label: "Start", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Share, names: "", only: "", page: "Pad#4" },
+    ParamDef { id: "p4_end", label: "End", lo: 0.0, hi: 1.0, start: 1.0, taper: Taper.Linear, format: Format.Share, names: "", only: "", page: "Pad#4" },
+    ParamDef { id: "p4_reverse", label: "Reverse", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Pad#4" },
+    ParamDef { id: "p4_gate", label: "Gate", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Pad#4" },
+    ParamDef { id: "p4_warp", label: "Warp", lo: 0.0, hi: 4.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Re-pitch | Whole note | Half note | Quarter note | Eighth note", only: "", page: "Pad#4" },
+    ParamDef { id: "p5_on", label: "On", lo: 0.0, hi: 1.0, start: 1.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Pad#5" },
+    ParamDef { id: "p5_gain", label: "Gain", lo: -60.0, hi: 12.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "", only: "", page: "Pad#5" },
+    ParamDef { id: "p5_pan", label: "Pan", lo: -1.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Pan, names: "", only: "", page: "Pad#5" },
+    ParamDef { id: "p5_transpose", label: "Transpose", lo: -24.0, hi: 24.0, start: 0.0, taper: Taper.Linear, format: Format.Semis, names: "", only: "", page: "Pad#5" },
+    ParamDef { id: "p5_fadeIn", label: "Fade In", lo: 0.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "Pad#5" },
+    ParamDef { id: "p5_fadeOut", label: "Fade Out", lo: 0.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "Pad#5" },
+    ParamDef { id: "p5_start", label: "Start", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Share, names: "", only: "", page: "Pad#5" },
+    ParamDef { id: "p5_end", label: "End", lo: 0.0, hi: 1.0, start: 1.0, taper: Taper.Linear, format: Format.Share, names: "", only: "", page: "Pad#5" },
+    ParamDef { id: "p5_reverse", label: "Reverse", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Pad#5" },
+    ParamDef { id: "p5_gate", label: "Gate", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Pad#5" },
+    ParamDef { id: "p5_warp", label: "Warp", lo: 0.0, hi: 4.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Re-pitch | Whole note | Half note | Quarter note | Eighth note", only: "", page: "Pad#5" },
+    ParamDef { id: "p6_on", label: "On", lo: 0.0, hi: 1.0, start: 1.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Pad#6" },
+    ParamDef { id: "p6_gain", label: "Gain", lo: -60.0, hi: 12.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "", only: "", page: "Pad#6" },
+    ParamDef { id: "p6_pan", label: "Pan", lo: -1.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Pan, names: "", only: "", page: "Pad#6" },
+    ParamDef { id: "p6_transpose", label: "Transpose", lo: -24.0, hi: 24.0, start: 0.0, taper: Taper.Linear, format: Format.Semis, names: "", only: "", page: "Pad#6" },
+    ParamDef { id: "p6_fadeIn", label: "Fade In", lo: 0.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "Pad#6" },
+    ParamDef { id: "p6_fadeOut", label: "Fade Out", lo: 0.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "Pad#6" },
+    ParamDef { id: "p6_start", label: "Start", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Share, names: "", only: "", page: "Pad#6" },
+    ParamDef { id: "p6_end", label: "End", lo: 0.0, hi: 1.0, start: 1.0, taper: Taper.Linear, format: Format.Share, names: "", only: "", page: "Pad#6" },
+    ParamDef { id: "p6_reverse", label: "Reverse", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Pad#6" },
+    ParamDef { id: "p6_gate", label: "Gate", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Pad#6" },
+    ParamDef { id: "p6_warp", label: "Warp", lo: 0.0, hi: 4.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Re-pitch | Whole note | Half note | Quarter note | Eighth note", only: "", page: "Pad#6" },
+    ParamDef { id: "p7_on", label: "On", lo: 0.0, hi: 1.0, start: 1.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Pad#7" },
+    ParamDef { id: "p7_gain", label: "Gain", lo: -60.0, hi: 12.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "", only: "", page: "Pad#7" },
+    ParamDef { id: "p7_pan", label: "Pan", lo: -1.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Pan, names: "", only: "", page: "Pad#7" },
+    ParamDef { id: "p7_transpose", label: "Transpose", lo: -24.0, hi: 24.0, start: 0.0, taper: Taper.Linear, format: Format.Semis, names: "", only: "", page: "Pad#7" },
+    ParamDef { id: "p7_fadeIn", label: "Fade In", lo: 0.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "Pad#7" },
+    ParamDef { id: "p7_fadeOut", label: "Fade Out", lo: 0.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "Pad#7" },
+    ParamDef { id: "p7_start", label: "Start", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Share, names: "", only: "", page: "Pad#7" },
+    ParamDef { id: "p7_end", label: "End", lo: 0.0, hi: 1.0, start: 1.0, taper: Taper.Linear, format: Format.Share, names: "", only: "", page: "Pad#7" },
+    ParamDef { id: "p7_reverse", label: "Reverse", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Pad#7" },
+    ParamDef { id: "p7_gate", label: "Gate", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Pad#7" },
+    ParamDef { id: "p7_warp", label: "Warp", lo: 0.0, hi: 4.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Re-pitch | Whole note | Half note | Quarter note | Eighth note", only: "", page: "Pad#7" },
+    ParamDef { id: "p8_on", label: "On", lo: 0.0, hi: 1.0, start: 1.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Pad#8" },
+    ParamDef { id: "p8_gain", label: "Gain", lo: -60.0, hi: 12.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "", only: "", page: "Pad#8" },
+    ParamDef { id: "p8_pan", label: "Pan", lo: -1.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Pan, names: "", only: "", page: "Pad#8" },
+    ParamDef { id: "p8_transpose", label: "Transpose", lo: -24.0, hi: 24.0, start: 0.0, taper: Taper.Linear, format: Format.Semis, names: "", only: "", page: "Pad#8" },
+    ParamDef { id: "p8_fadeIn", label: "Fade In", lo: 0.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "Pad#8" },
+    ParamDef { id: "p8_fadeOut", label: "Fade Out", lo: 0.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "Pad#8" },
+    ParamDef { id: "p8_start", label: "Start", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Share, names: "", only: "", page: "Pad#8" },
+    ParamDef { id: "p8_end", label: "End", lo: 0.0, hi: 1.0, start: 1.0, taper: Taper.Linear, format: Format.Share, names: "", only: "", page: "Pad#8" },
+    ParamDef { id: "p8_reverse", label: "Reverse", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Pad#8" },
+    ParamDef { id: "p8_gate", label: "Gate", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Pad#8" },
+    ParamDef { id: "p8_warp", label: "Warp", lo: 0.0, hi: 4.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Re-pitch | Whole note | Half note | Quarter note | Eighth note", only: "", page: "Pad#8" },
+    ParamDef { id: "p9_on", label: "On", lo: 0.0, hi: 1.0, start: 1.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Pad#9" },
+    ParamDef { id: "p9_gain", label: "Gain", lo: -60.0, hi: 12.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "", only: "", page: "Pad#9" },
+    ParamDef { id: "p9_pan", label: "Pan", lo: -1.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Pan, names: "", only: "", page: "Pad#9" },
+    ParamDef { id: "p9_transpose", label: "Transpose", lo: -24.0, hi: 24.0, start: 0.0, taper: Taper.Linear, format: Format.Semis, names: "", only: "", page: "Pad#9" },
+    ParamDef { id: "p9_fadeIn", label: "Fade In", lo: 0.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "Pad#9" },
+    ParamDef { id: "p9_fadeOut", label: "Fade Out", lo: 0.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "Pad#9" },
+    ParamDef { id: "p9_start", label: "Start", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Share, names: "", only: "", page: "Pad#9" },
+    ParamDef { id: "p9_end", label: "End", lo: 0.0, hi: 1.0, start: 1.0, taper: Taper.Linear, format: Format.Share, names: "", only: "", page: "Pad#9" },
+    ParamDef { id: "p9_reverse", label: "Reverse", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Pad#9" },
+    ParamDef { id: "p9_gate", label: "Gate", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Pad#9" },
+    ParamDef { id: "p9_warp", label: "Warp", lo: 0.0, hi: 4.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Re-pitch | Whole note | Half note | Quarter note | Eighth note", only: "", page: "Pad#9" },
+    ParamDef { id: "p10_on", label: "On", lo: 0.0, hi: 1.0, start: 1.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Pad#10" },
+    ParamDef { id: "p10_gain", label: "Gain", lo: -60.0, hi: 12.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "", only: "", page: "Pad#10" },
+    ParamDef { id: "p10_pan", label: "Pan", lo: -1.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Pan, names: "", only: "", page: "Pad#10" },
+    ParamDef { id: "p10_transpose", label: "Transpose", lo: -24.0, hi: 24.0, start: 0.0, taper: Taper.Linear, format: Format.Semis, names: "", only: "", page: "Pad#10" },
+    ParamDef { id: "p10_fadeIn", label: "Fade In", lo: 0.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "Pad#10" },
+    ParamDef { id: "p10_fadeOut", label: "Fade Out", lo: 0.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "Pad#10" },
+    ParamDef { id: "p10_start", label: "Start", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Share, names: "", only: "", page: "Pad#10" },
+    ParamDef { id: "p10_end", label: "End", lo: 0.0, hi: 1.0, start: 1.0, taper: Taper.Linear, format: Format.Share, names: "", only: "", page: "Pad#10" },
+    ParamDef { id: "p10_reverse", label: "Reverse", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Pad#10" },
+    ParamDef { id: "p10_gate", label: "Gate", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Pad#10" },
+    ParamDef { id: "p10_warp", label: "Warp", lo: 0.0, hi: 4.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Re-pitch | Whole note | Half note | Quarter note | Eighth note", only: "", page: "Pad#10" },
+    ParamDef { id: "p11_on", label: "On", lo: 0.0, hi: 1.0, start: 1.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Pad#11" },
+    ParamDef { id: "p11_gain", label: "Gain", lo: -60.0, hi: 12.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "", only: "", page: "Pad#11" },
+    ParamDef { id: "p11_pan", label: "Pan", lo: -1.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Pan, names: "", only: "", page: "Pad#11" },
+    ParamDef { id: "p11_transpose", label: "Transpose", lo: -24.0, hi: 24.0, start: 0.0, taper: Taper.Linear, format: Format.Semis, names: "", only: "", page: "Pad#11" },
+    ParamDef { id: "p11_fadeIn", label: "Fade In", lo: 0.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "Pad#11" },
+    ParamDef { id: "p11_fadeOut", label: "Fade Out", lo: 0.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "Pad#11" },
+    ParamDef { id: "p11_start", label: "Start", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Share, names: "", only: "", page: "Pad#11" },
+    ParamDef { id: "p11_end", label: "End", lo: 0.0, hi: 1.0, start: 1.0, taper: Taper.Linear, format: Format.Share, names: "", only: "", page: "Pad#11" },
+    ParamDef { id: "p11_reverse", label: "Reverse", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Pad#11" },
+    ParamDef { id: "p11_gate", label: "Gate", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Pad#11" },
+    ParamDef { id: "p11_warp", label: "Warp", lo: 0.0, hi: 4.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Re-pitch | Whole note | Half note | Quarter note | Eighth note", only: "", page: "Pad#11" },
+    ParamDef { id: "p12_on", label: "On", lo: 0.0, hi: 1.0, start: 1.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Pad#12" },
+    ParamDef { id: "p12_gain", label: "Gain", lo: -60.0, hi: 12.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "", only: "", page: "Pad#12" },
+    ParamDef { id: "p12_pan", label: "Pan", lo: -1.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Pan, names: "", only: "", page: "Pad#12" },
+    ParamDef { id: "p12_transpose", label: "Transpose", lo: -24.0, hi: 24.0, start: 0.0, taper: Taper.Linear, format: Format.Semis, names: "", only: "", page: "Pad#12" },
+    ParamDef { id: "p12_fadeIn", label: "Fade In", lo: 0.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "Pad#12" },
+    ParamDef { id: "p12_fadeOut", label: "Fade Out", lo: 0.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "Pad#12" },
+    ParamDef { id: "p12_start", label: "Start", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Share, names: "", only: "", page: "Pad#12" },
+    ParamDef { id: "p12_end", label: "End", lo: 0.0, hi: 1.0, start: 1.0, taper: Taper.Linear, format: Format.Share, names: "", only: "", page: "Pad#12" },
+    ParamDef { id: "p12_reverse", label: "Reverse", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Pad#12" },
+    ParamDef { id: "p12_gate", label: "Gate", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Pad#12" },
+    ParamDef { id: "p12_warp", label: "Warp", lo: 0.0, hi: 4.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Re-pitch | Whole note | Half note | Quarter note | Eighth note", only: "", page: "Pad#12" },
+    ParamDef { id: "p13_on", label: "On", lo: 0.0, hi: 1.0, start: 1.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Pad#13" },
+    ParamDef { id: "p13_gain", label: "Gain", lo: -60.0, hi: 12.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "", only: "", page: "Pad#13" },
+    ParamDef { id: "p13_pan", label: "Pan", lo: -1.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Pan, names: "", only: "", page: "Pad#13" },
+    ParamDef { id: "p13_transpose", label: "Transpose", lo: -24.0, hi: 24.0, start: 0.0, taper: Taper.Linear, format: Format.Semis, names: "", only: "", page: "Pad#13" },
+    ParamDef { id: "p13_fadeIn", label: "Fade In", lo: 0.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "Pad#13" },
+    ParamDef { id: "p13_fadeOut", label: "Fade Out", lo: 0.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "Pad#13" },
+    ParamDef { id: "p13_start", label: "Start", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Share, names: "", only: "", page: "Pad#13" },
+    ParamDef { id: "p13_end", label: "End", lo: 0.0, hi: 1.0, start: 1.0, taper: Taper.Linear, format: Format.Share, names: "", only: "", page: "Pad#13" },
+    ParamDef { id: "p13_reverse", label: "Reverse", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Pad#13" },
+    ParamDef { id: "p13_gate", label: "Gate", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Pad#13" },
+    ParamDef { id: "p13_warp", label: "Warp", lo: 0.0, hi: 4.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Re-pitch | Whole note | Half note | Quarter note | Eighth note", only: "", page: "Pad#13" },
+    ParamDef { id: "p14_on", label: "On", lo: 0.0, hi: 1.0, start: 1.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Pad#14" },
+    ParamDef { id: "p14_gain", label: "Gain", lo: -60.0, hi: 12.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "", only: "", page: "Pad#14" },
+    ParamDef { id: "p14_pan", label: "Pan", lo: -1.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Pan, names: "", only: "", page: "Pad#14" },
+    ParamDef { id: "p14_transpose", label: "Transpose", lo: -24.0, hi: 24.0, start: 0.0, taper: Taper.Linear, format: Format.Semis, names: "", only: "", page: "Pad#14" },
+    ParamDef { id: "p14_fadeIn", label: "Fade In", lo: 0.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "Pad#14" },
+    ParamDef { id: "p14_fadeOut", label: "Fade Out", lo: 0.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "Pad#14" },
+    ParamDef { id: "p14_start", label: "Start", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Share, names: "", only: "", page: "Pad#14" },
+    ParamDef { id: "p14_end", label: "End", lo: 0.0, hi: 1.0, start: 1.0, taper: Taper.Linear, format: Format.Share, names: "", only: "", page: "Pad#14" },
+    ParamDef { id: "p14_reverse", label: "Reverse", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Pad#14" },
+    ParamDef { id: "p14_gate", label: "Gate", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Pad#14" },
+    ParamDef { id: "p14_warp", label: "Warp", lo: 0.0, hi: 4.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Re-pitch | Whole note | Half note | Quarter note | Eighth note", only: "", page: "Pad#14" },
+    ParamDef { id: "p15_on", label: "On", lo: 0.0, hi: 1.0, start: 1.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Pad#15" },
+    ParamDef { id: "p15_gain", label: "Gain", lo: -60.0, hi: 12.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "", only: "", page: "Pad#15" },
+    ParamDef { id: "p15_pan", label: "Pan", lo: -1.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Pan, names: "", only: "", page: "Pad#15" },
+    ParamDef { id: "p15_transpose", label: "Transpose", lo: -24.0, hi: 24.0, start: 0.0, taper: Taper.Linear, format: Format.Semis, names: "", only: "", page: "Pad#15" },
+    ParamDef { id: "p15_fadeIn", label: "Fade In", lo: 0.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "Pad#15" },
+    ParamDef { id: "p15_fadeOut", label: "Fade Out", lo: 0.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "Pad#15" },
+    ParamDef { id: "p15_start", label: "Start", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Share, names: "", only: "", page: "Pad#15" },
+    ParamDef { id: "p15_end", label: "End", lo: 0.0, hi: 1.0, start: 1.0, taper: Taper.Linear, format: Format.Share, names: "", only: "", page: "Pad#15" },
+    ParamDef { id: "p15_reverse", label: "Reverse", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Pad#15" },
+    ParamDef { id: "p15_gate", label: "Gate", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Pad#15" },
+    ParamDef { id: "p15_warp", label: "Warp", lo: 0.0, hi: 4.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Re-pitch | Whole note | Half note | Quarter note | Eighth note", only: "", page: "Pad#15" },
+    ParamDef { id: "p16_on", label: "On", lo: 0.0, hi: 1.0, start: 1.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Pad#16" },
+    ParamDef { id: "p16_gain", label: "Gain", lo: -60.0, hi: 12.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "", only: "", page: "Pad#16" },
+    ParamDef { id: "p16_pan", label: "Pan", lo: -1.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Pan, names: "", only: "", page: "Pad#16" },
+    ParamDef { id: "p16_transpose", label: "Transpose", lo: -24.0, hi: 24.0, start: 0.0, taper: Taper.Linear, format: Format.Semis, names: "", only: "", page: "Pad#16" },
+    ParamDef { id: "p16_fadeIn", label: "Fade In", lo: 0.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "Pad#16" },
+    ParamDef { id: "p16_fadeOut", label: "Fade Out", lo: 0.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "", page: "Pad#16" },
+    ParamDef { id: "p16_start", label: "Start", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Share, names: "", only: "", page: "Pad#16" },
+    ParamDef { id: "p16_end", label: "End", lo: 0.0, hi: 1.0, start: 1.0, taper: Taper.Linear, format: Format.Share, names: "", only: "", page: "Pad#16" },
+    ParamDef { id: "p16_reverse", label: "Reverse", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Pad#16" },
+    ParamDef { id: "p16_gate", label: "Gate", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "", page: "Pad#16" },
+    ParamDef { id: "p16_warp", label: "Warp", lo: 0.0, hi: 4.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Re-pitch | Whole note | Half note | Quarter note | Eighth note", only: "", page: "Pad#16" }
 ]
 
 find(kind: string) -> int {
@@ -1267,6 +1510,17 @@ find(kind: string) -> int {
 
 kind_of(def: int) -> string { return KINDS[def] }
 name_of(def: int) -> string { return NAMES[def] }
+// Plays the notes of an instrument track in place of its synth, first in its chain.
+const INSTRUMENTS: string = "Instruments"
+is_instrument(def: int) -> bool { return def >= 0 && GROUPS[def] == INSTRUMENTS }
+// How many sounds one may hold.
+sample_slots(def: int) -> int {
+    if def < 0 { return 0 }
+    if KINDS[def] == "sampler-steam" { return 1 }
+    if KINDS[def] == "pad-sampler" { return 8 }
+    if KINDS[def] == "drum-rack" { return 128 }
+    return 0
+}
 group_of(def: int) -> string { return GROUPS[def] }
 param_count(def: int) -> int { return FIRST[def + 1] - FIRST[def] }
 param_at(def: int, i: int) -> ParamDef { return PARAMS[FIRST[def] + i] }
@@ -1281,7 +1535,8 @@ new_device(id: long, def: int) -> Device {
     Param[] params = []
     for (i = 0; i < param_count(def); i++) { r = param_at(def, i)  params.push(Param { id: r.id, value: r.start }) }
     Link[] none_ = []
-    return Device { id: id, kind: KINDS[def], name: NAMES[def], enabled: true, params: params, key: 0, preset: "", links: none_ }
+    Sample[] no_samples = []
+    return Device { id: id, kind: KINDS[def], name: NAMES[def], enabled: true, params: params, key: 0, preset: "", links: none_, samples: no_samples }
 }
 
 // Where a value is on its knob, 0 to 1, and back.
@@ -1291,6 +1546,7 @@ norm_of(r: ParamDef, v: float) -> float {
     return (v - r.lo) / (r.hi - r.lo)
 }
 
+_stepped(f: Format) -> bool { return f == Format.Choice || f == Format.Whole || f == Format.Semis || f == Format.Cents || f == Format.Note }
 value_at(r: ParamDef, norm: float) -> float {
     n = norm
     if n < 0.0 { n = 0.0 }
@@ -1298,7 +1554,7 @@ value_at(r: ParamDef, norm: float) -> float {
     v = r.lo + (r.hi - r.lo) * n
     if r.taper == Taper.Log { v = r.lo * math.pow(r.hi / r.lo, n) }
     if r.taper == Taper.Bent { v = r.lo + (r.hi - r.lo) * math.pow(n, 1.0 / 0.3) }
-    if r.format == Format.Choice || r.format == Format.Whole { return math.floor(v + 0.5) }
+    if _stepped(r.format) { return math.floor(v + 0.5) }
     return v
 }
 
@@ -1379,6 +1635,12 @@ full_label(r: ParamDef) -> string {
 
 _whole(v: float) -> string { return "${math.floor(v + 0.5) as int}" }
 
+_signed(v: float) -> string { if v >= 0.5 { return "+${_whole(v)}" } return _whole(v) }
+
+const NOTE_NAMES[] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+// 60 is C4, as in the piano roll.
+note_name(note: int) -> string { return "${NOTE_NAMES[(note + 120) % 12]}${(note + 120) / 12 - 11}" }
+
 // Three figures or so, however small it is.
 _short(v: float) -> string {
     if v < 1.0 && v > 0.0 { return taper.fixed(v, 2) }
@@ -1406,6 +1668,16 @@ value_text(r: ParamDef, v: float) -> string {
         Whole -> { return _whole(v) }
         Rate -> { return "${_short(v)}/s" }
         Plain -> { return taper.fixed(v, 2) }
+        Share -> { return "${_whole(v * 100.0)}%" }
+        Semis -> { return "${_signed(v)} st" }
+        Cents -> { return "${_signed(v)} ct" }
+        Note -> { return note_name(math.floor(v + 0.5) as int) }
+        Pan -> {
+            n = math.floor(v * 100.0 + 0.5) as int
+            if n < 0 { return "${-n}L" }
+            if n > 0 { return "${n}R" }
+            return "C"
+        }
     }
     return ""
 }
