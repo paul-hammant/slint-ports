@@ -1,0 +1,292 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// live_song.ae: a song made of what an Ableton Live set says, and what was left out of it.
+
+exports ( Found, Report, song_of, said, pieces, Piece )
+
+import core.devices
+import core.devices (LAYERS)
+import core.live_read (SetRead, TrackRead, AudioRead, MidiRead, PadRead, Span, SampleRef, Beat)
+import core.model
+import core.model (Project, Track, TrackKind, Clip, MidiClip, Note, Asset, Device, Sample)
+import core.warp
+import core.warp (Warp, Marker)
+import std.math
+import std.path
+import std.string
+
+// The file of a sample, no frames when there is none.
+struct Found { path: string  rate: float  channels: int  frames: long }
+
+struct Report { tracks: int  clips: int  missing: int  over: int  groups: int  returns: int  session_clips: int  devices: int  plugins: int  pads: int  choked: int  tempo_changes: bool }
+
+// Of notes, markers and clips, each clip counted as several: only a set whose loops go
+// round out of all measure comes to this many.
+const MOST: int = 4000000
+const CLIP_COST: int = 16
+const MOST_ROUNDS: int = 4096
+const FAR: float = 1000000000.0          // beats
+const LOUDEST: float = 1.9952623
+const TINY: float = 0.000000001
+
+struct Known { of: SampleRef  asset: long }
+struct Work { p: *Project  report: Report  find_: fn  known: Known[]  room: int }
+
+_clamp(v: float, lo: float, hi: float) -> float { return math.max_float(lo, math.min_float(hi, v)) }
+_ticks(beats: float) -> long { return math.floor(_clamp(beats, -FAR, FAR) * 960.0 + 0.5) as long }
+
+// `find_` is |relative: string, path: string| -> Found.
+song_of(s: SetRead, name: string, find_: @keep fn) -> (*Project, Report) {
+    p = model.new_project()
+    p.name = name
+    p.bpm = _clamp(s.bpm, 20.0, 999.0)
+    p.sig_num = math.max_int(1, s.sig_num)
+    p.sig_den = math.max_int(1, s.sig_den)
+    p.loop_on = s.loop_on
+    p.loop_start = _ticks(math.max_float(0.0, s.loop_start))
+    length = s.loop_length
+    if length <= 0.0 { length = 1.0 }
+    long ticks = _ticks(length)
+    if ticks < 1 { ticks = 1 }
+    p.loop_end = p.loop_start + ticks
+    w = heap.new(Work)
+    w.p = p
+    w.find_ = find_
+    w.room = MOST
+    w.report = Report {
+        groups: s.groups, returns: s.returns, session_clips: s.session_clips, devices: s.devices, plugins: s.plugins, pads: s.pads,
+        choked: s.choked, tempo_changes: s.tempo_changes
+    }
+    for t in s.tracks {
+        kind = TrackKind.Audio
+        if t.midi { kind = TrackKind.Instrument }
+        r = model.new_track(model.alloc_id(p), kind, t.name, model.next_track_color(p))
+        r.gain = _clamp(t.volume, 0.0, LOUDEST)
+        r.pan = _clamp(t.pan, -1.0, 1.0)
+        r.mute = !t.on
+        for a in t.sounds { for c in _sounds(w, a) { r.clips.push(c) } }
+        for m in t.clips { r.midi.push(_midi(w, m)) }
+        if t.rack { r.devices.push(_rack(w, t.pads)) }
+        p.tracks.push(r)
+        w.report.tracks = w.report.tracks + 1
+    }
+    done = w.report
+    heap.free(w)
+    return p, done
+}
+
+// The file's number among the song's, 0 for one that is not found. Two ways of saying
+// where one is may lead to the same.
+_asset(w: *Work, r: SampleRef) -> long {
+    for k in w.known { if k.of.relative == r.relative && k.of.path == r.path { return k.asset } }
+    f = w.find_
+    Found got = call(f, r.relative, r.path)
+    long id = 0
+    if got.frames > 0 {
+        for a in w.p.assets { if a.path == got.path { id = a.id } }
+        if id == 0 {
+            id = model.alloc_id(w.p)
+            w.p.assets.push(Asset { id: id, path: got.path, relative: "", rate: got.rate, channels: math.max_int(1, got.channels), frames: got.frames })
+        }
+    } else { w.report.missing = w.report.missing + 1 }
+    w.known.push(Known { of: r, asset: id })
+    return id
+}
+
+// ── What of a clip is played ───────────────────────────────────────────────
+
+// From where to where in the clip's own measure, and how many beats after its start.
+struct Piece { from: float  to: float  at: float }
+
+// A clip that goes round plays from where it begins to its loop's end, and then the loop
+// until it ends itself. `beats` are what one of its own measure comes to.
+pieces(s: Span, beats: float) -> Piece[] {
+    Piece[] out = []
+    total = s.end_ - s.start
+    if !s.looped { out.push(Piece { from: s.from, to: s.from + total / beats, at: 0.0 })  return out }
+    from = math.min_float(s.from + s.into, s.to - TINY)
+    at = 0.0
+    while at < total - TINY && out.len < MOST_ROUNDS {
+        to = math.min_float(from + (total - at) / beats, s.to)
+        out.push(Piece { from: from, to: to, at: at })
+        at = at + (to - from) * beats
+        from = s.from
+    }
+    return out
+}
+
+// ── Sounds ─────────────────────────────────────────────────────────────────
+
+// Live's beats, tones, texture, re-pitch, complex, rex and complex pro.
+_mode(live: int) -> int {
+    if live == 0 { return warp.DRUMS }
+    if live == 1 || live == 6 { return warp.MELODY }
+    if live == 3 { return warp.REPITCH }
+    return warp.AUTO
+}
+
+_line(a: Beat, b: Beat, at: float) -> float { return a.v + (at - a.at) * (b.v - a.v) / (b.at - a.at) }
+
+// Live's markers in whole frames of the file. One outside it goes to its edge, along the
+// line to its neighbour, and so the tempo inside stays. Live says the tempo after its last
+// marker by one more, a 32nd of a beat on: two so near, in whole frames, would bend all that
+// comes after them, and then the last goes to the file's end as well.
+_markers(ms: Beat[], rate: float, frames: long) -> Marker[] {
+    Beat[] m = []
+    for b in ms {
+        fits = m.len == 0
+        if !fits { fits = b.at > m[m.len - 1].at && b.v > m[m.len - 1].v }
+        if fits { m.push(b) }
+    }
+    end = frames / rate
+    // Of those outside, only the nearest on each side says anything of the file.
+    lo = 0
+    hi = m.len
+    while hi - lo > 2 { if m[lo + 1].at > 0.0 { break }  lo = lo + 1 }
+    while hi - lo > 2 { if m[hi - 2].at < end { break }  hi = hi - 1 }
+    Beat[] k = []
+    for (i = lo; i < hi; i++) { k.push(m[i]) }
+    n = k.len
+    if n >= 2 {
+        a = k[0]
+        b = k[1]
+        y = k[n - 2]
+        z = k[n - 1]
+        Beat yr = Beat { at: math.floor(y.at * rate + 0.5) / rate, v: y.v }
+        Beat zr = Beat { at: math.floor(z.at * rate + 0.5) / rate, v: z.v }
+        drift = 2.0
+        if zr.at > yr.at { drift = (_line(yr, zr, end) - _line(y, z, end)) * (z.at - y.at) / (z.v - y.v) * rate }
+        if a.at < 0.0 || a.at >= end { k[0] = Beat { at: 0.0, v: _line(a, b, 0.0) } }
+        if z.at <= 0.0 || z.at > end || math.abs_float(drift) > 1.0 { k[n - 1] = Beat { at: end, v: _line(y, z, end) } }
+    }
+    Marker[] out = []
+    for q in k {
+        long source = math.floor(_clamp(q.at * rate, 0.0, frames * 1.0) + 0.5) as long
+        fits = out.len == 0
+        if !fits { fits = source > out[out.len - 1].source && q.v > out[out.len - 1].beat }
+        if fits { out.push(Marker { source: source, beat: q.v }) }
+    }
+    return out
+}
+
+_sounds(w: *Work, c: AudioRead) -> Clip[] {
+    Clip[] out = []
+    asset = _asset(w, c.sample)
+    if asset == 0 { return out }
+    a = w.p.assets[model.asset_of(w.p, asset)]
+    Warp how = Warp { on: false }
+    beats = w.p.bpm / 60.0
+    first = 0.0                          // where the file begins, in the clip's own measure
+    if c.warped {
+        how.on = true
+        how.mode = _mode(c.mode)
+        how.markers = _markers(c.marks, a.rate, a.frames)
+        n = how.markers.len
+        if n > 1 {
+            x = how.markers[0]
+            y = how.markers[n - 1]
+            how.bpm = _clamp((y.beat - x.beat) / ((y.source - x.source) / a.rate) * 60.0, warp.MIN_BPM, warp.MAX_BPM)
+        }
+        beats = 1.0
+        first = warp.beat_at(how, 0.0, a.rate)
+    }
+    for q in pieces(c.span, beats) {
+        // Before the file begins there is silence.
+        quiet = math.max_float(0.0, first - q.from)
+        from = q.from + quiet
+        s0 = from * a.rate
+        s1 = q.to * a.rate
+        if c.warped { s0 = warp.source_at(how, from, a.rate)  s1 = warp.source_at(how, q.to, a.rate) }
+        long f0 = math.floor(_clamp(s0, 0.0, a.frames * 1.0) + 0.5) as long
+        long f1 = math.floor(_clamp(s1, 0.0, a.frames * 1.0) + 0.5) as long
+        if q.to <= from || f1 <= f0 { continue }
+        cost = CLIP_COST + how.markers.len
+        if w.room < cost { w.report.over = w.report.over + 1  break }
+        w.room = w.room - cost
+        out.push(Clip {
+            id: model.alloc_id(w.p), asset: asset, name: c.name, start: _ticks(c.span.start + q.at + quiet * beats), source_offset: f0,
+            source_length: f1 - f0, gain: _clamp(c.gain, 0.0, LOUDEST), disabled: c.off, warp: how
+        })
+        w.report.clips = w.report.clips + 1
+    }
+    return out
+}
+
+// ── Notes ──────────────────────────────────────────────────────────────────
+
+_midi(w: *Work, c: MidiRead) -> MidiClip {
+    Note[] ns = []
+    long length = _ticks(c.span.end_ - c.span.start)
+    full = false
+    for q in pieces(c.span, 1.0) {
+        for n in c.notes {
+            if n.at < q.from - TINY { continue }
+            if n.at >= q.to - TINY || full { break }
+            if w.room < 1 { full = true  break }
+            w.room = w.room - 1
+            long a = _ticks(q.at + n.at - q.from)
+            long b = _ticks(q.at + math.min_float(n.at + n.length, q.to) - q.from)
+            if a < length && b > a { ns.push(Note { id: ns.len + 1, pitch: n.pitch, start: a, length: b - a, velocity: n.velocity }) }
+        }
+        if full { w.report.over = w.report.over + 1  break }
+    }
+    w.report.clips = w.report.clips + 1
+    return MidiClip { id: model.alloc_id(w.p), name: c.name, start: _ticks(c.span.start), length: length, disabled: c.off, notes: ns }
+}
+
+// ── A drum rack ────────────────────────────────────────────────────────────
+
+_set(d: Device, id: string, v: float) { for (i = 0; i < d.params.len; i++) { if d.params[i].id == id { d.params[i].value = v } } }
+_one(v: bool) -> float { if v { return 1.0 } return 0.0 }
+
+// Each pad's sample is the first of the pad that has the same note here.
+_rack(w: *Work, pads: PadRead[]) -> Device {
+    d = devices.new_device(model.alloc_id(w.p), devices.find("drum-rack"))
+    for q in pads {
+        asset = _asset(w, q.sample)
+        if asset == 0 { continue }
+        d.samples.push(Sample { slot: q.pad * LAYERS, asset: asset, name: _file_name(q.sample) })
+        k = "p${q.pad + 1}"
+        _set(d, "${k}_on", _one(q.on))
+        _set(d, "${k}_gain", _clamp(q.db, -60.0, 12.0))
+        _set(d, "${k}_pan", _clamp(q.pan, -1.0, 1.0))
+        _set(d, "${k}_transpose", _clamp(q.semis, -24.0, 24.0))
+        _set(d, "${k}_fadeIn", q.fade_in)
+        _set(d, "${k}_fadeOut", q.fade_out)
+        _set(d, "${k}_start", q.start)
+        _set(d, "${k}_end", q.till)
+        _set(d, "${k}_reverse", _one(q.backwards))
+        _set(d, "${k}_gate", _one(q.held))
+    }
+    return d
+}
+// Whichever way its folders are written, and without what it ends in.
+_file_name(r: SampleRef) -> string {
+    from = r.relative
+    if from == "" { from = r.path }
+    name = path.basename(string.replace_all(from, "\\", "/"))
+    return string.substring(name, 0, string.length(name) - string.length(path.extension(name)))
+}
+
+// ── What is said of it ─────────────────────────────────────────────────────
+
+_many(n: int, one: string) -> string { if n == 1 { return "1 ${one}" } return "${n} ${one}s" }
+
+said(r: Report, name: string) -> string {
+    string[] left = []
+    if r.missing > 0 { left.push("${_many(r.missing, "sample")} not found") }
+    if r.groups > 0 { left.push(_many(r.groups, "group track")) }
+    if r.returns > 0 { left.push(_many(r.returns, "return track")) }
+    if r.session_clips > 0 { left.push(_many(r.session_clips, "Session clip")) }
+    if r.devices > 0 { left.push(_many(r.devices, "device")) }
+    if r.pads > 0 { left.push(_many(r.pads, "Drum Rack pad")) }
+    if r.choked > 0 { left.push("choke groups on ${_many(r.choked, "pad")}") }
+    if r.plugins > 0 { left.push(_many(r.plugins, "plugin")) }
+    if r.over > 0 { left.push("${_many(r.over, "clip")} over the size limit") }
+    if r.tempo_changes { left.push("tempo changes") }
+    out = "Opened ${name}: ${_many(r.tracks, "track")}, ${_many(r.clips, "clip")}"
+    for (i = 0; i < left.len; i++) { if i == 0 { out = "${out}. Left out: ${left[i]}" } else { out = "${out}, ${left[i]}" } }
+    return out
+}

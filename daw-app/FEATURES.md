@@ -93,6 +93,11 @@ And how, where it is not plain from the window. Back to [the README](README.md).
   sends, and the tempo as it changes, with a page of notes on what is lost. Compressors,
   utilities and channel EQs can be Live's own instead. Not tried in Live itself; the original's
   own checker finds the demo song's set sound, and its files add up to the mix.
+- Opening an Ableton Live set of Live 11 or later (File menu), packed or not: its tracks with
+  their volume and pan, the clips of its arrangement with their warp markers, notes, and drum
+  racks whose pads play a sample. A clip that loops becomes a clip to each round. Its groups,
+  returns, tempo changes, Session clips, other devices and plugins are left out, and counted.
+  Tried on sets that this port wrote and on made-up ones, not on one saved by Live.
 - MP3 out, at 192 or 320 kbps, the mix or its stems; and AIFF, FLAC, Ogg and MP3 in. Both by
   way of the `ffmpeg` program, which has to be installed for them.
 - WAV import, and export of the mix or the loop as 16 or 24-bit WAV; of each track by
@@ -101,7 +106,7 @@ And how, where it is not plain from the window. Back to [the README](README.md).
 
 ## Not ported
 
-MIDI on other than Linux; AU, VST3 and CLAP plugins; opening an Ableton Live set; Smart Fill, the assistant and MCP;
+MIDI on other than Linux; AU, VST3 and CLAP plugins; Smart Fill, the assistant and MCP;
 the settings panel, for which there is the menu under the gear.
 
 ## Sound and time

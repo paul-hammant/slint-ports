@@ -8,6 +8,7 @@
 exports ( desktop, tape_recorder, sound_files )
 
 import core.model (Project)
+import core.packed
 import core.persist
 import engine.recorder
 import engine.recorder (Recorder)
@@ -26,6 +27,8 @@ import ui
 import std.zlib
 import ui.browser (FileRow)
 import ui.studio (Host, Heard, Reeled)
+
+const MOST_TEXT: int = 536870912         // bytes that a Live set may come to
 
 // Takes go straight to their files.
 tape_recorder(rate: int) -> *Recorder {
@@ -86,10 +89,17 @@ desktop(rate: int) -> Host {
         read_sound: |from: string| { s, _e = coded.read(from)  return s },
         write_sound: |to: string, l: float[], r: float[], n: int, rate: int, bits: int| { return wav.write(to, l, r, n, rate, bits) },
         write_mp3: |to: string, l: float[], r: float[], n: int, rate: int, kbps: int| { return coded.write_mp3(to, l, r, n, rate, kbps) },
+        read_packed: |from: string| {
+            data, _n, err = fs.read_binary(from)
+            if err != "" { return "" }
+            text, bad = packed.unpacked(string.bytes(data), MOST_TEXT)
+            if bad != "" { return "" }
+            return text
+        },
         write_packed: |to: string, text: string| {
-            packed, _n, err = zlib.gzip_deflate(string.bytes(text), 6)
+            small, _n, err = zlib.gzip_deflate(string.bytes(text), 6)
             if err != "" { return err }
-            return fs.write_atomic(to, string.bytes(packed))
+            return fs.write_atomic(to, string.bytes(small))
         },
         write_text: |to: string, text: string| { return fs.write_atomic(to, string.bytes(text)) },
         make_folder: |dir: string| { return fs.mkdir_p(dir) },

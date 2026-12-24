@@ -1,0 +1,293 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// live_read.ae: what an Ableton Live set says, of Live 11 or later: its tracks, the clips of
+// its arrangement, its drum racks. What there is no place for is counted. live_song.ae makes
+// a song of it.
+
+exports ( SetRead, TrackRead, AudioRead, MidiRead, NoteRead, Span, PadRead, SampleRef, Beat, read_set )
+
+import core.devices (RACK_NOTE, PADS)
+import core.node
+import core.node (Node, find, value_at, attr_of, name_of)
+import core.taper
+import std.math
+import std.string
+
+// A place in a file, in seconds, and the beat that comes there.
+struct Beat { at: float  v: float }
+// Beside the set when `relative` says where; or where it once was.
+struct SampleRef { relative: string  path: string }
+
+// Where a clip is, in beats of the song, and what of itself it plays: in beats of its own,
+// or for a sound that is not warped in seconds. `into` is how far into the loop it begins.
+struct Span { start: float  end_: float  looped: bool  from: float  to: float  into: float }
+
+struct AudioRead { name: string  span: Span  off: bool  warped: bool  mode: int  marks: Beat[]  gain: float  sample: SampleRef }
+struct NoteRead { pitch: int  at: float  length: float  velocity: int }
+struct MidiRead { name: string  span: Span  off: bool  notes: NoteRead[] }
+
+// A pad of a drum rack that plays one sample. `start`, `till` are shares of the sample, and
+// the fades hundredths of what is between them.
+struct PadRead {
+    pad: int  on: bool  db: float  pan: float  semis: float  start: float  till: float
+    fade_in: float  fade_out: float  backwards: bool  held: bool  sample: SampleRef
+}
+
+struct TrackRead {
+    name: string  midi: bool  on: bool  volume: float  pan: float
+    sounds: AudioRead[]
+    clips: MidiRead[]
+    rack: bool               // it plays a drum rack, with these pads
+    pads: PadRead[]
+}
+
+struct SetRead {
+    bpm: float
+    sig_num: int  sig_den: int
+    loop_on: bool  loop_start: float  loop_length: float
+    tracks: TrackRead[]
+    // Those that there is no place for
+    groups: int  returns: int  session_clips: int  devices: int  plugins: int
+    pads: int                // on other notes, or that play something else than one sample
+    choked: int              // that cut each other off, which they do not here
+    tempo_changes: bool
+}
+
+// ── Values ─────────────────────────────────────────────────────────────────
+
+// A number, or `or_` where there is none that can be reckoned with.
+_float(s: string, or_: float) -> float {
+    v, bad = string.to_float(s)
+    if bad != "" || !(v > -1.0e300 && v < 1.0e300) { return or_ }
+    return v
+}
+_num(n: ptr, way: string, or_: float) -> float { return _float(value_at(n, way), or_) }
+_yes(n: ptr, way: string) -> bool { return value_at(n, way) == "true" }
+_not_no(n: ptr, way: string) -> bool { return value_at(n, way) != "false" }
+_clamp(v: float, lo: float, hi: float) -> float { return math.max_float(lo, math.min_float(hi, v)) }
+
+_none() -> ptr[] { ptr[] out = []  return out }
+_kids(n: ptr, way: string) -> ptr[] {
+    at = find(n, way)
+    if at == null { return _none() }
+    q = at as *Node
+    return q.kids
+}
+
+_sample(file: ptr) -> SampleRef {
+    near = value_at(file, "RelativePath")
+    if value_at(file, "RelativePathType") == "0" || value_at(file, "RelativePathType") == "" { near = "" }
+    return SampleRef { relative: near, path: value_at(file, "Path") }
+}
+
+// ── The set ────────────────────────────────────────────────────────────────
+
+// Why it cannot be read, or "".
+read_set(text: string) -> (SetRead, string) {
+    SetRead out = SetRead { bpm: 120.0 }
+    doc, bad = node.read(text)
+    if bad != "" { return out, "this is no Live set: ${bad}" }
+    set = find(doc, "Ableton/LiveSet")
+    main_ = find(set, "MainTrack")
+    if main_ == null { main_ = find(set, "MasterTrack") }
+    if set == null || main_ == null { node.let_go(doc)  return out, "this is no Ableton Live set" }
+    out.bpm = _num(main_, "DeviceChain/Mixer/Tempo/Manual", 120.0)
+    sig = _clamp(_num(main_, "DeviceChain/Mixer/TimeSignature/Manual", 201.0), 0.0, 692.0) as int
+    out.sig_num = sig % 99 + 1
+    out.sig_den = 1 << (sig / 99)
+    out.loop_on = _yes(set, "Transport/LoopOn")
+    out.loop_start = _num(set, "Transport/LoopStart", 0.0)
+    out.loop_length = _num(set, "Transport/LoopLength", 16.0)
+    out.tempo_changes = _tempo_changes(main_)
+    why = ""
+    for t in _kids(set, "Tracks") {
+        kind = name_of(t)
+        if kind == "GroupTrack" { out.groups = out.groups + 1 }
+        if kind == "ReturnTrack" { out.returns = out.returns + 1 }
+        if kind != "AudioTrack" && kind != "MidiTrack" { continue }
+        out.session_clips = out.session_clips + _session(find(t, "DeviceChain/MainSequencer/ClipSlotList"))
+        TrackRead r = TrackRead {
+            name: _track_name(t, kind), midi: kind == "MidiTrack", on: _not_no(t, "DeviceChain/Mixer/Speaker/Manual"),
+            volume: _num(t, "DeviceChain/Mixer/Volume/Manual", 1.0), pan: _num(t, "DeviceChain/Mixer/Pan/Manual", 0.0)
+        }
+        for d in _kids(t, "DeviceChain/DeviceChain/Devices") {
+            what = name_of(d)
+            if what == "DrumGroupDevice" && r.midi && !r.rack {
+                r.rack = true
+                pads, other, choked = _pads(d)
+                r.pads = pads
+                out.pads = out.pads + other
+                out.choked = out.choked + choked
+            }
+            else if what == "PluginDevice" || what == "AuPluginDevice" { out.plugins = out.plugins + 1 }
+            else { out.devices = out.devices + 1 }
+        }
+        events = "DeviceChain/MainSequencer/Sample/ArrangerAutomation/Events"
+        if r.midi { events = "DeviceChain/MainSequencer/ClipTimeable/ArrangerAutomation/Events" }
+        for c in _kids(t, events) {
+            span, ok = _span(c)
+            if !ok { why = "a clip on ${r.name} has no length" }
+            if r.midi && name_of(c) == "MidiClip" { r.clips.push(MidiRead { name: value_at(c, "Name"), span: span, off: _yes(c, "Disabled"), notes: _notes(c) }) }
+            if !r.midi && name_of(c) == "AudioClip" {
+                file = find(c, "SampleRef/FileRef")
+                if file == null { why = "a clip on ${r.name} has no file"  continue }
+                r.sounds.push(AudioRead {
+                    name: value_at(c, "Name"), span: span, off: _yes(c, "Disabled"), warped: _yes(c, "IsWarped"), mode: _num(c, "WarpMode", 0.0) as int,
+                    marks: _marks(c), gain: _num(c, "SampleVolume", 1.0), sample: _sample(file)
+                })
+            }
+        }
+        out.tracks.push(r)
+    }
+    node.let_go(doc)
+    return out, why
+}
+
+_track_name(t: ptr, kind: string) -> string {
+    name = string.trim(value_at(t, "Name/EffectiveName"))
+    if name == "" { name = string.trim(value_at(t, "Name/UserName")) }
+    if name != "" { return name }
+    if kind == "MidiTrack" { return "MIDI" }
+    return "Audio"
+}
+
+_session(n: ptr) -> int {
+    if n == null { return 0 }
+    c = 0
+    if name_of(n) == "AudioClip" || name_of(n) == "MidiClip" { c = 1 }
+    q = n as *Node
+    for k in q.kids { c = c + _session(k) }
+    return c
+}
+
+_tempo_changes(main_: ptr) -> bool {
+    id = attr_of(find(main_, "DeviceChain/Mixer/Tempo/AutomationTarget"), "Id")
+    if id == "" { return false }
+    first = -1.0
+    for e in _kids(main_, "AutomationEnvelopes/Envelopes") {
+        if value_at(e, "EnvelopeTarget/PointeeId") != id { continue }
+        for v in _kids(e, "Automation/Events") {
+            bpm = _float(attr_of(v, "Value"), -1.0)
+            if bpm < 0.0 { continue }
+            if first < 0.0 { first = bpm }
+            if math.abs_float(bpm - first) > 0.000001 { return true }
+        }
+    }
+    return false
+}
+
+// ── Clips ──────────────────────────────────────────────────────────────────
+
+// And whether it has any length.
+_span(c: ptr) -> (Span, bool) {
+    Span s = Span {
+        start: _num(c, "CurrentStart", 0.0), end_: _num(c, "CurrentEnd", 0.0), looped: _yes(c, "Loop/LoopOn"),
+        from: _num(c, "Loop/LoopStart", 0.0), to: _num(c, "Loop/LoopEnd", 0.0), into: _num(c, "Loop/StartRelative", 0.0)
+    }
+    return s, s.end_ > s.start && (!s.looped || s.to > s.from)
+}
+
+_marks(c: ptr) -> Beat[] {
+    Beat[] out = []
+    for m in _kids(c, "WarpMarkers") {
+        at = _float(attr_of(m, "SecTime"), 1.0e200)
+        v = _float(attr_of(m, "BeatTime"), 1.0e200)
+        if at > 1.0e100 || v > 1.0e100 { continue }
+        i = out.len
+        out.push(Beat { at: at, v: v })
+        while i > 0 { if out[i - 1].at <= at { break }  out[i] = out[i - 1]  i = i - 1 }
+        out[i] = Beat { at: at, v: v }
+    }
+    return out
+}
+
+// In order of time. Those that are switched off are not played, and are left out.
+_notes(c: ptr) -> NoteRead[] {
+    NoteRead[] all = []
+    for k in _kids(c, "Notes/KeyTracks") {
+        key = _num(k, "MidiKey", -1.0)
+        if key < 0.0 || key > 127.0 { continue }
+        for n in _kids(k, "Notes") {
+            at = _float(attr_of(n, "Time"), 1.0e200)
+            long_ = _float(attr_of(n, "Duration"), 0.0)
+            if attr_of(n, "IsEnabled") == "false" || at > 1.0e100 || long_ <= 0.0 { continue }
+            hard = _clamp(_float(attr_of(n, "Velocity"), 100.0), 1.0, 127.0)
+            all.push(NoteRead { pitch: key as int, at: at, length: long_, velocity: math.floor(hard + 0.5) as int })
+        }
+    }
+    return _in_time(all)
+}
+// By halves, each put in order and then the two together.
+_in_time(ns: NoteRead[]) -> NoteRead[] {
+    if ns.len < 2 { return ns }
+    NoteRead[] a = []
+    NoteRead[] b = []
+    for (i = 0; i < ns.len; i++) { if i < ns.len / 2 { a.push(ns[i]) } else { b.push(ns[i]) } }
+    a = _in_time(a)
+    b = _in_time(b)
+    NoteRead[] out = []
+    i = 0
+    k = 0
+    while i < a.len || k < b.len {
+        first = k >= b.len
+        if !first && i < a.len { first = a[i].at < b[k].at || a[i].at == b[k].at && a[i].pitch <= b[k].pitch }
+        if first { out.push(a[i])  i = i + 1 } else { out.push(b[k])  k = k + 1 }
+    }
+    return out
+}
+
+// ── Drum racks ─────────────────────────────────────────────────────────────
+
+// Those that can be had; how many cannot; and how many are in a group that cuts off.
+_pads(rack: ptr) -> (PadRead[], int, int) {
+    PadRead[] out = []
+    other = 0
+    choked = 0
+    for b in _kids(rack, "Branches") {
+        if name_of(b) != "DrumBranch" { continue }
+        pad = 128 - _clamp(_num(b, "BranchInfo/ReceivingNote", 0.0), 0.0, 128.0) as int - RACK_NOTE      // Live counts them from the top
+        p, ok = _pad(b, pad)
+        for q in out { if q.pad == pad { ok = false } }
+        if !ok { other = other + 1  continue }
+        if _num(b, "BranchInfo/ChokeGroup", 0.0) > 0.0 { choked = choked + 1 }
+        out.push(p)
+    }
+    return out, other, choked
+}
+_pad(b: ptr, pad: int) -> (PadRead, bool) {
+    PadRead none_ = PadRead { pad: pad }
+    if pad < 0 || pad >= PADS { return none_, false }
+    ds = _kids(b, "DeviceChain/MidiToAudioDeviceChain/Devices")
+    if ds.len != 1 { return none_, false }
+    s = ds[0]
+    if name_of(s) != "OriginalSimpler" { return none_, false }
+    parts = _kids(s, "Player/MultiSampleMap/SampleParts")
+    mode = _num(s, "Globals/PlaybackMode", 0.0) as int      // 0 as long as it is held, 1 all of it, 2 in slices
+    if parts.len != 1 || mode == 2 { return none_, false }
+    part = parts[0]
+    file = find(part, "SampleRef/FileRef")
+    if file == null { return none_, false }
+    frames = math.max_float(1.0, _num(part, "SampleRef/DefaultDuration", 0.0))
+    rate = math.max_float(1.0, _num(part, "SampleRef/DefaultSampleRate", 44100.0))
+    start = _clamp(_num(part, "SampleStart", 0.0) / frames, 0.0, 1.0)
+    till = _clamp((_num(part, "SampleEnd", frames) + 1.0) / frames, start, 1.0)
+    ms = math.max_float(0.001, (till - start) * frames / rate * 1000.0)
+    up = 0.0
+    down = 0.0
+    held = true
+    if mode == 1 {
+        up = _clamp(_num(s, "VolumeAndPan/OneShotEnvelope/FadeInTime/Manual", 0.0) / ms * 100.0, 0.0, 100.0)
+        down = _clamp(_num(s, "VolumeAndPan/OneShotEnvelope/FadeOutTime/Manual", 0.0) / ms * 100.0, 0.0, 100.0)
+        held = _num(s, "VolumeAndPan/OneShotEnvelope/SustainMode/Manual", 0.0) == 1.0
+    }
+    mixer = math.max_float(0.000001, _num(b, "MixerDevice/Volume/Manual", 1.0))
+    return PadRead {
+        pad: pad, on: _not_no(b, "MixerDevice/Speaker/Manual") && _not_no(s, "On/Manual"),
+        db: _num(s, "VolumeAndPan/Volume/Manual", 0.0) + taper.gain_to_db(mixer),
+        pan: _num(s, "VolumeAndPan/Panorama/Manual", 0.0) + _num(b, "MixerDevice/Panorama/Manual", 0.0),
+        semis: math.floor(_num(s, "Pitch/TransposeKey/Manual", 0.0) + _num(s, "Pitch/TransposeFine/Manual", 0.0) / 100.0 + 0.5),
+        start: start, till: till, fade_in: up, fade_out: down, backwards: _yes(s, "Player/Reverse/Manual"), held: held, sample: _sample(file)
+    }, true
+}

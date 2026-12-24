@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// packed.ae: a file as gzip has it, or as it is, and no more of it than is asked for.
+
+exports ( unpacked )
+
+import std.bytes
+import std.string
+import std.zlib
+
+const HEAD: int = 10
+// Of its flags, those that something more in the head goes with.
+const SUM: int = 2
+const EXTRA: int = 4
+const NAME: int = 8
+const COMMENT: int = 16
+
+_past_text(b: byte[], from: int) -> int {
+    at = from
+    while at < b.len { if b[at] as int == 0 { return at + 1 }  at = at + 1 }
+    return at
+}
+
+// What is in it, and why it could not be had, "" when it was.
+unpacked(b: byte[], most: int) -> (string, string) {
+    if b.len < 2 || b[0] as int != 0x1f || b[1] as int != 0x8b {
+        if b.len > most { return "", "it is too large" }
+        return bytes.string_from_slice(b), ""
+    }
+    if b.len < HEAD + 8 { return "", "it is cut short" }
+    flags = b[3] as int
+    at = HEAD
+    if (flags & EXTRA) != 0 { at = at + 2 + (b[at] as int) + (b[at + 1] as int) * 256 }
+    if (flags & NAME) != 0 { at = _past_text(b, at) }
+    if (flags & COMMENT) != 0 { at = _past_text(b, at) }
+    if (flags & SUM) != 0 { at = at + 2 }
+    if at >= b.len { return "", "it is cut short" }
+    text, _n, err = zlib.inflate_raw_max(b[at..b.len], most)
+    if string.contains(err, "exceeds") == 1 { return "", "it is too large" }
+    if err != "" { return "", "it is damaged" }
+    return text, ""
+}

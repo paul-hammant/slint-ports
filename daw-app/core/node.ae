@@ -17,6 +17,10 @@ import std.xml
 // `keys` and `values` are its attributes, `kids` the *Nodes in it. `ids` is shared by a
 // whole tree: the last number given out.
 struct Counter { last: long }
+
+// What is read is no larger than this, nor deeper: a damaged file must not take all there is.
+const MOST_NODES: long = 8000000
+const DEEPEST: int = 200
 struct Node { name: string  keys: string[]  values: string[]  kids: ptr[]  ids: *Counter }
 
 root(name: string) -> ptr { n = heap.new(Node)  n.name = name  n.ids = heap.new(Counter)  return n as ptr }
@@ -56,18 +60,27 @@ _clean(s: string) -> string {
     return out
 }
 
+// As Live writes one: a tab to each level, and <Name /> for one with nothing in it.
 written(of: ptr) -> string {
-    b = xml.writer_pretty(1)
-    defer xml.free_builder(b)
-    xml.declaration(b)
-    _write(b, of as *Node)
-    return xml.finish(b)
+    b = strbuilder.new(65536)
+    strbuilder.append(b, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    _write(b, of as *Node, "")
+    return strbuilder.finish(b)
 }
-_write(b: ptr, n: *Node) {
-    xml.start(b, n.name)
-    for (i = 0; i < n.keys.len; i++) { xml.attribute(b, n.keys[i], _clean(n.values[i])) }
-    for k in n.kids { _write(b, k as *Node) }
-    xml.end(b, n.name)
+_write(b: ptr, n: *Node, tabs: string) {
+    strbuilder.append(b, "${tabs}<${n.name}")
+    for (i = 0; i < n.keys.len; i++) { strbuilder.append(b, " ${n.keys[i]}=\"${_escaped(n.values[i])}\"") }
+    if n.kids.len == 0 { strbuilder.append(b, " />\n")  return }
+    strbuilder.append(b, ">\n")
+    for k in n.kids { _write(b, k as *Node, "${tabs}\t") }
+    strbuilder.append(b, "${tabs}</${n.name}>\n")
+}
+_escaped(s: string) -> string {
+    out = _clean(s)
+    out = string.replace_all(out, "&", "&amp;")
+    out = string.replace_all(out, "<", "&lt;")
+    out = string.replace_all(out, ">", "&gt;")
+    return string.replace_all(out, "\"", "&quot;")
 }
 
 let_go(of: ptr) { n = of as *Node  heap.free(n.ids)  _free(n) }
@@ -78,13 +91,18 @@ read(s: string) -> (ptr, string) {
     p = xml.parser(s)
     defer xml.free(p)
     top = root("")
-    if _fill(p, top) { return top, "" }
+    left = heap.new(Counter)
+    left.last = MOST_NODES
+    ok = _fill(p, top, 0, left)
     why = string.copy(xml.error(p))
+    if left.last <= 0 { why = "it is too large, or too deep" }
+    heap.free(left)
+    if ok { return top, "" }
     let_go(top)
     return null, why
 }
 // What comes up to the end of the one it is in; whether it was all XML.
-_fill(p: ptr, of: ptr) -> bool {
+_fill(p: ptr, of: ptr, deep: int, left: *Counter) -> bool {
     while true {
         what = xml.next(p)
         if what == xml.EVENT_ERROR { return false }
@@ -92,7 +110,10 @@ _fill(p: ptr, of: ptr) -> bool {
         if what != xml.EVENT_START { continue }
         n = tag(of, string.copy(xml.name(p)))
         for (i = 0; i < xml.attr_count(p); i++) { attr(n, string.copy(xml.attr_name(p, i)), string.copy(xml.attr_value(p, i))) }
-        if !_fill(p, n) { return false }
+        left.last = left.last - 1
+        if deep >= DEEPEST { left.last = 0 }
+        if left.last <= 0 { return false }
+        if !_fill(p, n, deep + 1, left) { return false }
     }
     return true
 }

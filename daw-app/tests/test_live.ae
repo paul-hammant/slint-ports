@@ -6,17 +6,24 @@ import core.live_check
 import core.live_check (Summary)
 import core.live_plan
 import core.live_plan (Plan)
+import core.live_read
+import core.live_read (SetRead, Span, SampleRef)
+import core.live_song
+import core.live_song (Found, Report)
+import core.packed
 import core.live_set
 import core.live_set (LiveSet, SetTrack, SetReturn, SetAudio, SetMidi, SetNote, Beat)
 import core.model
 import core.model (Project, Track, TrackKind, Device, Send, MidiClip, Note)
 import core.tempo
+import core.warp
 import core.tempo (TempoPoint)
 import core.node
 import core.node (tag, attr, value, whole, real, flag, next_id)
 import std.math
 import std.spec
 import std.string
+import std.zlib
 
 near(a: float, b: float, by: float, what: string) { spec.assert_true(math.abs_float(a - b) <= by, "${what}: ${a} is about ${b}") }
 number_at(n: ptr, way: string) -> float { v, _bad = string.to_float(node.value_at(n, way))  return v }
@@ -88,6 +95,51 @@ set_of(p: *Project, g: Plan) -> LiveSet {
     spec.assert_str_eq(fault_of(s), "", "sound")
     return s
 }
+
+// Two tracks as Live would have them: a sound with its own time, and notes, turned off.
+their_set() -> LiveSet {
+    LiveSet s = LiveSet { bpm: 100.0, sig_num: 3, sig_den: 4, loop_on: true, loop_start: 8.0, loop_length: 16.0 }
+    SetAudio a = SetAudio { name: "break", start: 4.0, length: 4.0, relative: "Samples/break.wav", path: "/nowhere/Samples/break.wav", size: 1, frames: 192000, rate: 48000 }
+    a.marks.push(Beat { at: 0.0, v: 0.0 })
+    a.marks.push(Beat { at: 1.0, v: 2.0 })
+    a.marks.push(Beat { at: 3.0, v: 4.0 })
+    SetTrack t = SetTrack { name: "Break", color: 3, on: true, volume: 0.5, pan: 0.25 }
+    t.audio_clips.push(a)
+    s.tracks.push(t)
+    SetMidi m = SetMidi { name: "chords", start: 2.0, length: 4.0 }
+    m.notes.push(SetNote { pitch: 60, at: 0.0, length: 1.0, velocity: 100 })
+    m.notes.push(SetNote { pitch: 64, at: 3.5, length: 1.0, velocity: 90 })
+    SetTrack k = SetTrack { name: "Keys", color: 9, on: false, volume: 1.0, midi: true }
+    k.midi_clips.push(m)
+    s.tracks.push(k)
+    return s
+}
+break_at(near: string, _far: string) -> Found {
+    if near == "Samples/break.wav" { return Found { path: "/s/break.wav", rate: 48000.0, channels: 2, frames: 192000 } }
+    return Found { frames: 0 }
+}
+opened(text: string) -> (*Project, Report) {
+    s, bad = live_read.read_set(text)
+    spec.assert_str_eq(bad, "", "it is a Live set")
+    p, r = live_song.song_of(s, "Set", |near: string, far: string| { return break_at(near, far) })
+    return p, r
+}
+made(s: SetRead) -> *Project { p, _r = live_song.song_of(s, "Set", |near: string, far: string| { return break_at(near, far) })  return p }
+theirs() -> SetRead { s, _bad = live_read.read_set(text_of(their_set()))  return s }
+// The text with `to` for the first `from` after `after`.
+swapped(text: string, after_: string, from: string, to: string) -> string {
+    at = string.index_of(text, after_)
+    rest = string.substring(text, at, string.length(text))
+    k = at + string.index_of(rest, from)
+    return "${string.substring(text, 0, k)}${to}${string.substring(text, k + string.length(from), string.length(text))}"
+}
+one_pad(note: int, choke: int, mode: int, file: string, devices_: int) -> string {
+    d = "<OriginalSimpler Id=\"0\"><On><Manual Value=\"true\"/></On><Player><MultiSampleMap><SampleParts><MultiSamplePart Id=\"0\"><SampleStart Value=\"0\"/><SampleEnd Value=\"23999\"/><SampleRef><FileRef><RelativePathType Value=\"3\"/><RelativePath Value=\"${file}\"/><Path Value=\"/nowhere/${file}\"/></FileRef><DefaultDuration Value=\"48000\"/><DefaultSampleRate Value=\"48000\"/></SampleRef></MultiSamplePart></SampleParts></MultiSampleMap><Reverse><Manual Value=\"true\"/></Reverse></Player><Pitch><TransposeKey><Manual Value=\"3\"/></TransposeKey></Pitch><VolumeAndPan><Volume><Manual Value=\"-6\"/></Volume><Panorama><Manual Value=\"0.2\"/></Panorama><OneShotEnvelope><FadeInTime><Manual Value=\"10\"/></FadeInTime><SustainMode><Manual Value=\"0\"/></SustainMode><FadeOutTime><Manual Value=\"20\"/></FadeOutTime></OneShotEnvelope></VolumeAndPan><Globals><PlaybackMode Value=\"${mode}\"/></Globals></OriginalSimpler>"
+    ds = ""
+    for (i = 0; i < devices_; i++) { ds = "${ds}${d}" }
+    return "<DrumBranch Id=\"0\"><BranchInfo><ReceivingNote Value=\"${128 - note}\"/><ChokeGroup Value=\"${choke}\"/></BranchInfo><DeviceChain><MidiToAudioDeviceChain><Devices>${ds}</Devices></MidiToAudioDeviceChain></DeviceChain><MixerDevice><Speaker><Manual Value=\"true\"/></Speaker><Volume><Manual Value=\"0.5\"/></Volume><Panorama><Manual Value=\"0.1\"/></Panorama></MixerDevice></DrumBranch>"
+}
+of_param(d: Device, id: string) -> float { return model.param_value(d, id, -99.0) }
 
 main() {
     fw = spec.init()
@@ -324,6 +376,132 @@ main() {
             p = song([TrackKind.Instrument])
             p.tracks[0].midi.push(a_clip(8, 3840, 960))
             spec.assert_true(live_plan.bars_end(p) == 7680, "to the end of the bar")
+        }
+    }
+    spec.describe(fw, "opening a Live set") {
+        spec.it("has its tracks, its clips and its loop") callback {
+            p, r = opened(text_of(their_set()))
+            spec.assert_true(p.bpm == 100.0 && p.sig_num == 3 && p.sig_den == 4, "its time")
+            spec.assert_true(p.loop_on && p.loop_start == 7680 && p.loop_end == 23040, "its loop")
+            spec.assert_eq(p.tracks.len, 2, "two tracks")
+            a = p.tracks[0]
+            spec.assert_true(a.name == "Break" && a.gain == 0.5 && a.pan == 0.25 && !a.mute && a.kind == TrackKind.Audio, "the first")
+            c = a.clips[0]
+            spec.assert_true(c.start == 3840 && c.source_offset == 0 && c.source_length == 144000, "its clip: ${c.source_length}")
+            spec.assert_true(c.warp.on && c.warp.markers.len == 3 && c.warp.markers[1].source == 48000 && c.warp.markers[1].beat == 2.0, "and its markers")
+            spec.assert_str_eq(p.assets[0].path, "/s/break.wav", "its file")
+            m = p.tracks[1].midi[0]
+            spec.assert_true(p.tracks[1].mute && m.start == 1920 && m.length == 3840, "the second, turned off")
+            spec.assert_true(m.notes[1].pitch == 64 && m.notes[1].start == 3360 && m.notes[1].length == 480, "a note no longer than its clip")
+            spec.assert_str_eq(live_song.said(r, "Set"), "Opened Set: 2 tracks, 2 clips", "nothing left out")
+        }
+        spec.it("plays seconds where a clip has no time of its own") callback {
+            p, _r = opened(swapped(text_of(their_set()), "<AudioClip", "<IsWarped Value=\"true\"", "<IsWarped Value=\"false\""))
+            c = p.tracks[0].clips[0]
+            spec.assert_true(!c.warp.on && c.source_length == 115200, "4 beats at 100 are 2.4 s")
+        }
+        spec.it("goes round a loop as Live does") callback {
+            Span s = Span { start: 0.0, end_: 10.0, looped: true, from: 1.0, to: 4.0, into: 1.0 }
+            ps = live_song.pieces(s, 1.0)
+            spec.assert_eq(ps.len, 4, "four times")
+            spec.assert_true(ps[0].from == 2.0 && ps[0].to == 4.0 && ps[1].from == 1.0 && ps[1].at == 2.0 && ps[3].to == 3.0 && ps[3].at == 8.0, "first from where it begins, and last as far as it goes")
+            t = theirs()
+            t.tracks[0].sounds[0].span = Span { start: 4.0, end_: 14.0, looped: true, from: 0.0, to: 4.0, into: 0.0 }
+            t.tracks[1].clips[0].span = Span { start: 0.0, end_: 8.0, looped: true, from: 0.0, to: 4.0, into: 0.0 }
+            p = made(t)
+            cs = p.tracks[0].clips
+            spec.assert_true(cs.len == 3 && cs[1].start == 7680 && cs[2].source_length == 48000, "a clip to each round")
+            spec.assert_eq(p.tracks[1].midi[0].notes.len, 4, "and the notes again")
+        }
+        spec.it("keeps the silence before a sound begins") callback {
+            t = theirs()
+            t.tracks[0].sounds[0].span = Span { start: 4.0, end_: 12.0, looped: true, from: -2.0, to: 2.0, into: 0.0 }
+            p = made(t)
+            cs = p.tracks[0].clips
+            spec.assert_true(cs.len == 2 && cs[0].start == 5760 && cs[1].start == 9600 && cs[0].source_length == 48000, "each round")
+        }
+        spec.it("keeps the tempo in a file by markers that are outside it") callback {
+            t = theirs()
+            t.tracks[0].sounds[0].marks[0] = live_read.Beat { at: -1.0, v: -1.0 }
+            t.tracks[0].sounds[0].marks[1] = live_read.Beat { at: 1.0, v: 3.0 }
+            t.tracks[0].sounds[0].marks[2] = live_read.Beat { at: 6.0, v: 8.0 }
+            p = made(t)
+            ms = p.tracks[0].clips[0].warp.markers
+            spec.assert_true(ms.len == 3 && ms[0].source == 0 && ms[0].beat == 1.0 && ms[2].source == 192000 && ms[2].beat == 6.0, "at its edges")
+        }
+        spec.it("stays in time over minutes, by two markers a 32nd of a beat apart") callback {
+            s = their_set()
+            s.bpm = 123.0
+            Beat[] none_ = []
+            s.tracks[0].audio_clips[0].marks = none_
+            s.tracks[0].audio_clips[0].length = 615.0
+            t, _bad = live_read.read_set(text_of(s))
+            p, _r = live_song.song_of(t, "Set", |_n: string, _f: string| { return Found { path: "/s/long.wav", rate: 44100.0, channels: 2, frames: 13230000 } })
+            c = p.tracks[0].clips[0]
+            near(warp.source_at(c.warp, 600.0, 44100.0), 600.0 * 60.0 / 123.0 * 44100.0, 1.0, "at beat 600")
+            long off = model.clip_length(p, c) - 590400
+            spec.assert_true(off >= -1 && off <= 1, "and as long as it was")
+        }
+        spec.it("counts what it leaves out") callback {
+            s = their_set()
+            s.tracks[0].audio_clips[0].relative = "Samples/gone.wav"
+            s.returns.push(SetReturn { name: "Room", on: true, volume: 1.0 })
+            s.tempo.push(Beat { at: 8.0, v: 140.0 })
+            text = swapped(text_of(s), "<Tracks", ">", "><GroupTrack Id=\"900\"/>")
+            p, r = opened(swapped(text, "<MidiTrack", "<Devices />", "<Devices><Eq8 Id=\"0\"/><PluginDevice Id=\"1\"/></Devices>"))
+            spec.assert_true(p.tracks[0].clips.len == 0 && p.assets.len == 0, "no clip without its sound")
+            spec.assert_str_eq(live_song.said(r, "Set"), "Opened Set: 2 tracks, 1 clip. Left out: 1 sample not found, 1 group track, 1 return track, 1 device, 1 plugin, tempo changes", "all of it")
+        }
+        spec.it("has a drum rack as one here") callback {
+            rack = "${one_pad(36, 0, 1, "Samples/break.wav", 1)}${one_pad(37, 1, 0, "Samples/gone.wav", 1)}${one_pad(60, 0, 1, "Samples/break.wav", 1)}${one_pad(38, 0, 1, "Samples/break.wav", 2)}"
+            p, r = opened(swapped(text_of(their_set()), "<MidiTrack", "<Devices />", "<Devices><DrumGroupDevice Id=\"0\"><Branches>${rack}</Branches></DrumGroupDevice></Devices>"))
+            d = p.tracks[1].devices[0]
+            spec.assert_true(d.kind == "drum-rack" && d.samples.len == 1 && d.samples[0].slot == 0 && d.samples[0].asset == p.assets[0].id, "one pad that can be had")
+            spec.assert_str_eq(d.samples[0].name, "break", "by its file's name")
+            near(of_param(d, "p1_gain"), -12.02, 0.01, "its own -6 dB, and the pad's half")
+            near(of_param(d, "p1_pan"), 0.3, 0.000001, "both of its pans")
+            near(of_param(d, "p1_end"), 0.5, 0.000001, "half of the file")
+            near(of_param(d, "p1_fadeIn"), 2.0, 0.001, "10 of its 500 ms")
+            spec.assert_true(of_param(d, "p1_transpose") == 3.0 && of_param(d, "p1_reverse") == 1.0 && of_param(d, "p1_gate") == 0.0, "and the rest")
+            spec.assert_true(r.pads == 2 && r.choked == 1 && r.missing == 1 && r.devices == 0, "the others are counted")
+        }
+        spec.it("shares a file that is named in two ways, and takes no damage from odd numbers") callback {
+            s = their_set()
+            SetAudio again = s.tracks[0].audio_clips[0]
+            again.start = 12.0
+            again.relative = "Elsewhere/break.wav"
+            s.tracks[0].audio_clips.push(again)
+            t, _bad = live_read.read_set(text_of(s))
+            p, _r = live_song.song_of(t, "Set", |_n: string, _f: string| { return break_at("Samples/break.wav", "") })
+            spec.assert_true(p.assets.len == 1 && p.tracks[0].clips.len == 2, "one file")
+            t.bpm = 5000.0
+            t.tracks[0].pan = -99.0
+            t.loop_start = 1.0e290
+            q = made(t)
+            spec.assert_true(q.bpm == 999.0 && q.tracks[0].pan == -1.0 && q.loop_end > q.loop_start, "within reach")
+            nan, _r2 = opened(swapped(text_of(their_set()), "<Volume>", "<Manual Value=\"0.5\"", "<Manual Value=\"NaN\""))
+            spec.assert_true(nan.tracks[0].gain == 1.0, "one that is no number is as if not there")
+        }
+        spec.it("says when a file is no set") callback {
+            _a, b = live_read.read_set("<Other/>")
+            _c, d = live_read.read_set("words")
+            spec.assert_true(b != "" && d != "", "either")
+        }
+    }
+    spec.describe(fw, "a packed file") {
+        spec.it("is unpacked, or had as it is, up to so much") callback {
+            text = text_of(their_set())
+            z, _n, _e = zlib.gzip_deflate(string.bytes(text), 6)
+            a, bad = packed.unpacked(string.bytes(z), string.length(text))
+            spec.assert_true(bad == "" && a == text, "unpacked")
+            b, bad2 = packed.unpacked(string.bytes(text), string.length(text))
+            spec.assert_true(bad2 == "" && b == text, "as it is")
+            _c, much = packed.unpacked(string.bytes(z), string.length(text) - 1)
+            _d, much2 = packed.unpacked(string.bytes(text), string.length(text) - 1)
+            spec.assert_true(much == "it is too large" && much2 == much, "no more than that: ${much}")
+            zb = string.bytes(z)
+            _f, cut = packed.unpacked(zb[0..30], 1000)
+            spec.assert_true(cut != "", "one that is cut short is not")
         }
     }
     return spec.run_summary(fw)

@@ -15,7 +15,7 @@ exports (
     place_clip, split_at, split_at_playhead, duplicate_selected, add_midi_clip, set_send_level, add_return, group_selected, ungroup_selected, set_output, move_track, row_shown, is_folded, toggle_fold, add_device,
     set_param, set_param_norm, set_params, link, unlink, set_link, link_new, said_by, load_preset, step_preset, listen_to, may_listen, page_of, turn_page, band_of, turn_band, laid_out, Laid, layer_of, turn_layer, read_file, make_halves, transients_found, tempo_found, hunt_on, modifiers, Pull, Pulling, view_of, open_device, move_window, measured, toggle_play, rewind, seek, playhead, tap_tempo, tempo_drag, toggle_loop,
     open_menu, close_menu, ask, answer, cancel_ask, rename_track, edit_tempo,
-    new_song, open_song, open_from, save_song, save_as, import_audio, import_at, export_mix, export_stems, export_live, wav_of, mp3_of, export_midi, adopt, title,
+    new_song, open_song, open_from, open_live, save_song, save_as, import_audio, import_at, export_mix, export_stems, export_live, wav_of, mp3_of, export_midi, adopt, title,
     track_now, master_now, bpm_now,  is_automated, put_lane, automate, power_lane, toggle_arm_lanes, toggle_lanes, keep_writing, master_h, open_extras, EXTRA_H,
     snap_ticks, snap_text, snap_to, SNAP_COUNT, tick_to_x, x_to_tick, zoom_by, set_hzoom, set_vzoom, fit_song,
     row_height, row_top, tracks_height, row_at, scroll_rows, asset_sound, hold_sound, note_tool, set_notes, song_folder, now, follow
@@ -30,6 +30,10 @@ import core.groups
 import core.links
 import core.live_check
 import core.live_plan
+import core.live_read
+import core.live_read (SampleRef)
+import core.live_song
+import core.live_song (Found)
 import core.live_plan (Plan)
 import core.live_set
 import core.curves (Dot)
@@ -87,6 +91,7 @@ struct Host {
     read_sound: fn       // |path| -> Sound, 0 frames when it cannot be read
     write_sound: fn      // |path, left, right, frames, rate, bits| -> string, "" or why not: a WAV
     write_mp3: fn        // the same, with kbps for the bits: an MP3
+    read_packed: fn      // |path| -> string: a file, unpacked if it is gzipped, "" when it cannot be had
     write_packed: fn     // |path, text| -> string, "" or why not: gzipped
     write_text: fn       // the same, as it is
     make_folder: fn      // |path| -> string, "" or why not: with those above it
@@ -1133,6 +1138,44 @@ open_from(st: *Studio, dir: string) {
     if lost != "" { say(st, "This port does not know, and would not save: ${lost}") }
     changed(st)
 }
+
+// A song made of an Ableton Live set. Each sound is looked for beside the set, and then
+// where Live last had it.
+struct Fetched { path: string  sound: Sound }
+open_live(st: *Studio) {
+    f = st.host.choose_file
+    string from = call(f, "Open an Ableton Live set")
+    if from == "" { return }
+    g = st.host.read_packed
+    string text = call(g, from)
+    name = path.basename(from)
+    if text == "" { say(st, "${name} could not be read")  changed(st)  return }
+    set, bad = live_read.read_set(text)
+    if bad != "" { say(st, "${name}: ${bad}")  changed(st)  return }
+    dir = path.dirname(from)
+    read = st.host.read_sound
+    got = heap.new(Fetches)
+    title_ = string.substring(name, 0, string.length(name) - string.length(path.extension(name)))
+    p, left = live_song.song_of(set, title_, |near: string, far: string| {
+        string[] ways = []
+        if near != "" { ways.push(path.clean("${dir}/${near}")) }
+        if far != "" { ways.push(far) }
+        for way in ways {
+            for had in got.all { if had.path == way { return _found(way, had.sound) } }
+            Sound snd = call(read, way)
+            if snd.frames > 0 { got.all.push(Fetched { path: way, sound: snd })  return _found(way, snd) }
+        }
+        return Found { frames: 0 }
+    })
+    adopt(st, p, "")
+    for a in p.assets { for had in got.all { if had.path == a.path { hold_sound(st, a.id, had.sound) } } }
+    heap.free(got)
+    make_halves(st)
+    say(st, live_song.said(left, title_))
+    changed(st)
+}
+struct Fetches { all: Fetched[] }
+_found(at: string, s: Sound) -> Found { return Found { path: at, rate: s.rate * 1.0, channels: s.channels, frames: s.frames as long } }
 
 save_song(st: *Studio) {
     if st.folder == "" { save_as(st)  return }
