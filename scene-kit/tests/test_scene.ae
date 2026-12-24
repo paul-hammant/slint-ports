@@ -1,5 +1,6 @@
 // The element tree with no window behind it: where elements land, which area a
 // press reaches, and that a handler may rebuild the surface it was called from.
+import scenekit.paint
 import scenekit.scene
 import scenekit.scene (Surface, element, rectangle, touch_area, clicked, double_clicked,
     right_clicked, dragged, scrolled, clipped, within, surface_of, headless, refresh, press, touch_box,
@@ -166,6 +167,19 @@ main() {
             spec.assert_false(shows(s, "take \"1\""), "not the last build's")
             spec.assert_contains(nodes(s), "take \\\"2\\\"", "quoted for the driver")
         }
+        spec.it("stacks a column's elements, each as wide as it is") callback {
+            tall = 0.0
+            s = headless(200, 200) callback |root: ptr| {
+                col = scene.column(root, 10.0, 5.0, 120.0)
+                within(scene.stacked(col, 24.0)) { touch_area("first") }
+                scene.gap(col, 6.0)
+                within(scene.stacked(col, 30.0)) { touch_area("second") }
+                tall = scene.used_by(col)
+            }
+            x, y, w, h = touch_box(s, "second")
+            spec.assert_true(x == 10.0 && y == 35.0 && w == 120.0 && h == 30.0, "under the first and the gap")
+            spec.assert_true(tall == 60.0, "and how much they take")
+        }
         spec.it("knows what the pointer is over") callback {
             lit = 0
             s = headless(100, 100) callback |root: ptr| {
@@ -177,6 +191,14 @@ main() {
             pointer_move(s, 5.0, 5.0)
             pointer_move(s, 6.0, 6.0)
             spec.assert_eq(lit, 1, "lit once: moving within it builds nothing")
+        }
+    }
+    spec.describe(fw, "a colour") {
+        spec.it("is written and read as hex") callback {
+            spec.assert_str_eq(paint.hex_text(0x3373d1), "3373d1", "written")
+            spec.assert_eq(paint.hex_of(" #3373D1 "), 0x3373d1, "read")
+            spec.assert_eq(paint.hex_of("orange"), -1, "not a colour")
+            spec.assert_eq(paint.hex_of("fff"), -1, "nor a short one")
         }
     }
     return spec.run_summary(fw)

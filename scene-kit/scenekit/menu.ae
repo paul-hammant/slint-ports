@@ -4,10 +4,11 @@
 // click that puts it away. The app owns a Menu, shows one by giving it items and
 // a place, and keeps a surface over its window whose elements are `menu_layer`.
 
-exports ( Menu, MenuItem, Skin, new_menu, item, rule, show, put_away, is_shown, menu_layer, window_xy )
+exports ( Menu, MenuItem, Skin, new_menu, item, rule, show, put_away, is_shown, menu_layer, window_xy, surface_xy )
 
 import scenekit.paint
 import scenekit.scene
+import scenekit.scene (Surface)
 import scenekit.scene (element, rectangle, bordered, text_at, text_in, path_icon, tint, wash, touch_area, clicked, right_clicked, width_of, height_of, hovering)
 import ui
 
@@ -21,9 +22,8 @@ struct Menu {
     window: Widget       // what the layer fills
 }
 
-struct Skin { ground: int  line: int  ink: int  dim: int  hot: int  hot_ink: int  width: float  size: float }
+struct Skin { ground: int  line: int  ink: int  dim: int  hot: int  hot_ink: int  width: float  size: float  row: float }
 
-const ROW: float = 19.5
 const RULE: float = 7.0
 const TICK: string = "M3.5 8.5l3 3 6-7"
 
@@ -61,6 +61,13 @@ window_xy(_ctx: ptr, x: float, y: float) -> (float, float) {
     return x + ox + wx / z, y + oy + wy / z
 }
 
+// Where a surface's corner is in the window, in its units.
+surface_xy(s: *Surface) -> (float, float) {
+    if s.canvas <= 0 { return 0.0, 0.0 }
+    wx, wy, _w, _h = ui.widget_rect(scene.surface_widget(s))
+    return wx / s.z, wy / s.z
+}
+
 // `changed` is || { }, called once the menu is away and before what was picked
 // is told, so that what is picked may show another.
 menu_layer(_ctx: ptr, m: @keep *Menu, k: Skin, changed: @keep fn) {
@@ -72,7 +79,7 @@ menu_layer(_ctx: ptr, m: @keep *Menu, k: Skin, changed: @keep fn) {
         right_clicked() callback |_x: float, _y: float| { put_away(m)  call(changed) }
     }
     tall = 8.0
-    for i in m.items { if i.rule { tall = tall + RULE } else { tall = tall + ROW } }
+    for i in m.items { if i.rule { tall = tall + RULE } else { tall = tall + k.row } }
     // This layer starts under the menu bar, the window's corner above it.
     ox, oy, _ow, _oh = ui.widget_rect(m.window)
     _c, _lx, _ly, z = scene.canvas_of(_ctx)
@@ -92,12 +99,12 @@ menu_layer(_ctx: ptr, m: @keep *Menu, k: Skin, changed: @keep fn) {
                 tint(8.0, at + RULE / 2.0, k.width - 16.0, 0.5, k.ink, 0.12)
                 at = at + RULE
             } else {
-                element(4.0, at, k.width - 8.0, ROW) {
+                element(4.0, at, k.width - 8.0, k.row) {
                     ink = k.ink
-                    if hovering("Menu ${i.label}") { wash(0.0, 0.0, k.width - 8.0, ROW, 4.0, k.hot, 1.0)  ink = k.hot_ink }
-                    if i.on { path_icon(TICK, 5.0, 4.5, 10.0, 1.6, ink) }
-                    text_at(20.0, ROW / 2.0, i.label, k.size, paint.BOLD, ink)
-                    if i.keys != "" { element(0.0, 0.0, k.width - 16.0, ROW) { text_in(i.keys, k.size - 1.2, paint.REGULAR, paint.RIGHT, k.dim) } }
+                    if hovering("Menu ${i.label}") { wash(0.0, 0.0, k.width - 8.0, k.row, 4.0, k.hot, 1.0)  ink = k.hot_ink }
+                    if i.on { path_icon(TICK, 5.0, (k.row - 10.0) / 2.0, 10.0, 1.6, ink) }
+                    text_at(20.0, k.row / 2.0, i.label, k.size, paint.BOLD, ink)
+                    if i.keys != "" { element(0.0, 0.0, k.width - 16.0, k.row) { text_in(i.keys, k.size - 1.2, paint.REGULAR, paint.RIGHT, k.dim) } }
                     id = i.id
                     touch_area("Menu ${i.label}") {
                         clicked() callback {
@@ -108,7 +115,7 @@ menu_layer(_ctx: ptr, m: @keep *Menu, k: Skin, changed: @keep fn) {
                         }
                     }
                 }
-                at = at + ROW
+                at = at + k.row
             }
         }
     }

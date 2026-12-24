@@ -22,7 +22,7 @@
 exports (
     Surface, El, Touch,
     surface, refresh, set_zoom, surface_widget, surface_of, headless,
-    within, element, rectangle, bordered, faded, clipped,
+    within, element, column, stacked, gap, used_by, rectangle, bordered, faded, clipped,
     text_at, text_in, text_elided, path_icon, path_icon_in, image_at, modifiers_of, circle, arc_at, line_at, tint, wash,
     touch_area, clicked, double_clicked, right_clicked, dragged, scrolled,
     width_of, height_of, canvas_of, offset_of, pointer_x, pointer_y, hovering, hovering_here,
@@ -51,6 +51,8 @@ const HEARS_RIGHT: int = 4
 const HEARS_DRAG: int = 8
 const HEARS_SCROLL: int = 16
 
+struct Icon { d: string  path: ptr }
+
 struct Touch {
     label: string
     x: float             // pixels, all four
@@ -75,6 +77,7 @@ struct Surface {
     build: fn            // |root: ptr| { }
     touches: ptr         // std.list of *Touch, back to front
     els: ptr             // std.list of *El
+    icons: Icon[]        // the paths it has drawn: an app has a few dozen
     said: string[]       // the texts of the last build, while a test wants them
     said_at: float[]     // x, y of each
     listening: int       // and whether one does
@@ -100,6 +103,7 @@ struct El {
     w: float             // units
     h: float
     alpha: float
+    used: float          // of its height, by what a column has stacked
     touch: *Touch        // set on a touch_area's element
 }
 
@@ -205,6 +209,7 @@ _el(s: *Surface, x: float, y: float, w: float, h: float, alpha: float) -> *El {
     e.w = w
     e.h = h
     e.alpha = alpha
+    e.used = 0.0
     e.touch = null
     list.add_raw(s.els, e as ptr)
     return e
@@ -224,6 +229,23 @@ within(root: @into ptr) -> ptr { return root }
 
 // An invisible box to place things in.
 element(_ctx: ptr, x: float, y: float, w: float, h: float) -> ptr { return _in(_ctx, x, y, w, h) as ptr }
+
+// A column: `stacked(h)` places each element under the one before, as wide as
+// the column, and `gap` leaves room.
+//
+//     used = used_by(column(0.0, 0.0, 280.0) {
+//         stacked(24.0) { text_in("Transform", 12.0, BOLD, LEFT, 0xffffff) }
+//         stacked(34.0) { … }
+//     })
+column(_ctx: ptr, x: float, y: float, w: float) -> ptr { return _in(_ctx, x, y, w, 0.0) as ptr }
+stacked(_ctx: ptr, h: float) -> ptr {
+    e = _ctx as *El
+    out = _in(_ctx, 0.0, e.used, e.w, h)
+    e.used = e.used + h
+    return out as ptr
+}
+gap(_ctx: ptr, h: float) { e = _ctx as *El  e.used = e.used + h }
+used_by(_ctx: ptr) -> float { e = _ctx as *El  return e.used }
 
 rectangle(_ctx: ptr, x: float, y: float, w: float, h: float, radius: float, hex: int) -> ptr {
     e = _in(_ctx, x, y, w, h)
@@ -313,7 +335,15 @@ path_icon_in(_ctx: ptr, d: string, x: float, y: float, size: float, box: float, 
     e = _ctx as *El
     if e.s.canvas <= 0 { return }
     z = e.s.z
-    paint.svg_path(e.s.canvas, d, e.x + x * z, e.y + y * z, size * z, box, stroke * z, hex, e.alpha)
+    paint.svg_draw(e.s.canvas, _icon(e.s, d), e.x + x * z, e.y + y * z, size * z, box, stroke * z, hex, e.alpha)
+}
+
+// The path `d` as the surface read it the first time.
+_icon(s: *Surface, d: string) -> ptr {
+    for k in s.icons { if k.d == d { return k.path } }
+    path = paint.svg_read(d)
+    s.icons.push(Icon { d: d, path: path })
+    return path
 }
 
 // `iw` x `ih` RGBA pixels, a byte each, stretched over a box. They are copied.
@@ -325,11 +355,11 @@ image_at(_ctx: ptr, x: float, y: float, w: float, h: float, iw: int, ih: int, px
 }
 
 // The modifier keys held: 1 shift, 2 control, 4 alt, 8 command. A test with no
-// window sets `mods`.
-modifiers_of(_ctx: ptr) -> int {
-    e = _ctx as *El
-    if e.s.canvas > 0 { return ui.modifiers() }
-    return e.s.mods
+// window sets `mods`. A handler keeps the surface (surface_of) and not its
+// element, which may be gone by the time it runs.
+modifiers_of(s: *Surface) -> int {
+    if s.canvas > 0 { return ui.modifiers() }
+    return s.mods
 }
 
 circle(_ctx: ptr, cx: float, cy: float, r: float, hex: int) {
