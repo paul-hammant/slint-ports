@@ -1064,9 +1064,14 @@ song_folder(st: *Studio) -> string {
     return st.files_dir
 }
 
-// Show another project: its history begins here.
+// Show another project, whose history begins here. The last one's sounds go with it, and
+// the new one's are held after this.
 adopt(st: *Studio, p: @keep *Project, folder: string) {
     desk.stop(st.desk)
+    Held[] nothing = []
+    st.sounds = nothing
+    if st.hunt != null { heap.free(st.hunt)  st.hunt = null }
+    desk.forget_sounds(st.desk)
     st.doc = document.new_document(p)
     st.folder = folder
     st.clip = 0
@@ -1108,18 +1113,20 @@ open_from(st: *Studio, dir: string) {
     p, err = persist.from_json(text)
     if err != "" { say(st, err)  changed(st)  return }
     missing = 0
+    Held[] found = []
     read = st.host.read_sound
     for (i = 0; i < p.assets.len; i++) {
         a = p.assets[i]
         if a.relative != "" {
             near = "${dir}/${a.relative}"
             Sound s = call(read, near)
-            if s.frames > 0 { hold_sound(st, a.id, s)  p.assets[i].path = near  continue }
+            if s.frames > 0 { found.push(Held { asset: a.id, sound: s })  p.assets[i].path = near  continue }
         }
         Sound far = call(read, a.path)
-        if far.frames > 0 { hold_sound(st, a.id, far) } else { missing = missing + 1 }
+        if far.frames > 0 { found.push(Held { asset: a.id, sound: far }) } else { missing = missing + 1 }
     }
     adopt(st, p, dir)
+    for h in found { hold_sound(st, h.asset, h.sound) }
     make_halves(st)
     lost = persist.left_out(text)
     if missing > 0 { say(st, "${missing} audio files are missing") }
