@@ -3,9 +3,9 @@
 // Ported to Aether from github.com/devicedaw/device at 2988be7.
 //
 // prefs.ae: what is this computer's and not a song's: its microphone, the
-// keyboards not listened to, the count-in. A "name=value" to a line.
+// keyboards not listened to, its folders, its colours. A "name=value" to a line.
 
-exports ( Prefs, new_prefs, read, text, MOST_OFFSET, CARDS )
+exports ( Prefs, INSTRUMENTS, new_prefs, read, text, MOST_OFFSET, CARDS )
 
 import core.taper
 import std.string
@@ -13,6 +13,8 @@ import std.string
 const MOST_OFFSET: float = 100.0
 const CARDS[] = [3, 5, 10, 20]
 const CARD: int = 10
+// What a new instrument track may begin with; the first is the plain synth every one has.
+const INSTRUMENTS[] = ["", "sampler-steam", "pad-sampler", "drum-rack", "synth-v2"]
 
 struct Prefs {
     microphone: string   // its id, "" until one is chosen
@@ -20,10 +22,17 @@ struct Prefs {
     bars: int            // counted in before a recording: 0, 1 or 2
     card: int            // milliseconds the sound card takes at a time, one of CARDS
     light: bool          // the window in light colours
+    mute: bool           // nothing is heard from the microphone
+    in_place: bool       // playing goes on from where it stopped, not from where it last began
+    reopen: bool         // the last song, when this is started
+    last: string         // which that was: its folder
+    songs: string        // where songs are kept, "" for nowhere in particular
+    windows: bool        // an effect that is added has its large window opened
+    instrument: string   // one of INSTRUMENTS
     deaf: string[]       // the ids of the keyboards switched off
 }
 
-new_prefs() -> *Prefs { p = heap.new(Prefs)  p.microphone = ""  p.card = CARD  return p }
+new_prefs() -> *Prefs { p = heap.new(Prefs)  p.microphone = ""  p.last = ""  p.songs = ""  p.instrument = ""  p.card = CARD  return p }
 
 read(s: string) -> *Prefs {
     p = new_prefs()
@@ -39,6 +48,13 @@ read(s: string) -> *Prefs {
             if k == "microphone" { p.microphone = v }
             if k == "keyboard-off" { p.deaf.push(v) }
             if k == "theme" { p.light = v == "light" }
+            if k == "mute-input" { p.mute = v == "yes" }
+            if k == "stop" { p.in_place = v == "in-place" }
+            if k == "reopen" { p.reopen = v == "yes" }
+            if k == "last" { p.last = v }
+            if k == "songs" { p.songs = v }
+            if k == "effect-windows" { p.windows = v == "yes" }
+            if k == "instrument" { for one in INSTRUMENTS { if v == one { p.instrument = one } } }
             if k == "count-in" { n, bad = string.to_int(v)  if bad == "" && n >= 0 && n <= 2 { p.bars = n } }
             if k == "card" { c, bad3 = string.to_int(v)  for ms in CARDS { if bad3 == "" && c == ms { p.card = ms } } }
             if k == "offset" { f, bad2 = string.to_float(v)  if bad2 == "" && f >= -MOST_OFFSET && f <= MOST_OFFSET { p.offset = f } }
@@ -49,6 +65,14 @@ read(s: string) -> *Prefs {
 
 text(p: *Prefs) -> string {
     out = "microphone=${p.microphone}\noffset=${taper.fixed(p.offset, 1)}\ncount-in=${p.bars}\ncard=${p.card}\n"
+    // The rest are said only where they are not as they come.
+    if p.mute { out = "${out}mute-input=yes\n" }
+    if p.in_place { out = "${out}stop=in-place\n" }
+    if p.reopen { out = "${out}reopen=yes\n" }
+    if p.last != "" { out = "${out}last=${p.last}\n" }
+    if p.songs != "" { out = "${out}songs=${p.songs}\n" }
+    if p.windows { out = "${out}effect-windows=yes\n" }
+    if p.instrument != "" { out = "${out}instrument=${p.instrument}\n" }
     if p.light { out = "${out}theme=light\n" }
     for id in p.deaf { out = "${out}keyboard-off=${id}\n" }
     return out

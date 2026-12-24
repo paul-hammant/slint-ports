@@ -1,0 +1,55 @@
+// What can be set, how it is found, and how it is kept.
+import core.devices
+import core.prefs
+import core.settings
+import std.spec
+import std.string
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "looking for a setting") {
+        spec.it("finds it by its name, or by another word for it") callback {
+            spec.assert_true(settings.is_hit(" theme ", "Theme") && settings.is_hit("LIGHT", "Theme"), "either")
+            spec.assert_true(settings.is_hit("crackl", "Buffer size"), "or a part of one")
+            spec.assert_false(settings.is_hit("theme", "Buffer size") || settings.is_hit("", "Theme") || settings.is_hit("theme", "No such"), "and no other")
+        }
+        spec.it("leaves the pages that have any") callback {
+            spec.assert_eq(settings.pages_for("").len, settings.PAGES.len, "all of them for nothing")
+            a = settings.pages_for("microphone")
+            spec.assert_true(a.len == 1 && a[0] == settings.AUDIO, "one")
+            b = settings.pages_for("midi")
+            spec.assert_true(b.len == 1 && b[0] == settings.MIDI, "a page by its own name")
+            spec.assert_eq(settings.pages_for("zzz").len, 0, "or none")
+        }
+        spec.it("has a sentence for each that is explained") callback {
+            for s in settings.SETTINGS { if s.page != settings.SHORTCUTS { spec.assert_true(string.length(settings.help_of(s.label)) > 20, s.label) } }
+            spec.assert_str_eq(settings.help_of("No such"), "", "and none for what there is not")
+        }
+    }
+    spec.describe(fw, "what is kept") {
+        spec.it("comes back as it was") callback {
+            p = prefs.new_prefs()
+            p.microphone = "usb"
+            p.mute = true
+            p.in_place = true
+            p.reopen = true
+            p.last = "/songs/One = Two.dsproj"
+            p.songs = "/songs"
+            p.windows = true
+            p.instrument = "drum-rack"
+            q = prefs.read(prefs.text(p))
+            spec.assert_true(q.microphone == "usb" && q.mute && q.in_place && q.reopen && q.windows, "yes and no")
+            spec.assert_str_eq(q.last, "/songs/One = Two.dsproj", "a folder, whatever is in its name")
+            spec.assert_true(q.songs == "/songs" && q.instrument == "drum-rack", "and the rest")
+        }
+        spec.it("is as it comes where nothing was said, or nothing that is known") callback {
+            q = prefs.read("instrument=kazoo\nstop=sometimes\nwhat\n=\n")
+            spec.assert_true(q.instrument == "" && !q.in_place && !q.reopen && !q.mute && !q.windows && q.card == 10, "as it comes")
+            spec.assert_true(string.contains(prefs.text(q), "stop=") == 0, "and is not written")
+        }
+        spec.it("names instruments that there are") callback {
+            for k in prefs.INSTRUMENTS { if k != "" { spec.assert_true(devices.is_instrument(devices.find(k)), k) } }
+        }
+    }
+    return spec.run_summary(fw)
+}

@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// settings.ae: what can be set, by the page it is on: what each is called, what else might
+// be typed to find it, and a sentence about it.
+
+exports ( Setting, PAGES, GENERAL, AUDIO, MIDI, SHORTCUTS, SETTINGS, help_of, is_hit, pages_for )
+
+import std.string
+
+const GENERAL: int = 0
+const AUDIO: int = 1
+const MIDI: int = 2
+const SHORTCUTS: int = 3
+const PAGES[] = ["General", "Audio", "MIDI", "Shortcuts"]
+
+// `words` has ", " between them.
+struct Setting { page: int  label: string  words: string  help: string }
+
+const SETTINGS[] = [
+    Setting { page: GENERAL, label: "Always load last session", words: "startup, launch, reopen, open, session", help: "Reopens the project you last had open when Device starts." },
+    Setting { page: GENERAL, label: "Projects folder", words: "folder, save, location, directory", help: "Where Open and Save start looking." },
+    Setting { page: GENERAL, label: "Playhead on stop", words: "transport, stop, return to start, stop in place", help: "Whether playing again starts where it last began or where it stopped." },
+    Setting { page: GENERAL, label: "Theme", words: "appearance, light, dark, mode, colours, colors", help: "Shows Device in its dark or its light colours." },
+    Setting { page: GENERAL, label: "Auto-show effect windows", words: "plugin windows, device window, open", help: "Opens an effect's large window as soon as you add it to a track." },
+    Setting { page: AUDIO, label: "Input device", words: "microphone, mic, interface, sound card, recording", help: "The interface or microphone that audio tracks record from." },
+    Setting { page: AUDIO, label: "Mute audio input", words: "microphone, mic, feedback, recording", help: "Silences every audio input, for example to stop a laptop microphone feeding back." },
+    Setting { page: AUDIO, label: "Buffer size", words: "latency, samples, dropouts, crackles, glitches, sound card", help: "Smaller buffers respond faster but use more CPU; raise it if playback crackles." },
+    Setting { page: AUDIO, label: "Recording offset", words: "latency, calibration, late, early, takes, timing", help: "Moves takes earlier (positive) or later, for interfaces that report their latency wrongly." },
+    Setting { page: MIDI, label: "Default instrument", words: "synth, sampler, drum rack, new track", help: "The instrument that new instrument tracks start with." },
+    Setting { page: MIDI, label: "MIDI inputs", words: "keyboard, controller, midi device", help: "Keyboards and controllers Device listens to; switch one off to ignore it." },
+    Setting { page: SHORTCUTS, label: "Preset", words: "keys, keyboard, key commands, keymap, other app", help: "" },
+    Setting { page: SHORTCUTS, label: "Reset to defaults", words: "keys, keyboard, shortcuts, restore", help: "" }
+]
+
+help_of(label: string) -> string { for s in SETTINGS { if s.label == label { return s.help } } return "" }
+
+_plain(typed: string) -> string { return string.to_lower(string.trim(typed)) }
+_hit(s: Setting, q: string) -> bool { return string.contains(string.to_lower(s.label), q) == 1 || string.contains(s.words, q) == 1 }
+
+// Whether what is typed finds the setting of that name; nothing typed finds none.
+is_hit(typed: string, label: string) -> bool {
+    q = _plain(typed)
+    if q == "" { return false }
+    for s in SETTINGS { if s.label == label && _hit(s, q) { return true } }
+    return false
+}
+// The pages with anything that it finds, or whose own name it is in: all, while there is nothing typed.
+pages_for(typed: string) -> int[] {
+    int[] out = []
+    q = _plain(typed)
+    for (i = 0; i < PAGES.len; i++) {
+        found = q == "" || string.contains(string.to_lower(PAGES[i]), q) == 1
+        for s in SETTINGS { if !found && s.page == i { found = _hit(s, q) } }
+        if found { out.push(i) }
+    }
+    return out
+}
