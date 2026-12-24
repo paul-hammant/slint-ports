@@ -4,6 +4,7 @@
 #include "../analysis/contract_eval.h"
 #include "codegen_internal.h"
 #include "../analysis/sandbox_trust.h"
+#include "../analysis/slice_own.h"
 #include "../analysis/typechecker.h"
 #include "../aether_defines.h"
 #include "../aether_error.h"
@@ -666,6 +667,38 @@ static int string_arg_held(CodeGenerator* gen, ASTNode* arg) {
     return string_reads_place(gen, arg);
 }
 
+/* Is `e` read with no effect and no temporary: a name, a literal, a field or
+ * an element of one, or arithmetic over them? */
+static int reads_plainly(CodeGenerator* gen, ASTNode* e) {
+    if (!e) return 1;
+    switch (e->type) {
+        case AST_IDENTIFIER:
+            return !module_string_var_read(gen, e) && !module_slice_var_read(gen, e);
+        case AST_LITERAL: case AST_ARRAY_ACCESS: case AST_MEMBER_ACCESS:
+            break;
+        case AST_BINARY_EXPRESSION:
+            if (!e->value || strcmp(e->value, "=") == 0) return 0;
+            break;
+        default:
+            return 0;
+    }
+    for (int i = 0; i < e->child_count; i++)
+        if (!reads_plainly(gen, e->children[i])) return 0;
+    return 1;
+}
+
+/* #4188: `string.length(words[i])`: may a string read from a place be lent to
+ * the call with no reference? The callee only reads it and runs nothing of the
+ * program's (c_only_reads_strings), and no other argument does either, so
+ * nothing stores into the place before the call is done with it. */
+static int lent_in_place(CodeGenerator* gen, ASTNode* call, const char* func_name, int first_arg) {
+    if (!func_name || !c_only_reads_strings(call_c_name(gen, func_name))) return 0;
+    if (find_function_definition_by_name(gen->program, codegen_normalise_callee(func_name))) return 0;
+    for (int i = first_arg; i < call->child_count; i++)
+        if (!reads_plainly(gen, call->children[i])) return 0;
+    return 1;
+}
+
 /* Room for one more hoisted argument: the slots double onto the heap once
  * the wrap's own are full. */
 static void arg_drain_room(ArgDrainWrap* w) {
@@ -743,6 +776,7 @@ static void arg_drain_select(CodeGenerator* gen, ASTNode* expr, int first_arg,
         /* A callee that frees or keeps its argument takes the place's own
          * reference, so a hold of it would be what it takes instead. */
         if (mode == ARG_SEL_CALL && string_arg_held(gen, arg) && borrowed) {
+            if (lent_in_place(gen, expr, func_name, first_arg)) continue;
             if (!arg_drain_lookup(arg)) {
                 w->closure[w->count] = 0;
                 w->held[w->count] = 1;
@@ -3841,9 +3875,7 @@ static int is_written_through(ASTNode* node, const char* name) {
     ASTNode* target = NULL;
     if ((node->type == AST_BINARY_EXPRESSION && is_assignment_op(node->value)) ||
         node->type == AST_ASSIGNMENT) {
-        /* A struct literal's field is an AST_ASSIGNMENT of one child, its
-         * value: `Out { v: k.a }` reads `k` and writes nothing. */
-        target = node->child_count >= 2 ? node->children[0] : NULL;
+        target = node->child_count >= 1 ? node->children[0] : NULL;
     } else if (node->type == AST_UNARY_EXPRESSION && node->value && node->child_count == 1 &&
                (strcmp(node->value, "++") == 0 || strcmp(node->value, "--") == 0)) {
         target = node->children[0];
@@ -4556,46 +4588,6 @@ static void quote_add_closure_captures(CodeGenerator* gen) {
     }
 }
 
-/* The other way from promote_up_from: a name in a cell, because a closure
- * writes it, is in that cell in a sibling closure too, and in every closure
- * within that. One that captures it only to hand it on to a closure of its own
- * holds a `T*`, and has to tell that one so: told nothing, it gave a `T*` to an
- * environment with a slot for a `T`, which did not compile. */
-static void promote_down(CodeGenerator* gen) {
-    int changed = 1;
-    while (changed) {
-        changed = 0;
-        for (int ci = 0; ci < gen->closure_count; ci++) {
-            const char* parent = gen->closures[ci].parent_func;
-            if (!parent || strncmp(parent, "__closure_", 10) != 0) continue;
-            ASTNode* pnode = find_closure_by_name(gen->program, parent);
-            if (!pnode) continue;
-            const char* up = find_enclosing_scope_name(gen->program, NULL, pnode);
-            char** above = NULL;
-            char** here = NULL;
-            int above_count = 0, here_count = 0;
-            get_promoted_names_for_func(gen, up, &above, &above_count);
-            if (above_count == 0) continue;
-            for (int j = 0; j < gen->closures[ci].capture_count; j++) {
-                const char* cap = gen->closures[ci].captures[j];
-                if (!cap || is_closure_param(pnode, cap) ||
-                    subtree_declares(last_block_child(pnode), cap)) continue;
-                int in_cell = 0, known = 0;
-                get_promoted_names_for_func(gen, up, &above, &above_count);
-                for (int p = 0; p < above_count; p++)
-                    if (strcmp(above[p], cap) == 0) in_cell = 1;
-                if (!in_cell) continue;
-                get_promoted_names_for_func(gen, parent, &here, &here_count);
-                for (int p = 0; p < here_count; p++)
-                    if (strcmp(here[p], cap) == 0) known = 1;
-                if (known) continue;
-                add_promoted_name(gen, parent, cap);
-                changed = 1;
-            }
-        }
-    }
-}
-
 static void quote_promote_captures(CodeGenerator* gen) {
     for (int qi = 0; qi < quote_count(); qi++) {
         QuoteInfo* q = quote_at(qi);
@@ -4620,7 +4612,6 @@ void discover_closures(CodeGenerator* gen, ASTNode* node) {
     quote_promote_captures(gen);
     // Fourth pass: compute which captures need heap promotion per function.
     compute_promoted_captures(gen);
-    promote_down(gen);
 }
 
 // Find the enclosing AST_ACTOR_DEFINITION that contains `arm_node`.
@@ -6169,6 +6160,7 @@ const char* call_c_name(CodeGenerator* gen, const char* func_name) {
     if (gen && gen->program) {
         ASTNode* def = find_function_definition_by_name(gen->program, codegen_normalise_callee(func_name));
         if (def && fn_inline_split(def)) return fn_inline_body_name(def);
+        if (def && fn_own_body_split(gen, def)) return fn_own_body_name(def);   /* #4187 */
     }
     /* #2664: a @c_callback function is the C symbol its annotation binds
      * (#235), whatever it is called by: its own name, or `mod.f` from a
