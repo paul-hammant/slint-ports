@@ -22,6 +22,7 @@ struct Transport {
     next: long           // the next frame to make
     origin: long         // where play was pressed
     ahead_ms: int        // how far ahead it keeps: less is sooner heard, and sooner dry
+    block: int           // and how many frames it makes at a time
     pushed: long         // frames pushed since the beginning of things
     began: long          // and when play was pressed
     rounds: long[]       // and each time since that it went round the loop
@@ -37,6 +38,7 @@ new_transport(rate: int, out: @keep Output, fill: @keep fn) -> *Transport {
     t.out = out
     t.fill = fill
     t.ahead_ms = AHEAD_MS
+    t.block = BLOCK
     return t
 }
 
@@ -101,7 +103,7 @@ pump(t: *Transport) {
     fill = t.fill
     int held = call(q)
     while held < want {
-        n = BLOCK
+        n = t.block
         inside = t.looping && t.next >= t.a && t.next < t.b
         if inside && t.next + n > t.b { n = (t.b - t.next) as int }
         took = _push(t, n, |k: int, l: float[], r: float[]| { call(fill, t.next, k, l, r) })
@@ -122,7 +124,7 @@ idle(t: *Transport, make_: fn) {
     q = t.out.queued
     int held = call(q)
     while held < want {
-        took = _push(t, BLOCK, make_)
+        took = _push(t, t.block, make_)
         if took <= 0 { return }
         t.pushed = t.pushed + took
         held = held + took

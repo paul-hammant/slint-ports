@@ -26,6 +26,8 @@ A change made here is a commit of its own after that one, so
   `stream_heard_at` and `capture_taken_at`, which say what was being played as each
   captured frame was heard. `test_audio_capture.ae` plays clicks and finds them where
   there is a loopback.
+  `set_period` chooses how much the device asks for at a time, so how soon it is heard.
+- **aether, `std/sync`**: `mutex_new`, `mutex_lock`, `mutex_unlock`, `mutex_free`.
 - **aether, `contrib/midi`** (new): MIDI inputs by the ALSA sequencer, each message
   with the time it came. `fake_seq.c` is a keyboard for tests.
 - **aether-ui, `backend/aether_ui_gtk4.c`**: a file dialog takes the answer a driver has
