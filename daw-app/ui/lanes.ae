@@ -21,7 +21,7 @@ import scenekit.menu (MenuItem)
 import scenekit.paint
 import scenekit.scene
 import scenekit.scene (element, clipped, within, rectangle, bordered, text_at, text_in, text_elided, path_icon, circle, line_at, tint,
-    touch_area, clicked, double_clicked, right_clicked, dragged, width_of, height_of, hovering)
+    touch_area, clicked, double_clicked, right_clicked, dragged, moved_over, width_of, height_of, hovering)
 import ui.auto
 import ui.auto (Auto, Row, Doing)
 import ui.chaining
@@ -102,6 +102,7 @@ draw_row(_ctx: ptr, st: *Studio, row: Row, w: float) {
         else if row.track > 0 { tint(0.0, 0.0, w, row.h, 0x17181a, 0.672) }
         else { tint(0.0, 0.0, w, row.h, tokens.LANE, 1.0) }
         _line(st, row, l, w, ink)
+        under = scene.hovering(_name(st, row)) && st.auto.over >= 0
         chosen = auto.selected_in(st.auto, row.track, row.target)
         for (i = 0; i < l.points.len; i++) {
             x = studio.tick_to_x(st, l.points[i].at)
@@ -111,7 +112,7 @@ draw_row(_ctx: ptr, st: *Studio, row: Row, w: float) {
                 picked = false
                 for k in chosen { if k == i { picked = true } }
                 if picked { circle(x, y, 2.3, tokens.WHITE) } else { circle(x, y, 1.9, 0x17181a) }
-                if picked && chosen.len == 1 { _readout(row, x, y, l.points[i].value, bright) }
+                if (picked && chosen.len == 1) || (under && st.auto.over == i) { _readout(row, x, y, l.points[i].value, bright) }
             }
         }
         // What it is at the left of the view, just over the line.
@@ -133,6 +134,10 @@ draw_row(_ctx: ptr, st: *Studio, row: Row, w: float) {
         touch_area(_name(st, row)) {
             dragged() callback |phase: int, x: float, y: float| { _gesture(st, row, phase, x, y) }
             double_clicked() callback { _double(st, row) }
+            moved_over() callback |x: float, y: float| {
+                i = _point_near(st, row, l, x, y)
+                if i != st.auto.over { st.auto.over = i  studio.changed(st) }
+            }
             right_clicked() callback |x: float, y: float| { if row.target.what == What.Tempo { _tempo_menu(st, row, x, y, mx + x, my + y) } }
         }
     }
@@ -486,6 +491,7 @@ lane_pill(_ctx: ptr, st: *Studio, x: float, y: float, w: float, track: long, t: 
 _pick_group(st: *Studio, track: long, extra: int, x: float, y: float) {
     ts = automation.targets_of(st.doc.project, track)
     MenuItem[] items = []
+    if track > 0 { items.push(menu.item(SEARCH, "Search…", "", false))  items.push(menu.rule()) }
     if track == 0 {
         now = auto.shown_on(st.auto, 0)
         items.push(menu.item(0, "Song › Tempo", "", now.what == What.Tempo))
@@ -499,20 +505,60 @@ _pick_group(st: *Studio, track: long, extra: int, x: float, y: float) {
         if group != last { items.push(menu.item(i, "${automation.category_of(ts[i])} ›", "", false)) }
         last = group
     }
-    studio.open_menu(st, items, x, y) callback |i: int| { _pick_param(st, track, extra, ts[i], x, y) }
+    studio.open_menu(st, items, x, y) callback |i: int| {
+        if i == SEARCH { _search(st, track, extra, x, y)  return }
+        _pick_param(st, track, extra, ts[i], x, y)
+    }
+}
+
+const SEARCH: int = -2
+const FOUND_MOST: int = 14
+const MANY: int = 40                 // more of a device than this are first chosen by their page
+
+// By a part of its name, or of whose it is.
+_search(st: *Studio, track: long, extra: int, x: float, y: float) {
+    studio.ask(st, "Find a parameter", "") callback |text: string| {
+        found = automation.matching(st.doc.project, track, text, FOUND_MOST)
+        if found.len == 0 { studio.say(st, "No matching parameters")  studio.changed(st)  return }
+        now = _shown_in(st, track, extra)
+        MenuItem[] items = []
+        for (i = 0; i < found.len; i++) { items.push(menu.item(i, "${automation.category_of(found[i])} › ${automation.name_of(found[i])}", "", automation.same(found[i], now))) }
+        studio.open_menu(st, items, x, y) callback |i: int| { _show_in(st, track, extra, found[i]) }
+    }
+}
+
+// What a row shows, and to have it show another.
+_shown_in(st: *Studio, track: long, extra: int) -> Target {
+    if extra >= 0 { have = auto.extras_of(st.auto, st.doc.project, track)  if extra < have.len { return have[extra] } }
+    return auto.shown_on(st.auto, track)
+}
+_show_in(st: *Studio, track: long, extra: int, t: Target) {
+    if extra < 0 { studio.automate(st, track, t) } else { auto.swap_extra(st.auto, st.doc.project, track, extra, t)  studio.changed(st) }
 }
 
 _pick_param(st: *Studio, track: long, extra: int, first: Target, x: float, y: float) {
-    ts = automation.targets_of(st.doc.project, track)
-    now = auto.shown_on(st.auto, track)
-    if extra >= 0 { have = auto.extras_of(st.auto, st.doc.project, track)  if extra < have.len { now = have[extra] } }
+    all = automation.targets_of(st.doc.project, track)
+    Target[] ts = []
+    for t in all { if automation.category_of(t) == automation.category_of(first) && t.device == first.device { ts.push(t) } }
+    if ts.len <= MANY { _pick_of(st, track, extra, ts, x, y)  return }
     MenuItem[] items = []
+    last = ""
     for (i = 0; i < ts.len; i++) {
-        if automation.category_of(ts[i]) == automation.category_of(first) && ts[i].device == first.device { items.push(menu.item(i, automation.name_of(ts[i]), "", automation.same(ts[i], now))) }
+        page = automation.page_of(ts[i])
+        if page != last { items.push(menu.item(i, "${page} ›", "", false)) }
+        last = page
     }
     studio.open_menu(st, items, x, y) callback |i: int| {
-        if extra < 0 { studio.automate(st, track, ts[i]) } else { auto.swap_extra(st.auto, st.doc.project, track, extra, ts[i])  studio.changed(st) }
+        Target[] some = []
+        for t in ts { if automation.page_of(t) == automation.page_of(ts[i]) { some.push(t) } }
+        _pick_of(st, track, extra, some, x, y)
     }
+}
+_pick_of(st: *Studio, track: long, extra: int, ts: @keep Target[], x: float, y: float) {
+    now = _shown_in(st, track, extra)
+    MenuItem[] items = []
+    for (i = 0; i < ts.len; i++) { items.push(menu.item(i, automation.name_of(ts[i]), "", automation.same(ts[i], now))) }
+    studio.open_menu(st, items, x, y) callback |i: int| { _show_in(st, track, extra, ts[i]) }
 }
 
 _row_menu(st: *Studio, track: long, t: Target, extra: int, x: float, y: float) {

@@ -27,7 +27,8 @@ AGPL-3.0-or-later, see [LICENSE](LICENSE). The Inter typeface is under the
 - Automation: lanes for a track's volume, pan, mute, trim, width and mono, the synth's
   cutoff, resonance and output, every device parameter and its switch, and the master's
   volume. Click the line for a point, drag it, Shift-drag to bend, box, or draw with the
-  pencil (`B`); `A` shows the lanes, and a control's right click offers its own. Controls
+  pencil (`B`); `A` shows the lanes, and a control's right click offers its own; the choice of one has a
+  search. Controls
   follow their lanes, and with Automation arm on, moving one while the song plays writes it.
 - Tempo changes along the song: in the master's row choose Song › Tempo. A point holds its
   tempo, or by its right click ramps to the next. They are marked on the ruler, and the
@@ -84,11 +85,9 @@ AGPL-3.0-or-later, see [LICENSE](LICENSE). The Inter typeface is under the
 
 ## Not ported
 
-Choosing a keyboard or channel for a
-track; MIDI on other than Linux; AU, VST3 and CLAP plugins; the large windows the character
+MIDI on other than Linux; AU, VST3 and CLAP plugins; the large windows the character
 devices, the spectrum and the shaper open into, with their meters; automation of a shaper's
-points; a search in the choice of a
-lane, and the value of a point under the pointer; groups and warping; Smart Fill, the
+points; groups and warping; Smart Fill, the
 assistant and MCP; MP3 and Ableton export; the settings panel and the light
 theme.
 

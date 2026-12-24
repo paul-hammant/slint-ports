@@ -11,7 +11,7 @@ exports (
     VOLUME_MIN, VOLUME_MAX, target, tempo_target, tempo_points, on_target, synth_target, param_target, same, key_of, category_of, name_of,
     range_of, is_stepped, is_log, shape, holds, between, value_at, is_active, find_lane, lane_of, db_of, within, fault, repair, points_fault,
     norm_of, value_of, text_of, hue_of, GREY, value_now, static_value, track_at, master_at, any_active,
-    thin, touch_merge, freehand, with_point, without, targets_of, MOST_TICKS
+    thin, touch_merge, freehand, with_point, without, targets_of, matching, page_of, MOST_TICKS
 )
 
 import core.devices
@@ -118,6 +118,28 @@ name_of(t: Target) -> string {
 }
 _synth_name(param: string) -> string { i = _synth_index(param)  if i < 0 { return param } return SYNTH_NAMES[i] }
 _param_name(t: Target) -> string { r, ok = _def(t)  if ok { return devices.full_label(r) } return t.param }
+
+// Which of its device's pages it is on, as far as one is numbered by a few.
+page_of(t: Target) -> string {
+    if t.what != What.Builtin { return "Device" }
+    r, ok = _def(t)
+    if !ok || r.page == "" { return "Device" }
+    n = devices.page_number(r)
+    if n == 0 || devices.page_bands(devices.find(t.kind), devices.page_name(r)) > 16 { return devices.page_name(r) }
+    return "${devices.page_name(r)} ${n}"
+}
+
+// Those of a track with `text` in their name or in whose they are, `most` of them.
+matching(p: *Project, track: long, text: string, most: int) -> Target[] {
+    Target[] out = []
+    want = string.to_lower(string.trim(text))
+    if want == "" { return out }
+    for t in targets_of(p, track) {
+        if out.len == most { break }
+        if string.contains(string.to_lower(name_of(t)), want) == 1 || string.contains(string.to_lower(category_of(t)), want) == 1 { out.push(t) }
+    }
+    return out
+}
 
 range_of(t: Target) -> (float, float) {
     if t.what == What.Volume { return VOLUME_MIN, VOLUME_MAX }
