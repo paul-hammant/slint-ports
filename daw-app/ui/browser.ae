@@ -11,10 +11,12 @@ import scenekit.paint
 import scenekit.scene
 import scenekit.scene (within, element, clipped, text_at, text_in, text_elided, path_icon, tint, wash, bordered,
     touch_area, clicked, double_clicked, scrolled, width_of, height_of, hovering)
+import core.chains
 import core.devices
 import core.model (TrackKind)
 import std.math
 import std.string
+import ui.chaining
 import ui.icons
 import ui.sampling
 import ui.studio
@@ -25,7 +27,7 @@ import ui.widgets (panel, text_button)
 
 struct FileRow { name: string  path: string  folder: bool }
 
-const TABS[] = ["Instruments", "Effects"]
+const TABS[] = ["Instruments", "Effects", "Chains"]
 
 // `list` is || -> FileRow[], the folder shown in Files.
 browser(_ctx: ptr, st: *Studio, list: @keep fn) {
@@ -44,8 +46,8 @@ _matches(st: *Studio, name: string) -> bool {
 }
 
 _devices(_ctx: ptr, st: *Studio, w: float, h: float) {
-    for (i = 0; i < 2; i++) {
-        text_button(_ctx, 10.0 + i * 68.0, 67.0, 62.0, 14.0, TABS[i], 9.35, st.browser_tab == i, TABS[i]) callback { st.browser_tab = i  studio.changed(st) }
+    for (i = 0; i < TABS.len; i++) {
+        text_button(_ctx, 10.0 + i * 68.0, 67.0, 62.0, 14.0, TABS[i], 9.35, st.browser_tab == i, TABS[i]) callback { st.browser_tab = i  st.effects_y = 0.0  studio.changed(st) }
         if st.browser_tab == i { tint(_ctx, 10.0 + i * 68.0, 82.5, 54.0 - i * 20.0, 1.7, tokens.WHITE, 1.0) }
     }
     tint(_ctx, 0.0, 84.0, w, 0.5, tokens.SEPARATOR, 1.0)
@@ -68,10 +70,52 @@ _devices(_ctx: ptr, st: *Studio, w: float, h: float) {
         if shown == 0 { _nothing(_ctx, w) }
         return
     }
-    clipped(_ctx, 0.0, 85.0, w, h - 86.0) callback |box: ptr| { within(box) { _effects(st, w) } }
+    clipped(_ctx, 0.0, 85.0, w, h - 86.0) callback |box: ptr| { within(box) { if st.browser_tab == 1 { _effects(st, w) } else { _chains(st, w) } } }
 }
 
 // Every effect under its group: more of them than there is room for.
+// Chains ready to be used, the user's own first; onto the selected track.
+_chains(_ctx: ptr, st: *Studio, w: float) {
+    ks = chaining.kept_chains(st)
+    touch_area(_ctx, "Chain list") {
+        scrolled() callback |_dx: float, dy: float| {
+            st.effects_y = math.max_float(0.0, math.min_float(st.effects_y + dy * 20.0, (ks.len + chains.chain_count()) * 20.0))
+            studio.changed(st)
+        }
+    }
+    y = 5.0
+    if st.search == "" { y = 5.0 - st.effects_y }
+    shown = 0
+    for (k = 0; k < ks.len; k++) {
+        if _matches(st, ks[k].name) {
+            if shown == 0 { _folder(_ctx, y, "My Chains")  y = y + 20.0 }
+            _row(_ctx, w, y, ks[k].name, icons.EFFECT, 1, "My chain ${ks[k].name}") callback { chaining.add_kept(st, k) }
+            y = y + 20.0
+            shown = shown + 1
+        }
+    }
+    for (g = 0; g < chains.chain_count(); g++) {
+        first = true
+        for (k = 0; k < g; k++) { if chains.folder_of(k) == chains.folder_of(g) { first = false } }
+        if !first { continue }
+        headed = false
+        for (k = g; k < chains.chain_count(); k++) {
+            name = chains.chain_name(k)
+            if chains.folder_of(k) == chains.folder_of(g) && _matches(st, name) {
+                if !headed { _folder(_ctx, y, chains.folder_of(g))  y = y + 20.0  headed = true }
+                _row(_ctx, w, y, name, icons.EFFECT, 1, "Chain ${name}") callback { chaining.add_made(st, k) }
+                y = y + 20.0
+                shown = shown + 1
+            }
+        }
+    }
+    if shown == 0 { element(_ctx, 0.0, 25.0, w, 16.0) { text_in("Nothing by that name", 9.35, paint.BOLD, paint.CENTER, 0x81838a) } }
+}
+_folder(_ctx: ptr, y: float, name: string) {
+    path_icon(_ctx, icons.FOLDER, 12.0, y + 3.0, 12.0, 1.2, tokens.TERTIARY)
+    text_at(_ctx, 30.0, y + 9.0, name, 9.5, paint.BOLD, tokens.TEXT)
+}
+
 _effects(_ctx: ptr, st: *Studio, w: float) {
     touch_area(_ctx, "Effect list") {
         scrolled() callback |_dx: float, dy: float| {
@@ -95,8 +139,7 @@ _effects(_ctx: ptr, st: *Studio, w: float) {
                 name = devices.name_of(k)
                 if devices.group_of(k) == group && _matches(st, name) {
                     if !headed {
-                        path_icon(_ctx, icons.FOLDER, 12.0, y + 3.0, 12.0, 1.2, tokens.TERTIARY)
-                        text_at(_ctx, 30.0, y + 9.0, group, 9.5, paint.BOLD, tokens.TEXT)
+                        _folder(_ctx, y, group)
                         y = y + 20.0
                         headed = true
                     }

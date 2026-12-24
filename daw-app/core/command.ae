@@ -13,7 +13,7 @@ exports (
     AddClip, RemoveClip, MoveClip, TrimClip, SetClipEnabled, SetClipGain, SetClipTake, SetClipFades,
     AddMidiClip, RemoveMidiClip, MoveMidiClip, ResizeMidiClip, SetMidiNotes,
     SetTempo, SetTempoMap, SetTimeSignature, SetLoop, SetProjectKey, SetSynth,
-    AddDevice, RemoveDevice, MoveDevice, SetDeviceEnabled, SetDeviceParam, SetDeviceParams, SetDeviceKey, SetDeviceLinks, SetDeviceSample, SetSend, ClearSend, SetLane, Batch,
+    AddDevice, RemoveDevice, MoveDevice, SetDeviceEnabled, SetDeviceParam, SetDeviceParams, SetDeviceKey, SetDeviceLinks, SetDeviceSample, SetDeviceChain, SetDeviceNames, SetSend, ClearSend, SetLane, Batch,
     Flag, apply, label, coalesce_key, split_clip, duplicate_track, delete_clip, move_clip, MIN_CLIP
 )
 
@@ -83,6 +83,10 @@ struct SetDeviceKey { device: long  key: long }
 struct SetDeviceLinks { device: long  links: Link[] }
 // A sound in one of its slots, or none.
 struct SetDeviceSample { device: long  slot: int  there: bool  sample: Sample }
+// The chain it is in, by the head's id, or none.
+struct SetDeviceChain { device: long  chain: long }
+// What it is called, and a head's macros.
+struct SetDeviceNames { device: long  label: string  macros: string[] }
 struct SetSend { track: long  target: long  level: float }
 struct ClearSend { track: long  target: long }
 // A target's lane of automation, on a track or the master (0): there, or gone.
@@ -97,7 +101,7 @@ type Command = AddTrack | RemoveTrack | RenameTrack | MoveTrack | SetTrackColor
     | AddClip | RemoveClip | MoveClip | TrimClip | SetClipEnabled | SetClipGain | SetClipTake | SetClipFades
     | AddMidiClip | RemoveMidiClip | MoveMidiClip | ResizeMidiClip | SetMidiNotes
     | SetTempo | SetTempoMap | SetTimeSignature | SetLoop | SetProjectKey | SetSynth
-    | AddDevice | RemoveDevice | MoveDevice | SetDeviceEnabled | SetDeviceParam | SetDeviceParams | SetDeviceKey | SetDeviceLinks | SetDeviceSample
+    | AddDevice | RemoveDevice | MoveDevice | SetDeviceEnabled | SetDeviceParam | SetDeviceParams | SetDeviceKey | SetDeviceLinks | SetDeviceSample | SetDeviceChain | SetDeviceNames
     | SetSend | ClearSend | SetLane | Batch
 
 // What Edit > Undo calls it.
@@ -150,6 +154,8 @@ label(c: Command) -> string {
         SetDeviceKey -> "Sidechain Change"
         SetDeviceLinks -> "Modulation Change"
         SetDeviceSample -> _sample_label(c)
+        SetDeviceChain -> _chain_label(c)
+        SetDeviceNames -> "Rename Device"
         SetSend -> "Send Level Change"
         ClearSend -> "Remove Send"
         SetLane -> _lane_label(c)
@@ -157,6 +163,7 @@ label(c: Command) -> string {
     }
 }
 
+_chain_label(c: SetDeviceChain) -> string { if c.chain != 0 { return "Move Effect into Chain" } return "Remove Effect from Chain" }
 _sample_label(c: SetDeviceSample) -> string { if c.there { return "Sample Change" } return "Remove Sample" }
 _flag_label(f: Flag, on: bool) -> string {
     if f == Flag.Mute { if on { return "Mute Track" } return "Unmute Track" }
@@ -270,6 +277,8 @@ apply(p: *Project, c: Command) -> Command! {
         SetDeviceKey -> { return _set_device_key(p, c) }
         SetDeviceLinks -> { return _set_device_links(p, c) }
         SetDeviceSample -> { return _set_device_sample(p, c) }
+        SetDeviceChain -> { return _set_device_chain(p, c) }
+        SetDeviceNames -> { return _set_device_names(p, c) }
         SetSend -> { return _set_send(p, c) }
         ClearSend -> { return _clear_send(p, c) }
         SetLane -> { return _set_lane(p, c) }
@@ -810,7 +819,9 @@ _set_device_links(p: *Project, c: SetDeviceLinks) -> Command! {
     for (k = 0; k < c.links.len; k++) {
         one = c.links[k]
         if links.linked(c.links, one.target, one.param) != k { return _refused("it moves that already") }
-        if !_within(one.lo, -1.0, 1.0) || !_within(one.hi, -1.0, 1.0) { return _refused("an LFO moves a parameter by its travel at most") }
+        least = -1.0
+        if links.is_head(d) { least = 0.0 }
+        if !_within(one.lo, least, 1.0) || !_within(one.hi, least, 1.0) { return _refused("a parameter is moved by its travel at most") }
         kept = links.linked(d.links, one.target, one.param) >= 0
         why = links.refusal(p.tracks[i], d.id, one)
         if why != "" && !kept { return _refused(why) }
@@ -819,6 +830,34 @@ _set_device_links(p: *Project, c: SetDeviceLinks) -> Command! {
     for k in d.links { old.push(k) }
     p.tracks[i].devices[j].links = c.links
     return _done(SetDeviceLinks { device: c.device, links: old })
+}
+
+// Next to the others of it: after the head, or among them, or after the last.
+_set_device_chain(p: *Project, c: SetDeviceChain) -> Command! {
+    i, j = model.find_device(p, c.device)
+    if i < 0 { return _refused("no device ${c.device}") }
+    ds = p.tracks[i].devices
+    if c.chain != 0 {
+        if links.is_source(ds[j]) || devices.is_instrument(devices.find(ds[j].kind)) { return _refused("${ds[j].name} does not go in a chain") }
+        ti, h = model.find_device(p, c.chain)
+        if ti != i { return _refused("a chain is on one track") }
+        if !links.is_head(ds[h]) { return _refused("${ds[h].name} is not the head of a chain") }
+        if j <= h || j > links.chain_end(ds, h) { return _refused("a device goes in a chain from beside it") }
+    }
+    was = ds[j].chain
+    p.tracks[i].devices[j].chain = c.chain
+    return _done(SetDeviceChain { device: c.device, chain: was })
+}
+
+_set_device_names(p: *Project, c: SetDeviceNames) -> Command! {
+    i, j = model.find_device(p, c.device)
+    if i < 0 { return _refused("no device ${c.device}") }
+    if string.length(c.label) > MAX_NAME { return _refused("a name is ${MAX_NAME} letters at most") }
+    if c.macros.len > links.MACROS { return _refused("a chain has ${links.MACROS} macros") }
+    d = p.tracks[i].devices[j]
+    p.tracks[i].devices[j].label = c.label
+    p.tracks[i].devices[j].macros = c.macros
+    return _done(SetDeviceNames { device: c.device, label: d.label, macros: d.macros })
 }
 
 _set_device_sample(p: *Project, c: SetDeviceSample) -> Command! {
@@ -1100,8 +1139,9 @@ duplicate_track(p: *Project, track: long) -> Command! {
         next = next + 1
         d.devices.push(k)
     }
-    // And its LFOs move the copies.
+    // And its LFOs and macros move the copies, which are in chains of their own.
     for (n = 0; n < d.devices.len; n++) {
+        for (m = 0; m < t.devices.len; m++) { if t.devices[m].id == t.devices[n].chain { d.devices[n].chain = first + m } }
         for (k = 0; k < d.devices[n].links.len; k++) {
             for (m = 0; m < t.devices.len; m++) { if t.devices[m].id == t.devices[n].links[k].target { d.devices[n].links[k].target = first + m } }
         }

@@ -54,6 +54,19 @@ _tape(folder: string, name: string, channels: int, rate: int) -> Reeled {
     return Reeled { tape: t as ptr, path: file, error: bad }
 }
 
+_chain_files() -> string[] {
+    string[] out = []
+    dir = "${_place("XDG_CONFIG_HOME", ".config")}/Chains"
+    names, err = fs.list_dir(dir)
+    if err != "" { return out }
+    for (i = 0; i < fs.dir_list_count(names); i++) {
+        name = string.copy(fs.dir_list_get(names, i))
+        if string.ends_with(name, ".json") == 1 { t, _e = fs.read("${dir}/${name}")  out.push(t) }
+    }
+    fs.dir_list_free(names)
+    return out
+}
+
 desktop(rate: int) -> Host {
     return Host {
         now: || { return os.now_monotonic_ms() },
@@ -73,7 +86,15 @@ desktop(rate: int) -> Host {
             dir = _place("XDG_CONFIG_HOME", ".config")
             fs.mkdir_p(dir)
             fs.write_atomic("${dir}/preferences", string.bytes(text))
-        }
+        },
+        chains: || { return _chain_files() },
+        keep_chain: |file: string, text: string| {
+            dir = "${_place("XDG_CONFIG_HOME", ".config")}/Chains"
+            err = fs.mkdir_p(dir)
+            if err != "" { return err }
+            return fs.write_atomic("${dir}/${file}", string.bytes(text))
+        },
+        drop_chain: |file: string| { fs.delete("${_place("XDG_CONFIG_HOME", ".config")}/Chains/${file}") }
     }
 }
 

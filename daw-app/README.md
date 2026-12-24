@@ -54,6 +54,11 @@ AGPL-3.0-or-later, see [LICENSE](LICENSE). The Inter typeface is under the
   sounds that take turns; the Drum Rack has sixteen such pads, from C2. Load a sound from the
   card or by pressing it under Files with the track selected; press the picture or a pad to
   hear it; drag its flags and cuts; or right-click a clip to send it to a sampler.
+- Chains: devices under one switch, with eight macros. The original's 85 are under Chains in
+  the browser. Press a device's name to put it in a new one, or a chain's to add to it,
+  save it, load another in its place or unpack it; the arrows on a card take a device in and
+  out. Right-click a knob in a chain to map it to a macro, whose card shows what it moves
+  and between where; double-click a macro's name to change it.
 - LFO: right-click a knob to have an LFO move it, by as much as its card says; an arc about
   the knob shows how far. One LFO moves any number of knobs on its track, and a knob takes
   three. They go by the song, or by themselves.
@@ -73,7 +78,7 @@ AGPL-3.0-or-later, see [LICENSE](LICENSE). The Inter typeface is under the
 
 The bends and other controllers of a keyboard; choosing a keyboard or channel for a
 track; MIDI on other than Linux; AU, VST3 and CLAP plugins; the larger
-synth; the rack, its macros and its saved chains; the large windows the character
+synth; the large windows the character
 devices, the spectrum and the shaper open into, with their meters; automation of a shaper's
 points; a search in the choice of a
 lane, and the value of a point under the pointer; groups and warping; Smart Fill, the

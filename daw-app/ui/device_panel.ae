@@ -11,8 +11,8 @@ exports ( device_panel )
 import scenekit.paint
 import scenekit.scene
 import scenekit.scene (within, element, rectangle, bordered, clipped, arc_at, circle, dragged, faded, text_at, text_in, text_elided, path_icon,
-    tint, wash, line_at, touch_area, clicked, scrolled, width_of, height_of, hovering)
-import core.command (RemoveDevice, MoveDevice, SetDeviceEnabled, SetSynth)
+    tint, wash, line_at, touch_area, clicked, right_clicked, scrolled, width_of, height_of, hovering)
+import core.command (SetDeviceEnabled, SetSynth)
 import core.automation
 import core.devices
 import core.links
@@ -26,6 +26,8 @@ import scenekit.menu
 import scenekit.menu (MenuItem)
 import std.math
 import std.string
+import ui.chaining
+import ui.device_chain (chain_face, name_menu, CHAIN_W)
 import ui.device_curve (curve_picture)
 import ui.device_face (face)
 import ui.device_live (live_face, has_live_face)
@@ -63,7 +65,18 @@ device_panel(_ctx: ptr, st: *Studio) {
             x = 8.0 - st.chain_x
             own = t.devices.len > 0 && devices.is_instrument(devices.find(t.devices[0].kind))
             if t.kind == TrackKind.Instrument && !own { x = x + _synth_card(st, t.synth, st.doc.project.tracks[i], x, hex) + 8.0 }
-            for (k = 0; k < t.devices.len; k++) { x = x + _card(st, t, t.devices[k], k, t.devices.len, x, hex) + 8.0 }
+            // The knobs are where the macros have them.
+            t.devices = links.settled(t.devices)
+            for (k = 0; k < t.devices.len; k++) {
+                wide = _card(st, t, t.devices[k], k, t.devices.len, x, hex)
+                // A line along the top of a chain, from its head to its last.
+                if links.is_head(t.devices[k]) || links.head_of(t.devices, k) >= 0 {
+                    long_ = wide - 8.0
+                    if k + 1 < t.devices.len { if links.head_of(t.devices, k + 1) >= 0 { long_ = wide + 8.0 } }
+                    tint(x + 4.0, 4.0, long_, 2.0, hex, 0.9)
+                }
+                x = x + wide + 8.0
+            }
             _add_card(st, x, t.kind == TrackKind.Instrument)
         }
     }
@@ -87,17 +100,30 @@ _knob_cell(_ctx: ptr, st: *Studio, track: long, x: float, y: float, d: Device, r
         // A range that goes both ways is drawn from its middle.
         origin = 0.0
         if r.lo < 0.0 && r.hi > 0.0 { origin = devices.norm_of(r, 0.0) }
+        by, slot = _macro_on(st, track, id, param)
         turned = knob(_ctx, x + 15.0, y, 34.0, devices.norm_of(r, v), origin, hex, "${d.name} ${r.label}",
             |norm: float, phase: int| {
+                if by != "" { studio.say(st, "${r.label} is moved by ${by}")  studio.changed(st)  return }
                 sampling.set_dial(st, d, param, devices.value_at(r, norm))
                 if phase == scene.DRAG_END { studio.end_gesture(st) }
             },
             || { studio.set_param(st, id, param, r.start)  studio.end_gesture(st) })
         if devices.may_move(devices.find(d.kind), r) { offer(turned, st, track, automation.param_target(d, param)) }
+        if slot >= 0 { circle(_ctx, x + 51.0, y + 3.0, 2.6, hex) }
         _reach(_ctx, st, track, d, param, x + 32.0, y + 17.0, devices.norm_of(r, v))
         element(_ctx, x - 4.0, y + 37.0, CELL + 8.0, 14.0) { text_in(devices.value_text(r, v), 9.6, paint.BOLD, paint.CENTER, tokens.TEXT) }
     }
     element(_ctx, x - 4.0, y + 52.0, CELL + 8.0, 14.0) { text_in(r.label, 9.4, paint.REGULAR, paint.CENTER, 0xa6a8ad) }
+}
+
+// The macro that has a knob, by name and which, or -1.
+_macro_on(st: *Studio, track: long, device: long, param: string) -> (string, int) {
+    i = model.track_index(st.doc.project, track)
+    if i < 0 { return "", -1 }
+    ds = st.doc.project.tracks[i].devices
+    h, slot = links.macro_of(ds, device, param)
+    if h < 0 { return "", -1 }
+    return links.macro_name(ds[h], slot), slot
 }
 
 // About a knob, how far each LFO that turns it does, and where they have it now.
@@ -275,18 +301,30 @@ _card(_ctx: ptr, st: *Studio, t: Track, d: Device, at: int, count: int, x: float
     left = 0.0                           // of the rack's pads
     if d.kind == "drum-rack" { left = PADS_W  w = w + left }
     if d.kind == "lfo" { w = 400.0 }
+    if links.is_head(d) { w = CHAIN_W }
     if d.kind == "spectrum" { w = 560.0  rows = 1  cols = 8 }
     id = d.id
     box = _frame(_ctx, x, w)
     power = switch_(box, 8.0, 7.5, d.enabled, hex, "${d.name} on") callback { studio.run(st, SetDeviceEnabled { device: id, enabled: !d.enabled }) }
     offer(power, st, track, automation.on_target(d))
-    text_at(box, 34.0, 13.0, d.name, 10.2, paint.BOLD, tokens.BRIGHT)
+    element(box, 30.0, 3.0, math.min_float(w - 98.0, 170.0), 20.0) {
+        ink = tokens.BRIGHT
+        if hovering("${d.name} name") { ink = tokens.WHITE }
+        text_elided(4.0, 10.0, math.min_float(w - 104.0, 164.0), model.called(d), 10.2, paint.BOLD, ink)
+        mx, my = menu.window_xy(0.0, 20.0)
+        touch_area("${d.name} name") {
+            clicked() callback { name_menu(st, d, mx, my) }
+            right_clicked() callback |_x: float, _y: float| { name_menu(st, d, mx, my) }
+        }
+    }
     fixed = devices.is_instrument(def) || at > 0 && devices.is_instrument(devices.find(t.devices[0].kind)) && at == 1
-    if at > 0 && !fixed { icon_button(box, w - 62.0, 4.0, 18.0, icons.CHEVRON_LEFT, 11.0, 1.4, 0x8e8f93, false, "Move ${d.name} left") callback { studio.run(st, MoveDevice { device: id, index: at - 1 }) } }
-    if at < count - 1 && !devices.is_instrument(def) { icon_button(box, w - 44.0, 4.0, 18.0, icons.CHEVRON_RIGHT, 11.0, 1.4, 0x8e8f93, false, "Move ${d.name} right") callback { studio.run(st, MoveDevice { device: id, index: at + 1 }) } }
-    icon_button(box, w - 24.0, 4.0, 18.0, icons.CLOSE, 10.0, 1.4, 0x8e8f93, false, "Remove ${d.name}") callback { studio.run(st, RemoveDevice { device: id }) }
+    if at > 0 && !fixed { icon_button(box, w - 62.0, 4.0, 18.0, icons.CHEVRON_LEFT, 11.0, 1.4, 0x8e8f93, false, "Move ${d.name} left") callback { chaining.shift(st, id, -1) } }
+    if (at < count - 1 || links.head_of(t.devices, at) >= 0) && !devices.is_instrument(def) { icon_button(box, w - 44.0, 4.0, 18.0, icons.CHEVRON_RIGHT, 11.0, 1.4, 0x8e8f93, false, "Move ${d.name} right") callback { chaining.shift(st, id, 1) } }
+    icon_button(box, w - 24.0, 4.0, 18.0, icons.CLOSE, 10.0, 1.4, 0x8e8f93, false, "Remove ${d.name}") callback { chaining.remove(st, id) }
     inner = box
     if !d.enabled { inner = faded(box, 0.5) }
+    if !links.is_heard(t.devices, at) && d.enabled { inner = faded(box, 0.5) }
+    if links.is_head(d) { chain_face(inner, st, t, d, hex)  return w }
     // The picture, the pages' names under it, and the dials.
     top = 188.0 - (rows - 1) * 74.0
     if d.kind == "lfo" { top = 116.0 }   // to have room for what it moves

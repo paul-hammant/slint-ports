@@ -1,0 +1,264 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// chaining.ae: what the window does with chains: puts devices in and takes them out,
+// moves them about, maps knobs to macros, and keeps chains to be used again.
+
+exports (
+    Kept, add_made, add_kept, add_member, shift, remove, wrap, unpack, map_to, unmap, set_range, rename, rename_macro, save_as_name, forget, kept_chains,
+    is_kept, load_over
+)
+
+import core.chains
+import core.command (Command, AddDevice, RemoveDevice, MoveDevice, SetDeviceParam, SetDeviceParams, SetDeviceLinks, SetDeviceChain, SetDeviceNames, Batch)
+import core.devices
+import core.links
+import core.model
+import core.model (Device, Link, Track)
+import core.persist
+import std.string
+import ui.studio
+import ui.studio (Studio, Kept)
+
+// A device's place: its track's, and its own; false when it is gone.
+_find(st: *Studio, device: long) -> (int, int, bool) { i, j = model.find_device(st.doc.project, device)  return i, j, i >= 0 }
+
+// ── A whole one ────────────────────────────────────────────────────────────
+
+add_made(st: *Studio, i: int) { _add(st, chains.made(i), chains.chain_name(i)) }
+add_kept(st: *Studio, i: int) { ks = kept_chains(st)  _add(st, ks[i].devices, ks[i].name) }
+_add(st: *Studio, ds: Device[], name: string) {
+    i = studio.selected_track(st)
+    if i < 0 { return }
+    t = st.doc.project.tracks[i]
+    parts = _adding(t.id, t.devices.len, chains.renewed(ds, st.doc.project.next_id))
+    st.tab = 1
+    st.mixer = false
+    studio.run(st, Batch { label: "Load Chain ${name}", commands: parts })
+}
+_adding(track: long, at: int, ds: Device[]) -> Command[] {
+    Command[] parts = []
+    for (k = 0; k < ds.len; k++) { parts.push(AddDevice { track: track, index: at + k, device: ds[k] }) }
+    return parts
+}
+
+// Another in the place of one that is there: `made_` for one of those there are
+// already, by its number, and otherwise for one that was kept.
+load_over(st: *Studio, head: long, made_: bool, i: int) {
+    ti, h, ok = _find(st, head)
+    if !ok { return }
+    t = st.doc.project.tracks[ti]
+    Command[] parts = []
+    for (k = links.chain_end(t.devices, h) - 1; k >= h; k--) { parts.push(RemoveDevice { device: t.devices[k].id }) }
+    name = ""
+    Device[] ds = []
+    if made_ { name = chains.chain_name(i)  ds = chains.made(i) } else { ks = kept_chains(st)  name = ks[i].name  ds = ks[i].devices }
+    for c in _adding(t.id, h, chains.renewed(ds, st.doc.project.next_id)) { parts.push(c) }
+    studio.run(st, Batch { label: "Load Chain ${name}", commands: parts })
+}
+
+// A head goes with all that is in its chain.
+remove(st: *Studio, device: long) {
+    ti, j, ok = _find(st, device)
+    if !ok { return }
+    ds = st.doc.project.tracks[ti].devices
+    if !links.is_head(ds[j]) || links.chain_end(ds, j) == j + 1 { studio.run(st, RemoveDevice { device: device })  return }
+    Command[] parts = []
+    for (k = links.chain_end(ds, j) - 1; k >= j; k--) { parts.push(RemoveDevice { device: ds[k].id }) }
+    studio.run(st, Batch { label: "Remove Chain", commands: parts })
+}
+
+// The head goes, and its devices stay where its macros have them.
+unpack(st: *Studio, head: long) {
+    ti, h, ok = _find(st, head)
+    if !ok { return }
+    ds = st.doc.project.tracks[ti].devices
+    now = links.settled(ds)
+    Command[] parts = []
+    for (k = links.chain_end(ds, h) - 1; k > h; k--) {
+        parts.push(SetDeviceChain { device: ds[k].id, chain: 0 })
+        parts.push(SetDeviceParams { device: ds[k].id, params: now[k].params, preset: ds[k].preset })
+    }
+    parts.push(RemoveDevice { device: head })
+    studio.run(st, Batch { label: "Unpack Chain", commands: parts })
+}
+
+// A chain of its own about a device that is in none.
+wrap(st: *Studio, device: long) {
+    ti, j, ok = _find(st, device)
+    if !ok { return }
+    head = devices.new_device(st.doc.project.next_id, devices.find("device-rack"))
+    Command[] parts = []
+    parts.push(AddDevice { track: st.doc.project.tracks[ti].id, index: j, device: head })
+    parts.push(SetDeviceChain { device: device, chain: head.id })
+    studio.run(st, Batch { label: "Put in a Chain", commands: parts })
+}
+
+add_member(st: *Studio, head: long, def: int) {
+    ti, h, ok = _find(st, head)
+    if !ok { return }
+    t = st.doc.project.tracks[ti]
+    d = devices.new_device(st.doc.project.next_id, def)
+    d.chain = head
+    studio.run(st, AddDevice { track: t.id, index: links.chain_end(t.devices, h), device: d })
+}
+
+// ── A step to the left or the right ────────────────────────────────────────
+// Past a device; or into the chain beside it, or out of its own. A head takes its chain
+// along, and goes past another whole, as an LFO does.
+
+shift(st: *Studio, device: long, by: int) {
+    ti, j, ok = _find(st, device)
+    if !ok { return }
+    ds = st.doc.project.tracks[ti].devices
+    h = links.head_of(ds, j)
+    Command[] parts = []
+    if h >= 0 {
+        if by > 0 && j + 1 == links.chain_end(ds, h) { parts.push(SetDeviceChain { device: device, chain: 0 }) }
+        else if by < 0 && j == h + 1 { parts.push(SetDeviceChain { device: device, chain: 0 })  parts.push(MoveDevice { device: device, index: h }) }
+        else { parts.push(MoveDevice { device: device, index: j + by }) }
+        studio.run(st, Batch { label: "Move Device", commands: parts })
+        return
+    }
+    end = j + 1
+    if links.is_head(ds[j]) { end = links.chain_end(ds, j) }
+    joins = !links.is_source(ds[j])
+    if by > 0 {
+        if end >= ds.len { return }
+        if links.is_head(ds[end]) && joins {
+            parts.push(MoveDevice { device: device, index: j + 1 })
+            parts.push(SetDeviceChain { device: device, chain: ds[end].id })
+        } else {
+            over = end + 1
+            if links.is_head(ds[end]) { over = links.chain_end(ds, end) }
+            for (k = end; k < over; k++) { parts.push(MoveDevice { device: ds[k].id, index: j + k - end }) }
+        }
+    } else {
+        if j == 0 { return }
+        if devices.is_instrument(devices.find(ds[j - 1].kind)) { return }
+        from = j - 1
+        ph = links.head_of(ds, j - 1)
+        if ph < 0 && links.is_head(ds[j - 1]) { ph = j - 1 }
+        if ph >= 0 { from = ph }
+        if ph >= 0 && joins { parts.push(SetDeviceChain { device: device, chain: ds[ph].id }) }
+        else { for (k = j; k < end; k++) { parts.push(MoveDevice { device: ds[k].id, index: from + k - j }) } }
+    }
+    studio.run(st, Batch { label: "Move Device", commands: parts })
+}
+
+// ── Macros ─────────────────────────────────────────────────────────────────
+
+_links(d: Device) -> Link[] { n = model.copy_device(d)  return n.links }
+
+// From one end of its travel to the other. The macro's first knob has it turn to where
+// that is, so that nothing changes yet.
+map_to(st: *Studio, head: long, slot: int, target: long, param: string) {
+    ti, h, ok = _find(st, head)
+    if !ok { return }
+    d = st.doc.project.tracks[ti].devices[h]
+    ks = _links(d)
+    at = links.linked(ks, target, param)
+    one = Link { target: target, param: param, lo: 0.0, hi: 1.0, slot: slot }
+    free = true
+    for k in ks { if k.slot == slot { free = false } }
+    if at >= 0 { ks[at] = one } else { ks.push(one) }
+    Command[] parts = []
+    _t, j, there = _find(st, target)
+    if free && there {
+        o = st.doc.project.tracks[ti].devices[j]
+        def = devices.find(o.kind)
+        r = devices.param_at(def, devices.param_index(def, param))
+        parts.push(SetDeviceParam { device: head, param: "macro${slot + 1}", value: 100.0 * devices.norm_of(r, model.param_value(o, param, r.start)) })
+    }
+    parts.push(SetDeviceLinks { device: head, links: ks })
+    if studio.run(st, Batch { label: "Map to a Macro", commands: parts }) { studio.turn_band(st, head, slot) }
+}
+unmap(st: *Studio, head: long, target: long, param: string) { studio.unlink(st, head, target, param) }
+
+// One end of what a macro does to a knob.
+set_range(st: *Studio, head: long, one: Link, upper: bool, v: float) {
+    ti, h, ok = _find(st, head)
+    if !ok { return }
+    ks = _links(st.doc.project.tracks[ti].devices[h])
+    at = links.linked(ks, one.target, one.param)
+    if at < 0 { return }
+    if upper { ks[at].hi = v } else { ks[at].lo = v }
+    studio.run(st, SetDeviceLinks { device: head, links: ks })
+}
+
+// ── Names, and chains that are kept ────────────────────────────────────────
+
+rename(st: *Studio, device: long) {
+    ti, j, ok = _find(st, device)
+    if !ok { return }
+    d = st.doc.project.tracks[ti].devices[j]
+    studio.ask(st, "Rename ${d.name}", model.called(d)) callback |name: string| {
+        label = string.trim(name)
+        if label == d.name { label = "" }
+        studio.run(st, SetDeviceNames { device: device, label: label, macros: d.macros })
+    }
+}
+rename_macro(st: *Studio, head: long, slot: int) {
+    ti, j, ok = _find(st, head)
+    if !ok { return }
+    d = st.doc.project.tracks[ti].devices[j]
+    studio.ask(st, "Rename macro", links.macro_name(d, slot)) callback |name: string| {
+        string[] names = []
+        for (i = 0; i < links.MACROS; i++) {
+            one = ""
+            if i < d.macros.len { one = d.macros[i] }
+            if i == slot { one = string.trim(name) }
+            names.push(one)
+        }
+        studio.run(st, SetDeviceNames { device: head, label: d.label, macros: names })
+    }
+}
+
+// Those of the user's own, by name: read from the disk the first time they are asked for.
+kept_chains(st: *Studio) -> Kept[] {
+    if st.chains_read { return st.kept }
+    st.chains_read = true
+    f = st.host.chains
+    string[] texts = call(f)
+    for text in texts {
+        name, ds = persist.devices_from_json(text)
+        if name != "" && chains.is_whole(ds) { _in_order(st, Kept { name: name, devices: ds }) }
+    }
+    return st.kept
+}
+_in_order(st: *Studio, one: Kept) {
+    Kept[] out = []
+    done = false
+    for k in st.kept {
+        if !done && string.compare(string.to_lower(k.name), string.to_lower(one.name)) > 0 { out.push(one)  done = true }
+        if k.name != one.name { out.push(k) }
+    }
+    if !done { out.push(one) }
+    st.kept = out
+}
+is_kept(st: *Studio, name: string) -> bool { for k in kept_chains(st) { if k.name == name { return true } } return false }
+
+save_as_name(st: *Studio, head: long, to: string) {
+    name = string.trim(to)
+    ti, h, ok = _find(st, head)
+    if !ok || name == "" { return }
+    kept_chains(st)
+    d = st.doc.project.tracks[ti].devices[h]
+    ds = chains.taken(st.doc.project.tracks[ti], h, name)
+    f = st.host.keep_chain
+    string err = call(f, chains.file_name(name), persist.devices_to_json(name, ds))
+    if err != "" { studio.say(st, "Not saved: ${err}")  studio.changed(st)  return }
+    _in_order(st, Kept { name: name, devices: ds })
+    if d.label != name { studio.run(st, SetDeviceNames { device: head, label: name, macros: d.macros }) }
+    studio.say(st, "Saved the chain ${name}")
+    studio.changed(st)
+}
+forget(st: *Studio, name: string) {
+    f = st.host.drop_chain
+    call(f, chains.file_name(name))
+    Kept[] out = []
+    for k in kept_chains(st) { if k.name != name { out.push(k) } }
+    st.kept = out
+    studio.changed(st)
+}

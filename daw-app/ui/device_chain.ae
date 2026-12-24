@@ -1,0 +1,175 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// device_chain.ae: the head of a chain: its eight macros, and what the one that is
+// chosen moves. And the menu under a device's name.
+
+exports ( chain_face, name_menu, CHAIN_W )
+
+import core.automation
+import core.chains
+import core.devices
+import core.links
+import core.links (MACROS)
+import core.model
+import core.model (Device, Track)
+import scenekit.menu
+import scenekit.menu (MenuItem)
+import scenekit.paint
+import scenekit.scene
+import scenekit.scene (element, wash, text_in, text_at, text_elided, touch_area, clicked, double_clicked, dragged)
+import std.math
+import ui.chaining
+import ui.icons
+import ui.lanes (offer)
+import ui.studio
+import ui.studio (Studio)
+import ui.tokens
+import ui.widgets (icon_button, knob)
+
+const CHAIN_W: float = 320.0
+const CELL: float = 74.0
+const FAINT: int = 0x8e8f93
+
+chain_face(_ctx: ptr, st: *Studio, t: Track, d: Device, hex: int) {
+    id = d.id
+    def = devices.find(d.kind)
+    chosen = math.min_int(studio.band_of(st, id), MACROS - 1)
+    for (i = 0; i < MACROS; i++) {
+        r = devices.param_at(def, i)
+        x = 12.0 + i % 4 * CELL
+        y = 42.0 + i / 4 * 72.0
+        v = model.param_value(d, r.id, 0.0)
+        turned = knob(_ctx, x + 20.0, y, 34.0, v / 100.0, 0.0, hex, "${d.name} ${r.label}",
+            |norm: float, phase: int| {
+                studio.set_param(st, id, r.id, norm * 100.0)
+                if phase == scene.DRAG_END { studio.end_gesture(st) }
+            },
+            || { studio.set_param(st, id, r.id, 0.0)  studio.end_gesture(st) })
+        offer(turned, st, t.id, automation.param_target(d, r.id))
+        element(_ctx, x, y + 36.0, CELL, 13.0) { text_in(devices.value_text(r, v), 9.4, paint.BOLD, paint.CENTER, tokens.TEXT) }
+        element(_ctx, x + 2.0, y + 50.0, CELL - 4.0, 14.0) {
+            ink = 0xa6a8ad
+            if i == chosen { wash(0.0, 0.0, CELL - 4.0, 14.0, 4.0, tokens.WHITE, 0.12)  ink = tokens.WHITE }
+            text_in(links.macro_name(d, i), 8.8, paint.BOLD, paint.CENTER, ink)
+            touch_area("${d.name} choose ${r.label}") {
+                clicked() callback { studio.turn_band(st, id, i) }
+                double_clicked() callback { chaining.rename_macro(st, id, i) }
+            }
+        }
+    }
+    _moves(_ctx, st, t, d, chosen, hex)
+}
+
+// What a macro moves, and between where: either end of a bar is dragged.
+const LISTED: int = 8
+_moves(_ctx: ptr, st: *Studio, t: Track, d: Device, slot: int, hex: int) {
+    n = 0
+    wide = (CHAIN_W - 20.0) / 2.0
+    id = d.id
+    for k in links.links_of(t, d) {
+        if k.slot != slot { continue }
+        if n < LISTED {
+            _t, j = model.find_device(st.doc.project, k.target)
+            o = t.devices[j]
+            def = devices.find(o.kind)
+            name = "${model.called(o)} ${devices.full_label(devices.param_at(def, devices.param_index(def, k.param)))}"
+            w = wide - 20.0
+            element(_ctx, 10.0 + n / 4 * wide, 189.0 + n % 4 * 17.0, wide - 4.0, 15.0) {
+                wash(0.0, 0.0, wide - 4.0, 15.0, 4.0, 0x17181b, 1.0)
+                wash(w * math.min_float(k.lo, k.hi), 0.0, math.max_float(1.5, w * math.abs_float(k.hi - k.lo)), 15.0, 2.0, hex, 0.3)
+                text_elided(5.0, 7.5, w - 6.0, name, 8.4, paint.BOLD, 0xd0d1d4)
+                element(0.0, 0.0, w, 15.0) {
+                    touch_area("${d.name} moves ${name}") {
+                        dragged() callback |phase: int, mx: float, _my: float| {
+                            v = math.max_float(0.0, math.min_float(1.0, mx / w))
+                            if phase == scene.DRAG_START { st.eq_held = 0  if math.abs_float(v - k.hi) < math.abs_float(v - k.lo) { st.eq_held = 1 } }
+                            if phase == scene.DRAG_MOVE { chaining.set_range(st, id, k, st.eq_held == 1, v) }
+                            if phase == scene.DRAG_END { studio.end_gesture(st) }
+                        }
+                    }
+                }
+                icon_button(w, 0.0, 15.0, icons.CLOSE, 8.0, 1.3, FAINT, false, "${d.name} lets go of ${name}") callback { chaining.unmap(st, id, k.target, k.param) }
+            }
+        }
+        n = n + 1
+    }
+    if n > LISTED { text_at(_ctx, 236.0, 259.0, "and ${n - LISTED} more", 7.6, paint.REGULAR, FAINT) }
+    if n == 0 { element(_ctx, 0.0, 200.0, CHAIN_W, 30.0) { text_in("Right-click a knob in the chain to map it to a macro", 9.2, paint.REGULAR, paint.CENTER, FAINT) } }
+}
+
+// ── The menu under a name ──────────────────────────────────────────────────
+
+const RENAME: int = 0
+const WRAP: int = 1
+const ADD: int = 3
+const SAVE: int = 4
+const SAVE_AS: int = 5
+const LOAD: int = 6
+const UNPACK: int = 7
+const FORGET: int = 8
+
+name_menu(st: *Studio, d: Device, x: float, y: float) {
+    id = d.id
+    def = devices.find(d.kind)
+    MenuItem[] items = []
+    items.push(menu.item(RENAME, "Rename…", "", false))
+    if links.is_head(d) {
+        items.push(menu.item(ADD, "Add a Device ›", "", false))
+        items.push(menu.rule())
+        if chaining.is_kept(st, model.called(d)) { items.push(menu.item(SAVE, "Save Chain", "", false)) }
+        items.push(menu.item(SAVE_AS, "Save Chain as…", "", false))
+        items.push(menu.item(LOAD, "Load in Its Place ›", "", false))
+        items.push(menu.item(UNPACK, "Unpack Chain", "", false))
+        if chaining.is_kept(st, model.called(d)) { items.push(menu.rule())  items.push(menu.item(FORGET, "Delete Saved Chain", "", false)) }
+    } else if !links.is_source(d) && !devices.is_instrument(def) {
+        ti, j = model.find_device(st.doc.project, id)
+        if ti < 0 { return }
+        if links.head_of(st.doc.project.tracks[ti].devices, j) < 0 { items.push(menu.item(WRAP, "Put in a New Chain", "", false)) }
+    }
+    studio.open_menu(st, items, x, y) callback |i: int| {
+        if i == RENAME { chaining.rename(st, id) }
+        if i == WRAP { chaining.wrap(st, id) }
+        if i == ADD { _groups(st, id, x, y) }
+        if i == SAVE { chaining.save_as_name(st, id, model.called(d)) }
+        if i == SAVE_AS { studio.ask(st, "Save chain as", model.called(d)) callback |name: string| { chaining.save_as_name(st, id, name) } }
+        if i == LOAD { _folders(st, id, x, y) }
+        if i == UNPACK { chaining.unpack(st, id) }
+        if i == FORGET { chaining.forget(st, model.called(d)) }
+    }
+}
+
+_can_join(k: int) -> bool { d = devices.new_device(0, k)  return !links.is_source(d) && !devices.is_instrument(k) }
+
+_groups(st: *Studio, head: long, x: float, y: float) {
+    MenuItem[] items = []
+    for (k = 0; k < devices.DEVICE_COUNT; k++) {
+        seen = false
+        for (j = 0; j < k; j++) { if devices.group_of(j) == devices.group_of(k) { seen = true } }
+        if !seen && !devices.is_instrument(k) { items.push(menu.item(k, "${devices.group_of(k)} ›", "", false)) }
+    }
+    studio.open_menu(st, items, x, y) callback |i: int| {
+        MenuItem[] those = []
+        for (k = 0; k < devices.DEVICE_COUNT; k++) { if devices.group_of(k) == devices.group_of(i) && _can_join(k) { those.push(menu.item(k, devices.name_of(k), "", false)) } }
+        studio.open_menu(st, those, x, y) callback |k: int| { chaining.add_member(st, head, k) }
+    }
+}
+
+const MINE: int = 1000
+_folders(st: *Studio, head: long, x: float, y: float) {
+    MenuItem[] items = []
+    ks = chaining.kept_chains(st)
+    if ks.len > 0 { items.push(menu.item(MINE, "My Chains ›", "", false)) }
+    for (k = 0; k < chains.chain_count(); k++) {
+        seen = false
+        for (j = 0; j < k; j++) { if chains.folder_of(j) == chains.folder_of(k) { seen = true } }
+        if !seen { items.push(menu.item(k, "${chains.folder_of(k)} ›", "", false)) }
+    }
+    studio.open_menu(st, items, x, y) callback |i: int| {
+        MenuItem[] those = []
+        if i == MINE { for (k = 0; k < ks.len; k++) { those.push(menu.item(k, ks[k].name, "", false)) } }
+        else { for (k = 0; k < chains.chain_count(); k++) { if chains.folder_of(k) == chains.folder_of(i) { those.push(menu.item(k, chains.chain_name(k), "", false)) } } }
+        studio.open_menu(st, those, x, y) callback |k: int| { chaining.load_over(st, head, i != MINE, k) }
+    }
+}

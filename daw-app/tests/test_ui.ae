@@ -5,6 +5,7 @@ import core.demo
 import core.curves
 import core.curves (Dot)
 import core.devices
+import core.links
 import core.document
 import core.model
 import core.model (Asset, Project, TrackKind, Target, Lane, Point, What)
@@ -36,6 +37,7 @@ import ui.device_face (curve)
 import ui.browser (browser, FileRow)
 import ui.header (header)
 import ui.session
+import ui.chaining
 import ui.sampling
 import ui.studio
 import ui.studio (Studio, Host, Heard, Reeled)
@@ -46,7 +48,9 @@ struct World { asked: string  folder: string  file: string  save_to: string  tex
     // For recording: the time, what the card was pushed and since when, what is
     // played, what is plugged in, and what went on tape.
     ns: long  pushed: long  began: long  presses: Press[]  given: int  ports: Port[]  heard: string  deaf: bool  read: long
-    tapes: int  no_tape: string  kept: string }
+    tapes: int  no_tape: string  kept: string
+    chain: string        // the one chain that is kept
+}
 
 world() -> *World {
     w = heap.new(World)
@@ -55,6 +59,7 @@ world() -> *World {
     w.heard = ""
     w.no_tape = ""
     w.kept = ""
+    w.chain = ""
     w.refuse = ""
     w.ns = 1000 * MS
     return w
@@ -126,7 +131,10 @@ mock(w: @keep *World) -> Host {
         },
         tape: |folder: string, name: string, channels: int| { w.asked = "${w.asked}tape:${folder}:${name}:${channels} "  return Reeled { tape: null, path: "${name}.wav", error: w.no_tape } },
         prefs: || { return w.kept },
-        keep_prefs: |text: string| { w.kept = text }
+        keep_prefs: |text: string| { w.kept = text },
+        chains: || { string[] out = []  if w.chain != "" { out.push(w.chain) }  return out },
+        keep_chain: |file: string, text: string| { w.asked = "${w.asked}chain:${file} "  w.chain = text  return w.refuse },
+        drop_chain: |file: string| { w.asked = "${w.asked}drop:${file} "  w.chain = "" }
     }
 }
 
@@ -220,6 +228,20 @@ put_lane(st: *Studio, track: long, w: Target, a: float, b: float) {
     studio.end_gesture(st)
 }
 close(a: float, b: float, by: float) -> bool { return a - b <= by && b - a <= by }
+
+// The first track's devices, those of a chain in brackets after its head.
+order(st: *Studio) -> string {
+    ds = st.doc.project.tracks[0].devices
+    out = ""
+    for (i = 0; i < ds.len; i++) {
+        if i > 0 { out = "${out} " }
+        h = links.head_of(ds, i)
+        if h == i - 1 && h >= 0 { out = "${out}(" }
+        out = "${out}${ds[i].kind}"
+        if h >= 0 && links.chain_end(ds, h) == i + 1 { out = "${out})" }
+    }
+    return out
+}
 
 main() {
     fw = spec.init()
@@ -848,6 +870,109 @@ main() {
             spec.assert_true(k.kind == TrackKind.Instrument && st.track == k.id && d.samples[0].name == "loop", "on a track of its own, under it")
             near(model.param_value(d, "start", 0.0), 0.25, 0.0001, "from there")
             near(model.param_value(d, "end", 0.0), 0.75, 0.0001, "to there")
+        }
+        spec.it("a chain is made about a device, taken up, left and passed by") callback {
+            st = fresh()
+            b = show_bottom(st)
+            m = show_menu(st)
+            press(b, "Add Utility")
+            press(b, "Utility name")
+            press(m, "Menu Put in a New Chain")
+            ds = st.doc.project.tracks[0].devices
+            spec.assert_true(ds.len == 2 && ds[0].kind == "device-rack" && ds[1].chain == ds[0].id, "about it")
+            press(b, "Chain name")
+            press(m, "Menu Add a Device ›")
+            press(m, "Menu Dynamics and utility ›")
+            press(m, "Menu Gate")
+            spec.assert_str_eq(order(st), "device-rack (utility gate)", "another in it")
+            studio.add_device(st, devices.find("limiter"))
+            studio.add_device(st, devices.find("lfo"))
+            spec.assert_str_eq(order(st), "device-rack (utility gate) limiter lfo", "these after it")
+            ids = st.doc.project.tracks[0].devices
+            limiter = ids[3].id
+            lfo = ids[4].id
+            head = ids[0].id
+            chaining.shift(st, limiter, -1)
+            spec.assert_str_eq(order(st), "device-rack (utility gate limiter) lfo", "in at its end")
+            chaining.shift(st, limiter, -1)
+            chaining.shift(st, limiter, -1)
+            spec.assert_str_eq(order(st), "device-rack (limiter utility gate) lfo", "along it")
+            chaining.shift(st, limiter, -1)
+            spec.assert_str_eq(order(st), "limiter device-rack (utility gate) lfo", "and out before it")
+            chaining.shift(st, limiter, 1)
+            spec.assert_str_eq(order(st), "device-rack (limiter utility gate) lfo", "in again")
+            chaining.shift(st, lfo, -1)
+            spec.assert_str_eq(order(st), "lfo device-rack (limiter utility gate)", "an LFO goes past it whole")
+            chaining.shift(st, head, -1)
+            spec.assert_str_eq(order(st), "device-rack (limiter utility gate) lfo", "as it goes past an LFO")
+            for (i = 0; i < 7; i++) { studio.undo(st) }
+            spec.assert_str_eq(order(st), "device-rack (utility gate) limiter lfo", "each undone")
+            chaining.remove(st, head)
+            spec.assert_str_eq(order(st), "limiter lfo", "it goes with all that is in it")
+            studio.undo(st)
+            spec.assert_str_eq(order(st), "device-rack (utility gate) limiter lfo", "and comes back")
+        }
+        spec.it("a macro has the knobs that are mapped to it, between two ends") callback {
+            st = fresh()
+            b = show_bottom(st)
+            m = show_menu(st)
+            press(b, "Add Delay")
+            press_right(b, "Delay Feedback")
+            spec.assert_false(has_touch(m, "Menu Map to a Macro ›"), "in no chain there are none")
+            press(m, "Close menu")
+            studio.set_param(st, st.doc.project.tracks[0].devices[0].id, "feedback", 30.0)
+            press(b, "Delay name")
+            press(m, "Menu Put in a New Chain")
+            press_right(b, "Delay Feedback")
+            press(m, "Menu Map to a Macro ›")
+            press(m, "Menu Macro 2")
+            head = st.doc.project.tracks[0].devices[0]
+            r = devices.param_at(devices.find("delay"), devices.param_index(devices.find("delay"), "feedback"))
+            near(model.param_value(head, "macro2", 0.0), 100.0 * devices.norm_of(r, 30.0), 0.01, "it turns to where the knob was")
+            spec.assert_true(shows(b, "30%"), "so that nothing moves")
+            studio.set_param(st, head.id, "macro2", 0.0)
+            spec.assert_true(shows(b, "0%") && !shows(b, "30%"), "and has it from then on")
+            x, y, w, _h = touch_box(b, "Chain moves Delay Feedback")
+            pointer_down(b, x + 3.0, y + 5.0)
+            pointer_move(b, x + w / 2.0, y + 5.0)
+            pointer_up(b, x + w / 2.0, y + 5.0)
+            near(st.doc.project.tracks[0].devices[0].links[0].lo, 0.5, 0.01, "from half-way")
+            drag_to(b, "Delay Feedback", 0.0, -30.0)
+            spec.assert_contains(st.status, "moved by Macro 2", "its own knob says whose it is")
+            press_double(b, "Chain choose Macro 2")
+            studio.answer(st, "Echoes")
+            spec.assert_true(shows(b, "Echoes"), "by a name of its own")
+            press(b, "Chain name")
+            press(m, "Menu Unpack Chain")
+            ds = st.doc.project.tracks[0].devices
+            spec.assert_true(ds.len == 1 && ds[0].chain == 0, "unpacked")
+            near(model.param_value(ds[0], "feedback", 0.0), devices.value_at(r, 0.5), 0.01, "its knob where the macro had it")
+        }
+        spec.it("chains are kept, loaded and thrown away") callback {
+            w = world()
+            st = studio_with(model.default_project(), w)
+            b = show_bottom(st)
+            m = show_menu(st)
+            chaining.add_made(st, 0)
+            spec.assert_str_eq(order(st), "device-rack (deesser compressor tapesaturation reverb)", "one that there is")
+            spec.assert_true(shows(b, "Lead Vocal Polish") && shows(b, "Sibilance"), "by its names")
+            press(b, "Chain name")
+            press(m, "Menu Save Chain as…")
+            studio.answer(st, "Mine/1")
+            spec.assert_contains(w.asked, "chain:Mine_1.json", "in a file")
+            other = studio_with(model.default_project(), w)
+            spec.assert_true(chaining.is_kept(other, "Mine/1"), "there the next time")
+            chaining.add_kept(other, 0)
+            spec.assert_str_eq(order(other), order(st), "the same")
+            near(model.param_value(other.doc.project.tracks[0].devices[0], "macro2", 0.0), 40.0, 0.001, "as it was set")
+            spec.assert_eq(other.doc.project.tracks[0].devices[0].links.len, st.doc.project.tracks[0].devices[0].links.len, "with all it moves")
+            chaining.load_over(st, st.doc.project.tracks[0].devices[0].id, true, 1)
+            spec.assert_str_eq(order(st), "device-rack (compressor tapesaturation reverb)", "another in its place")
+            studio.undo(st)
+            spec.assert_str_eq(order(st), order(other), "undone in one")
+            press(b, "Chain name")
+            press(m, "Menu Delete Saved Chain")
+            spec.assert_true(!chaining.is_kept(st, "Mine/1") && w.chain == "", "gone")
         }
         spec.it("draw what they do") callback {
             for (k = 0; k < devices.DEVICE_COUNT; k++) {

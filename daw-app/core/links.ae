@@ -2,10 +2,17 @@
 // SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
 // Ported to Aether from github.com/devicedaw/device at 2988be7.
 //
-// links.ae: what an LFO moves: parameters of the other devices on its track, each by
-// some share of its travel either way.
+// links.ae: what moves a device's parameters besides a hand: an LFO, by some share of
+// their travel either way; and the eight macros at the head of a chain, each of which
+// sets those of the chain's own devices to a place between two.
+//
+// A chain is a head, and after it those devices whose `chain` is the head's id, as far
+// as they go on one after another. One that has come away from its head is in none.
 
-exports ( Moved, MOST_SOURCES, START_AMOUNT, is_source, refusal, links_of, linked, amount_of, with_amount, moved_by, sources_of )
+exports (
+    Moved, MOST_SOURCES, START_AMOUNT, MACROS, is_source, is_head, refusal, links_of, linked, amount_of, with_amount, moved_by, sources_of, macro_of,
+    macro_at, macro_name, settled, chain_end, head_of, is_heard
+)
 
 import core.devices
 import core.model
@@ -14,14 +21,46 @@ import std.math
 
 const MOST_SOURCES: int = 3              // of one parameter
 const START_AMOUNT: float = 0.25
+const MACROS: int = 8
 
-is_source(d: Device) -> bool { return d.kind == "lfo" }
+is_head(d: Device) -> bool { return d.kind == "device-rack" }
+is_source(d: Device) -> bool { return d.kind == "lfo" || is_head(d) }
+
+// ── Chains ─────────────────────────────────────────────────────────────────
+
+// Where the chain that begins at `at` is over: the place after its last.
+chain_end(ds: Device[], at: int) -> int {
+    e = at + 1
+    while e < ds.len && ds[e].chain == ds[at].id { e = e + 1 }
+    return e
+}
+// The place of the head of the chain that a device is in, or -1.
+head_of(ds: Device[], at: int) -> int {
+    if ds[at].chain == 0 { return -1 }
+    for (h = at - 1; h >= 0; h--) { if ds[h].id == ds[at].chain { if is_head(ds[h]) && at < chain_end(ds, h) { return h } return -1 } }
+    return -1
+}
+// By its own switch and that of its chain.
+is_heard(ds: Device[], at: int) -> bool {
+    if !ds[at].enabled { return false }
+    h = head_of(ds, at)
+    return h < 0 || ds[h].enabled
+}
+
+// ── Links ──────────────────────────────────────────────────────────────────
 
 // Why one on a track may not move a parameter, "" when it may.
 refusal(t: Track, source: long, k: Link) -> string {
-    for d in t.devices {
+    from = -1
+    for (i = 0; i < t.devices.len; i++) { if t.devices[i].id == source { from = i } }
+    if from < 0 { return "there is no such device" }
+    macro = is_head(t.devices[from])
+    if k.slot < 0 || k.slot > 0 && !macro || k.slot >= MACROS { return "there is no macro ${k.slot + 1}" }
+    for (j = 0; j < t.devices.len; j++) {
+        d = t.devices[j]
         if d.id == k.target {
-            if is_source(d) { return "an LFO is not moved by another" }
+            if is_source(d) { return "an LFO and a macro are not moved by another" }
+            if macro && head_of(t.devices, j) != from { return "a macro moves only what is in its chain" }
             def = devices.find(d.kind)
             i = devices.param_index(def, k.param)
             if i < 0 { return "${d.name} has no ${k.param}" }
@@ -40,8 +79,8 @@ linked(ks: Link[], target: long, param: string) -> int {
     for (i = 0; i < ks.len; i++) { if ks[i].target == target && ks[i].param == param { return i } }
     return -1
 }
-// Those of an LFO whose devices are there: a device taken away keeps its own, for
-// when it is put back.
+// Those of a device whose targets are there: one taken away keeps its own, for when it
+// is put back.
 links_of(t: Track, d: Device) -> Link[] {
     Link[] out = []
     for k in d.links { for o in t.devices { if o.id == k.target { out.push(k) } } }
@@ -58,16 +97,46 @@ with_amount(k: Link, amount: float) -> Link {
     return n
 }
 
+// The LFOs that move a parameter.
 sources_of(t: Track, target: long, param: string) -> Device[] {
     Device[] out = []
-    for d in t.devices { if linked(d.links, target, param) >= 0 { out.push(d) } }
+    for d in t.devices { if !is_head(d) && linked(d.links, target, param) >= 0 { out.push(d) } }
     return out
 }
+// The head whose macro does, by its place, and which: or -1.
+macro_of(ds: Device[], target: long, param: string) -> (int, int) {
+    for (i = 0; i < ds.len; i++) { if is_head(ds[i]) { k = linked(ds[i].links, target, param)  if k >= 0 { return i, ds[i].links[k].slot } } }
+    return -1, -1
+}
+macro_name(head: Device, i: int) -> string {
+    if i < head.macros.len { if head.macros[i] != "" { return head.macros[i] } }
+    return "Macro ${i + 1}"
+}
 
-// A device's parameter, moved: how far, as a share of its travel.
-struct Moved { target: long  param: string  by: float }
+// ── Moved ──────────────────────────────────────────────────────────────────
 
-moved_by(ds: Device[], all: Moved[]) -> Device[] {
+// A device's parameter, moved: how far, as a share of its travel; or, `sets`, to where.
+struct Moved { target: long  param: string  by: float  sets: bool }
+
+macro_at(head: Device, k: Link) -> float { return k.lo + (k.hi - k.lo) * model.param_value(head, "macro${k.slot + 1}", 0.0) / 100.0 }
+
+_by_macros(ds: Device[]) -> Moved[] {
+    Moved[] out = []
+    for (i = 0; i < ds.len; i++) {
+        if is_head(ds[i]) {
+            for k in ds[i].links { for (j = i + 1; j < chain_end(ds, i); j++) { if ds[j].id == k.target { out.push(Moved { target: k.target, param: k.param, by: macro_at(ds[i], k), sets: true }) } } }
+        }
+    }
+    return out
+}
+// A chain of devices as the macros have them: where their knobs are.
+settled(ds: Device[]) -> Device[] { Moved[] none_ = []  return moved_by(ds, none_) }
+
+// As the macros have them, and then moved.
+moved_by(ds: Device[], more: Moved[]) -> Device[] {
+    all = _by_macros(ds)
+    for m in more { all.push(m) }
+    if all.len == 0 { return ds }
     Device[] out = []
     for d in ds {
         n = d
@@ -78,8 +147,16 @@ moved_by(ds: Device[], all: Moved[]) -> Device[] {
             def = devices.find(d.kind)
             for (i = 0; i < n.params.len; i++) {
                 by = 0.0
-                for m in all { if m.target == d.id && m.param == n.params[i].id { by = by + m.by } }
-                if by != 0.0 { r = devices.param_at(def, i)  n.params[i].value = devices.value_at(r, devices.norm_of(r, n.params[i].value) + by) }
+                to = 0.0
+                sets = false
+                for m in all {
+                    if m.target == d.id && m.param == n.params[i].id { if m.sets { to = m.by  sets = true } else { by = by + m.by } }
+                }
+                if sets || by != 0.0 {
+                    r = devices.param_at(def, i)
+                    if !sets { to = devices.norm_of(r, n.params[i].value) }
+                    n.params[i].value = devices.value_at(r, to + by)
+                }
             }
         }
         out.push(n)

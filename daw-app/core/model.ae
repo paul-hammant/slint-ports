@@ -10,7 +10,7 @@
 exports (
     PPQ, TrackKind, Send, Param, Device, Link, Sample, Slice, Note, MidiClip, Clip, Synth, What, Target, Point, Lane, Track, Section, Asset, Project,
     new_track, new_synth, new_project, default_project, copy_project, alloc_id,
-    copy_midi, copy_device, copy_sample, sample_in, track_index, find_clip, find_midi, find_device, find_section, asset_of,
+    copy_midi, copy_device, copy_sample, sample_in, called, track_index, find_clip, find_midi, find_device, find_section, asset_of,
     clip_length, clip_fades, ticks_to_seconds, seconds_to_ticks, seconds_of, ticks_of, bpm_at, seconds_between, ticks_per_bar, ticks_per_beat, project_end,
     track_color, next_track_color, PALETTE_LEN, MAX_SEND, MAX_TRIM, section_start, param_value, is_audible, passes_solo, feeds, Edge, edges_into, copy_lane
 )
@@ -53,10 +53,13 @@ struct Device {
     preset: string           // the last one loaded, "" for none
     links: Link[]            // what an LFO moves: see links.ae
     samples: Sample[]        // the sounds an instrument plays, by their slots
+    chain: long              // the head of the chain it is in, 0 for none: see links.ae
+    label: string            // what it has been called instead of its name, "" for nothing
+    macros: string[]         // a head's names for its macros, those that have one
 }
-// `lo` and `hi`, -1 to 1, are what it adds at the ends of its wave, as a share of the
-// parameter's travel.
-struct Link { target: long  param: string  lo: float  hi: float }
+// `lo` and `hi`, -1 to 1, are what an LFO adds at the ends of its wave, as a share of the
+// parameter's travel; or where a macro, the head's `slot`th, puts it at its ends.
+struct Link { target: long  param: string  lo: float  hi: float  slot: int }
 
 // A file in one of an instrument's slots, and how it is cut up, if it is: a slice goes
 // on to where the next one starts, 0 to 1 of the whole.
@@ -268,13 +271,17 @@ copy_device(d: Device) -> Device {
     for k in d.links { ks.push(k) }
     Sample[] ss = []
     for q in d.samples { ss.push(copy_sample(q)) }
-    return Device { id: d.id, kind: d.kind, name: d.name, enabled: d.enabled, params: params, key: d.key, preset: d.preset, links: ks, samples: ss }
+    string[] names = []
+    for one in d.macros { names.push(one) }
+    return Device { id: d.id, kind: d.kind, name: d.name, enabled: d.enabled, params: params, key: d.key, preset: d.preset, links: ks, samples: ss, chain: d.chain, label: d.label, macros: names }
 }
 copy_sample(q: Sample) -> Sample {
     Slice[] cuts = []
     for c in q.slices { cuts.push(c) }
     return Sample { slot: q.slot, asset: q.asset, name: q.name, slices: cuts }
 }
+// What a device is called.
+called(d: Device) -> string { if d.label != "" { return d.label } return d.name }
 // The sound in a slot, by its place among them, or -1.
 sample_in(d: Device, slot: int) -> int {
     for (i = 0; i < d.samples.len; i++) { if d.samples[i].slot == slot { return i } }

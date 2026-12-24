@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// chains.ae: chains of devices kept to be used again: those there are already, and how
+// one of a song's is taken, written down and put in another.
+
+exports ( chain_count, chain_name, folder_of, made, taken, renewed, file_name, is_whole )
+
+import core.devices
+import core.links
+import core.model
+import core.model (Device, Link, Track)
+import std.string
+
+struct Made { folder: string  name: string  members: string  macros: string }
+
+chain_count() -> int { return CHAINS.len }
+_made(i: int) -> Made { return CHAINS[i] }
+chain_name(i: int) -> string { c = _made(i)  return c.name }
+folder_of(i: int) -> string { c = _made(i)  return c.folder }
+
+// The parts of a text that `by` is between.
+_parts(s: string, by: string) -> string[] {
+    string[] out = []
+    rest = s
+    while rest != "" {
+        cut = string.index_of(rest, by)
+        if cut < 0 { out.push(rest)  break }
+        out.push(string.substring(rest, 0, cut))
+        rest = string.substring(rest, cut + string.length(by), string.length(rest))
+    }
+    return out
+}
+_number(s: string) -> float { v, _err = string.to_float(s)  return v }
+
+// One of them, its devices' ids 1 and on: the head first.
+made(i: int) -> Device[] {
+    c = _made(i)
+    Device[] out = []
+    head = devices.new_device(1, devices.find("device-rack"))
+    head.label = c.name
+    head.preset = c.name
+    out.push(head)
+    for one in _parts(c.members, "; ") {
+        words = _parts(one, " ")
+        d = devices.new_device(out.len + 1, devices.find(words[0]))
+        d.chain = 1
+        for (k = 1; k + 1 < words.len; k = k + 2) { d.params[devices.param_index(devices.find(d.kind), words[k])].value = _number(words[k + 1]) }
+        out.push(d)
+    }
+    slot = 0
+    for one in _parts(c.macros, "; ") {
+        halves = _parts(one, " | ")
+        words = _parts(halves[1], " ")
+        out[0].macros.push(halves[0])
+        out[0].params[slot].value = _number(words[0])
+        for (k = 1; k + 3 < words.len; k = k + 4) {
+            d = out[_number(words[k]) as int + 1]
+            def = devices.find(d.kind)
+            r = devices.param_at(def, devices.param_index(def, words[k + 1]))
+            out[0].links.push(Link { target: d.id, param: r.id, lo: _in(devices.norm_of(r, _number(words[k + 2]))), hi: _in(devices.norm_of(r, _number(words[k + 3]))), slot: slot })
+        }
+        slot = slot + 1
+    }
+    return out
+}
+_in(v: float) -> float { if v < 0.0 { return 0.0 } if v > 1.0 { return 1.0 } return v }
+
+// The chain that begins at `at` on a track, to be kept by a name: what is outside it is
+// neither moved nor listened to any more.
+taken(t: Track, at: int, name: string) -> Device[] {
+    Device[] out = []
+    for (i = at; i < links.chain_end(t.devices, at); i++) { d = model.copy_device(t.devices[i])  d.key = 0  out.push(d) }
+    out[0].label = name
+    out[0].preset = name
+    return renewed(out, 1)
+}
+
+// The same with ids from `first`, each of what it says of the others put right.
+renewed(ds: Device[], first: long) -> Device[] {
+    Device[] out = []
+    for (i = 0; i < ds.len; i++) {
+        d = model.copy_device(ds[i])
+        d.id = first + i
+        d.chain = 0
+        if i > 0 { d.chain = first }
+        Link[] ks = []
+        for k in d.links { for (j = 1; j < ds.len; j++) { if ds[j].id == k.target { n = k  n.target = first + j  ks.push(n) } } }
+        d.links = ks
+        out.push(d)
+    }
+    return out
+}
+
+// A head, and after it nothing that cannot be in a chain.
+is_whole(ds: Device[]) -> bool {
+    if ds.len == 0 { return false }
+    if !links.is_head(ds[0]) { return false }
+    for (i = 1; i < ds.len; i++) { if links.is_source(ds[i]) || devices.is_instrument(devices.find(ds[i].kind)) { return false } }
+    return true
+}
+
+// What a file for one is called: as the original names it.
+file_name(name: string) -> string {
+    out = ""
+    bs = string.bytes(name)
+    for (i = 0; i < bs.len; i++) {
+        n = bs[i] as int
+        keeps = n >= 128 || n >= 48 && n <= 57 || n >= 65 && n <= 90 || n >= 97 && n <= 122 || n == 32 || n == 45 || n == 95 || n == 38 || n == 40 || n == 41
+        if keeps { out = "${out}${string.substring(name, i, i + 1)}" } else { out = "${out}_" }
+    }
+    if out == "" { out = "Chain" }
+    return "${out}.json"
+}
+
+const CHAINS[] = [
+    Made { folder: "Vocals", name: "Lead Vocal Polish", members: "deesser frequency 6500 threshold -30 reduction 6; compressor threshold -20 ratio 3.5 attack 8 release 140 makeup_gain 3; tapesaturation drive 18 warmth 35 compression 20 mix 60; reverb size 35 decay 1.4 predelay 25 mix 14 lowcut2 200", macros: "Sibilance | 30 0 reduction 0 16; Squash | 40 1 threshold -8 -32; Warmth | 30 2 drive 0 50; Space | 20 3 mix 0 60" },
+    Made { folder: "Vocals", name: "Close & Warm", members: "compressor threshold -18 ratio 2.5 attack 20 release 200 makeup_gain 2; tapesaturation drive 30 warmth 60 compression 30; reverb size 20 decay 0.8 damping 70 mix 10", macros: "Body | 50 1 warmth 20 90; Room | 20 2 mix 0 40" },
+    Made { folder: "Vocals", name: "Wide Double", members: "chorus rate 0.35 depth 2.5 mix 35 width 100; widener width2 260 lowcut 250; delay feedback 20 mix 12 timeMs 90 timeMsR 120", macros: "Width | 50 1 width2 100 400; Thickness | 35 0 mix 0 100" },
+    Made { folder: "Vocals", name: "Phone Line", members: "auto-filter frequency 2600 resonance 0.4 drive 8; distortion drive 35 tone 3000 mix 70; bitcrusher bitdepth 10 downsample 3 mix 50", macros: "Crunch | 35 1 drive 0 80; Lo-Fi | 50 2 mix 0 100" },
+    Made { folder: "Vocals", name: "Ad-Lib Throw", members: "pitch-shifter semitones 12 mix 25; delay feedback 45 mix 30 timeMs 375 timeMsR 500; reverb size 70 decay 3.5 mix 30 lowcut2 300", macros: "Octave | 25 0 mix 0 100; Echoes | 30 1 feedback 0 85; Space | 30 2 mix 0 80" },
+    Made { folder: "Drums", name: "Punchy Kit", members: "transient-shaper attack 40 sustain -15; glue-compressor threshold -18 makeup 3 mix 80; soft-clipper input 3 softness 60", macros: "Punch | 60 0 attack 0 80; Glue | 40 1 threshold -4 -30; Clip | 25 2 input 0 12" },
+    Made { folder: "Drums", name: "Room Smash", members: "compressor threshold -35 ratio 12 attack 2 release 80 makeup_gain 10 mix 40; distortion drive 25 tone 6000 mix 40; reverb size 30 decay 0.9 mix 18", macros: "Smash | 40 0 mix 0 100; Dirt | 30 1 drive 0 70; Room | 25 2 mix 0 50" },
+    Made { folder: "Drums", name: "Dusty Break", members: "bitcrusher bitdepth 12 downsample 2 mix 60; auto-filter frequency 7000 resonance 0.2; tapesaturation drive 40 warmth 55 noise -42; glue-compressor threshold -14 makeup 2", macros: "Dust | 50 0 mix 0 100; Tone | 60 1 frequency 1500 20000; Tape | 40 2 drive 0 80" },
+    Made { folder: "Drums", name: "Tight Gate", members: "gate threshold -30 hold 20 release 60; transient-shaper attack 25 sustain -40", macros: "Gate | 50 0 threshold -60 -10; Decay | 40 1 sustain 30 -80" },
+    Made { folder: "Bass", name: "Solid Low End", members: "compressor threshold -22 ratio 4 attack 15 release 120 makeup_gain 3; tapesaturation drive 25 warmth 50; utility width 100 bass_mono_freq 150", macros: "Control | 40 0 threshold -6 -36; Harmonics | 30 1 drive 0 70" },
+    Made { folder: "Bass", name: "Growl", members: "distortion drive 55 tone 2500 mix 70; auto-filter frequency 1800 resonance 0.6 lfo_amount 18 lfo_rate_free 2; compressor threshold -20 ratio 6 attack 5 release 90 makeup_gain 2", macros: "Drive | 55 0 drive 10 100; Cutoff | 40 1 frequency 200 8000; Wobble | 25 1 lfo_amount 0 48" },
+    Made { folder: "Bass", name: "Sub Focus", members: "auto-filter frequency 400 resonance 0.1; utility width 0 gain 2; limiter ceiling -1 input_gain 3", macros: "Tone | 30 0 frequency 80 2000; Weight | 30 2 input_gain 0 12" },
+    Made { folder: "Guitar", name: "Clean Shimmer", members: "compressor threshold -20 ratio 3 attack 20 release 150; chorus rate 0.6 depth 3 mix 30; reverb size 60 decay 3 mix 25 shimmer 40", macros: "Chorus | 30 1 mix 0 80; Space | 25 2 mix 0 70" },
+    Made { folder: "Guitar", name: "Crunch Amp", members: "distortion drive 45 tone 3500 bias 15; auto-filter frequency 6000 resonance 0.3; reverb size 25 decay 0.7 mix 12", macros: "Gain | 45 0 drive 5 95; Tone | 50 0 tone 800 9000; Room | 15 2 mix 0 50" },
+    Made { folder: "Guitar", name: "Slapback", members: "tapesaturation drive 20 warmth 45; delay feedback 15 mix 28 timeMs 110 timeMsR 110 grit 20", macros: "Slap | 30 1 mix 0 60; Repeats | 15 1 feedback 0 70" },
+    Made { folder: "Keys & Synths", name: "Vintage Keys", members: "tremolo rate 4.5 depth 35 stereo_phase 90; tapesaturation drive 25 warmth 55 noise -50; chorus rate 0.4 depth 2 mix 25", macros: "Wobble | 35 0 depth 0 90; Age | 30 1 drive 0 70" },
+    Made { folder: "Keys & Synths", name: "Wide Lead", members: "chorus rate 0.8 depth 3.5 mix 30; delay feedback 35 mix 20 timeMs 250 timeMsR 375; widener width2 240", macros: "Width | 40 2 width2 100 400; Echo | 25 1 mix 0 60" },
+    Made { folder: "Keys & Synths", name: "Phase Drift", members: "phaser rate 0.25 depth 70 feedback 50 mix 50; reverb size 50 decay 2.2 mix 20", macros: "Swirl | 50 0 depth 0 100; Speed | 20 0 rate 0.05 4" },
+    Made { folder: "Pads & Textures", name: "Endless Pad", members: "chorus rate 0.2 depth 4 mix 40; reverb size 90 decay 8 mix 45 shimmer 60 lowcut2 150", macros: "Size | 80 1 decay 1 10; Wash | 45 1 mix 0 100" },
+    Made { folder: "Pads & Textures", name: "Grit Texture", members: "bitcrusher bitdepth 8 downsample 6 mix 45; auto-filter frequency 3000 resonance 0.5 lfo_amount 24 lfo_rate_free 0.2; reverb size 70 decay 4 mix 35", macros: "Grit | 45 0 mix 0 100; Motion | 30 1 lfo_amount 0 60" },
+    Made { folder: "Pads & Textures", name: "Pulse Pad", members: "trance-gate; delay feedback 40 mix 25; reverb size 60 decay 3 mix 30", macros: "Echo | 25 1 mix 0 60; Space | 30 2 mix 0 80" },
+    Made { folder: "FX & Glitch", name: "Riser Sweep", members: "auto-filter frequency 400 resonance 0.7 drive 6; reverb size 80 decay 5 mix 30", macros: "Sweep | 20 0 frequency 100 18000 1 mix 10 70; Resonance | 50 0 resonance 0 1.1" },
+    Made { folder: "FX & Glitch", name: "Tape Stop Echo", members: "echo mix 40 intensity 6; auto-filter frequency 5000", macros: "Feedback | 50 0 intensity 0 10; Tone | 60 1 frequency 500 20000" },
+    Made { folder: "FX & Glitch", name: "Radio Fade", members: "auto-filter frequency 1800 resonance 0.5; distortion drive 30 mix 50; utility width 30", macros: "Fade | 50 0 frequency 20000 800 2 width 100 0" },
+    Made { folder: "Mix & Master", name: "Bus Glue", members: "glue-compressor threshold -12 makeup 2; tapesaturation drive 12 warmth 40 compression 15", macros: "Glue | 40 0 threshold -2 -24; Color | 25 1 drive 0 50" },
+    Made { folder: "Mix & Master", name: "Loud & Clear", members: "glue-compressor threshold -10 makeup 1.5; widener width2 220 lowcut 200; soft-clipper input 2 softness 70; mastering-limiter threshold -6 ceiling -1", macros: "Loudness | 40 3 threshold 0 -14; Width | 30 1 width2 100 300" },
+    Made { folder: "Mix & Master", name: "Gentle Master", members: "compressor threshold -14 ratio 1.8 attack 30 release 250 makeup_gain 1; limiter ceiling -1 input_gain 2", macros: "Drive | 25 1 input_gain 0 10" },
+    Made { folder: "Vocals", name: "Radio Ready Vox", members: "channeleq band0_enabled 1 band0_freq 90 band5_freq 3200 band5_gain2 2.5; compressor threshold -22 ratio 4 attack 5 release 90 makeup_gain 4; deesser frequency 7200 threshold -28 reduction 7; limiter ceiling -1 input_gain 2", macros: "Presence | 40 0 band5_gain2 0 6; Level | 40 1 threshold -10 -34; Sibilance | 30 2 reduction 0 15" },
+    Made { folder: "Vocals", name: "Airy Pop Vocal", members: "compressor threshold -18 ratio 3 attack 12 release 160 makeup_gain 2.5; channeleq band6_gain2 3; delay feedback 25 mix 10 timeMs 220 timeMsR 330; reverb size 55 decay 2.4 predelay 35 mix 16 lowcut2 250", macros: "Air | 45 1 band6_gain2 0 7; Echo | 20 2 mix 0 40; Space | 25 3 mix 0 50" },
+    Made { folder: "Vocals", name: "Rap Vocal Upfront", members: "character-compressor threshold -24 ratio 6 attack 3 release 80 makeup 5; deesser frequency 6800 threshold -30 reduction 8; soft-clipper input 2 softness 70", macros: "Punch | 50 0 threshold -12 -36; Edge | 30 2 input 0 9" },
+    Made { folder: "Vocals", name: "Dream Vocal", members: "chorus rate 0.3 depth 3 mix 30; delay feedback 40 mix 22 timeMs 410 timeMsR 520 modDepth 20; reverb size 85 decay 5.5 mix 35 shimmer 30 lowcut2 300", macros: "Haze | 40 0 mix 0 70; Trails | 35 1 feedback 10 75; Space | 40 2 mix 10 70" },
+    Made { folder: "Vocals", name: "Backing Choir", members: "widener width2 300 lowcut 300; chorus rate 0.25 depth 5 mix 45 voices 2; reverb size 65 decay 3 mix 30 lowcut2 250", macros: "Width | 55 0 width2 100 400; Voices | 40 1 mix 0 90; Hall | 30 2 mix 0 70" },
+    Made { folder: "Vocals", name: "Robot Voice", members: "pitch-corrector speed 100 retune_speed_ms 0 humanize 0; ring-mod frequency 120 mix 30; bitcrusher bitdepth 10 downsample 2 mix 40", macros: "Metal | 30 1 mix 0 80; Pitch | 20 1 frequency 40 800; Crush | 40 2 mix 0 100" },
+    Made { folder: "Drums", name: "Kick Weight", members: "channeleq band1_freq 60 band1_gain2 3 band3_freq 300 band3_gain2 -3; transient-shaper attack 30 sustain -10; soft-clipper input 2 softness 55", macros: "Thump | 50 0 band1_gain2 0 8; Click | 40 1 attack 0 80; Clip | 20 2 input 0 10" },
+    Made { folder: "Drums", name: "Snare Crack", members: "channeleq band3_freq 200 band3_gain2 2.5 band5_freq 5000 band5_gain2 3; compressor threshold -20 ratio 5 attack 6 release 70 makeup_gain 3; reverb size 30 decay 0.9 mix 15 mode2 3", macros: "Body | 40 0 band3_gain2 0 6; Snap | 40 0 band5_gain2 0 7; Room | 20 2 mix 0 50" },
+    Made { folder: "Drums", name: "Hat Silk", members: "channeleq band0_enabled 1 band0_freq 350 band6_gain2 2; transient-shaper attack -15 sustain 10; autopanner depth 25 sync 1", macros: "Shine | 40 0 band6_gain2 0 6; Soften | 30 1 attack 0 -60; Move | 25 2 depth 0 80" },
+    Made { folder: "Drums", name: "Parallel Crush", members: "compressor threshold -40 ratio 20 attack 1 release 60 makeup_gain 14 mix 35; channeleq band1_gain2 2 band6_gain2 2", macros: "Crush | 35 0 mix 0 100; Smile | 30 1 band1_gain2 0 6 1 band6_gain2 0 6" },
+    Made { folder: "Drums", name: "Lo-Fi Kit", members: "bitcrusher bitdepth 9 downsample 4 mix 50; tapesaturation drive 45 warmth 60 noise -38; auto-filter frequency 5000 resonance 0.15", macros: "Crunch | 50 0 mix 0 100; Tape | 45 1 drive 0 90; Muffle | 40 2 frequency 20000 1200" },
+    Made { folder: "Drums", name: "Big Room Drums", members: "glue-compressor threshold -16 makeup 3; reverb size 75 decay 2 mix 22 mode2 2 lowcut2 180; limiter ceiling -1 input_gain 3", macros: "Glue | 40 0 threshold -4 -30; Hall | 30 1 mix 0 60; Push | 30 2 input_gain 0 10" },
+    Made { folder: "Drums", name: "Ducked Loop", members: "shaper vol_depth 60; glue-compressor threshold -12 makeup 2", macros: "Pump | 50 0 vol_depth 0 100; Glue | 30 1 threshold -2 -24" },
+    Made { folder: "Bass", name: "Round Fingers", members: "channeleq band1_freq 80 band1_gain2 2 band4_freq 800 band4_gain2 1.5; compressor threshold -20 ratio 3 attack 25 release 160 makeup_gain 2; tapesaturation drive 18 warmth 65", macros: "Bottom | 40 0 band1_gain2 0 6; Growl | 30 0 band4_gain2 0 6; Warmth | 35 2 drive 0 60" },
+    Made { folder: "Bass", name: "Reese Wide", members: "chorus rate 0.15 depth 4 mix 40; utility bass_mono 1 bass_mono_freq 140 width 160; distortion drive 25 tone 3000 mix 40", macros: "Detune | 40 0 mix 0 80; Width | 40 1 width 100 250; Dirt | 30 2 mix 0 80" },
+    Made { folder: "Bass", name: "808 Thick", members: "soft-clipper input 4 softness 45; tapesaturation drive 30 warmth 50; utility bass_mono 1 bass_mono_freq 200; limiter ceiling -1 input_gain 2", macros: "Saturate | 40 0 input 0 12; Harmonics | 30 1 drive 0 70; Loud | 25 3 input_gain 0 9" },
+    Made { folder: "Bass", name: "Acid Squelch", members: "auto-filter frequency 900 resonance 0.9 env_amount 40 env_attack 2 env_release 180 drive 10; distortion drive 40 tone 5000 mix 50; delay feedback 30 mix 12 timeMs 187 timeMsR 250", macros: "Cutoff | 35 0 frequency 150 6000; Squelch | 50 0 resonance 0.2 1.2; Acid | 40 1 mix 0 90" },
+    Made { folder: "Bass", name: "Funk Pluck", members: "auto-filter frequency 1200 resonance 0.5 env_amount 30 env_release 120; compressor threshold -18 ratio 4 attack 3 release 80 makeup_gain 3", macros: "Quack | 45 0 env_amount 0 60; Snap | 40 1 threshold -6 -30" },
+    Made { folder: "Bass", name: "Dub Sub", members: "auto-filter frequency 300 resonance 0.2; tapesaturation drive 20 warmth 75; utility width 0", macros: "Depth | 30 0 frequency 80 1200; Warmth | 40 1 warmth 20 100" },
+    Made { folder: "Bass", name: "Fuzz Bass", members: "distortion drive 70 tone 2200 mode 2 mix 60; channeleq band3_freq 400 band3_gain2 -3; compressor threshold -16 ratio 4 attack 10 release 100", macros: "Fuzz | 55 0 drive 20 100; Blend | 50 0 mix 0 100; Tone | 40 0 tone 600 6000" },
+    Made { folder: "Guitar", name: "Acoustic Sparkle", members: "channeleq band0_enabled 1 band0_freq 100 band3_gain2 -2 band6_gain2 2.5; compressor threshold -18 ratio 2.5 attack 15 release 150 makeup_gain 2; reverb size 40 decay 1.6 mix 15", macros: "Sparkle | 45 0 band6_gain2 0 7; Even | 40 1 threshold -6 -30; Room | 25 2 mix 0 50" },
+    Made { folder: "Guitar", name: "Lead Stack", members: "distortion drive 65 tone 3200 bias 10; delay feedback 30 mix 18 timeMs 380 timeMsR 380; reverb size 50 decay 2 mix 18", macros: "Gain | 60 0 drive 20 100; Echo | 30 1 mix 0 50; Hall | 25 2 mix 0 50" },
+    Made { folder: "Guitar", name: "Surf Spring", members: "tremolo rate 5.5 depth 40; reverb size 45 decay 2.6 damping 30 mix 35 mode2 4", macros: "Wobble | 40 0 depth 0 90; Drip | 45 1 mix 10 70" },
+    Made { folder: "Guitar", name: "Ambient Swell", members: "compressor threshold -28 ratio 3 attack 80 release 300 makeup_gain 4; delay feedback 55 mix 30 timeMs 600 timeMsR 800 modDepth 25; reverb size 95 decay 9 mix 50 shimmer 50", macros: "Swell | 50 0 attack 10 300; Repeats | 45 1 feedback 10 85; Cloud | 50 2 mix 20 90" },
+    Made { folder: "Guitar", name: "Funk Clean", members: "compressor threshold -24 ratio 6 attack 2 release 60 makeup_gain 5; auto-filter frequency 1500 resonance 0.6 env_amount 35 filter_type 2", macros: "Squeeze | 50 0 threshold -8 -36; Wah | 40 1 env_amount 0 60" },
+    Made { folder: "Guitar", name: "Doom Fuzz", members: "distortion drive 90 tone 1600 mode 2; auto-filter frequency 4000 resonance 0.2; reverb size 60 decay 2.5 mix 15", macros: "Fuzz | 80 0 drive 30 100; Dark | 40 1 frequency 12000 900" },
+    Made { folder: "Guitar", name: "Chorus Arps", members: "chorus rate 0.9 depth 3.5 mix 45 voices 1; delay feedback 35 mix 20 timeMs 300 timeMsR 450", macros: "Shimmer | 45 0 mix 0 90; Echo | 30 1 mix 0 60" },
+    Made { folder: "Keys & Synths", name: "Electric Piano Glow", members: "autopanner depth 40 rate 3 sync 0; tapesaturation drive 20 warmth 60; reverb size 45 decay 1.8 mix 18", macros: "Pan | 40 0 depth 0 90; Glow | 35 1 warmth 10 90; Room | 25 2 mix 0 50" },
+    Made { folder: "Keys & Synths", name: "Organ Spin", members: "character-mod model 8 depth 60 mix 70; distortion drive 20 tone 5000 mix 40", macros: "Spin | 50 0 depth 0 100; Growl | 30 1 drive 0 70" },
+    Made { folder: "Keys & Synths", name: "Supersaw Lift", members: "widener width2 280; channeleq band0_enabled 1 band0_freq 150 band6_gain2 2; reverb size 70 decay 3 mix 25", macros: "Width | 50 0 width2 100 400; Bright | 40 1 band6_gain2 0 7; Space | 30 2 mix 0 60" },
+    Made { folder: "Keys & Synths", name: "Pluck Echoes", members: "delay feedback 45 mix 28 timeMs 250 timeMsR 375 stereoWidth 160; reverb size 40 decay 1.5 mix 15", macros: "Repeats | 40 0 feedback 0 80; Echo | 35 0 mix 0 60" },
+    Made { folder: "Keys & Synths", name: "Lo-Fi Keys", members: "character-mod model 4 depth 35 mix 60; bitcrusher bitdepth 12 downsample 2 mix 35; auto-filter frequency 6000 resonance 0.1", macros: "Wow | 35 0 depth 0 90; Crush | 35 1 mix 0 90; Muffle | 30 2 frequency 20000 1500" },
+    Made { folder: "Keys & Synths", name: "Arp Pulse", members: "trance-gate mix 70; delay feedback 30 mix 18", macros: "Gate | 60 0 mix 0 100; Echo | 25 1 mix 0 50" },
+    Made { folder: "Keys & Synths", name: "Brass Bite", members: "channeleq band4_freq 1200 band4_gain2 3; compressor threshold -16 ratio 3 attack 8 release 120 makeup_gain 2; tapesaturation drive 25 warmth 45", macros: "Bite | 40 0 band4_gain2 0 7; Drive | 30 2 drive 0 70" },
+    Made { folder: "Keys & Synths", name: "Bell Space", members: "channeleq band0_enabled 1 band0_freq 250; delay feedback 35 mix 20 timeMs 333 timeMsR 500; reverb size 80 decay 4.5 mix 30 shimmer 25", macros: "Echo | 30 1 mix 0 60; Space | 40 2 mix 10 70" },
+    Made { folder: "Pads & Textures", name: "Frozen Air", members: "grains size 400 density 30 spray 300 mix 50; reverb size 95 decay 9.5 mix 50", macros: "Grain | 50 0 mix 0 100; Space | 50 1 mix 10 90" },
+    Made { folder: "Pads & Textures", name: "Slow Motion", members: "phaser rate 0.08 depth 80 feedback 45 mix 45; chorus rate 0.15 depth 5 mix 35; reverb size 85 decay 6 mix 40", macros: "Phase | 45 0 mix 0 90; Drift | 35 1 mix 0 80; Space | 40 2 mix 10 80" },
+    Made { folder: "Pads & Textures", name: "Warm Blanket", members: "tapesaturation drive 25 warmth 80 noise -45; auto-filter frequency 4500 resonance 0.1; reverb size 60 decay 3.5 damping 70 mix 30", macros: "Warmth | 50 0 warmth 20 100; Soft | 40 1 frequency 20000 1500; Space | 30 2 mix 0 60" },
+    Made { folder: "Pads & Textures", name: "Breathing Pad", members: "auto-filter frequency 2000 resonance 0.3 lfo_amount 30 lfo_rate_free 0.12; tremolo rate 0.25 depth 30 shape 1; reverb size 75 decay 4 mix 35", macros: "Breath | 45 0 lfo_amount 0 60; Pulse | 30 1 depth 0 80" },
+    Made { folder: "Pads & Textures", name: "Glass Shimmer", members: "pitch-shifter semitones 12 mix 20; reverb size 90 decay 7 mix 45 shimmer 80 lowcut2 400", macros: "Octave | 25 0 mix 0 70; Shimmer | 60 1 shimmer 0 100" },
+    Made { folder: "Pads & Textures", name: "Tape Memory", members: "character-mod model 4 depth 50 mix 60; tapesaturation drive 35 warmth 60 noise -40; echo mix 25 intensity 4", macros: "Wow | 45 0 depth 0 100; Age | 40 1 drive 0 80; Echo | 30 2 mix 0 60" },
+    Made { folder: "Pads & Textures", name: "Dark Drone", members: "auto-filter frequency 800 resonance 0.4; distortion drive 20 tone 1500 mix 30; reverb size 100 decay 10 mix 55 damping 80", macros: "Depth | 40 0 frequency 100 4000; Grit | 30 1 mix 0 80; Abyss | 55 2 mix 20 90" },
+    Made { folder: "Pads & Textures", name: "Granular Haze", members: "grains size 180 density 60 spray 600 pitch 12 spread 7 mix 40; chorus rate 0.3 depth 4 mix 30", macros: "Grains | 40 0 mix 0 100; Scatter | 50 0 spray 0 1500" },
+    Made { folder: "FX & Glitch", name: "Stutter Gate", members: "trance-gate pattern 3 mix 100; bitcrusher bitdepth 8 downsample 3 mix 30", macros: "Gate | 80 0 mix 0 100; Crush | 30 1 mix 0 100" },
+    Made { folder: "FX & Glitch", name: "Glitch Grains", members: "grains size 40 density 120 chance 70 reverse 40 mix 60; bitcrusher bitdepth 6 downsample 8 mix 30", macros: "Glitch | 60 0 mix 0 100; Reverse | 40 0 reverse 0 100; Crush | 30 1 mix 0 100" },
+    Made { folder: "FX & Glitch", name: "Downlifter", members: "auto-filter frequency 12000 resonance 0.5; pitch-shifter semitones -12 mix 30; reverb size 85 decay 5 mix 35", macros: "Fall | 20 0 frequency 18000 200 2 mix 10 70; Drop | 30 1 mix 0 80" },
+    Made { folder: "FX & Glitch", name: "Metal Ring", members: "ring-mod frequency 330 mix 50; flanger rate 0.2 depth 6 feedback 70 mix 40", macros: "Ring | 50 0 mix 0 100; Tone | 30 0 frequency 50 3000; Jet | 40 1 mix 0 90" },
+    Made { folder: "FX & Glitch", name: "Broken Speaker", members: "auto-filter frequency 3000 resonance 0.7 filter_type 2; distortion drive 60 mode 3 mix 70; utility mono 1", macros: "Break | 55 1 drive 10 100; Band | 40 0 frequency 600 7000" },
+    Made { folder: "FX & Glitch", name: "Jet Sweep", members: "flanger rate 0.08 depth 8 feedback 80 mix 55; reverb size 50 decay 2 mix 20", macros: "Sweep | 50 0 feedback 0 90; Speed | 20 0 rate 0.02 3" },
+    Made { folder: "FX & Glitch", name: "Underwater", members: "auto-filter frequency 600 resonance 0.6 lfo_amount 20 lfo_rate_free 0.4; chorus rate 0.5 depth 6 mix 50; reverb size 70 decay 3 damping 85 mix 35", macros: "Depth | 50 0 frequency 3000 200; Waves | 40 0 lfo_amount 0 50" },
+    Made { folder: "FX & Glitch", name: "Freeze Pad", members: "grains size 900 density 20 mix 70 blur 60; reverb size 100 decay 10 mix 50", macros: "Freeze | 60 0 mix 0 100; Blur | 60 0 blur 0 100" },
+    Made { folder: "Mix & Master", name: "Vocal Bus", members: "glue-compressor threshold -10 makeup 1.5; deesser frequency 7000 threshold -32 reduction 4; reverb size 45 decay 1.6 mix 8", macros: "Glue | 35 0 threshold -2 -20; Air | 20 2 mix 0 30" },
+    Made { folder: "Mix & Master", name: "Drum Bus Snap", members: "glue-compressor threshold -14 makeup 2.5; transient-shaper attack 20; soft-clipper input 2 softness 65", macros: "Glue | 40 0 threshold -4 -28; Snap | 35 1 attack 0 70; Clip | 25 2 input 0 9" },
+    Made { folder: "Mix & Master", name: "Mix Warmer", members: "tapesaturation drive 15 warmth 55 compression 20; channeleq band1_gain2 1 band6_gain2 -1", macros: "Tape | 30 0 drive 0 50; Tilt | 50 1 band1_gain2 -3 4" },
+    Made { folder: "Mix & Master", name: "Mono Check", members: "utility mono 1; spectrum", macros: "Width | 0 0 width 100 0" },
+    Made { folder: "Mix & Master", name: "Streaming Master", members: "multiband-compressor low_threshold -20 mid_threshold -22 high_threshold -24; widener width2 210 lowcut 180; mastering-limiter threshold -6 ceiling -1", macros: "Tighten | 40 0 mid_threshold -10 -32; Width | 25 1 width2 100 300; Loudness | 40 2 threshold 0 -12" },
+    Made { folder: "Mix & Master", name: "Club Master", members: "utility bass_mono 1 bass_mono_freq 150; glue-compressor threshold -10 makeup 2; soft-clipper input 3 softness 60; mastering-limiter threshold -8 ceiling -0.8", macros: "Glue | 40 1 threshold -2 -20; Clip | 30 2 input 0 10; Loudness | 50 3 threshold 0 -14" },
+    Made { folder: "Mix & Master", name: "Clean Up", members: "channeleq band0_enabled 1 band0_freq 40; dehummer depth -30; denoiser reduction -12", macros: "Rumble | 30 0 band0_freq 20 150; Hum | 30 1 depth 0 -60; Noise | 30 2 reduction 0 -40" }
+]

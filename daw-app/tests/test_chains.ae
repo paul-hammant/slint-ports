@@ -1,0 +1,183 @@
+// Chains of devices: who is in one, what its macros do, how one is kept, and those
+// that there are already.
+import core.chains
+import core.command
+import core.command (SetDeviceChain, SetDeviceLinks, SetDeviceNames, RemoveDevice, AddDevice)
+import core.devices
+import core.document
+import core.links
+import core.model
+import core.model (Project, Device, Link, Track)
+import core.persist
+import engine.render
+import engine.render (Renderer)
+import soundkit.wav (Sound)
+import std.math
+import std.spec
+import std.string
+import tests.bench (near, hiss, peak, loud)
+
+// A steady hiss on track 1, and these devices after it: a head, a gain and a gate in
+// its chain, and a limiter.
+const HEAD: long = 10
+_song() -> *Project {
+    p = model.default_project()
+    p.assets.push(model.Asset { id: 9, path: "x", relative: "", rate: 48000.0, channels: 1, frames: 48000 })
+    p.tracks[0].clips.push(model.Clip { id: 8, asset: 9, name: "x", start: 0, source_offset: 0, source_length: 48000, gain: 1.0, disabled: false })
+    names = ["device-rack", "utility", "gate", "limiter"]
+    for (i = 0; i < 4; i++) {
+        d = devices.new_device(HEAD + i, devices.find(names[i]))
+        if i == 1 || i == 2 { d.chain = HEAD }
+        p.tracks[0].devices.push(d)
+    }
+    p.next_id = 100
+    return p
+}
+_player() -> *Renderer {
+    r = render.new_renderer(48000)
+    render.load_sound(r, 9, Sound { rate: 48000, channels: 1, frames: 48000, samples: hiss(48000) })
+    return r
+}
+_put(d: Device, id: string, v: float) { d.params[devices.param_index(devices.find(d.kind), id)].value = v }
+_link(target: long, param: string, lo: float, hi: float, slot: int) -> Link { return Link { target: target, param: param, lo: lo, hi: hi, slot: slot } }
+_one(k: Link) -> Link[] { Link[] ks = []  ks.push(k)  return ks }
+_heard(p: *Project) -> float {
+    l = make([]float, 4800)
+    b = make([]float, 4800)
+    render.render_block(_player(), p, 0, 4800, l, b)
+    return loud(l, 2400, 4800)
+}
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "a chain") {
+        spec.it("is those that follow their head one after another") callback {
+            p = _song()
+            ds = p.tracks[0].devices
+            spec.assert_eq(links.chain_end(ds, 0), 3, "two of them")
+            spec.assert_true(links.head_of(ds, 2) == 0 && links.head_of(ds, 3) == -1 && links.head_of(ds, 0) == -1, "each its head")
+            ds[3].chain = HEAD
+            ds[2].chain = 0
+            spec.assert_eq(links.head_of(ds, 3), -1, "not one with another between")
+        }
+        spec.it("is entered from beside it, by what may") callback {
+            p = _song()
+            d = document.new_document(p)
+            spec.assert_str_eq(document.execute(d, SetDeviceChain { device: HEAD + 3, chain: HEAD }, 0), "", "at its end")
+            spec.assert_str_eq(document.execute(d, SetDeviceChain { device: HEAD + 1, chain: 0 }, 0), "", "and left")
+            spec.assert_contains(document.execute(d, SetDeviceChain { device: HEAD + 3, chain: HEAD }, 0), "from beside", "not from further off")
+            spec.assert_contains(document.execute(d, SetDeviceChain { device: HEAD + 3, chain: HEAD + 1 }, 0), "not the head", "nor behind what is no head")
+            document.execute(d, AddDevice { track: p.tracks[0].id, index: -1, device: devices.new_device(50, devices.find("lfo")) }, 0)
+            spec.assert_contains(document.execute(d, SetDeviceChain { device: 50, chain: HEAD }, 0), "does not go", "an LFO never")
+        }
+        spec.it("is off with its head") callback {
+            p = _song()
+            _put(p.tracks[0].devices[1], "gain", -70.0)
+            spec.assert_true(_heard(p) < 0.01, "turned down")
+            p.tracks[0].devices[0].enabled = false
+            spec.assert_true(_heard(p) > 0.3, "and not")
+            spec.assert_true(links.is_heard(p.tracks[0].devices, 3), "what is outside goes on")
+        }
+        spec.it("is kept in the file, names and all, and copied with its track") callback {
+            p = _song()
+            p.tracks[0].devices[0].label = "Drums"
+            string[] names = []
+            names.push("Punch")
+            p.tracks[0].devices[0].macros = names
+            p.tracks[0].devices[0].links = _one(_link(HEAD + 1, "gain", 0.2, 0.9, 5))
+            text = persist.to_json(p)
+            spec.assert_str_eq(persist.left_out(text), "", "nothing is lost")
+            q, err = persist.from_json(text)
+            spec.assert_ok(err, "read")
+            ds = q.tracks[0].devices
+            spec.assert_true(ds[0].label == "Drums" && ds[0].macros[0] == "Punch" && ds[2].chain == HEAD && ds[3].chain == 0 && ds[0].links[0].slot == 5, "as it was")
+            c, _e = command.duplicate_track(p, p.tracks[0].id)
+            _b, _err = command.apply(p, c)
+            ds = p.tracks[1].devices
+            spec.assert_true(ds[1].chain == ds[0].id && ds[0].links[0].target == ds[1].id && ds[0].id != HEAD, "its own")
+        }
+        spec.it("has its names changed and undone") callback {
+            p = _song()
+            d = document.new_document(p)
+            string[] names = []
+            names.push("Air")
+            document.execute(d, SetDeviceNames { device: HEAD, label: "Vox", macros: names }, 0)
+            spec.assert_true(model.called(d.project.tracks[0].devices[0]) == "Vox" && links.macro_name(d.project.tracks[0].devices[0], 0) == "Air" && links.macro_name(d.project.tracks[0].devices[0], 1) == "Macro 2", "changed")
+            document.undo(d)
+            spec.assert_str_eq(model.called(d.project.tracks[0].devices[0]), "Chain", "undone")
+        }
+    }
+    spec.describe(fw, "a macro") {
+        spec.it("puts a knob between its two ends, the other way round if they are") callback {
+            p = _song()
+            d = document.new_document(p)
+            spec.assert_str_eq(document.execute(d, SetDeviceLinks { device: HEAD, links: _one(_link(HEAD + 1, "gain", 1.0, 0.0, 2)) }, 0), "", "mapped")
+            _put(p.tracks[0].devices[0], "macro3", 25.0)
+            now = links.settled(p.tracks[0].devices)
+            near(model.param_value(now[1], "gain", 0.0), 35.0 - 0.25 * 105.0, 0.001, "a quarter of the way down")
+            near(model.param_value(p.tracks[0].devices[1], "gain", 1.0), 0.0, 0.0, "its own is let be")
+            _put(p.tracks[0].devices[0], "macro3", 100.0)
+            spec.assert_true(_heard(p) < 0.01, "and it is heard")
+        }
+        spec.it("moves only what is in its chain, by eight at most") callback {
+            p = _song()
+            d = document.new_document(p)
+            spec.assert_contains(document.execute(d, SetDeviceLinks { device: HEAD, links: _one(_link(HEAD + 3, "ceiling", 0.0, 1.0, 0)) }, 0), "in its chain", "not outside")
+            spec.assert_contains(document.execute(d, SetDeviceLinks { device: HEAD, links: _one(_link(HEAD + 1, "gain", 0.0, 1.0, 8)) }, 0), "no macro 9", "there is no ninth")
+            spec.assert_contains(document.execute(d, SetDeviceLinks { device: HEAD, links: _one(_link(HEAD + 1, "gain", -0.5, 1.0, 0)) }, 0), "travel", "from its end")
+        }
+        spec.it("sets where an LFO moves it from") callback {
+            p = _song()
+            p.tracks[0].devices[0].links = _one(_link(HEAD + 1, "balance", 0.0, 1.0, 0))
+            _put(p.tracks[0].devices[0], "macro1", 100.0)
+            links.Moved[] more = []
+            more.push(links.Moved { target: HEAD + 1, param: "balance", by: -0.25, sets: false })
+            now = links.moved_by(p.tracks[0].devices, more)
+            near(model.param_value(now[1], "balance", 0.0), 25.0, 0.001, "a quarter back from its end")
+        }
+    }
+    spec.describe(fw, "the chains there are") {
+        spec.it("are whole, each by a name of its own, their macros where their dials are") callback {
+            spec.assert_eq(chains.chain_count(), 85, "all of the original's")
+            for (i = 0; i < chains.chain_count(); i++) {
+                name = chains.chain_name(i)
+                for (k = 0; k < i; k++) { spec.assert_true(chains.chain_name(k) != name, "${name} once") }
+                ds = chains.made(i)
+                spec.assert_true(chains.is_whole(ds) && ds.len > 1, "${name} is whole")
+                p = model.default_project()
+                p.next_id = 1000
+                for d in chains.renewed(ds, 500) { p.tracks[0].devices.push(d) }
+                for k in p.tracks[0].devices[0].links { spec.assert_str_eq(links.refusal(p.tracks[0], 500, k), "", "${name}, macro ${k.slot + 1}: ${k.param}") }
+                for d in p.tracks[0].devices { for (k = 0; k < d.params.len; k++) { r = devices.param_at(devices.find(d.kind), k)  spec.assert_true(d.params[k].value >= r.lo && d.params[k].value <= r.hi, "${name}: ${d.name} ${r.id} at ${d.params[k].value}") } }
+            }
+        }
+        spec.it("play, one and all") callback {
+            for (i = 0; i < chains.chain_count(); i++) {
+                p = _song()
+                Device[] none_ = []
+                p.tracks[0].devices = none_
+                for d in chains.renewed(chains.made(i), 500) { p.tracks[0].devices.push(d) }
+                l = make([]float, 2400)
+                b = make([]float, 2400)
+                render.render_block(_player(), p, 0, 2400, l, b)
+                top = peak(l, 0, 2400)
+                spec.assert_true(top >= 0.0 && top < 40.0, "${chains.chain_name(i)}: ${top}")
+            }
+        }
+        spec.it("are taken from a track, written down and put in another") callback {
+            p = _song()
+            p.tracks[0].devices[0].links = _one(_link(HEAD + 2, "threshold", 0.1, 0.6, 3))
+            p.tracks[0].devices[2].key = 5
+            ds = chains.taken(p.tracks[0], 0, "Mine")
+            spec.assert_true(ds.len == 3 && ds[0].label == "Mine" && ds[2].key == 0, "what is in it, listening to nothing outside")
+            name, back = persist.devices_from_json(persist.devices_to_json("Mine", ds))
+            spec.assert_str_eq(name, "Mine", "its name")
+            again = chains.renewed(back, 700)
+            spec.assert_true(again[0].id == 700 && again[2].chain == 700 && again[0].links[0].target == 702 && again[0].links[0].slot == 3, "put right")
+            _n, junk = persist.devices_from_json("nonsense")
+            spec.assert_false(chains.is_whole(junk), "nonsense is none")
+            spec.assert_str_eq(chains.file_name("A/B: c"), "A_B_ c.json", "in a file by its name")
+        }
+    }
+    return spec.run_summary(fw)
+}

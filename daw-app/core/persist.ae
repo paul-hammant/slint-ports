@@ -8,7 +8,7 @@
 // This port knows less than that app does. What it does not know is not kept,
 // so `left_out` names it, and the shell says so before a save would lose it.
 
-exports ( to_json, from_json, left_out, save, FORMAT, PROJECT_FILE, EXTENSION )
+exports ( to_json, from_json, left_out, save, devices_to_json, devices_from_json, FORMAT, PROJECT_FILE, EXTENSION )
 
 import core.model
 import core.slices
@@ -165,6 +165,7 @@ _device(d: Device) -> ptr {
             json.set(g, "param", q)
             json.set(g, "min", json.num(k.lo))
             json.set(g, "max", json.num(k.hi))
+            json.set(g, "slot", json.from_int(k.slot))
             json.push(ks, g)
         }
         json.set(o, "links", ks)
@@ -192,6 +193,9 @@ _device(d: Device) -> ptr {
         }
         json.set(o, "samples", ss)
     }
+    if d.chain != 0 { json.set(o, "chain", json.from_int(d.chain)) }
+    if d.label != "" { json.set(o, "label", json.str(d.label)) }
+    if d.macros.len > 0 { ns = json.arr()  for one in d.macros { json.push(ns, json.str(one)) }  json.set(o, "macro_names", ns) }
     if d.preset != "" { json.set(o, "preset", json.str(d.preset)) }
     return o
 }
@@ -272,6 +276,14 @@ _track(t: Track) -> ptr {
     return o
 }
 
+// The text of it, laid out to be read; it is done with after.
+_written(o: ptr) -> string {
+    text = json.encode(o) or "{}"
+    json.free(o)
+    out, _err = json.pretty(text, 2)
+    return out
+}
+
 to_json(p: *Project) -> string {
     env = json.obj()
     json.set(env, "format", json.str(FORMAT))
@@ -339,10 +351,7 @@ to_json(p: *Project) -> string {
     }
     json.set(o, "sections", secs)
     json.set(env, "project", o)
-    text = json.encode(env) or "{}"
-    json.free(env)
-    out, _err = json.pretty(text, 2)
-    return out
+    return _written(env)
 }
 
 // ── Reading ────────────────────────────────────────────────────────────────
@@ -446,8 +455,11 @@ _read_device(d: ptr, ours: bool) -> (Device, bool) {
         for (j = 0; j < _len(all); j++) {
             e = _at(all, j)
             moved = _str(_get(e, "param"), "builtin")
-            if moved != "" { ks.push(Link { target: _long(e, "target", 0), param: moved, lo: _num(e, "min", 0.0), hi: _num(e, "max", 0.0) }) }
+            if moved != "" { ks.push(Link { target: _long(e, "target", 0), param: moved, lo: _num(e, "min", 0.0), hi: _num(e, "max", 0.0), slot: _int(e, "slot", 0) }) }
         }
+        string[] names = []
+        said = _get(d, "macro_names")
+        for (j = 0; j < _len(said) && j < 8; j++) { names.push(json.get_string(_at(said, j)) or "") }
         Sample[] ss = []
         held = _get(d, "samples")
         for (j = 0; j < _len(held); j++) {
@@ -458,7 +470,7 @@ _read_device(d: ptr, ours: bool) -> (Device, bool) {
             slot = _int(e, "slot", 0)
             if slot >= 0 && slot < devices.sample_slots(def) && slices.fault(cuts) == "" { ss.push(Sample { slot: slot, asset: _long(e, "asset", 0), name: _str(e, "name"), slices: cuts }) }
         }
-        return Device { id: _long(d, "id", 0), kind: devices.kind_of(def), name: devices.name_of(def), enabled: _bool(d, "enabled"), params: params, key: _long(d, "sidechain", 0), preset: _str(d, "preset"), links: ks, samples: ss }, true
+        return Device { id: _long(d, "id", 0), kind: devices.kind_of(def), name: devices.name_of(def), enabled: _bool(d, "enabled"), params: params, key: _long(d, "sidechain", 0), preset: _str(d, "preset"), links: ks, samples: ss, chain: _long(d, "chain", 0), label: _str(d, "label"), macros: names }, true
     }
     return devices.new_device(0, 0), false
 }
@@ -588,9 +600,31 @@ _past_every_id(p: *Project) {
     if p.next_id <= top { p.next_id = top + 1 }
 }
 
+// ── Chains by themselves ───────────────────────────────────────────────────
+
+// Devices to be kept outside a song, and read back: none of a text that is not such.
+devices_to_json(name: string, ds: Device[]) -> string {
+    o = json.obj()
+    json.set(o, "version", json.from_int(1))
+    json.set(o, "name", json.str(name))
+    out = json.arr()
+    for d in ds { json.push(out, _device(d)) }
+    json.set(o, "devices", out)
+    return _written(o)
+}
+devices_from_json(text: string) -> (string, Device[]) {
+    Device[] out = []
+    o, err = json.parse(text)
+    if err != "" { return "", out }
+    defer json.free(o)
+    ds = _get(o, "devices")
+    for (i = 0; i < _len(ds); i++) { d, ok = _read_device(_at(ds, i), false)  if ok { out.push(d) } }
+    return _str(o, "name"), out
+}
+
 // ── What is not kept ───────────────────────────────────────────────────────
 
-const KNOWN: string = " id kind name links samples slot slices color gain pan trim width mono mute solo arm monitor clips midi_clips synth devices sends automation asset start source_offset source_length takes fades disabled length notes plugin enabled params transport master_gain master_mute tracks assets next_id sections input output state instrument_plugin master_automation "
+const KNOWN: string = " id kind name links samples slot slices chain label macro_names color gain pan trim width mono mute solo arm monitor clips midi_clips synth devices sends automation asset start source_offset source_length takes fades disabled length notes plugin enabled params transport master_gain master_mute tracks assets next_id sections input output state instrument_plugin master_automation "
 
 _note(out: string, what: string) -> string {
     if string.contains(out, what) == 1 { return out }

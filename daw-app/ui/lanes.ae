@@ -22,6 +22,7 @@ import scenekit.scene (element, clipped, within, rectangle, bordered, text_at, t
     touch_area, clicked, double_clicked, right_clicked, dragged, width_of, height_of, hovering)
 import ui.auto
 import ui.auto (Auto, Row, Doing)
+import ui.chaining
 import ui.icons
 import ui.studio
 import ui.studio (Studio)
@@ -566,7 +567,7 @@ offer(_ctx: ptr, st: *Studio, track: long, t: Target) {
             k = st.doc.project.tracks[at]
             for d in k.devices {
                 if d.id == t.device && links.is_source(d) { may = false }
-                if links.is_source(d) { by.push(d.id) }
+                if links.is_source(d) && !links.is_head(d) { by.push(d.id) }
             }
         }
         if may {
@@ -577,13 +578,31 @@ offer(_ctx: ptr, st: *Studio, track: long, t: Target) {
                 items.push(menu.item(1 + i, "Move by ${name}", "", _moves(st, at, by[i], t)))
             }
             items.push(menu.item(-1, "Move by a New LFO", "", false))
+            if _head_over(st, at, t.device) >= 0 { items.push(menu.item(MACROS_, "Map to a Macro ›", "", false)) }
         }
         studio.open_menu(st, items, mx + x, my + y) callback |i: int| {
             if i == 0 { studio.automate(st, track, t)  return }
+            if i == MACROS_ { _pick_macro(st, at, t, mx + x, my + y)  return }
             if i < 0 { studio.link_new(st, track, t.device, t.param)  return }
             if _moves(st, at, by[i - 1], t) { studio.unlink(st, by[i - 1], t.device, t.param) } else { studio.link(st, by[i - 1], t.device, t.param) }
         }
     }
+}
+const MACROS_: int = 1000
+// The head of the chain that a device is in, by its place.
+_head_over(st: *Studio, track: int, device: long) -> int {
+    ds = st.doc.project.tracks[track].devices
+    for (j = 0; j < ds.len; j++) { if ds[j].id == device { return links.head_of(ds, j) } }
+    return -1
+}
+_pick_macro(st: *Studio, track: int, t: Target, x: float, y: float) {
+    h = _head_over(st, track, t.device)
+    if h < 0 { return }
+    head = st.doc.project.tracks[track].devices[h]
+    _h, now = links.macro_of(st.doc.project.tracks[track].devices, t.device, t.param)
+    MenuItem[] items = []
+    for (i = 0; i < links.MACROS; i++) { items.push(menu.item(i, links.macro_name(head, i), "", i == now)) }
+    studio.open_menu(st, items, x, y) callback |i: int| { if i == now { chaining.unmap(st, head.id, t.device, t.param) } else { chaining.map_to(st, head.id, i, t.device, t.param) } }
 }
 _moves(st: *Studio, track: int, source: long, t: Target) -> bool {
     for d in st.doc.project.tracks[track].devices { if d.id == source { return links.linked(d.links, t.device, t.param) >= 0 } }

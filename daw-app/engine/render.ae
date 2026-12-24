@@ -645,25 +645,31 @@ render_block(r: *Renderer, p: *Project, from: long, n: int, out_l: float[], out_
 }
 
 _any_links(p: *Project) -> bool {
-    for t in p.tracks { for d in t.devices { if d.links.len > 0 && d.enabled { return true } } }
+    for t in p.tracks { for d in t.devices { if d.links.len > 0 && d.enabled && !links.is_head(d) { return true } } }
     return false
 }
 
-// A track's devices as its LFOs have them for `n` frames, `into` a stretch that begins
+// A track's devices as its macros and LFOs have them for `n` frames, `into` a stretch that begins
 // at `beat` of the song.
 _moved(r: *Renderer, ds: Device[], now: Now, n: int, into: int, beat: float) -> Device[] {
     Moved[] all = []
     for d in ds {
-        if links.is_source(d) && d.enabled {
+        if links.is_source(d) && !links.is_head(d) && d.enabled {
             room = effects.room_for(d.kind, now.rate)
             mi = _memory(r, d.id, OF_DEVICE, room.state, room.line)
             z = r.memory[mi].z
             lfo.lfo_look(d, z, n, into == 0, now.playing, beat, now.bpm, now.rate)
-            for k in d.links { all.push(Moved { target: k.target, param: k.param, by: z[lfo.LFO_SAID + 1] * (k.lo + (k.hi - k.lo) * z[lfo.LFO_SAID]) }) }
+            for k in d.links { all.push(Moved { target: k.target, param: k.param, by: z[lfo.LFO_SAID + 1] * (k.lo + (k.hi - k.lo) * z[lfo.LFO_SAID]), sets: false }) }
         }
     }
-    if all.len == 0 { return ds }
-    return links.moved_by(ds, all)
+    out = links.moved_by(ds, all)
+    // One is off with its chain.
+    off = false
+    for (i = 0; i < ds.len; i++) { if ds[i].enabled && !links.is_heard(ds, i) { off = true } }
+    if !off { return out }
+    Device[] heard = []
+    for (i = 0; i < out.len; i++) { d = out[i]  d.enabled = links.is_heard(ds, i)  heard.push(d) }
+    return heard
 }
 
 // Each side's part of a track's gain, equal power and unity in the middle.
