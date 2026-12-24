@@ -12,7 +12,7 @@ exports (
     Kept, Studio, Host, Heard, Reeled, new_studio, watch, changed, moved,
     run, undo, redo, end_gesture, say,
     select_track, select_clip, selected_track, set_gain, set_flag, toggle_flag, add_track, delete_selected,
-    place_clip, split_at, split_at_playhead, duplicate_selected, add_midi_clip, set_send_level, add_return, add_device,
+    place_clip, split_at, split_at_playhead, duplicate_selected, add_midi_clip, set_send_level, add_return, group_selected, ungroup_selected, set_output, move_track, row_shown, is_folded, toggle_fold, add_device,
     set_param, set_param_norm, set_params, link, unlink, set_link, link_new, said_by, load_preset, step_preset, listen_to, may_listen, page_of, turn_page, band_of, turn_band, laid_out, Laid, layer_of, turn_layer, read_file, make_halves, view_of, toggle_play, rewind, seek, playhead, tap_tempo, tempo_drag, toggle_loop,
     open_menu, close_menu, ask, answer, cancel_ask, rename_track, edit_tempo,
     new_song, open_song, open_from, save_song, save_as, import_audio, import_at, export_mix, export_stems, export_midi, adopt, title,
@@ -26,6 +26,7 @@ import core.command
 import core.command (Command, AddTrack, RemoveTrack, RenameTrack, SetTrackGain, SetTrackPan, SetTrackFlag, SetMasterGain,
     AddAsset, AddClip, AddMidiClip, SetMidiNotes, ResizeMidiClip, SetTempo, SetTempoMap, SetLoop, AddDevice, RemoveDevice, SetDeviceParam, SetDeviceParams, SetDeviceKey, SetDeviceLinks, SetSend, Batch, Flag, SetLane, SetTrackTrim, SetTrackWidth, SetTrackMono, SetDeviceEnabled, SetSynth)
 import core.devices
+import core.groups
 import core.links
 import core.curves (Dot)
 import core.document
@@ -124,6 +125,7 @@ struct Studio {
     inspector_tab: int   // 0 input, 1 sends
     sends_open: bool
     returns_shown: bool
+    folded: long[]       // groups whose tracks' rows are put away
     collapsed: bool
     // The timeline's view
     px_per_tick: float
@@ -503,6 +505,33 @@ add_track(st: *Studio, kind: TrackKind) {
     if run(st, AddTrack { index: -1, track: t }) { select_track(st, id) }
 }
 
+// The selected track in a group of its own, for others to be put into.
+group_selected(st: *Studio) {
+    p = st.doc.project
+    long[] ids = []
+    ids.push(st.track)
+    id = p.next_id
+    parts = groups.made(p, ids)
+    if parts.len == 0 { say(st, "Select an audio or instrument track to group")  changed(st)  return }
+    if run(st, Batch { label: "Group Tracks", commands: parts }) { select_track(st, id) }
+}
+ungroup_selected(st: *Studio) {
+    p = st.doc.project
+    id = st.track
+    if !groups.is_group_of(p, id) { say(st, "Select a group to ungroup")  changed(st)  return }
+    those = groups.members(p, id)
+    if !run(st, groups.taken_apart(id)) { return }
+    if those.len > 0 { select_track(st, those[0]) } else { _forget_gone(st)  changed(st) }
+}
+// Where a track plays: a group, a return, or 0 for the master.
+set_output(st: *Studio, track: long, output: long) { run(st, groups.put_into(st.doc.project, track, output)) }
+// To where row `row` is, a group with its tracks.
+move_track(st: *Studio, track: long, row: int) {
+    parts = groups.moved(st.doc.project, track, row)
+    if parts.len == 0 { return }
+    run(st, Batch { label: "Move Track", commands: parts })
+}
+
 // A new return, and a send into it from `track` when it has one.
 add_return(st: *Studio, track: long) {
     p = st.doc.project
@@ -859,12 +888,28 @@ row_height(st: *Studio, i: int) -> float {
 }
 master_h(st: *Studio) -> float { if st.auto.shown { return MASTER_AUTO_H } return tokens.MASTER_H }
 
-_shown(st: *Studio, i: int) -> bool { return st.returns_shown || st.doc.project.tracks[i].kind != TrackKind.Return }
+// Whether a track has a row: not a return put away with the rest, nor one in a folded group.
+row_shown(st: *Studio, i: int) -> bool {
+    t = st.doc.project.tracks[i]
+    return (st.returns_shown || t.kind != TrackKind.Return) && !is_folded(st, t.output)
+}
+is_folded(st: *Studio, group: long) -> bool { for g in st.folded { if g == group { return true } } return false }
+toggle_fold(st: *Studio, group: long) {
+    was = is_folded(st, group)
+    long[] left = []
+    for g in st.folded { if g != group { left.push(g) } }
+    if !was { left.push(group) }
+    st.folded = left
+    // One that is put away does not stay selected.
+    i = selected_track(st)
+    if !was && i >= 0 { if st.doc.project.tracks[i].output == group { select_track(st, group) } }
+    scroll_rows(st, 0.0, 0.0)
+}
 
 // Where a row starts, before scrolling.
 row_top(st: *Studio, i: int) -> float {
     y = 0.0
-    for (k = 0; k < i; k++) { if _shown(st, k) { y = y + row_height(st, k) } }
+    for (k = 0; k < i; k++) { if row_shown(st, k) { y = y + row_height(st, k) } }
     return y
 }
 
@@ -873,7 +918,7 @@ tracks_height(st: *Studio) -> float { return row_top(st, st.doc.project.tracks.l
 // The track at `y` in the lanes, -1 past the last.
 row_at(st: *Studio, y: float) -> int {
     for (i = 0; i < st.doc.project.tracks.len; i++) {
-        if _shown(st, i) {
+        if row_shown(st, i) {
             top = row_top(st, i) - st.scroll_y
             if y >= top && y < top + row_height(st, i) { return i }
         }
@@ -954,6 +999,8 @@ adopt(st: *Studio, p: @keep *Project, folder: string) {
     st.scroll_x = 0.0
     st.scroll_y = 0.0
     auto.reset(st.auto)
+    long[] none_ = []
+    st.folded = none_
     if p.tracks.len > 0 { st.track = p.tracks[0].id }
     desk.score(st.desk, p)
     desk.locate(st.desk, 0)

@@ -8,6 +8,7 @@
 exports ( inspector, INSPECTOR_W, fader_of, level_at )
 
 import scenekit.menu
+import scenekit.menu (MenuItem)
 import scenekit.paint
 import scenekit.scene
 import scenekit.scene (element, text_at, text_in, text_elided, path_icon, tint, wash, touch_area, clicked, double_clicked, height_of, hovering)
@@ -49,10 +50,23 @@ inspector(_ctx: ptr, st: *Studio) {
     icon = icons.WAVE
     if t.kind == TrackKind.Instrument { icon = icons.KEYS }
     if t.kind == TrackKind.Return { icon = icons.RETURNS }
+    if t.kind == TrackKind.Group { icon = icons.FOLDER }
     path_icon(_ctx, icon, 21.0, 8.0, 11.0, 1.2, 0xa8a8ab)
     element(_ctx, 37.0, 3.0, 130.0, 21.0) {
         text_elided(0.0, 10.5, 130.0, t.name, 10.0, paint.BOLD, tokens.BRIGHT)
         touch_area("Selected track's name") { double_clicked() callback { studio.rename_track(st, id) } }
+    }
+    text_at(_ctx, 12.0, 35.0, "Out", 9.5, paint.BOLD, 0x7d7e82)
+    element(_ctx, 34.0, 27.0, 124.0, 16.0) {
+        fill = tokens.CONTROL
+        if hovering("Track output") && !model.is_bus(t) { fill = 0x313238 }
+        wash(0.0, 0.0, 124.0, 16.0, 8.0, fill, 1.0)
+        text_elided(8.0, 8.0, 98.0, _plays_into(st, t), 8.5, paint.BOLD, tokens.TEXT)
+        if !model.is_bus(t) {
+            path_icon(icons.CHEVRON_DOWN, 109.0, 3.0, 10.0, 1.3, tokens.ICON)
+            mx, my = menu.window_xy(0.0, 18.0)
+            touch_area("Track output") { clicked() callback { _output_menu(st, id, mx, my) } }
+        }
     }
     text_button(_ctx, 44.0, 48.0, 36.0, 14.0, "Input", 9.5, st.inspector_tab == 0, "Strip controls") callback { st.inspector_tab = 0  studio.changed(st) }
     text_button(_ctx, 100.0, 48.0, 36.0, 14.0, "Sends", 9.5, st.inspector_tab == 1, "Sends") callback { st.inspector_tab = 1  studio.changed(st) }
@@ -78,7 +92,7 @@ inspector(_ctx: ptr, st: *Studio) {
     mute = strip_button(_ctx, 42.5, foot, true, "M", t.mute, 0x1253ff, "Mute selected track") callback { studio.toggle_flag(st, id, Flag.Mute) }
     offer(mute, st, id, automation.target(What.Mute))
     strip_button(_ctx, 64.6, foot, true, "S", t.solo, tokens.SOLO_ON, "Solo selected track") callback { studio.toggle_flag(st, id, Flag.Solo) }
-    if t.kind != TrackKind.Return {
+    if !model.is_bus(t) {
         strip_button(_ctx, 86.7, foot, true, "R", t.arm, tokens.ARM_ON, "Arm selected track") callback { session.arm(st, id) }
         strip_button(_ctx, 108.8, foot, true, "I", t.monitor, tokens.MONITOR_ON, "Monitor selected track") callback { studio.toggle_flag(st, id, Flag.Monitor) }
     }
@@ -94,6 +108,28 @@ inspector(_ctx: ptr, st: *Studio) {
     loud = l
     if r > loud { loud = r }
     readout(_ctx, 185.3, 275.8, 59.5, 17.0, taper.db_short(taper.gain_to_db(loud)), true, 0x9a9b9d)
+}
+
+_plays_into(st: *Studio, t: Track) -> string {
+    i = model.track_index(st.doc.project, t.output)
+    if i < 0 { return "Master" }
+    return st.doc.project.tracks[i].name
+}
+// The master, any group, and the return that an older song has it play into: to share
+// an effect one sends.
+_output_menu(st: *Studio, track: long, x: float, y: float) {
+    p = st.doc.project
+    i = model.track_index(p, track)
+    if i < 0 { return }
+    now = p.tracks[i].output
+    MenuItem[] items = []
+    items.push(menu.item(-1, "Master", "", now == 0))
+    for (k = 0; k < p.tracks.len; k++) { if p.tracks[k].kind == TrackKind.Group || (now != 0 && p.tracks[k].id == now) { items.push(menu.item(k, p.tracks[k].name, "", p.tracks[k].id == now)) } }
+    studio.open_menu(st, items, x, y) callback |k: int| {
+        long to = 0
+        if k >= 0 { to = st.doc.project.tracks[k].id }
+        if to != now { studio.set_output(st, track, to) }
+    }
 }
 
 _cell(_ctx: ptr, x: float, y: float, value: string, name: string, ink: int) {

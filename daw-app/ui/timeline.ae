@@ -16,7 +16,8 @@ import scenekit.scene (within, element, rectangle, bordered, clipped, faded, tex
 import core.automation
 import core.command
 import core.command (SetTrackGain, SetTrackPan, SetTrackColor, SetSection, AddSection, RemoveSection, TrimClip, ResizeMidiClip,
-    SetClipEnabled, SetClipFades, SetLoop, MoveTrack, Flag)
+    SetClipEnabled, SetClipFades, SetLoop, Flag)
+import core.groups
 import core.model
 import core.model (Project, Track, TrackKind, Clip, MidiClip, Section, What)
 import core.taper
@@ -26,6 +27,7 @@ import soundkit.wav
 import soundkit.wav (Sound)
 import std.string
 import ui
+import std.math
 import ui.auto
 import ui.icons
 import ui.lanes
@@ -182,11 +184,11 @@ _lanes(_ctx: ptr, st: *Studio) {
     clipped(_ctx, 0.0, lanes_y, w, st.lanes_h) callback |box: ptr| {
         within(box) {
             for (i = 0; i < p.tracks.len; i++) {
-                if st.returns_shown || p.tracks[i].kind != TrackKind.Return { _lane(st, i, w) }
+                if studio.row_shown(st, i) { _lane(st, i, w) }
             }
             _grid(st, w, st.lanes_h)
             for (i = 0; i < p.tracks.len; i++) {
-                if st.returns_shown || p.tracks[i].kind != TrackKind.Return { _clips(st, i, w)  _growing(st, i, w) }
+                if studio.row_shown(st, i) { _clips(st, i, w)  _growing(st, i, w) }
             }
             if st.auto.shown { lanes.track_rows(st, w) }
         }
@@ -221,6 +223,7 @@ _lane(_ctx: ptr, st: *Studio, i: int, w: float) {
     element(_ctx, 0.0, y, w, st.row_h) {
         if id == st.track { tint(0.0, 0.0, w, st.row_h, tokens.WHITE, 0.025) }
         tint(0.0, st.row_h - 0.5, w, 0.5, tokens.SEPARATOR, 1.0)
+        if kind == TrackKind.Group { _in_brief(st, t, w) }
         mx, my = menu.window_xy(0.0, 0.0)
         touch_area("Lane ${id}") {
             clicked() callback { studio.select_track(st, id) }
@@ -228,6 +231,36 @@ _lane(_ctx: ptr, st: *Studio, i: int, w: float) {
             right_clicked() callback |x: float, py: float| { _lane_menu(st, id, kind, x + mx, py + my) }
         }
     }
+}
+
+// What a group's tracks play, a thin row to each that has something: in their colours
+// while they are put away, and grey under it.
+_in_brief(_ctx: ptr, st: *Studio, g: Track, w: float) {
+    p = st.doc.project
+    int[] those = []
+    for (i = 0; i < p.tracks.len; i++) { if p.tracks[i].output == g.id && (p.tracks[i].clips.len > 0 || p.tracks[i].midi.len > 0) { those.push(i) } }
+    if those.len == 0 { return }
+    folded = studio.is_folded(st, g.id)
+    edge = math.min_float(1.7, st.row_h * 0.08)
+    pitch = math.min_float(8.5, (st.row_h - 2.0 * edge) / those.len)
+    tall = math.max_float(0.85, pitch - math.min_float(1.7, pitch * 0.25))
+    top = math.max_float(edge, (st.row_h - pitch * those.len) / 2.0)
+    for (k = 0; k < those.len; k++) {
+        t = p.tracks[those[k]]
+        ink = 0x9ea1ab
+        if folded { ink = model.track_color(t.color) }
+        for c in t.clips { _brief(_ctx, st, c.start, model.clip_length(p, c), top + k * pitch, tall, w, ink, folded, t.mute || g.mute || c.disabled) }
+        for m in t.midi { _brief(_ctx, st, m.start, m.length, top + k * pitch, tall, w, ink, folded, t.mute || g.mute || m.disabled) }
+    }
+}
+_brief(_ctx: ptr, st: *Studio, start: long, length: long, y: float, h: float, w: float, ink: int, folded: bool, silent: bool) {
+    x = math.max_float(0.0, studio.tick_to_x(st, start))
+    end = math.min_float(w, studio.tick_to_x(st, start + length) - 0.5)
+    if end <= x { return }
+    alpha = 0.3
+    if folded && !silent { alpha = 0.75 }
+    if !folded && silent { alpha = 0.14 }
+    wash(_ctx, x, y, end - x, h, 1.0, ink, alpha)
 }
 
 // Where the pointer is, for a double click or a menu: the surface knows.
@@ -771,7 +804,7 @@ _headers(_ctx: ptr, st: *Studio) {
     for (i = 0; i < p.tracks.len; i++) {
         name = "${i + 1}"
         if p.tracks[i].kind == TrackKind.Return { name = paint.letter(letter)  letter = letter + 1 }
-        if st.returns_shown || p.tracks[i].kind != TrackKind.Return {
+        if studio.row_shown(st, i) {
             element(_ctx, 0.0, studio.row_top(st, i) - st.scroll_y, tokens.LANE_X - 0.5, st.row_h) { _header(st, i, name) }
             lanes.extra_headers(_ctx, st, i, studio.row_top(st, i) - st.scroll_y + st.row_h)
         }
@@ -795,6 +828,9 @@ _header(_ctx: ptr, st: *Studio, i: int, number: string) {
         right_clicked() callback |x: float, y: float| { _track_menu(st, id, x + mx, y + my) }
     }
     wash(_ctx, 0.0, 5.0, 5.1, h - 10.0, 2.0, hex, 1.0)
+    // Beside those of a group, its colour from one row to the next.
+    over = model.track_index(st.doc.project, t.output)
+    if over >= 0 { if st.doc.project.tracks[over].kind == TrackKind.Group { tint(_ctx, 5.9, 0.0, 1.7, h, model.track_color(st.doc.project.tracks[over].color), 0.9) } }
     minimal = h < 28.0
     top = h / 2.0 - 16.0
     if minimal { top = (h - 13.6) / 2.0 }
@@ -817,14 +853,21 @@ _header(_ctx: ptr, st: *Studio, i: int, number: string) {
     stroke = 1.1
     if t.kind == TrackKind.Instrument { icon = icons.TRACK_INSTRUMENT  stroke = 0.0 }
     if t.kind == TrackKind.Return { icon = icons.RETURNS }
+    if t.kind == TrackKind.Group { icon = icons.FOLDER }
     path_icon(_ctx, icon, 27.2, top, 13.6, stroke, tokens.TERTIARY)
-    text_elided(_ctx, 43.4, top + 6.8, 140.0, t.name, 9.35, paint.BOLD, tokens.TEXT)
+    if t.kind == TrackKind.Group {
+        words = "Collapse group ${id}"
+        arrow = icons.CHEVRON_DOWN
+        if studio.is_folded(st, id) { words = "Expand group ${id}"  arrow = icons.CHEVRON_RIGHT }
+        icon_button(_ctx, 170.0, top, 13.6, arrow, 10.2, 1.3, tokens.ICON, false, words) callback { studio.toggle_fold(st, id) }
+    }
+    text_elided(_ctx, 43.4, top + 6.8, 124.0, t.name, 9.35, paint.BOLD, tokens.TEXT)
     if minimal { return }
     y = top + 20.0
     mute = track_button(_ctx, 28.0, y, "M", t.mute, tokens.ACCENT, "Mute track ${id}") callback { studio.toggle_flag(st, id, Flag.Mute) }
     offer(mute, st, id, automation.target(What.Mute))
     track_button(_ctx, 41.6, y, "S", t.solo, tokens.SOLO_ON, "Solo track ${id}") callback { studio.toggle_flag(st, id, Flag.Solo) }
-    if t.kind != TrackKind.Return {
+    if !model.is_bus(t) {
         track_button(_ctx, 55.2, y, "R", t.arm, tokens.ARM_ON, "Arm track ${id}") callback { session.arm(st, id) }
         track_button(_ctx, 68.8, y, "I", t.monitor, tokens.MONITOR_ON, "Monitor track ${id}") callback { studio.toggle_flag(st, id, Flag.Monitor) }
     }
@@ -849,7 +892,7 @@ _header(_ctx: ptr, st: *Studio, i: int, number: string) {
 _reorder(st: *Studio, from: int, py: float) {
     row = studio.row_at(st, studio.row_top(st, from) - st.scroll_y + py)
     if row < 0 || row == from { return }
-    studio.run(st, MoveTrack { track: st.doc.project.tracks[from].id, index: row })
+    studio.move_track(st, st.doc.project.tracks[from].id, row)
 }
 
 _track_menu(st: *Studio, id: long, x: float, y: float) {
@@ -858,6 +901,9 @@ _track_menu(st: *Studio, id: long, x: float, y: float) {
     items.push(menu.item(0, "Rename…", "", false))
     items.push(menu.item(1, "Next colour", "", false))
     items.push(menu.item(2, "Duplicate track", "Ctrl+D", false))
+    k = model.track_index(st.doc.project, id)
+    if !model.is_bus(st.doc.project.tracks[k]) { items.push(menu.item(4, "Group track", "Ctrl+G", false)) }
+    if groups.is_group_of(st.doc.project, id) { items.push(menu.item(5, "Ungroup", "Shift+Ctrl+G", false)) }
     items.push(menu.rule())
     items.push(menu.item(3, "Delete track", "Del", false))
     studio.open_menu(st, items, x, y) callback |i: int| {
@@ -867,6 +913,8 @@ _track_menu(st: *Studio, id: long, x: float, y: float) {
         if i == 1 { studio.run(st, SetTrackColor { track: id, color: (st.doc.project.tracks[k].color + 1) % model.PALETTE_LEN }) }
         if i == 2 { studio.duplicate_selected(st) }
         if i == 3 { studio.delete_selected(st) }
+        if i == 4 { studio.group_selected(st) }
+        if i == 5 { studio.ungroup_selected(st) }
     }
 }
 

@@ -14,6 +14,8 @@
 
 exports ( Renderer, new_renderer, load_sound, load_halves, render_block, render_song, reset, latency, level_of, readings, BLOCK, note_hz, waveform, key, press, pedal, control, let_go, listens )
 
+import core.groups
+import core.groups (Paths)
 import core.model
 import core.automation
 import core.devices
@@ -715,6 +717,7 @@ _piece(r: *Renderer, p: *Project, from: long, n: int, start: long, end_: long, o
     into = (from - start) as int
     of = (end_ - start) as int
     late = _plan(p, r.rate * 1.0)
+    ways = groups.paths(p)
     now = Now { rate: r.rate * 1.0, bpm: model.bpm_at(p, at as long), beat: _tick(p, r, from) / 960.0, playing: !r.still, keyed: false, key: p.key_root + 1, minor: p.key_minor }
 
     for (turn = 0; turn < count; turn++) {
@@ -735,27 +738,36 @@ _piece(r: *Renderer, p: *Project, from: long, n: int, start: long, end_: long, o
         if kind == TrackKind.Audio && !r.still { _play_clips(p, r, ti, from, l, b, n) }
         if kind == TrackKind.Audio && t.monitor && !r.recorded { _play_input(r, t, l, b, n) }
         if kind == TrackKind.Instrument { if _own_instrument(t) { _play_own(p, r, t, from, l, b, n, now) } else { _play_midi(p, r, t, from, l, b, n) } }
-        if kind != TrackKind.Return { _wait(r, t.id, OF_OWN, late.before[ti], l, b, n) }
+        if !model.is_bus(t) { _wait(r, t.id, OF_OWN, late.before[ti], l, b, n) }
         _run_devices(r, p, ti, t, now, late, ls, rs, n)
 
         _strip(out, l, b, n)
-        heard = !out.mute && model.passes_solo(p, ti)
-        if heard { _send(r, p, ti, true, late, l, b, ls, rs, n) }
+        plays = !out.mute && ways.plays[ti]
+        sends = !out.mute && ways.sends[ti]
+        if sends { _send(r, p, ti, true, ways, late, l, b, ls, rs, n) }
         gl = 0.0
         gr = 0.0
         hl = 0.0
         hr = 0.0
-        if heard { gl, gr = _sides(out.gain, out.pan)  hl, hr = _sides(end.gain, end.pan) }
+        if plays || sends { gl, gr = _sides(out.gain, out.pan)  hl, hr = _sides(end.gain, end.pan) }
         _ramp(l, gl, hl, n, into, of)
         _ramp(b, gr, hr, n, into, of)
-        if heard { _send(r, p, ti, false, late, l, b, ls, rs, n) }
-        if late.after[ti] == late.most { _add(l, b, out_l, out_r, 1.0, n) }
+        if sends { _send(r, p, ti, false, ways, late, l, b, ls, rs, n) }
+        to = -1
+        if t.output != 0 { to = model.track_index(p, t.output) }
+        if !plays { for (i = 0; i < n; i++) { l[i] = 0.0  b[i] = 0.0 } }
+        due = late.most                  // by when it has to be where it goes
+        if to >= 0 { due = late.before[to] }
+        to_l = out_l
+        to_r = out_r
+        if to >= 0 { to_l = ls[to]  to_r = rs[to] }
+        if late.after[ti] == due { _add(l, b, to_l, to_r, 1.0, n) }
         else {
             // On a copy: the meter below is of now.
             wl = _part(l, 0, n)
             wr = _part(b, 0, n)
-            _wait(r, t.id, OF_TRACK, late.most - late.after[ti], wl, wr, n)
-            _add(wl, wr, out_l, out_r, 1.0, n)
+            _wait(r, t.id, OF_TRACK, due - late.after[ti], wl, wr, n)
+            _add(wl, wr, to_l, to_r, 1.0, n)
         }
         // One armed and not monitored shows what it is about to record.
         if kind == TrackKind.Audio && t.arm && !t.monitor && !r.recorded {
@@ -775,12 +787,12 @@ _piece(r: *Renderer, p: *Project, from: long, n: int, start: long, end_: long, o
     _note_level(r, 0, out_l, out_r, n)
 }
 
-_send(r: *Renderer, p: *Project, ti: int, pre: bool, late: Plan, l: float[], b: float[], ls: float[][], rs: float[][], n: int) {
+_send(r: *Renderer, p: *Project, ti: int, pre: bool, ways: Paths, late: Plan, l: float[], b: float[], ls: float[][], rs: float[][], n: int) {
     ss = p.tracks[ti].sends
     for (k = 0; k < ss.len; k++) {
         if ss[k].pre == pre {
             to = model.track_index(p, ss[k].target)
-            if to > ti {
+            if to > ti && (ways.on[ti] || !ways.past[to]) {
                 wait = late.before[to] - late.after[ti]
                 if wait == 0 { _add(l, b, ls[to], rs[to], ss[k].level, n) }
                 else {

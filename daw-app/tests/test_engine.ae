@@ -3,7 +3,7 @@ import core.model
 import core.stems
 import core.tempo
 import core.tempo (TempoPoint)
-import core.model (Project, Track, TrackKind, Clip, MidiClip, Note, Asset, Send, Param, Lane, Target, Point, What)
+import core.model (Project, Track, TrackKind, Clip, MidiClip, Note, Asset, Send, Param, Device, Lane, Target, Point, What)
 import core.automation
 import core.devices
 import soundkit.transport
@@ -80,6 +80,30 @@ _apart(a: float[], b: float[]) -> float {
 heard(p: *Project, r: *Renderer) -> (float, float) {
     l, b = render.render_song(r, p, 0, 960)
     return l[12000], b[12000]
+}
+
+// 0.5 on a track in a group, 60, and 0.25 on one beside it.
+in_group() -> (*Project, *Renderer) {
+    p, r = steady(0.5)
+    c = p.tracks[0].clips[0]
+    g = model.new_track(60, TrackKind.Group, "G", 0)
+    t = model.new_track(62, TrackKind.Audio, "B", 0)
+    c.id = 70
+    c.gain = 0.5
+    t.clips.push(c)
+    a = p.tracks[0]
+    a.output = 60
+    Track[] ts = []
+    ts.push(g)
+    ts.push(a)
+    ts.push(t)
+    p.tracks = ts
+    return p, r
+}
+with_gain(db: float) -> Device {
+    d = devices.new_device(80, devices.find("utility"))
+    d.params[devices.param_index(devices.find("utility"), "gain")].value = db
+    return d
 }
 
 // A click on the song's second quarter-second, on the first track and the third.
@@ -560,6 +584,64 @@ main() {
             spec.assert_true(peak(l) == 0.0, "past the mute")
         }
     }
+    spec.describe(fw, "a group") {
+        spec.it("plays its tracks through its own fader, devices and mute, once") callback {
+            p, r = in_group()
+            l, _b = heard(p, r)
+            near(l, 0.75, 0.0001, "0.5 in it and 0.25 beside it")
+            p.tracks[0].gain = 0.5
+            l, _b = heard(p, r)
+            near(l, 0.5, 0.0001, "its fader")
+            p.tracks[0].devices.push(with_gain(-6.0206))
+            l, _b = heard(p, r)
+            near(l, 0.375, 0.0001, "and a device")
+            p.tracks[0].mute = true
+            l, _b = heard(p, r)
+            near(l, 0.25, 0.0001, "muted, the other alone")
+        }
+        spec.it("soloed is heard with its own, and one of its own soloed through it") callback {
+            p, r = in_group()
+            p.tracks[0].solo = true
+            l, _b = heard(p, r)
+            near(l, 0.5, 0.0001, "the group")
+            p.tracks[0].solo = false
+            p.tracks[0].gain = 0.5
+            p.tracks[1].solo = true
+            l, _b = heard(p, r)
+            near(l, 0.25, 0.0001, "through its fader")
+            p.tracks[1].solo = false
+            p.tracks[2].solo = true
+            l, _b = heard(p, r)
+            near(l, 0.25, 0.0001, "nothing of it")
+        }
+        spec.it("waits for the latest of its own, and sends on to a return") callback {
+            p, r = in_group()
+            p.tracks[2].output = 60
+            p.tracks[1].devices.push(devices.new_device(90, devices.find("limiter")))
+            r.loaded[0].sound.samples[12000] = 0.9
+            late, _r = render.render_song(r, p, 0, 960)
+            top = 0
+            for (i = 1; i < late.len; i++) { if late[i] > late[top] { top = i } }
+            spec.assert_eq(top, 12000, "both where the click is")
+            p, r = in_group()
+            p.tracks.push(model.new_track(61, TrackKind.Return, "R", 0))
+            p.tracks[0].sends.push(Send { target: 61, level: 1.0, pre: false })
+            l, _b = heard(p, r)
+            near(l, 1.25, 0.0001, "its sound again by the return")
+            p.tracks[3].solo = true
+            l, _b = heard(p, r)
+            near(l, 0.5, 0.0001, "a return soloed is what comes to it, and no more")
+        }
+        spec.it("leaves a stem each, dry of it; none of one that is muted") callback {
+            p, r = in_group()
+            p.tracks[0].gain = 0.5
+            spec.assert_eq(stems.stem_tracks(p).len, 2, "one a track")
+            l, _b = render.render_song(r, stems.alone(p, 1), 0, 960)
+            near(l[12000], 0.5, 0.0001, "past its fader")
+            p.tracks[0].mute = true
+            spec.assert_eq(stems.stem_tracks(p).len, 1, "the other's")
+        }
+    }
     spec.describe(fw, "stems") {
         spec.it("add up to the mix when nothing is shared, and leave the song as it was") callback {
             p, r = two_clicks()
@@ -592,6 +674,9 @@ main() {
             l, _b = render.render_song(r, stems.alone(p, 1), 0, 960)
             near(peak(l), 0.0, 0.000001, "the first stays out of the second's")
             p.tracks[0].mute = true
+            spec.assert_eq(stems.stem_tracks(p).len, 2, "one muted that its lane has play has its own")
+            Lane[] none_ = []
+            p.tracks[0].lanes = none_
             spec.assert_eq(stems.stem_tracks(p).len, 1, "a muted one has none")
         }
         spec.it("have names that a file may") callback {

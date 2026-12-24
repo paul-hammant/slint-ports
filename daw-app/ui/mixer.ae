@@ -41,21 +41,23 @@ mixer_panel(_ctx: ptr, st: *Studio) {
     text_at(_ctx, 82.0, 14.0, "Mixer", 10.0, paint.BOLD, tokens.BRIGHT)
     tint(_ctx, 0.0, HEAD, w, 0.5, tokens.SEPARATOR, 1.0)
     view = w - STRIP_W
+    int[] those = []
+    for (i = 0; i < p.tracks.len; i++) { if !studio.is_folded(st, p.tracks[i].output) { those.push(i) } }
     clipped(_ctx, 0.0, HEAD, view, h - HEAD - 1.0) callback |box: ptr| {
         within(box) {
             touch_area("Strips") {
                 scrolled() callback |dx: float, dy: float| {
-                    most = (p.tracks.len + 1) * STRIP_W - view
+                    most = (those.len + 1) * STRIP_W - view
                     st.mixer_x = st.mixer_x + (dx + dy) * 30.0
                     if st.mixer_x > most { st.mixer_x = most }
                     if st.mixer_x < 0.0 { st.mixer_x = 0.0 }
                     studio.changed(st)
                 }
             }
-            for (i = 0; i < p.tracks.len; i++) {
-                element(i * STRIP_W - st.mixer_x, 0.0, STRIP_W, h - HEAD) { _strip(st, i) }
+            for (k = 0; k < those.len; k++) {
+                element(k * STRIP_W - st.mixer_x, 0.0, STRIP_W, h - HEAD) { _strip(st, those[k]) }
             }
-            element(p.tracks.len * STRIP_W - st.mixer_x, 0.0, STRIP_W, h - HEAD) {
+            element(those.len * STRIP_W - st.mixer_x, 0.0, STRIP_W, h - HEAD) {
                 ink = 0x76777b
                 if hovering("Add track to mixer") { ink = 0xb9babd }
                 path_icon(icons.PLUS, STRIP_W / 2.0 - 6.5, h / 2.0 - 32.0, 13.0, 1.4, ink)
@@ -80,7 +82,19 @@ _strip(_ctx: ptr, st: *Studio, i: int) {
     hex = model.track_color(t.color)
     if id == st.track { tint(_ctx, 0.0, 0.0, STRIP_W, h, tokens.HEADER_SELECTED, 1.0) }
     touch_area(_ctx, "Strip ${id}") { clicked() callback { studio.select_track(st, id) } }
-    _name_bar(_ctx, t.name, hex, paint.darker(hex, 4.5))
+    if t.kind == TrackKind.Group {
+        wash(_ctx, 0.0, 0.0, STRIP_W - 0.85, 17.0, 0.0, hex, 1.0)
+        words = "Collapse strip ${id}"
+        arrow = icons.CHEVRON_DOWN
+        if studio.is_folded(st, id) { words = "Expand strip ${id}"  arrow = icons.CHEVRON_RIGHT }
+        text_elided(_ctx, 17.0, 8.5, STRIP_W - 24.0, t.name, 10.2, paint.BOLD, paint.darker(hex, 4.5))
+        element(_ctx, 0.0, 0.0, 17.0, 17.0) {
+            path_icon(arrow, 4.2, 4.2, 8.5, 1.4, paint.darker(hex, 4.5))
+            touch_area(words) { clicked() callback { studio.toggle_fold(st, id) } }
+        }
+    } else { _name_bar(_ctx, t.name, hex, paint.darker(hex, 4.5)) }
+    over = model.track_index(p, t.output)
+    if over >= 0 { if p.tracks[over].kind == TrackKind.Group { tint(_ctx, 0.0, 17.0, STRIP_W, 2.6, model.track_color(p.tracks[over].color), 1.0) } }
     foot = h - 26.0 * U
     canvas = h - 234.0 * U
     gain_y = h - 280.0 * U

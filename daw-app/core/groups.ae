@@ -1,0 +1,207 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// groups.ae: tracks that play into another: which of them are heard, by the mutes and
+// solos of all, and the edits that make a group, take it apart, fill it and move it.
+
+exports ( Paths, paths, heard, members, is_group_of, next_name, made, taken_apart, put_into, moved )
+
+import core.automation
+import core.command (Command, AddTrack, RemoveTrack, MoveTrack, SetTrackOutput, Batch)
+import core.model
+import core.model (Project, TrackKind, What)
+
+// ── What is heard ──────────────────────────────────────────────────────────
+
+// Of each track, its own mute aside: whether it goes on to where it plays, whether it
+// sends, and of a return or group whether it is `past` a soloed one, and so takes only
+// what comes down that way; or `on` that way itself.
+struct Paths { plays: bool[]  sends: bool[]  past: bool[]  on: bool[] }
+
+_silent(p: *Project, i: int) -> bool {
+    return p.tracks[i].mute && !automation.is_active(automation.lane_of(p, p.tracks[i].id, automation.target(What.Mute)))
+}
+
+// With no bus soloed each plays while it is not muted. With one, it is heard, and what
+// it sends on to; what comes to it goes on doing so, without being heard itself.
+paths(p: *Project) -> Paths {
+    n = p.tracks.len
+    plays = make([]bool, n)
+    sends = make([]bool, n)
+    past = make([]bool, n)
+    on = make([]bool, n)
+    feeds = make([]bool, n)
+    track_solo = false
+    bus_solo = false
+    for (i = 0; i < n; i++) {
+        if !p.tracks[i].solo { continue }
+        if model.is_bus(p.tracks[i]) { bus_solo = true  on[i] = true } else { track_solo = true }
+    }
+    changed = bus_solo
+    while changed {
+        changed = false
+        for (i = 0; i < n; i++) {
+            if !model.is_bus(p.tracks[i]) { continue }
+            if _silent(p, i) { continue }
+            for s in p.tracks[i].sends {
+                to = model.track_index(p, s.target)
+                if to < 0 { continue }
+                if on[i] && !on[to] { on[to] = true  changed = true }
+                if !feeds[i] && (p.tracks[to].solo || feeds[to]) { feeds[i] = true  changed = true }
+            }
+        }
+    }
+    for (i = 0; i < n; i++) { past[i] = bus_solo && on[i] && !p.tracks[i].solo && !feeds[i] }
+    for (i = 0; i < n; i++) {
+        t = p.tracks[i]
+        if model.is_bus(t) {
+            plays[i] = !bus_solo || on[i]
+            sends[i] = !bus_solo || on[i] || feeds[i]
+            continue
+        }
+        sends[i] = !track_solo || t.solo
+        plays[i] = (!track_solo && !bus_solo) || t.solo
+        if t.output != 0 { to = model.track_index(p, t.output)  if to >= 0 { plays[i] = sends[i] && !past[to] } }
+    }
+    return Paths { plays: plays, sends: sends, past: past, on: on }
+}
+
+// Whether a track that is no bus comes through to the mix: a soloed return is passed over.
+heard(p: *Project, i: int) -> bool {
+    t = p.tracks[i]
+    if model.is_bus(t) || _silent(p, i) { return false }
+    track_solo = false
+    group_solo = false
+    for o in p.tracks {
+        if o.solo && o.kind == TrackKind.Group { group_solo = true }
+        if o.solo && !model.is_bus(o) { track_solo = true }
+    }
+    if track_solo && !t.solo { return false }
+    to = -1
+    if t.output != 0 { to = model.track_index(p, t.output) }
+    if to < 0 { return !group_solo || t.solo }
+    return !_silent(p, to) && (!group_solo || p.tracks[to].solo)
+}
+
+// ── Edits ──────────────────────────────────────────────────────────────────
+
+members(p: *Project, group: long) -> long[] {
+    long[] out = []
+    for t in p.tracks { if t.output == group && group != 0 { out.push(t.id) } }
+    return out
+}
+is_group_of(p: *Project, id: long) -> bool { i = model.track_index(p, id)  return i >= 0 && p.tracks[i].kind == TrackKind.Group }
+
+next_name(p: *Project) -> string {
+    n = 1
+    while true {
+        name = "Group"
+        if n > 1 { name = "Group ${n}" }
+        used = false
+        for t in p.tracks { if t.name == name { used = true } }
+        if !used { return name }
+        n = n + 1
+    }
+    return "Group"
+}
+
+_order(p: *Project) -> long[] { long[] out = []  for t in p.tracks { out.push(t.id) }  return out }
+_has(xs: long[], v: long) -> bool { for x in xs { if x == v { return true } } return false }
+
+// The moves, one after another, that turn one order into another of the same tracks.
+_moves(from: long[], to: long[]) -> Command[] {
+    long[] now = []
+    for v in from { now.push(v) }
+    Command[] out = []
+    for (k = 0; k < to.len; k++) {
+        if now[k] == to[k] { continue }
+        out.push(MoveTrack { track: to[k], index: k })
+        long[] next = []
+        for v in now { if next.len == k { next.push(to[k]) }  if v != to[k] { next.push(v) } }
+        if next.len == k { next.push(to[k]) }
+        now = next
+    }
+    return out
+}
+// `order` with `those` straight after `head`.
+_under(order: long[], head: long, those: long[]) -> long[] {
+    long[] out = []
+    for v in order {
+        if !_has(those, v) { out.push(v) }
+        if v == head { for m in those { out.push(m) } }
+    }
+    return out
+}
+
+// A new group, its id the project's next, in the place of the first of `ids` and with all
+// of them that can be in one; none of none.
+made(p: *Project, ids: long[]) -> Command[] {
+    Command[] parts = []
+    long[] those = []
+    first = -1
+    long id = p.next_id
+    long[] order = []
+    for (i = 0; i < p.tracks.len; i++) {
+        t = p.tracks[i]
+        if _has(ids, t.id) && !model.is_bus(t) {
+            if first < 0 { first = i  order.push(id) }
+            those.push(t.id)
+        }
+        order.push(t.id)
+    }
+    if first < 0 { return parts }
+    parts.push(AddTrack { index: first, track: model.new_track(id, TrackKind.Group, next_name(p), p.tracks[first].color) })
+    for c in _moves(order, _under(order, id, those)) { parts.push(c) }
+    for t in those { parts.push(SetTrackOutput { track: t, output: id }) }
+    return parts
+}
+
+// (A Command, not a Batch: Aether 0.1022 frees a returned variant twice when it is given
+// straight to a parameter of the sum.)
+// Its tracks stay where they are, and play into the master again.
+taken_apart(group: long) -> Command {
+    Command[] parts = []
+    parts.push(RemoveTrack { track: group })
+    return Batch { label: "Ungroup", commands: parts }
+}
+
+// A track played into a group goes under the last of it; into the master, or a return, it
+// stays where it is.
+put_into(p: *Project, track: long, output: long) -> Command {
+    Command[] parts = []
+    parts.push(SetTrackOutput { track: track, output: output })
+    if is_group_of(p, output) {
+        long[] those = []
+        for m in members(p, output) { if m != track { those.push(m) } }
+        those.push(track)
+        order = _order(p)
+        for c in _moves(order, _under(order, output, those)) { parts.push(c) }
+    }
+    return Batch { label: "Output Change", commands: parts }
+}
+
+// A track taken to where row `row` is. A group takes its tracks along, and does not come
+// between another and its own; none when it would not move.
+moved(p: *Project, track: long, row: int) -> Command[] {
+    Command[] out = []
+    from = model.track_index(p, track)
+    if from < 0 || row < 0 || row >= p.tracks.len || from == row { return out }
+    if !is_group_of(p, track) { out.push(MoveTrack { track: track, index: row })  return out }
+    those = members(p, track)
+    gap = row
+    if row > from { gap = row + 1 }
+    while gap > 0 && gap < p.tracks.len {
+        t = p.tracks[gap]
+        above = p.tracks[gap - 1]
+        if t.output == track || !is_group_of(p, t.output) || (above.id != t.output && above.output != t.output) { break }
+        gap = gap + 1
+    }
+    if gap < p.tracks.len { if _has(those, p.tracks[gap].id) || p.tracks[gap].id == track { return out } }
+    long[] to = []
+    for (i = 0; i <= p.tracks.len; i++) {
+        if i == gap { to.push(track)  for m in those { to.push(m) } }
+        if i < p.tracks.len { id = p.tracks[i].id  if id != track && !_has(those, id) { to.push(id) } }
+    }
+    return _moves(_order(p), to)
+}

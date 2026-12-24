@@ -1,9 +1,10 @@
 // The document core: every command is undone exactly, refusals change nothing.
+import core.groups
 import core.model
 import core.model (Link, Sample, Slice, Project, Track, TrackKind, Clip, MidiClip, Note, Device, Param, Send, Section, Asset)
 import core.command
 import core.command (Command, AddTrack, RemoveTrack, RenameTrack, MoveTrack, SetTrackColor, SetTrackGain,
-    SetTrackPan, SetTrackTrim, SetTrackWidth, SetTrackMono, SetTrackFlag, SetMasterGain, SetMasterMute, AddSection, RemoveSection, SetSection, AddAsset,
+    SetTrackPan, SetTrackTrim, SetTrackWidth, SetTrackMono, SetTrackFlag, SetTrackOutput, SetMasterGain, SetMasterMute, AddSection, RemoveSection, SetSection, AddAsset,
     RemoveAsset, AddClip, RemoveClip, MoveClip, TrimClip, SetClipEnabled, SetClipGain, SetClipFades, AddMidiClip,
     RemoveMidiClip, MoveMidiClip, ResizeMidiClip, SetMidiNotes, SetTempo, SetTimeSignature, SetLoop,
     SetProjectKey, SetSynth, AddDevice, RemoveDevice, MoveDevice, SetDeviceEnabled, SetDeviceParam, SetSend,
@@ -83,6 +84,29 @@ refused(c: Command, why: string) {
 near(a: float, b: float, what: string) {
     d = a - b
     spec.assert_true(d < 0.001 && d > -0.001, "${what}: ${a} is about ${b}")
+}
+
+// Four tracks and a return.
+four() -> *Project {
+    p = model.new_project()
+    for (i = 1; i < 5; i++) { p.tracks.push(model.new_track(i, TrackKind.Audio, "T${i}", 0)) }
+    p.tracks.push(model.new_track(9, TrackKind.Return, "R", 0))
+    p.next_id = 10
+    return p
+}
+// The second and fourth of them in a group, 10.
+grouped() -> *Project {
+    p = four()
+    long[] ids = []
+    ids.push(2)
+    ids.push(4)
+    _, _ = command.apply(p, Batch { label: "", commands: groups.made(p, ids) })
+    return p
+}
+rows(p: *Project) -> string {
+    out = ""
+    for t in p.tracks { out = "${out}${t.id}"  if t.output != 0 { out = "${out}>${t.output}" }  out = "${out} " }
+    return out
 }
 
 main() {
@@ -310,6 +334,81 @@ main() {
             round_trips(SetDeviceParams { device: DEV, params: presets.loaded(d, 2), preset: "x" })
             Param[] few = []
             refused(SetDeviceParams { device: DEV, params: few, preset: "x" }, "not the parameters")
+        }
+    }
+    spec.describe(fw, "a group") {
+        spec.it("is made where the first of its tracks was, with all of them under it, and undone in one") callback {
+            p = four()
+            long[] ids = []
+            ids.push(4)
+            ids.push(2)
+            before = persist.to_json(p)
+            back, err = command.apply(p, Batch { label: "Group Tracks", commands: groups.made(p, ids) })
+            spec.assert_str_eq(err, "", "made")
+            spec.assert_str_eq(rows(p), "1 10 2>10 4>10 3 9 ", "in their order")
+            spec.assert_true(p.tracks[1].kind == TrackKind.Group && p.tracks[1].name == "Group", "named")
+            _, _ = command.apply(p, back)
+            p.next_id = 10
+            spec.assert_str_eq(persist.to_json(p), before, "as it was")
+        }
+        spec.it("taken apart leaves its tracks where they are, playing into the master") callback {
+            p = grouped()
+            back, _e = command.apply(p, groups.taken_apart(10))
+            spec.assert_str_eq(rows(p), "1 2 4 3 9 ", "without it")
+            _, _ = command.apply(p, back)
+            spec.assert_str_eq(rows(p), "1 10 2>10 4>10 3 9 ", "and back")
+        }
+        spec.it("takes in a track under the last of it, and lets one go") callback {
+            p = grouped()
+            _, _ = command.apply(p, groups.put_into(p, 1, 10))
+            spec.assert_str_eq(rows(p), "10 2>10 4>10 1>10 3 9 ", "last")
+            _, _ = command.apply(p, groups.put_into(p, 2, 0))
+            spec.assert_str_eq(rows(p), "10 2 4>10 1>10 3 9 ", "where it was")
+        }
+        spec.it("is moved with its tracks, and not in among its own") callback {
+            p = grouped()
+            spec.assert_eq(groups.moved(p, 10, 2).len, 0, "its own")
+            _, _ = command.apply(p, Batch { label: "Move Track", commands: groups.moved(p, 10, 4) })
+            spec.assert_str_eq(rows(p), "1 3 10 2>10 4>10 9 ", "down")
+            _, _ = command.apply(p, Batch { label: "Move Track", commands: groups.moved(p, 10, 0) })
+            spec.assert_str_eq(rows(p), "10 2>10 4>10 1 3 9 ", "and up")
+            long[] ids = []
+            ids.push(3)
+            _, _ = command.apply(p, Batch { label: "", commands: groups.made(p, ids) })
+            _, _ = command.apply(p, Batch { label: "", commands: groups.moved(p, 11, 1) })
+            spec.assert_str_eq(rows(p), "10 2>10 4>10 11 3>11 1 9 ", "nor among another's")
+        }
+        spec.it("goes to the master, and only it and returns are played into") callback {
+            p = grouped()
+            _, err = command.apply(p, SetTrackOutput { track: 10, output: 9 })
+            spec.assert_contains(err, "plays into the master", "no group in another")
+            _, err = command.apply(p, SetTrackOutput { track: 1, output: 3 })
+            spec.assert_contains(err, "group or return", "nor a track into a track")
+            _, err = command.apply(p, SetTrackFlag { track: 10, flag: Flag.Arm, on: true })
+            spec.assert_true(err != "", "it records nothing")
+            for (i = 0; i < 14; i++) { _, err = command.apply(p, AddTrack { index: -1, track: model.new_track(100 + i, TrackKind.Return, "R", 0) })  spec.assert_str_eq(err, "", "room") }
+            _, err = command.apply(p, AddTrack { index: -1, track: model.new_track(200, TrackKind.Group, "G", 0) })
+            spec.assert_contains(err, "at most 16", "sixteen of them")
+        }
+        spec.it("is kept in the file, and a wrong output mended") callback {
+            p = grouped()
+            q, err = persist.from_json(persist.to_json(p))
+            spec.assert_str_eq(err, "", "read")
+            spec.assert_str_eq(rows(q), rows(p), "the same")
+            spec.assert_true(q.tracks[1].kind == TrackKind.Group, "a group still")
+            p.tracks[2].output = 3
+            p.tracks[3].output = 77
+            q, _e = persist.from_json(persist.to_json(p))
+            spec.assert_str_eq(rows(q), "1 10 2 4 3 9 ", "into the master")
+        }
+        spec.it("copied beside itself does not come between it and its own") callback {
+            p = grouped()
+            c, _e = command.duplicate_track(p, 10)
+            _, _ = command.apply(p, c)
+            spec.assert_str_eq(rows(p), "1 10 2>10 4>10 11 3 9 ", "after them")
+            c, _e = command.duplicate_track(p, 2)
+            _, _ = command.apply(p, c)
+            spec.assert_str_eq(rows(p), "1 10 2>10 12>10 4>10 11 3 9 ", "and one of its own stays in it")
         }
     }
     spec.describe(fw, "a MIDI file") {

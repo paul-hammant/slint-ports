@@ -12,7 +12,7 @@ exports (
     new_track, new_synth, new_project, default_project, copy_project, alloc_id,
     copy_midi, copy_device, copy_sample, sample_in, called, track_index, find_clip, find_midi, find_device, find_section, asset_of,
     clip_length, clip_fades, ticks_to_seconds, seconds_to_ticks, seconds_of, ticks_of, bpm_at, seconds_between, ticks_per_bar, ticks_per_beat, project_end,
-    track_color, next_track_color, PALETTE_LEN, MAX_SEND, MAX_TRIM, section_start, param_value, is_audible, passes_solo, feeds, Edge, edges_into, copy_lane
+    track_color, next_track_color, PALETTE_LEN, MAX_SEND, MAX_TRIM, section_start, param_value, is_bus, MAX_BUSES, feeds, Edge, edges_into, copy_lane
 )
 
 import core.tempo
@@ -35,7 +35,7 @@ const TRACK_PALETTE[] = [
 const FIRST_COLOR: int = 6
 const SECOND_COLOR: int = 5
 
-enum TrackKind { Audio, Instrument, Return }
+enum TrackKind { Audio, Instrument, Return, Group }
 
 struct Send { target: long  level: float  pre: bool }
 
@@ -130,6 +130,7 @@ struct Track {
     devices: Device[]
     sends: Send[]
     lanes: Lane[]
+    output: long             // the group, or return, that it plays into; 0 for the master
 }
 
 // A named stretch of the arrangement. Sections tile the song from bar 1, so
@@ -158,6 +159,8 @@ struct Project {
     next_id: long
 }
 
+const MAX_BUSES: int = 16            // returns and groups
+
 new_synth() -> Synth {
     return Synth { wave: 0, cutoff: 2093.0, resonance: 0.1, attack: 0.005, decay: 0.2, sustain: 0.6, release: 0.25, output: 0.8 }
 }
@@ -172,7 +175,7 @@ new_track(id: long, kind: TrackKind, name: string, color: int) -> Track {
         id: id, kind: kind, name: name, color: color, gain: 1.0, pan: 0.0,
         trim: 0.0, width: 1.0, mono: false,
         mute: false, solo: false, arm: false, monitor: false, input: -1, input_stereo: false,
-        clips: clips, midi: midi, synth: new_synth(), devices: devices, sends: sends, lanes: lanes
+        clips: clips, midi: midi, synth: new_synth(), devices: devices, sends: sends, lanes: lanes, output: 0
     }
 }
 
@@ -241,6 +244,7 @@ copy_project(p: *Project) -> *Project {
         c.monitor = t.monitor
         c.input = t.input
         c.input_stereo = t.input_stereo
+        c.output = t.output
         c.synth = t.synth
         for k in t.clips { c.clips.push(k) }
         for m in t.midi { c.midi.push(copy_midi(m)) }
@@ -404,9 +408,8 @@ next_track_color(p: *Project) -> int {
     return (start + 1) % TRACK_CYCLE
 }
 
-// Heard now: not muted, and soloed if anything is. A return stays open to what
-// a soloed track sends it.
-is_audible(p: *Project, index: int) -> bool { return !p.tracks[index].mute && passes_solo(p, index) }
+// One that plays what others send or play into it, and has nothing of its own.
+is_bus(t: Track) -> bool { return t.kind == TrackKind.Return || t.kind == TrackKind.Group }
 
 // A track that one needs the sound of: `must` when it is sent there, and otherwise
 // for a device to listen to.
@@ -414,7 +417,9 @@ struct Edge { from: int  must: bool }
 
 edges_into(p: *Project, to: int) -> Edge[] {
     Edge[] out = []
-    for (i = 0; i < to; i++) {
+    for (i = 0; i < p.tracks.len; i++) {
+        if p.tracks[i].output == p.tracks[to].id { out.push(Edge { from: i, must: true })  continue }
+        if i >= to { continue }
         ss = p.tracks[i].sends
         for (k = 0; k < ss.len; k++) { if ss[k].target == p.tracks[to].id { out.push(Edge { from: i, must: true })  break } }
     }
@@ -439,10 +444,4 @@ feeds(p: *Project, from: int, to: int) -> bool {
         if !seen[t] { seen[t] = true  for e in edges_into(p, t) { left.push(e.from) } }
     }
     return false
-}
-
-passes_solo(p: *Project, index: int) -> bool {
-    if p.tracks[index].solo || p.tracks[index].kind == TrackKind.Return { return true }
-    for t in p.tracks { if t.solo { return false } }
-    return true
 }

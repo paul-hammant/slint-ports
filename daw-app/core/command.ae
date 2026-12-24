@@ -8,7 +8,7 @@
 
 exports (
     Command, AddTrack, RemoveTrack, RenameTrack, MoveTrack, SetTrackColor,
-    SetTrackGain, SetTrackPan, SetTrackTrim, SetTrackWidth, SetTrackMono, SetTrackFlag, SetTrackInput,
+    SetTrackGain, SetTrackPan, SetTrackTrim, SetTrackWidth, SetTrackMono, SetTrackFlag, SetTrackInput, SetTrackOutput,
     SetMasterGain, SetMasterMute, AddSection, RemoveSection, SetSection, AddAsset, RemoveAsset,
     AddClip, RemoveClip, MoveClip, TrimClip, SetClipEnabled, SetClipGain, SetClipTake, SetClipFades,
     AddMidiClip, RemoveMidiClip, MoveMidiClip, ResizeMidiClip, SetMidiNotes,
@@ -42,6 +42,7 @@ struct SetTrackPan { track: long  pan: float }
 struct SetTrackTrim { track: long  trim: float }
 struct SetTrackWidth { track: long  width: float }
 struct SetTrackMono { track: long  mono: bool }
+struct SetTrackOutput { track: long  output: long }       // a group or return, or 0
 struct SetTrackFlag { track: long  flag: Flag  on: bool }
 struct SetTrackInput { track: long  input: int  stereo: bool }    // input -1: none
 struct SetMasterGain { gain: float }
@@ -96,7 +97,7 @@ struct SetLane { track: long  target: Target  there: bool  lane: Lane  index: in
 struct Batch { label: string  commands: Command[] }
 
 type Command = AddTrack | RemoveTrack | RenameTrack | MoveTrack | SetTrackColor
-    | SetTrackGain | SetTrackPan | SetTrackTrim | SetTrackWidth | SetTrackMono | SetTrackFlag | SetTrackInput | SetMasterGain | SetMasterMute
+    | SetTrackGain | SetTrackPan | SetTrackTrim | SetTrackWidth | SetTrackMono | SetTrackFlag | SetTrackInput | SetTrackOutput | SetMasterGain | SetMasterMute
     | AddSection | RemoveSection | SetSection | AddAsset | RemoveAsset
     | AddClip | RemoveClip | MoveClip | TrimClip | SetClipEnabled | SetClipGain | SetClipTake | SetClipFades
     | AddMidiClip | RemoveMidiClip | MoveMidiClip | ResizeMidiClip | SetMidiNotes
@@ -117,6 +118,7 @@ label(c: Command) -> string {
         SetTrackTrim -> "Trim Change"
         SetTrackWidth -> "Width Change"
         SetTrackMono -> "Mono Change"
+        SetTrackOutput -> "Output Change"
         SetTrackFlag -> _flag_label(c.flag, c.on)
         SetTrackInput -> "Input Change"
         SetMasterGain -> "Master Volume Change"
@@ -241,6 +243,7 @@ apply(p: *Project, c: Command) -> Command! {
         SetTrackWidth -> { return _set_track_width(p, c) }
         SetTrackMono -> { return _set_track_mono(p, c) }
         SetTrackInput -> { return _set_track_input(p, c) }
+        SetTrackOutput -> { return _set_track_output(p, c) }
         SetTrackFlag -> { return _set_track_flag(p, c) }
         SetMasterGain -> { return _set_master_gain(p, c) }
         SetMasterMute -> { return _set_master_mute(p, c) }
@@ -291,6 +294,11 @@ apply(p: *Project, c: Command) -> Command! {
 _add_track(p: *Project, c: AddTrack) -> Command! {
     t = c.track
     if model.track_index(p, t.id) >= 0 { return _refused("there is already a track ${t.id}") }
+    if model.is_bus(t) {
+        n = 0
+        for o in p.tracks { if model.is_bus(o) { n = n + 1 } }
+        if n >= model.MAX_BUSES { return _refused("a project has at most ${model.MAX_BUSES} group and return tracks") }
+    }
     at = c.index
     if at < 0 || at > p.tracks.len { at = _end_of_kind(p, t.kind) }
     _insert_track(p, at, t)
@@ -301,7 +309,7 @@ _add_track(p: *Project, c: AddTrack) -> Command! {
 _remove_track(p: *Project, c: RemoveTrack) -> Command! {
     i = model.track_index(p, c.track)
     if i < 0 { return _refused("no track ${c.track}") }
-    // Sends into a return go with it, and come back with it.
+    // Sends into a return go with it, and what plays into it to the master; and come back with it.
     Command[] back = []
     t = p.tracks[i]
     back.push(AddTrack { index: i, track: t })
@@ -310,6 +318,7 @@ _remove_track(p: *Project, c: RemoveTrack) -> Command! {
             if s.target == c.track { back.push(SetSend { track: p.tracks[k].id, target: s.target, level: s.level }) }
         }
         _drop_send(p, k, c.track)
+        if p.tracks[k].output == c.track { back.push(SetTrackOutput { track: p.tracks[k].id, output: c.track })  p.tracks[k].output = 0 }
     }
     _take_track(p, i)
     return _done(Batch { label: "Delete Track", commands: back })
@@ -402,10 +411,24 @@ _set_track_input(p: *Project, c: SetTrackInput) -> Command! {
     return _done(back)
 }
 
+_set_track_output(p: *Project, c: SetTrackOutput) -> Command! {
+    i = model.track_index(p, c.track)
+    if i < 0 { return _refused("no track ${c.track}") }
+    if c.output != 0 {
+        if model.is_bus(p.tracks[i]) { return _refused("a return or group track plays into the master") }
+        to = model.track_index(p, c.output)
+        if to < 0 { return _refused("no track ${c.output}") }
+        if !model.is_bus(p.tracks[to]) { return _refused("a track plays into a group or return track") }
+    }
+    was = p.tracks[i].output
+    p.tracks[i].output = c.output
+    return _done(SetTrackOutput { track: c.track, output: was })
+}
+
 _set_track_flag(p: *Project, c: SetTrackFlag) -> Command! {
     i = model.track_index(p, c.track)
     if i < 0 { return _refused("no track ${c.track}") }
-    if p.tracks[i].kind == TrackKind.Return && (c.flag == Flag.Arm || c.flag == Flag.Monitor) {
+    if model.is_bus(p.tracks[i]) && (c.flag == Flag.Arm || c.flag == Flag.Monitor) {
         return _refused("a return track records nothing")
     }
     was = false
@@ -1122,6 +1145,7 @@ duplicate_track(p: *Project, track: long) -> Command! {
     d = model.new_track(next, t.kind, "${t.name} copy", t.color)
     next = next + 1
     d.gain = t.gain
+    d.output = t.output
     d.pan = t.pan
     d.trim = t.trim
     d.width = t.width
@@ -1148,6 +1172,9 @@ duplicate_track(p: *Project, track: long) -> Command! {
     }
     for s in t.sends { d.sends.push(s) }
     Command[] parts = []
-    parts.push(AddTrack { index: i + 1, track: d })
+    // Not between a group and its own.
+    at = i + 1
+    while at < p.tracks.len && p.tracks[at].output == t.id { at = at + 1 }
+    parts.push(AddTrack { index: at, track: d })
     return _done(Batch { label: "Duplicate Track", commands: parts })
 }

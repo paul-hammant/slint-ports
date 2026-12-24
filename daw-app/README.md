@@ -16,6 +16,9 @@ AGPL-3.0-or-later, see [LICENSE](LICENSE). The Inter typeface is under the
   duplicated; markers, loop, snapping, zoom.
 - Piano roll: draw, move, resize, velocity, quantise.
 - Mixer: faders, pan, sends, mute, solo, meters.
+- Groups: `Ctrl+G` puts the selected track in one, and Out, in its strip, puts others in.
+  A group has a fader, devices and sends of its own, folds away its tracks in the timeline
+  and the mixer, and moves with them.
 - Recording: arm tracks (R), choose what an audio track hears (In), and record sound and
   notes together as one step of undo. Takes are placed where they were heard, by the
   clocks of both devices. A count-in of one or two bars (right-click the record button);
@@ -87,7 +90,7 @@ AGPL-3.0-or-later, see [LICENSE](LICENSE). The Inter typeface is under the
 
 MIDI on other than Linux; AU, VST3 and CLAP plugins; the large windows the character
 devices, the spectrum and the shaper open into, with their meters; automation of a shaper's
-points; groups and warping; Smart Fill, the
+points; warping; Smart Fill, the
 assistant and MCP; MP3 and Ableton export; the settings panel and the light
 theme.
 

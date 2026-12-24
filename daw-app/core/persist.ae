@@ -234,6 +234,7 @@ _track(t: Track) -> ptr {
     kind = "audio"
     if t.kind == TrackKind.Instrument { kind = "instrument" }
     if t.kind == TrackKind.Return { kind = "return" }
+    if t.kind == TrackKind.Group { kind = "group" }
     json.set(o, "kind", json.str(kind))
     json.set(o, "name", json.str(t.name))
     json.set(o, "color", json.from_int(t.color))
@@ -272,6 +273,7 @@ _track(t: Track) -> ptr {
         json.push(sends, k)
     }
     json.set(o, "sends", sends)
+    if t.output != 0 { json.set(o, "output", json.from_int(t.output)) }
     if t.lanes.len > 0 { json.set(o, "automation", _lanes(t.lanes)) }
     return o
 }
@@ -481,6 +483,7 @@ _read_track(o: ptr, ours: bool) -> Track {
     k = _str(o, "kind")
     if k == "instrument" { kind = TrackKind.Instrument }
     if k == "return" { kind = TrackKind.Return }
+    if k == "group" { kind = TrackKind.Group }
     t = model.new_track(_long(o, "id", 0), kind, _str(o, "name"), _int(o, "color", 0))
     t.gain = _num(o, "gain", 1.0)
     t.pan = _num(o, "pan", 0.0)
@@ -533,6 +536,7 @@ _read_track(o: ptr, ours: bool) -> Track {
         s = _at(ss, i)
         t.sends.push(Send { target: _long(s, "target", 0), level: _num(s, "level", 1.0), pre: _bool(s, "pre_fader") })
     }
+    if _get(o, "output") != null { t.output = _long(o, "output", 0) }
     t.lanes = _read_lanes(_get(o, "automation"), false)
     return t
 }
@@ -582,8 +586,20 @@ from_json(text: string) -> *Project! {
     }
     p.next_id = _long(o, "next_id", 1)
     _past_every_id(p)
+    _mend_outputs(p)
     if p.bpm <= 0.0 || p.sig_num <= 0 || p.sig_den <= 0 { return null, "the project file is damaged: no tempo or time signature" }
     return p
+}
+
+// A track plays into one that can be played into, or into the master.
+_mend_outputs(p: *Project) {
+    for (i = 0; i < p.tracks.len; i++) {
+        if p.tracks[i].output == 0 { continue }
+        to = model.track_index(p, p.tracks[i].output)
+        ok = to >= 0 && !model.is_bus(p.tracks[i])
+        if ok { ok = model.is_bus(p.tracks[to]) }
+        if !ok { p.tracks[i].output = 0 }
+    }
 }
 
 // A file whose counter is behind its ids would hand one out twice.
@@ -649,9 +665,7 @@ _unknown(o: ptr, out: string) -> string {
         k, v, _e = json.object_entry(o, i)
         lost = string.contains(KNOWN, " ${k} ") == 0
         // Known to be there, and still not kept.
-        if k == "output" { lost = true }
         if k == "instrument_plugin" { lost = !devices.is_instrument(devices.find(_str(_get(v, "plugin"), "id"))) }
-        if k == "output" && json.type(v) == json.JSON_NUMBER { lost = true }
         if lost && _says(v) { found = _note(found, string.replace_all(k, "_", " ")) }
     }
     return found

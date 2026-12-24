@@ -498,6 +498,50 @@ main() {
             studio.undo(st)
             spec.assert_eq(p.tracks.len, 2, "undone together")
         }
+        spec.it("go into a group, are put away under it, and come out") callback {
+            st = fresh()
+            b = show_bottom(st)
+            t = show_timeline(st)
+            m = show_menu(st)
+            press_right_at(t, "Track 1", 12.0, 4.0)
+            press(m, "Menu Group track")
+            p = st.doc.project
+            spec.assert_true(p.tracks.len == 3 && p.tracks[0].kind == TrackKind.Group && p.tracks[1].output == p.tracks[0].id, "one of its own")
+            g = p.tracks[0].id
+            spec.assert_eq_long(st.track, g, "which is selected")
+            spec.assert_false(has_touch(t, "Arm track ${g}"), "and records nothing")
+            studio.select_track(st, 2)
+            press(b, "Track output")
+            press(m, "Menu Group")
+            spec.assert_true(p.tracks[2].output == g && shows(b, "Group"), "and the other put into it")
+            tall = studio.tracks_height(st)
+            press(t, "Collapse group ${g}")
+            spec.assert_true(!has_touch(t, "Track 1") && !has_touch(t, "Lane 2") && studio.tracks_height(st) < tall, "put away")
+            spec.assert_eq_long(st.track, g, "the group selected for the one that was")
+            st.mixer = true
+            studio.changed(st)
+            spec.assert_false(has_touch(b, "Strip 1"), "in the mixer too")
+            press(b, "Expand strip ${g}")
+            spec.assert_true(has_touch(b, "Strip 1") && has_touch(t, "Track 1"), "and back")
+            press_right_at(t, "Track ${g}", 12.0, 4.0)
+            press(m, "Menu Ungroup")
+            spec.assert_true(p.tracks.len == 2 && p.tracks[0].output == 0 && p.tracks[1].output == 0, "all as before")
+            studio.undo(st)
+            spec.assert_true(p.tracks.len == 3 && p.tracks[2].output == g, "in one step")
+        }
+        spec.it("are dragged to another row, a group with its own") callback {
+            st = fresh()
+            t = show_timeline(st)
+            studio.select_track(st, 1)
+            studio.group_selected(st)
+            g = st.track
+            x, y, _w, h = touch_box(t, "Track ${g}")
+            pointer_down(t, x + 12.0, y + 6.0)
+            pointer_move(t, x + 12.0, y + h * 2.0 + 6.0)
+            pointer_up(t, x + 12.0, y + h * 2.0 + 6.0)
+            p = st.doc.project
+            spec.assert_true(p.tracks[0].id == 2 && p.tracks[1].id == g && p.tracks[2].id == 1, "under the other")
+        }
         spec.it("show a strip a track, and the master") callback {
             st = studio_with(demo.demo_song(), world())
             b = show_bottom(st)
