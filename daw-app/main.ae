@@ -40,7 +40,8 @@ import ui.host
 import ui.session
 import core.settings
 import ui.keys (load_keys, pressed, is_mac)
-import ui.panel (settings_panel, open_settings, PANEL_X, PANEL_Y, SIDE_W)
+import ui.panel_keys (FIND_X, FIND_Y, FIND_W)
+import ui.panel (settings_panel, PANEL_X, PANEL_Y, SIDE_W)
 import ui.studio
 import ui.studio (Studio)
 import ui.timeline (timeline)
@@ -194,13 +195,25 @@ _settings(_ctx: ptr, st: *Studio, z: float) {
     ui.set_height(find, _px(20, z))
     ui.zstack_place(find, _px((PANEL_X + 10.0) as int, z), _px((PANEL_Y + 64.5) as int, z))
     question.watch_typing(st.asking, find)
+    seek = textfield(_ctx, "Search actions or keys") callback |typed: string| { st.panel.sought = typed  st.panel.past = 0.0  studio.changed(st) }
+    _native(st, tokens.CONTROL, |r: float, g: float, b: float| { ui.style_bg_color(seek, r, g, b, 1.0) })
+    _native(st, tokens.TEXT, |r: float, g: float, b: float| { ui.style_text_color(seek, r, g, b) })
+    ui.style_font_size(seek, 9.0)
+    ui.style_corner_radius(seek, 10.0)
+    ui.set_width(seek, _px(FIND_W as int, z))
+    ui.set_height(seek, _px(20, z))
+    ui.zstack_place(seek, _px((PANEL_X + SIDE_W + FIND_X) as int, z), _px((PANEL_Y + FIND_Y) as int, z))
+    question.watch_typing(st.asking, seek)
     was = true
+    keyed = true
     put_ = || {
+        keys_ = st.panel.shown && st.panel.page == settings.SHORTCUTS
+        if keys_ != keyed { keyed = keys_  ui.set_hidden(seek, _is(!keys_)) }
         if st.panel.shown == was { return }
         was = st.panel.shown
         ui.set_hidden(pane, _is(!was))
         ui.set_hidden(find, _is(!was))
-        if was { ui.set_text(find, "") }
+        if was { ui.set_text(find, "")  ui.set_text(seek, "") }
     }
     call(put_)
     studio.watch(st, || { call(put_) }, false)

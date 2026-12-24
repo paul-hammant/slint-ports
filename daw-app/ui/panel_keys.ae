@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// panel_keys.ae: the settings' page of keys: everything there is a key for, by its section,
+// with the keys it has. A press on those asks for another.
+
+exports ( keys_page, FIND_X, FIND_Y, FIND_W )
+
+import core.keymap
+import core.keymap (ACTIONS, PRESETS)
+import scenekit.menu
+import scenekit.menu (MenuItem)
+import scenekit.paint
+import scenekit.scene
+import scenekit.scene (element, bordered, text_at, text_in, tint, wash, path_icon, touch_area, clicked, scrolled, clipped, within, hovering, width_of, height_of)
+import std.math
+import ui.icons
+import ui.keys (record_key, clear_key, reset_keys, pick_preset, is_mac)
+import ui.studio
+import ui.studio (Studio)
+import ui.tokens
+import ui.widgets (icon_button, opener, text_button)
+
+// Where the field to look for one goes, on the page.
+const FIND_X: float = 210.5
+const FIND_Y: float = 74.0
+const FIND_W: float = 201.5
+const EDGE: float = 20.5
+const LIST_Y: float = 106.0
+const HEAD_H: float = 34.0
+const ROW_H: float = 27.2
+const KEY_X: float = 212.0
+const KEY_W: float = 201.0
+const WHEN_X: float = 395.6
+const WHEN_W: float = 160.0
+const FAINT: int = 0x767678
+
+// Those that what is typed finds, in a list as tall as is given back.
+_found(st: *Studio, mac: bool) -> (int[], float) {
+    int[] out = []
+    h = 0.0
+    last = -1
+    for (i = 0; i < ACTIONS.len; i++) {
+        if !keymap.is_shown(st.keys, i, st.panel.sought, mac) { continue }
+        h = h + ROW_H
+        if last < 0 { h = h + HEAD_H } else if !keymap.same_section(last, i) { h = h + HEAD_H }
+        out.push(i)
+        last = i
+    }
+    return out, h
+}
+
+keys_page(_ctx: ptr, st: *Studio) {
+    w = width_of(_ctx)
+    h = height_of(_ctx) - LIST_Y
+    mac = is_mac()
+    text_at(_ctx, EDGE, 84.0, "Preset", 10.0, paint.REGULAR, 0x7e7f83)
+    opener(_ctx, 57.5, 76.5, 140.0, st.prefs.preset, "Key preset") callback |x: float, y: float| {
+        MenuItem[] m = []
+        for (i = 0; i < PRESETS.len; i = i + 2) { m.push(menu.item(i, keymap.preset_at(i), "", keymap.preset_at(i) == st.prefs.preset)) }
+        studio.open_menu(st, m, x, y) callback |i: int| { pick_preset(st, keymap.preset_at(i)) }
+    }
+    text_button(_ctx, 430.0, 76.5, 104.0, 15.0, "Reset to defaults", 10.0, false, "Reset to defaults") callback { reset_keys(st) }
+    tint(_ctx, 10.5, LIST_Y - 1.0, w - 21.0, 0.75, 0x25262a, 1.0)
+    found, tall = _found(st, mac)
+    if found.len == 0 { text_at(_ctx, EDGE, LIST_Y + 21.0, "No shortcuts match your search", 10.0, paint.REGULAR, FAINT)  return }
+    most = math.max_float(0.0, tall + 12.0 - h)
+    st.panel.past = math.min_float(st.panel.past, most)
+    clipped(_ctx, 0.0, LIST_Y, w, h - 8.0) callback |box: ptr| {
+        within(box) {
+            touch_area("Shortcut list") {
+                scrolled() callback |_dx: float, dy: float| {
+                    st.panel.past = math.max_float(0.0, math.min_float(most, st.panel.past + dy * 30.0))
+                    studio.changed(st)
+                }
+            }
+            y = -st.panel.past
+            last = -1
+            for i in found {
+                new_ = last < 0
+                if !new_ { new_ = !keymap.same_section(last, i) }
+                if new_ { _section(y, w, keymap.section_of(i))  y = y + HEAD_H }
+                if y > -ROW_H && y < h { _row(st, y, w, i, mac) }
+                y = y + ROW_H
+                last = i
+            }
+        }
+    }
+}
+
+_section(_ctx: ptr, y: float, w: float, name: string) {
+    wash(_ctx, 10.5, y + 5.1, w - 21.0, 23.8, 11.9, 0x262729, 1.0)
+    text_at(_ctx, EDGE, y + 17.0, name, 10.0, paint.BOLD, 0x808186)
+}
+
+_row(_ctx: ptr, st: *Studio, y: float, w: float, i: int, mac: bool) {
+    name = keymap.label_of(i)
+    asked = st.panel.asks_key && st.panel.asked == i
+    if asked { wash(_ctx, 10.5, y, w - 21.0, ROW_H, 6.0, 0x222327, 1.0) }
+    text_at(_ctx, EDGE, y + ROW_H / 2.0, name, 10.0, paint.BOLD, 0xdfdee3)
+    cs = keymap.chords_of(st.keys, i)
+    element(_ctx, KEY_X, y + 2.6, KEY_W, 22.0) {
+        if hovering("${name} shortcut") && !asked { wash(0.0, 0.0, KEY_W, 22.0, 4.0, 0x26272b, 1.0) }
+        if asked {
+            bordered(44.0, 1.6, 113.0, 18.7, 9.35, 0.75, 0x55565b, 1.0)
+            text_at(57.6, 11.0, "Press keys", 9.5, paint.REGULAR, 0x9e9fa4)
+            text_at(130.0, 11.0, "ESC", 8.5, paint.BOLD, 0xc0c1c5)
+        } else if cs.len == 0 { text_in("Unmapped", 9.5, paint.REGULAR, paint.CENTER, 0x6e6f74) }
+        else { _chords(cs, mac) }
+        touch_area("${name} shortcut") { clicked() callback { record_key(st, i) } }
+    }
+    element(_ctx, WHEN_X, y, WHEN_W, ROW_H) { text_in(keymap.needs_of(i), 10.0, paint.REGULAR, paint.CENTER, 0x828388) }
+    if cs.len > 0 && !asked { icon_button(_ctx, 574.6, y + 4.6, 18.0, icons.CLOSE, 8.0, 1.3, 0x6e6f74, false, "Remove ${name} shortcut") callback { clear_key(st, i) } }
+}
+
+// Side by side in the middle, "or" between them, each key on its own badge.
+const GAP: float = 4.0
+const OR_W: float = 14.0
+_badge_w(face: string) -> float { return math.max_float(17.0, paint.text_width(face, 9.0) + 10.0) }
+_chord_w(c: string, mac: bool) -> float { w = 0.0  for b in keymap.badges(c, mac) { w = w + _badge_w(b) + 2.0 }  return w }
+
+_chords(_ctx: ptr, cs: string[], mac: bool) {
+    all = (cs.len - 1) * (OR_W + 2.0 * GAP)
+    for c in cs { all = all + _chord_w(c, mac) }
+    x = (width_of(_ctx) - all) / 2.0
+    for (k = 0; k < cs.len; k++) {
+        if k > 0 { element(_ctx, x + GAP, 0.0, OR_W, 22.0) { text_in("or", 9.0, paint.REGULAR, paint.CENTER, 0x6e6f74) }  x = x + OR_W + 2.0 * GAP }
+        for face in keymap.badges(cs[k], mac) {
+            w = _badge_w(face)
+            wash(_ctx, x, 2.6, w, 17.0, 5.0, 0x28292c, 1.0)
+            bordered(_ctx, x, 2.6, w, 17.0, 5.0, 0.75, 0x3a3b3f, 1.0)
+            element(_ctx, x, 2.6, w, 17.0) { text_in(face, 9.0, paint.BOLD, paint.CENTER, 0xd4d4d8) }
+            x = x + w + 2.0
+        }
+    }
+}

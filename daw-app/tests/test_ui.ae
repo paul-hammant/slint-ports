@@ -47,7 +47,7 @@ import ui.chaining
 import ui.routing
 import ui.sampling
 import ui.keys (load_keys, pressed, act, record_key, clear_key, reset_keys, pick_preset)
-import ui.panel (settings_panel, open_settings)
+import ui.panel (settings_panel)
 import ui.studio
 import ui.studio (Studio, Host, Heard, Reeled)
 import ui.timeline (timeline)
@@ -200,7 +200,7 @@ the_device(st: *Studio) -> model.Device { ds = st.doc.project.tracks[0].devices 
 
 // The settings, open at a page.
 show_settings(st: @keep *Studio, page: int) -> *Surface {
-    open_settings(st, page)
+    studio.open_settings(st, page)
     s = headless(1430, 800) callback |root: ptr| { settings_panel(root, st) }
     studio.watch(st, || { refresh(s) }, false)
     return s
@@ -1654,21 +1654,54 @@ main() {
             spec.assert_true(pressed(st, "Escape", 0, false) && !has_touch(g, "Settings"), "Escape puts them away")
             spec.assert_true(pressed(st, "comma", 2, false) && st.panel.shown, "and Ctrl+, brings them back")
         }
+        spec.it("are listed in the settings, and changed by a press on them") callback {
+            w = world()
+            st = studio_with(model.default_project(), w)
+            load_keys(st)
+            g = show_settings(st, settings.SHORTCUTS)
+            m = show_menu(st)
+            for one in ["Transport", "Play / pause", "Space", "Always"] { spec.assert_true(shows(g, one), one) }
+            press(g, "Play / pause shortcut")
+            spec.assert_true(shows(g, "Press keys"), "asked")
+            pressed(st, "F5", 0, false)
+            spec.assert_true(shows(g, "F5") && !shows(g, "Press keys"), "and had")
+            press(g, "Remove Play / pause shortcut")
+            spec.assert_true(shows(g, "Unmapped"), "or none")
+            press(g, "Reset to defaults")
+            spec.assert_true(shows(g, "Space"), "as it came")
+            press(g, "Key preset")
+            press(m, "Menu Bitwig")
+            spec.assert_contains(w.kept, "keys-of=Bitwig", "another's")
+        }
+        spec.it("are looked for, and gone through") callback {
+            st = fresh()
+            g = show_settings(st, settings.SHORTCUTS)
+            spec.assert_false(shows(g, "Open settings"), "further down")
+            wheel(g, "Tap tempo shortcut", 0.0, 100.0)
+            spec.assert_true(shows(g, "Open settings"), "at the end")
+            spec.assert_false(shows(g, "Play / pause"), "with the first out of sight")
+            st.panel.sought = "ctrl+z"
+            studio.changed(st)
+            spec.assert_true(shows(g, "Undo last action") && !shows(g, "Open settings"), "by its keys")
+            st.panel.sought = "zzz"
+            studio.changed(st)
+            spec.assert_true(shows(g, "No shortcuts match your search"), "or none")
+        }
         spec.it("can be another's, and are kept") callback {
             w = world()
             st = studio_with(model.default_project(), w)
             load_keys(st)
-            open_settings(st, settings.GENERAL)
+            studio.open_settings(st, settings.GENERAL)
             record_key(st, keymap.index_of("transport.loop_toggle"))
             pressed(st, "Control_L", 2, false)
             spec.assert_true(st.panel.asks_key, "not a modifier by itself")
             pressed(st, "y", 2, false)
             spec.assert_contains(w.kept, "key=transport.loop_toggle=primary+y", "kept")
-            open_settings(st, -1)
+            studio.open_settings(st, -1)
             was = st.doc.project.loop_on
             pressed(st, "y", 2, false)
             spec.assert_true(st.doc.project.loop_on != was, "and does it")
-            open_settings(st, settings.GENERAL)
+            studio.open_settings(st, settings.GENERAL)
             record_key(st, keymap.index_of("transport.record"))
             pressed(st, "Escape", 0, false)
             spec.assert_true(st.panel.shown && !st.panel.asks_key, "Escape asks no more")

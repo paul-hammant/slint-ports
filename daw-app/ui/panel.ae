@@ -5,7 +5,7 @@
 // panel.ae: the settings panel, over the window: its pages down the side, those found by
 // what is typed there, and the one that is open.
 
-exports ( settings_panel, open_settings, PANEL_X, PANEL_Y, PANEL_W, PANEL_H, SIDE_W )
+exports ( settings_panel, PANEL_X, PANEL_Y, PANEL_W, PANEL_H, SIDE_W )
 
 import core.devices
 import core.prefs
@@ -20,6 +20,7 @@ import scenekit.scene (element, rectangle, bordered, text_at, text_in, text_elid
 import std.path
 import std.string
 import ui.icons
+import ui.panel_keys (keys_page)
 import ui.session
 import ui.studio
 import ui.studio (Studio)
@@ -42,19 +43,11 @@ _icon(page: int) -> string {
     return icons.PIANO
 }
 
-// -1 to put it away.
-open_settings(st: *Studio, page: int) {
-    st.panel.shown = page >= 0
-    if page >= 0 { st.panel.page = page }
-    st.panel.typed = ""
-    studio.changed(st)
-}
-
 // Over the whole window; what is behind it waits.
 settings_panel(_ctx: ptr, st: *Studio) {
     if !st.panel.shown { return }
     tint(_ctx, 0.0, 0.0, width_of(_ctx), height_of(_ctx), 0x000000, 0.45)
-    touch_area(_ctx, "Behind the settings") { clicked() callback { open_settings(st, -1) } }
+    touch_area(_ctx, "Behind the settings") { clicked() callback { studio.open_settings(st, -1) } }
     rectangle(_ctx, PANEL_X, PANEL_Y, PANEL_W, PANEL_H, 10.0, tokens.PANEL) {
         touch_area("Settings") { clicked() callback { return } }
         _side(st)
@@ -63,6 +56,7 @@ settings_panel(_ctx: ptr, st: *Studio) {
             if st.panel.page == settings.GENERAL { _general(st) }
             if st.panel.page == settings.AUDIO { _audio(st) }
             if st.panel.page == settings.MIDI { _midi(st) }
+            if st.panel.page == settings.SHORTCUTS { keys_page(st) }
         }
         bordered(0.0, 0.0, PANEL_W, PANEL_H, 10.0, 0.7, tokens.EDGE_TOP, 1.0)
         _tip(st)
@@ -73,7 +67,7 @@ _side(_ctx: ptr, st: *Studio) {
     rectangle(_ctx, 0.0, 0.0, SIDE_W, PANEL_H, 10.0, 0x1f2023)
     tint(_ctx, SIDE_W - 10.0, 0.0, 10.0, PANEL_H, 0x1f2023, 1.0)
     tint(_ctx, SIDE_W, 0.0, 0.5, PANEL_H, 0x313134, 1.0)
-    icon_button(_ctx, 10.0, 10.0, 18.0, icons.CLOSE, 10.0, 1.4, tokens.ICON, false, "Close settings") callback { open_settings(st, -1) }
+    icon_button(_ctx, 10.0, 10.0, 18.0, icons.CLOSE, 10.0, 1.4, tokens.ICON, false, "Close settings") callback { studio.open_settings(st, -1) }
     text_at(_ctx, 16.5, 45.0, "Settings", 17.25, paint.BOLD, 0xececee)
     found = settings.pages_for(st.panel.typed)
     if found.len == 0 { text_at(_ctx, 17.0, 104.0, "No settings match", 9.5, paint.REGULAR, FAINT) }
@@ -86,7 +80,7 @@ _side(_ctx: ptr, st: *Studio) {
             else if hovering("${name} settings") { wash(0.0, 0.0, 166.5, 25.5, 6.0, 0x27282b, 1.0) }
             path_icon(_icon(page), 7.0, 6.2, 13.0, 1.15, ink)
             text_at(29.0, 12.75, name, 10.0, paint.BOLD, ink)
-            touch_area("${name} settings") { clicked() callback { st.panel.page = page  studio.changed(st) } }
+            touch_area("${name} settings") { clicked() callback { st.panel.page = page  st.panel.asks_key = false  studio.changed(st) } }
         }
     }
 }
