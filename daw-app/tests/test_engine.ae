@@ -1,5 +1,6 @@
 // The engine, by what comes out of it, and the player against a mock Output.
 import core.model
+import core.live_plan
 import core.stems
 import core.tempo
 import core.tempo (TempoPoint)
@@ -663,6 +664,45 @@ main() {
         }
     }
     spec.describe(fw, "stems") {
+        spec.it("add up to the mix as a Live set has them, a return's effects and all") callback {
+            p = a_note(64)
+            p.tracks[1].gain = 0.5
+            p.tracks[1].pan = 0.3
+            p.tracks.push(model.new_track(30, TrackKind.Instrument, "Other", 2))
+            Note[] ns = []
+            ns.push(Note { id: 1, pitch: 50, start: 240, length: 480, velocity: 90 })
+            p.tracks[2].midi.push(MidiClip { id: 31, name: "", start: 0, length: 960, disabled: false, notes: ns })
+            back = model.new_track(32, TrackKind.Return, "Room", 3)
+            back.gain = 0.7
+            back.devices.push(devices.new_device(33, devices.find("delay")))
+            p.tracks.push(back)
+            for (i = 1; i < 3; i++) { p.tracks[i].sends.push(Send { target: 32, level: 0.6, pre: i == 2 }) }
+            r = render.new_renderer(RATE)
+            l, b = render.render_song(r, p, 0, 3840)
+            g = live_plan.plan(p, false)
+            spec.assert_eq(g.renders.len, 3, "two tracks and the return")
+            for one in g.renders {
+                x, y = render.render_song(r, live_plan.render_of(p, one), 0, 3840)
+                spec.assert_true(peak(x) > 0.01, "${one.file} is not silent")
+                for (i = 0; i < l.len; i++) { l[i] = l[i] - x[i]  b[i] = b[i] - y[i] }
+            }
+            spec.assert_true(peak(l) < 0.000001 && peak(b) < 0.000001, "nothing is left over: ${peak(l)}")
+        }
+        spec.it("keep a track that one's compressor listens to, and leave the others out") callback {
+            p = a_note(64)
+            for id in [30, 31] {
+                t = model.new_track(id, TrackKind.Instrument, "T${id}", 2)
+                t.midi.push(MidiClip { id: id + 10, name: "", start: 0, length: 960 })
+                p.tracks.push(t)
+            }
+            c = devices.new_device(50, devices.find("compressor"))
+            c.key = 30
+            p.tracks[1].devices.push(c)
+            q = stems.alone(p, 1)
+            spec.assert_true(q.tracks[2].midi.len == 1 && q.tracks[2].mute, "heard by it alone")
+            spec.assert_true(q.tracks[3].midi.len == 0, "nothing needs this one")
+            spec.assert_eq(p.tracks[3].midi.len, 1, "and the song is as it was")
+        }
         spec.it("add up to the mix when nothing is shared, and leave the song as it was") callback {
             p, r = two_clicks()
             Note[] ns = []

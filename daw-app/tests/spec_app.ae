@@ -1,6 +1,7 @@
 // The running app, driven as a person would and read back off the screen. The
 // components are tested by themselves in test_ui.ae; this is the few journeys
 // that need the window, the timer, the sound card's clock and real files.
+import core.live_check
 import soundkit.wav
 import std.bytes
 import std.fs
@@ -8,6 +9,7 @@ import std.io
 import std.os
 import std.spec
 import std.string
+import std.zlib
 import testing.surfaces
 import testing.surfaces (press, press_double, press_right, drag, has, shows, wait_shows, count_like, area_like, text_right_of)
 import uidriver
@@ -141,6 +143,15 @@ main() {
             for (i = 0; i < 100 && fs.file_exists("${out}/mix.wav") == 0; i++) { sleep(100) }
             _data, size, _e = fs.read_binary("${out}/mix.wav")
             spec.assert_true(size > 1000000, "a WAV of some length: ${size} bytes")
+            uidriver.answer_prompt("folder", out)
+            uidriver.window_key("Primary+Shift+E")
+            dir = "${out}/Night Bus Project"
+            for (i = 0; i < 300 && fs.file_exists("${dir}/Device Export Notes.txt") == 0; i++) { sleep(100) }
+            packed, _n, _e2 = fs.read_binary("${dir}/Night Bus.als")
+            set, _n2, bad = zlib.gzip_inflate(string.bytes(packed))
+            spec.assert_ok(bad, "a Live set, packed as Live has them")
+            _sum, wrong = live_check.check(set, |file: string| { return fs.file_exists("${dir}/${file}") == 1 })
+            spec.assert_str_eq(wrong, "", "sound, with every file it plays")
             uidriver.answer_prompt("save", "${out}/Song.dsproj")
             uidriver.window_key("Primary+S")
             spec.assert_true(wait_shows("Song", 30), "the title is the folder's name")

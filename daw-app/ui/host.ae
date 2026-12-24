@@ -23,6 +23,7 @@ import std.os (os_getenv)
 import std.path
 import std.string
 import ui
+import std.zlib
 import ui.browser (FileRow)
 import ui.studio (Host, Heard, Reeled)
 
@@ -85,6 +86,14 @@ desktop(rate: int) -> Host {
         read_sound: |from: string| { s, _e = coded.read(from)  return s },
         write_sound: |to: string, l: float[], r: float[], n: int, rate: int, bits: int| { return wav.write(to, l, r, n, rate, bits) },
         write_mp3: |to: string, l: float[], r: float[], n: int, rate: int, kbps: int| { return coded.write_mp3(to, l, r, n, rate, kbps) },
+        write_packed: |to: string, text: string| {
+            packed, _n, err = zlib.gzip_deflate(string.bytes(text), 6)
+            if err != "" { return err }
+            return fs.write_atomic(to, string.bytes(packed))
+        },
+        write_text: |to: string, text: string| { return fs.write_atomic(to, string.bytes(text)) },
+        make_folder: |dir: string| { return fs.mkdir_p(dir) },
+        drop_folder: |dir: string| { fs.remove_tree(dir) },
         modifiers: || { return ui.modifiers() & 7 },
         write_bytes: |to: string, data: int[]| {
             out = make([]byte, data.len)

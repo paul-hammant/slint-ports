@@ -128,6 +128,10 @@ mock(w: @keep *World) -> Host {
             w.asked = "${w.asked}mp3:${to}:${l.len}:${rate}:${kbps} "
             return w.refuse
         },
+        write_packed: |to: string, text: string| { w.asked = "${w.asked}packed:${to} "  w.text = text  return w.refuse },
+        write_text: |to: string, _t: string| { w.asked = "${w.asked}text:${to} "  return w.refuse },
+        make_folder: |dir: string| { w.asked = "${w.asked}make:${dir} "  return "" },
+        drop_folder: |dir: string| { w.asked = "${w.asked}drop:${dir} " },
         modifiers: || { return w.mods },
         write_bytes: |to: string, data: int[]| { w.asked = "${w.asked}bytes:${to}:${data.len} "  return w.refuse },
         new_folder: |under: string, name: string| { w.asked = "${w.asked}new:${under}/${name} "  return "${under}/${name}" },
@@ -1463,6 +1467,28 @@ main() {
             studio.add_midi_clip(st, 2, 0)
             studio.export_mix(st, studio.wav_of(24), false)
             spec.assert_str_eq(w.asked, "save-as:Untitled.wav write:/out/mix.wav:96000:48000:24 ", "a bar is two seconds")
+        }
+        spec.it("export writes a Live project, its sounds before its set") callback {
+            w = world()
+            w.folder = "/out"
+            st = studio_with(model.default_project(), w)
+            studio.add_midi_clip(st, 2, 0)
+            studio.export_live(st, false)
+            d = "/out/Untitled Project"
+            spec.assert_str_eq(w.asked, "folder new:${d} make:${d}/Ableton Project Info make:${d}/Samples/Processed/Device write:${d}/Samples/Processed/Device/01 Instrument.wav:96000:48000:24 packed:${d}/Untitled.als text:${d}/Device Export Notes.txt ", "in this order")
+            spec.assert_contains(w.text, "01 Instrument.wav", "the set plays it")
+            spec.assert_contains(st.status, "Exported Untitled.als", "and it is said")
+        }
+        spec.it("leaves nothing of a Live project that fails") callback {
+            w = world()
+            w.folder = "/out"
+            w.refuse = "the disk is full"
+            st = studio_with(model.default_project(), w)
+            studio.add_midi_clip(st, 2, 0)
+            studio.export_live(st, true)
+            spec.assert_contains(w.asked, "drop:/out/Untitled Project", "taken away again")
+            spec.assert_true(string.contains(w.asked, "packed:") == 0, "with no set written")
+            spec.assert_contains(st.status, "the disk is full", "and why")
         }
         spec.it("export writes an MP3 as well, or each track as one") callback {
             w = world()

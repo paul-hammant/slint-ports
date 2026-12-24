@@ -15,7 +15,7 @@ exports (
     place_clip, split_at, split_at_playhead, duplicate_selected, add_midi_clip, set_send_level, add_return, group_selected, ungroup_selected, set_output, move_track, row_shown, is_folded, toggle_fold, add_device,
     set_param, set_param_norm, set_params, link, unlink, set_link, link_new, said_by, load_preset, step_preset, listen_to, may_listen, page_of, turn_page, band_of, turn_band, laid_out, Laid, layer_of, turn_layer, read_file, make_halves, transients_found, tempo_found, hunt_on, modifiers, Pull, Pulling, view_of, open_device, move_window, measured, toggle_play, rewind, seek, playhead, tap_tempo, tempo_drag, toggle_loop,
     open_menu, close_menu, ask, answer, cancel_ask, rename_track, edit_tempo,
-    new_song, open_song, open_from, save_song, save_as, import_audio, import_at, export_mix, export_stems, wav_of, mp3_of, export_midi, adopt, title,
+    new_song, open_song, open_from, save_song, save_as, import_audio, import_at, export_mix, export_stems, export_live, wav_of, mp3_of, export_midi, adopt, title,
     track_now, master_now, bpm_now,  is_automated, put_lane, automate, power_lane, toggle_arm_lanes, toggle_lanes, keep_writing, master_h, open_extras, EXTRA_H,
     snap_ticks, snap_text, snap_to, SNAP_COUNT, tick_to_x, x_to_tick, zoom_by, set_hzoom, set_vzoom, fit_song,
     row_height, row_top, tracks_height, row_at, scroll_rows, asset_sound, hold_sound, note_tool, set_notes, song_folder, now, follow
@@ -28,12 +28,17 @@ import core.command (Command, AddTrack, RemoveTrack, RenameTrack, SetTrackGain, 
 import core.devices
 import core.groups
 import core.links
+import core.live_check
+import core.live_plan
+import core.live_plan (Plan)
+import core.live_set
 import core.curves (Dot)
 import core.document
 import core.document (Document)
 import core.meters
 import core.meters (Meters)
 import core.model
+import core.node
 import core.model (Project, TrackKind, Clip, MidiClip, Note, Asset, Device, Link, Param, Lane, Target, Point, What)
 import core.notes
 import core.persist
@@ -82,6 +87,10 @@ struct Host {
     read_sound: fn       // |path| -> Sound, 0 frames when it cannot be read
     write_sound: fn      // |path, left, right, frames, rate, bits| -> string, "" or why not: a WAV
     write_mp3: fn        // the same, with kbps for the bits: an MP3
+    write_packed: fn     // |path, text| -> string, "" or why not: gzipped
+    write_text: fn       // the same, as it is
+    make_folder: fn      // |path| -> string, "" or why not: with those above it
+    drop_folder: fn      // |path| { }, with all in it
     modifiers: fn        // || -> int: 1 Shift, 2 Ctrl, 4 Alt, that are down
     write_bytes: fn      // |path, int[]| -> string, "" or why not
     new_folder: fn       // |dir, name| -> string: one that was not there, "" when it cannot be
@@ -1285,6 +1294,56 @@ export_stems(st: *Studio, s: Sort) {
     say(st, "Exported ${those.len} stems to ${path.basename(dir)}")
     changed(st)
 }
+
+// The song as an Ableton Live project, in a new folder: see live_plan.ae. `convert` has the
+// effects that Live has ones like as those. Of one that fails nothing is left.
+export_live(st: *Studio, convert: bool) {
+    p = st.doc.project
+    f = st.host.choose_folder
+    string under = call(f, "Export an Ableton Live project into")
+    if under == "" { return }
+    g = st.host.new_folder
+    name = stems.file_safe(p.name)
+    string dir = call(g, under, "${name} Project")
+    if dir == "" { say(st, "Not exported: no folder could be made in ${under}")  changed(st)  return }
+    err = _live_into(st, dir, name, live_plan.plan(p, convert))
+    if err == "" { say(st, "Exported ${name}.als to ${path.basename(dir)}") } else {
+        h = st.host.drop_folder
+        call(h, dir)
+        say(st, "Not exported: ${err}")
+    }
+    changed(st)
+}
+_live_into(st: *Studio, dir: string, name: string, g: Plan) -> string {
+    p = st.doc.project
+    m = st.host.make_folder
+    for sub in [live_set.INFO_DIR, live_plan.RENDERS] { string why = call(m, "${dir}/${sub}")  if why != "" { return why } }
+    r = _renderer(st)
+    long to = live_plan.bars_end(p)
+    long frames = 0
+    string[] made = []
+    for one in g.renders {
+        q = live_plan.render_of(p, one)
+        l, b = render.render_song(r, q, 0, to)
+        heap.free(q)
+        frames = l.len
+        why = _put_out(st, "${dir}/${live_plan.RENDERS}/${one.file}", l, b, r.rate, wav_of(LIVE_BITS))
+        if why != "" { return why }
+        made.push("${live_plan.RENDERS}/${one.file}")
+    }
+    tree = live_set.document(live_plan.live_set_of(p, g, frames, r.rate, wav.bytes_of(frames, LIVE_BITS), dir))
+    text = node.written(tree)
+    node.let_go(tree)
+    _sum, wrong = live_check.check(text, |file: string| { for had in made { if had == file { return true } }  return false })
+    if wrong != "" { return "the Live set is not sound: ${wrong}" }
+    w = st.host.write_packed
+    string bad = call(w, "${dir}/${name}.als", text)
+    if bad != "" { return bad }
+    t = st.host.write_text
+    string worse = call(t, "${dir}/${live_plan.NOTES_FILE}", live_plan.notes_of(p, g))
+    return worse
+}
+const LIVE_BITS: int = 24
 
 // A MIDI clip as a file.
 export_midi(st: *Studio, clip: long) {

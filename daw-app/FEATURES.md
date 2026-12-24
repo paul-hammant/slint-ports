@@ -88,6 +88,11 @@ And how, where it is not plain from the window. Back to [the README](README.md).
   levels, a spectrum behind an EQ.
 - A light theme, in the menu under the gear: every colour is written for the dark, and turned
   as it is drawn, by the original's own rule.
+- An Ableton Live project (File menu), for Live 11 and later: each track played into a file
+  after its devices, its notes beside it on a track that is turned off, the returns and their
+  sends, and the tempo as it changes, with a page of notes on what is lost. Compressors,
+  utilities and channel EQs can be Live's own instead. Not tried in Live itself; the original's
+  own checker finds the demo song's set sound, and its files add up to the mix.
 - MP3 out, at 192 or 320 kbps, the mix or its stems; and AIFF, FLAC, Ogg and MP3 in. Both by
   way of the `ffmpeg` program, which has to be installed for them.
 - WAV import, and export of the mix or the loop as 16 or 24-bit WAV; of each track by
@@ -96,8 +101,8 @@ And how, where it is not plain from the window. Back to [the README](README.md).
 
 ## Not ported
 
-MIDI on other than Linux; AU, VST3 and CLAP plugins; Smart Fill, the assistant and MCP;
-Ableton export; the settings panel, for which there is the menu under the gear.
+MIDI on other than Linux; AU, VST3 and CLAP plugins; opening an Ableton Live set; Smart Fill, the assistant and MCP;
+the settings panel, for which there is the menu under the gear.
 
 ## Sound and time
 
