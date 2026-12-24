@@ -1,0 +1,430 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// modulation.ae: the devices a slow wave moves: tremolo, auto-panner, chorus,
+// flanger, phaser; and the ring modulator, whose wave may be a fast one.
+
+exports (
+    tremolo, tremolo_shape, autopanner, pan_shape, chorus, chorus_line, flanger, flanger_line, phaser, phaser_hz, PHASER_Z, bent,
+    ring_mod, carrier, RING_Z, RING_LATE, RING_LINE, STAGES
+)
+
+import core.model (Device)
+import engine.dsp
+import engine.dsp (Now, TAU, val, on, choice, fresh, set, glide, pole, gain_of, blend, put, tap, wrap)
+import std.math
+
+// In z of each: 0 is `fresh`'s, 1 the phase of the wave.
+
+// ── Tremolo ────────────────────────────────────────────────────────────────
+
+// 1 at the top of the wave, 0 at the bottom.
+tremolo_shape(shape: int, phase: float) -> float {
+    p = wrap(phase)
+    if shape == 1 { return 1.0 - 2.0 * math.abs_float(p - 0.5) }
+    if shape == 2 {
+        if p < 0.48 { return 1.0 }
+        if p < 0.52 { return 0.5 + 0.5 * math.cos(TAU / 2.0 * (p - 0.48) / 0.04) }
+        return 0.0
+    }
+    if shape == 3 { return 1.0 - p }
+    return 0.5 + 0.5 * math.sin(TAU * p)
+}
+
+tremolo(d: Device, z: float[], l: float[], b: float[], n: int, now: Now) {
+    depth = val(d, "depth") / 100.0
+    mix = val(d, "mix") / 100.0
+    apart = val(d, "stereo_phase") / 360.0
+    shape = choice(d, "shape")
+    step = dsp.lfo_begin(d, z, 1, now)
+    first = fresh(z)
+    set(z, 2, depth, first)
+    set(z, 3, mix, first)
+    set(z, 4, apart, first)
+    set(z, 5, _dip(shape, z[1], depth, mix), first)
+    set(z, 6, _dip(shape, z[1] + apart, depth, mix), first)
+    a = pole(15.0, now.rate)
+    c = pole(30.0, now.rate)
+    edge = pole(0.3, now.rate)           // no wave has a corner sharp enough to click
+    for (i = 0; i < n; i++) {
+        p = dsp.lfo_tick(z, 1, step)
+        k = glide(z, 2, depth, a)
+        m = glide(z, 3, mix, a)
+        s = glide(z, 4, apart, c)
+        l[i] = l[i] * glide(z, 5, _dip(shape, p, k, m), edge)
+        b[i] = b[i] * glide(z, 6, _dip(shape, p + s, k, m), edge)
+    }
+}
+_dip(shape: int, p: float, depth: float, mix: float) -> float { return 1.0 - mix * depth * (1.0 - tremolo_shape(shape, p)) }
+
+// ── Auto-panner ────────────────────────────────────────────────────────────
+
+// -1 at the left to 1 at the right; `held` is where chance last put it.
+pan_shape(shape: int, p: float, held: float) -> float {
+    if shape == 1 { return 4.0 * math.abs_float(wrap(p + 0.25) - 0.5) - 1.0 }
+    if shape == 2 { if p < 0.5 { return -1.0 }  return 1.0 }
+    if shape == 3 { return held }
+    return -math.sin(TAU * p)
+}
+
+autopanner(d: Device, z: float[], l: float[], b: float[], n: int, now: Now) {
+    depth = val(d, "depth") / 100.0
+    mix = val(d, "mix") / 100.0
+    from = val(d, "phase") / 360.0
+    shape = choice(d, "shape")
+    step = dsp.lfo_begin(d, z, 1, now)
+    first = fresh(z)
+    if first { z[6] = 24301.0  z[4] = dsp.random(z, 6) }
+    set(z, 2, mix, first)
+    set(z, 3, depth * pan_shape(shape, wrap(z[1] + from), z[4]), first)
+    a = pole(15.0, now.rate)
+    slide = pole(5.0, now.rate)
+    for (i = 0; i < n; i++) {
+        p = wrap(dsp.lfo_tick(z, 1, step) + from)
+        if p < z[5] { z[4] = dsp.random(z, 6) }              // round again: somewhere else
+        z[5] = p
+        v = glide(z, 3, depth * pan_shape(shape, p, z[4]), slide)
+        m = glide(z, 2, mix, a)
+        // Equal power across, and as it was in the middle.
+        at = (0.125 + 0.125 * v) * TAU
+        l[i] = l[i] * (1.0 - m + m * 1.4142135623730951 * math.cos(at))
+        b[i] = b[i] * (1.0 - m + m * 1.4142135623730951 * math.sin(at))
+    }
+}
+
+// ── Chorus ─────────────────────────────────────────────────────────────────
+
+const CHORUS_MS: float = 1.3
+
+chorus_line(rate: float) -> int { return math.ceil((CHORUS_MS + 8.0) * rate / 1000.0) as int + 8 }
+
+// A sine a little flat on top, so that the pitch moves evenly.
+_sway(x: float) -> float { return (math.sin(TAU * x) - 0.063 * math.sin(3.0 * TAU * x)) / 1.063 }
+
+chorus(d: Device, z: float[], dl: float[], dr: float[], l: float[], b: float[], n: int, now: Now) {
+    rate = now.rate
+    size = dl.len
+    depth = val(d, "depth") * rate / 1000.0
+    voices = choice(d, "voices") + 1
+    apart = val(d, "width") / 200.0 / voices
+    fb = val(d, "feedback") / 100.0
+    out = gain_of(val(d, "output_gain"))
+    dry, wet = dsp.mix_gains(val(d, "mix") / 100.0, 0.0)
+    wet = wet * math.pow(voices, 0.35)
+    step = dsp.lfo_begin(d, z, 1, now)
+    first = fresh(z)
+    set(z, 2, depth, first)
+    set(z, 3, apart, first)
+    set(z, 4, dry, first)
+    set(z, 5, wet, first)
+    set(z, 6, fb, first)
+    set(z, 7, out, first)
+    slow = pole(40.0, rate)
+    a = pole(15.0, rate)
+    low = dsp.onepole_gain(35.0, rate)
+    high = dsp.onepole_gain(4700.0, rate)
+    base = CHORUS_MS * rate / 1000.0 - 1.0          // read before this frame is written
+    w = z[8] as int
+    for (i = 0; i < n; i++) {
+        p = dsp.lfo_tick(z, 1, step)
+        deep = glide(z, 2, depth, slow)
+        side = glide(z, 3, apart, slow)
+        gd = glide(z, 4, dry, a)
+        gw = glide(z, 5, wet, a)
+        g = glide(z, 6, fb, a)
+        o = glide(z, 7, out, a)
+        sl = 0.0
+        sr = 0.0
+        for (k = 0; k < voices; k++) {
+            at = p + (k * 1.0) / voices
+            sl = sl + tap(dl, 0, size, w, base + deep * (0.5 + 0.5 * _sway(at)))
+            sr = sr + tap(dr, 0, size, w, base + deep * (0.5 + 0.5 * _sway(at + side)))
+        }
+        sl = sl / voices
+        sr = sr / voices
+        yl = dsp.onepole(z, 11, sl - dsp.onepole(z, 9, sl, low), high)
+        yr = dsp.onepole(z, 12, sr - dsp.onepole(z, 10, sr, low), high)
+        put(dl, 0, size, w, l[i] + g * yl)
+        w = put(dr, 0, size, w, b[i] + g * yr)
+        l[i] = (gd * l[i] + gw * yl) * o
+        b[i] = (gd * b[i] + gw * yr) * o
+    }
+    z[8] = w * 1.0
+}
+
+// ── Flanger ────────────────────────────────────────────────────────────────
+// Through Zero delays the dry sound too, so that the copy passes it.
+
+const FLANGE_MS: float = 1.0
+
+_flange_size(rate: float) -> int { return math.ceil((FLANGE_MS + 20.0) * rate / 1000.0) as int + 8 }
+flanger_line(rate: float) -> int { return 2 * _flange_size(rate) }
+
+flanger(d: Device, z: float[], dl: float[], dr: float[], l: float[], b: float[], n: int, now: Now) {
+    rate = now.rate
+    size = _flange_size(rate)
+    mode = choice(d, "mode")
+    depth = val(d, "depth") * rate / 1000.0
+    fb = val(d, "feedback") / 100.0
+    dry, wet = dsp.mix_gains(val(d, "mix") / 100.0, -0.15)
+    middle = 0.0
+    if mode == 1 { depth = depth * 0.6  fb = dsp.clamp(fb * 1.2, -0.85, 0.85) }
+    if mode == 2 { fb = dsp.clamp(fb, -0.85, 0.85)  wet = wet * 1.318  middle = FLANGE_MS * rate / 1000.0 + depth }
+    apart = val(d, "width") / 200.0
+    out = gain_of(val(d, "output_gain"))
+    step = dsp.lfo_begin(d, z, 1, now)
+    first = fresh(z)
+    set(z, 2, depth, first)
+    set(z, 3, apart, first)
+    set(z, 4, dry, first)
+    set(z, 5, wet, first)
+    set(z, 6, fb, first)
+    set(z, 7, out, first)
+    set(z, 8, middle, first)
+    a = pole(30.0, rate)
+    base = FLANGE_MS * rate / 1000.0 - 1.0
+    w = z[9] as int
+    for (i = 0; i < n; i++) {
+        p = dsp.lfo_tick(z, 1, step)
+        deep = glide(z, 2, depth, a)
+        side = glide(z, 3, apart, a)
+        gd = glide(z, 4, dry, a)
+        gw = glide(z, 5, wet, a)
+        g = glide(z, 6, fb, a)
+        o = glide(z, 7, out, a)
+        c = glide(z, 8, middle, a)
+        sl = math.sin(TAU * p)
+        sr = math.sin(TAU * (p + side))
+        // Written in every mode, so that Through Zero has a past to start from.
+        put(dl, size, size, w, l[i])
+        k = put(dr, size, size, w, b[i])
+        xl = l[i]
+        xr = b[i]
+        far_l = base + deep * (0.5 + 0.5 * sl)
+        far_r = base + deep * (0.5 + 0.5 * sr)
+        if mode == 2 {
+            far_l = c - 1.0 + deep * sl
+            far_r = c - 1.0 + deep * sr
+            xl = tap(dl, size, size, k, c)
+            xr = tap(dr, size, size, k, c)
+        }
+        yl = tap(dl, 0, size, w, far_l)
+        yr = tap(dr, 0, size, w, far_r)
+        put(dl, 0, size, w, l[i] + g * yl)
+        w = put(dr, 0, size, w, b[i] + g * yr)
+        l[i] = (gd * xl + gw * yl) * o
+        b[i] = (gd * xr + gw * yr) * o
+    }
+    z[9] = w * 1.0
+}
+
+// ── Phaser ─────────────────────────────────────────────────────────────────
+// A chain of all-passes: each two of them turn one frequency right round, and
+// against the dry sound that is a notch.
+
+const PHASER_Z: int = 42
+const STAGES[] = [2, 4, 6, 12]
+const EVERY: int = 16                   // frames from one look at the wave to the next
+
+// Where the wave has the notches at a phase: 200 Hz to 8 kHz at full depth.
+phaser_hz(p: float, depth: float) -> float { return math.exp(7.142758 + 1.8444397 * depth * math.sin(TAU * p)) }
+
+_turn(p: float, depth: float, rate: float) -> float {
+    t = math.tan(TAU / 2.0 * math.min_float(phaser_hz(p, depth), 0.45 * rate) / rate)
+    return (t - 1.0) / (t + 1.0)
+}
+
+phaser(d: Device, z: float[], l: float[], b: float[], n: int, now: Now) {
+    rate = now.rate
+    stages = STAGES[choice(d, "stages")]
+    depth = val(d, "depth") / 100.0
+    fb = val(d, "feedback") / 100.0
+    apart = val(d, "width") / 200.0
+    out = gain_of(val(d, "output_gain"))
+    dry, wet = dsp.mix_gains(val(d, "mix") / 100.0, 0.2)
+    step = dsp.lfo_begin(d, z, 1, now)
+    first = fresh(z)
+    set(z, 2, depth, first)
+    set(z, 3, apart, first)
+    set(z, 4, dry, first)
+    set(z, 5, wet, first)
+    set(z, 6, fb, first)
+    set(z, 7, out, first)
+    set(z, 8, _turn(z[1], depth, rate), first)
+    set(z, 9, _turn(z[1] + apart, depth, rate), first)
+    a = pole(25.0, rate)
+    for (i = 0; i < n; i++) {
+        p = dsp.lfo_tick(z, 1, step)
+        deep = glide(z, 2, depth, a)
+        side = glide(z, 3, apart, a)
+        gd = glide(z, 4, dry, a)
+        gw = glide(z, 5, wet, a)
+        g = glide(z, 6, fb, a)
+        o = glide(z, 7, out, a)
+        if z[12] == 0.0 {
+            next = p + step * EVERY
+            z[10] = (_turn(next, deep, rate) - z[8]) / EVERY
+            z[11] = (_turn(next + side, deep, rate) - z[9]) / EVERY
+            z[12] = EVERY * 1.0
+        }
+        z[12] = z[12] - 1.0
+        z[8] = z[8] + z[10]
+        z[9] = z[9] + z[11]
+        z[13] = _stages(z, 15, stages, z[8], l[i] + g * z[13])
+        z[14] = _stages(z, 27, stages, z[9], b[i] + g * z[14])
+        l[i] = (gd * l[i] + gw * z[13]) * o
+        b[i] = (gd * b[i] + gw * z[14]) * o
+    }
+}
+_stages(z: float[], at: int, stages: int, a: float, x: float) -> float {
+    v = x
+    for (k = at; k < at + stages; k++) {
+        y = a * v + z[k]
+        z[k] = v - a * y
+        v = y
+    }
+    return v
+}
+
+// ── Ring modulator ─────────────────────────────────────────────────────────
+// The product is made at twice the rate, and the waves' corners are rounded over
+// the frame they fall in. A channel's carrier is 11 floats: its phase; chance's
+// own number; the value held, the one before and the next; four steps of noise;
+// its place between two of them, and its two low-passes in z[8..12).
+
+const RING_LATE: int = 32
+const RING_LINE: int = 40
+const RING_Z: int = 546                 // OVER_SIZE from 36
+const NOISE_STEPS: float = 16.0
+const NOISE_K: float = 0.3247686        // each low-pass's share of a step
+const NOISE_LOUD: float = 7.28          // what brings that noise up to the waves' level
+
+ring_mod(d: Device, z: float[], dl: float[], dr: float[], l: float[], b: float[], n: int, now: Now) {
+    rate = now.rate
+    pitch = math.log(val(d, "frequency"))
+    bias = val(d, "bias") / 100.0
+    fold = val(d, "rectify") / 100.0
+    apart = val(d, "spread") / 100.0 * 0.05776226504666211      // up to a semitone each way
+    wave = choice(d, "modulator")
+    mix = val(d, "mix") / 100.0
+    out = gain_of(val(d, "output"))
+    first = fresh(z)
+    if first {
+        dsp.over_design(z, 36)
+        for (c = 0; c < 2; c++) {
+            k = 14 + c * 11
+            z[k + 1] = 1380535879.0 - c * 83495462.0
+            z[k + 2] = dsp.random(z, k + 1)
+            z[k + 3] = z[k + 2]
+            z[k + 4] = dsp.random(z, k + 1)
+        }
+    }
+    set(z, 1, pitch, first)
+    set(z, 2, bias, first)
+    set(z, 3, fold, first)
+    set(z, 4, apart, first)
+    set(z, 5, mix, first)
+    set(z, 6, out, first)
+    a = pole(20.0, rate)
+    w = z[7] as int
+    for (i = 0; i < n; i++) {
+        lf = glide(z, 1, pitch, a)
+        bs = glide(z, 2, bias, a)
+        fd = glide(z, 3, fold, a)
+        ap = glide(z, 4, apart, a)
+        m = glide(z, 5, mix, a)
+        o = glide(z, 6, out, a)
+        put(dl, 0, RING_LINE, w, l[i])
+        w = put(dr, 0, RING_LINE, w, b[i])
+        from = (w - RING_LATE + RING_LINE) % RING_LINE
+        l[i] = blend(dl[from], _rung(z, 0, l[i], wave, lf - ap, fd, bs, rate), m) * o
+        b[i] = blend(dr[from], _rung(z, 1, b[i], wave, lf + ap, fd, bs, rate), m) * o
+    }
+    z[7] = w * 1.0
+}
+
+_rung(z: float[], c: int, x: float, wave: int, pitch: float, fold: float, bias: float, rate: float) -> float {
+    dt = math.min_float(math.exp(pitch) / (2.0 * rate), 0.45)
+    lo, hi = dsp.twice(z, 36, c, x)
+    lo = lo * bent(_next(z, c, wave, dt), fold, bias)
+    hi = hi * bent(_next(z, c, wave, dt), fold, bias)
+    return dsp.once(z, 36, c, lo, hi)
+}
+
+// Its other half folded over, and lifted towards leaving the sound as it is.
+bent(w: float, fold: float, bias: float) -> float {
+    a = math.abs_float(w)
+    v = w + fold * (a + w)
+    if fold >= 0.0 { v = w + fold * (a - w) }
+    return (v + bias) / (1.0 + bias)
+}
+
+// How far, in frames, a phase is from where something happens.
+_since(p: float, at: float, dt: float) -> float { x = p - at  return (x - math.floor(x + 0.5)) / dt }
+_step(t: float) -> float {
+    if t >= 1.0 || t <= -1.0 { return 0.0 }
+    if t < 0.0 { return 0.5 * (t + 1.0) * (t + 1.0) }
+    return -0.5 * (1.0 - t) * (1.0 - t)
+}
+_corner(t: float) -> float {
+    if t >= 1.0 || t <= -1.0 { return 0.0 }
+    u = 1.0 - math.abs_float(t)
+    return u * u * u / 6.0
+}
+
+// The four plain waves at a phase; `dt` is how much of it a frame covers.
+carrier(wave: int, p: float, dt: float) -> float {
+    if wave == 1 {
+        return 1.0 - 4.0 * math.abs_float(wrap(p + 0.25) - 0.5) - 8.0 * dt * (_corner(_since(p, 0.25, dt)) - _corner(_since(p, 0.75, dt)))
+    }
+    if wave == 2 {
+        v = 1.0
+        if p >= 0.5 { v = -1.0 }
+        return v + 2.0 * (_step(_since(p, 0.0, dt)) - _step(_since(p, 0.5, dt)))
+    }
+    if wave == 3 { return 2.0 * p - 1.0 - 2.0 * _step(_since(p, 0.0, dt)) }
+    return math.sin(TAU * p)
+}
+
+_next(z: float[], c: int, wave: int, dt: float) -> float {
+    k = 14 + c * 11
+    p = z[k]
+    v = 0.0
+    if wave < 4 { v = carrier(wave, p, dt) }
+    else if wave == 4 { v = _noise(z, k, 8 + c * 2, dt) }
+    else {
+        t = _since(p, 0.0, dt)
+        v = z[k + 2] - z[k + 3]
+        if t < 0.0 { v = z[k + 4] - z[k + 2] }
+        v = z[k + 2] + v * _step(t)
+    }
+    p = p + dt
+    if p >= 1.0 {
+        p = p - 1.0
+        if wave == 5 { z[k + 3] = z[k + 2]  z[k + 2] = z[k + 4]  z[k + 4] = dsp.random(z, k + 1) }
+    }
+    z[k] = p
+    return v
+}
+
+_noise(z: float[], k: int, lp: int, dt: float) -> float {
+    f = z[k + 9]
+    p0 = z[k + 5]
+    p1 = z[k + 6]
+    p2 = z[k + 7]
+    p3 = z[k + 8]
+    v = p1 + 0.5 * f * (p2 - p0 + f * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3 + f * (3.0 * (p1 - p2) + p3 - p0)))
+    f = f + dt * NOISE_STEPS
+    while f >= 1.0 {
+        f = f - 1.0
+        z[lp] = z[lp] + NOISE_K * (dsp.random(z, k + 1) - z[lp])
+        z[lp + 1] = z[lp + 1] + NOISE_K * (z[lp] - z[lp + 1])
+        z[k + 5] = z[k + 6]
+        z[k + 6] = z[k + 7]
+        z[k + 7] = z[k + 8]
+        z[k + 8] = dsp.tanh_(z[lp + 1] * NOISE_LOUD)
+    }
+    z[k + 9] = f
+    return v
+}

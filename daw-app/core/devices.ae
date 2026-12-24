@@ -8,54 +8,219 @@
 
 exports (
     ParamDef, Taper, Format, DEVICE_COUNT, find, kind_of, name_of, group_of, param_count, param_at, param_index,
-    new_device, norm_of, value_at, value_text, choice_text
+    new_device, norm_of, value_at, value_text, choice_text, applies
 )
 
+import core.model
 import core.model (Device, Param)
 import core.taper
 import std.math
 import std.string
 
 enum Taper { Linear, Log }
-enum Format { Percent, Db, Hertz, Millis, Plain, Ratio, Choice }
+enum Format { Percent, Db, Hertz, Millis, Seconds, Degrees, Times, Plain, Whole, Ratio, Choice }
 
 // A choice's `names` are its values, " | " between them; its value is the index.
-struct ParamDef { id: string  label: string  lo: float  hi: float  start: float  taper: Taper  format: Format  names: string }
+// `only` says when it means anything: "sync 1" is while the device's sync is 1,
+// "mode2 4 5" while its mode2 is one of those, and "" is always.
+struct ParamDef { id: string  label: string  lo: float  hi: float  start: float  taper: Taper  format: Format  names: string  only: string }
 
-const DEVICE_COUNT: int = 5
-const KINDS[] = ["utility", "auto-filter", "distortion", "delay", "compressor"]
-const NAMES[] = ["Utility", "Auto Filter", "Distortion", "Delay", "Compressor"]
-const GROUPS[] = ["Dynamics and utility", "EQ and filter", "Saturation", "Time and space", "Dynamics and utility"]
-const FIRST[] = [0, 4, 8, 13, 17, 23]
+const DEVICE_COUNT: int = 22
+const KINDS[] = [
+    "utility", "auto-filter", "distortion", "delay", "compressor", "limiter", "gate", "glue-compressor",
+    "transient-shaper", "tremolo", "autopanner", "chorus", "flanger", "phaser", "ring-mod", "bitcrusher",
+    "soft-clipper", "widener", "dehummer", "deesser", "reverb", "pitch-shifter"
+]
+const NAMES[] = [
+    "Utility", "Auto Filter", "Distortion", "Delay", "Compressor", "Limiter", "Gate", "Glue Compressor",
+    "Transient Shaper", "Tremolo", "Auto-Panner", "Chorus", "Flanger", "Phaser", "Ring Mod", "Bit Crusher",
+    "Soft Clipper", "Stereo Widener", "De-Hummer", "De-Esser", "Reverb", "Pitch Shifter"
+]
+const GROUPS[] = [
+    "Dynamics and utility", "EQ and filter", "Saturation", "Time and space", "Dynamics and utility",
+    "Dynamics and utility", "Dynamics and utility", "Dynamics and utility", "Dynamics and utility",
+    "Modulation", "Modulation", "Modulation", "Modulation", "Modulation", "Modulation", "Saturation",
+    "Saturation", "Dynamics and utility", "Restoration", "Restoration", "Time and space", "Pitch"
+]
+// Where each one's parameters begin in PARAMS, and where the last one's end.
+const FIRST[] = [
+    0, 4, 8, 13, 17, 23, 30, 38, 48, 56, 63, 70, 79, 88, 97, 104, 109, 116, 121, 126, 132, 148, 152
+]
 
 const PARAMS[] = [
-    ParamDef { id: "gain", label: "Gain", lo: -70.0, hi: 35.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "" },
-    ParamDef { id: "balance", label: "Balance", lo: -50.0, hi: 50.0, start: 0.0, taper: Taper.Linear, format: Format.Plain, names: "" },
-    ParamDef { id: "width", label: "Width", lo: 0.0, hi: 400.0, start: 100.0, taper: Taper.Linear, format: Format.Percent, names: "" },
-    ParamDef { id: "mono", label: "Mono", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On" },
+    ParamDef { id: "gain", label: "Gain", lo: -70.0, hi: 35.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "", only: "" },
+    ParamDef { id: "balance", label: "Balance", lo: -50.0, hi: 50.0, start: 0.0, taper: Taper.Linear, format: Format.Plain, names: "", only: "" },
+    ParamDef { id: "width", label: "Width", lo: 0.0, hi: 400.0, start: 100.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "" },
+    ParamDef { id: "mono", label: "Mono", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "" },
 
-    ParamDef { id: "filter_type", label: "Filter", lo: 0.0, hi: 2.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "LP | HP | BP" },
-    ParamDef { id: "frequency", label: "Frequency", lo: 20.0, hi: 20000.0, start: 20000.0, taper: Taper.Log, format: Format.Hertz, names: "" },
-    ParamDef { id: "resonance", label: "Resonance", lo: 0.0, hi: 1.25, start: 0.0, taper: Taper.Linear, format: Format.Plain, names: "" },
-    ParamDef { id: "mix", label: "Mix", lo: 0.0, hi: 100.0, start: 100.0, taper: Taper.Linear, format: Format.Percent, names: "" },
+    ParamDef { id: "filter_type", label: "Filter", lo: 0.0, hi: 2.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "LP | HP | BP", only: "" },
+    ParamDef { id: "frequency", label: "Frequency", lo: 20.0, hi: 20000.0, start: 20000.0, taper: Taper.Log, format: Format.Hertz, names: "", only: "" },
+    ParamDef { id: "resonance", label: "Resonance", lo: 0.0, hi: 1.25, start: 0.0, taper: Taper.Linear, format: Format.Plain, names: "", only: "" },
+    ParamDef { id: "mix", label: "Mix", lo: 0.0, hi: 100.0, start: 100.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "" },
 
-    ParamDef { id: "drive", label: "Drive", lo: 0.0, hi: 100.0, start: 30.0, taper: Taper.Linear, format: Format.Percent, names: "" },
-    ParamDef { id: "tone", label: "Tone", lo: 20.0, hi: 20000.0, start: 4000.0, taper: Taper.Log, format: Format.Hertz, names: "" },
-    ParamDef { id: "bias", label: "Bias", lo: 0.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "" },
-    ParamDef { id: "mix", label: "Mix", lo: 0.0, hi: 100.0, start: 100.0, taper: Taper.Linear, format: Format.Percent, names: "" },
-    ParamDef { id: "output_gain", label: "Output", lo: -12.0, hi: 12.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "" },
+    ParamDef { id: "drive", label: "Drive", lo: 0.0, hi: 100.0, start: 30.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "" },
+    ParamDef { id: "tone", label: "Tone", lo: 20.0, hi: 20000.0, start: 4000.0, taper: Taper.Log, format: Format.Hertz, names: "", only: "" },
+    ParamDef { id: "bias", label: "Bias", lo: 0.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "" },
+    ParamDef { id: "mix", label: "Mix", lo: 0.0, hi: 100.0, start: 100.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "" },
+    ParamDef { id: "output_gain", label: "Output", lo: -12.0, hi: 12.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "", only: "" },
 
-    ParamDef { id: "timeMs", label: "Time", lo: 1.0, hi: 12000.0, start: 500.0, taper: Taper.Log, format: Format.Millis, names: "" },
-    ParamDef { id: "feedback", label: "Feedback", lo: 0.0, hi: 100.0, start: 50.0, taper: Taper.Linear, format: Format.Percent, names: "" },
-    ParamDef { id: "stereoWidth", label: "Stereo Width", lo: 0.0, hi: 200.0, start: 100.0, taper: Taper.Linear, format: Format.Percent, names: "" },
-    ParamDef { id: "mix", label: "Mix", lo: 0.0, hi: 100.0, start: 50.0, taper: Taper.Linear, format: Format.Percent, names: "" },
+    ParamDef { id: "timeMs", label: "Time", lo: 1.0, hi: 12000.0, start: 500.0, taper: Taper.Log, format: Format.Millis, names: "", only: "" },
+    ParamDef { id: "feedback", label: "Feedback", lo: 0.0, hi: 100.0, start: 50.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "" },
+    ParamDef { id: "stereoWidth", label: "Stereo Width", lo: 0.0, hi: 200.0, start: 100.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "" },
+    ParamDef { id: "mix", label: "Mix", lo: 0.0, hi: 100.0, start: 50.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "" },
 
-    ParamDef { id: "threshold", label: "Threshold", lo: -60.0, hi: 0.0, start: -24.0, taper: Taper.Linear, format: Format.Db, names: "" },
-    ParamDef { id: "ratio", label: "Ratio", lo: 1.0, hi: 20.0, start: 4.0, taper: Taper.Log, format: Format.Ratio, names: "" },
-    ParamDef { id: "attack", label: "Attack", lo: 1.0, hi: 1000.0, start: 10.0, taper: Taper.Log, format: Format.Millis, names: "" },
-    ParamDef { id: "release", label: "Release", lo: 10.0, hi: 3000.0, start: 100.0, taper: Taper.Log, format: Format.Millis, names: "" },
-    ParamDef { id: "makeup_gain", label: "Gain", lo: -12.0, hi: 24.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "" },
-    ParamDef { id: "mix", label: "Mix", lo: 0.0, hi: 100.0, start: 100.0, taper: Taper.Linear, format: Format.Percent, names: "" }
+    ParamDef { id: "threshold", label: "Threshold", lo: -60.0, hi: 0.0, start: -24.0, taper: Taper.Linear, format: Format.Db, names: "", only: "" },
+    ParamDef { id: "ratio", label: "Ratio", lo: 1.0, hi: 20.0, start: 4.0, taper: Taper.Log, format: Format.Ratio, names: "", only: "" },
+    ParamDef { id: "attack", label: "Attack", lo: 1.0, hi: 1000.0, start: 10.0, taper: Taper.Log, format: Format.Millis, names: "", only: "" },
+    ParamDef { id: "release", label: "Release", lo: 10.0, hi: 3000.0, start: 100.0, taper: Taper.Log, format: Format.Millis, names: "", only: "" },
+    ParamDef { id: "makeup_gain", label: "Gain", lo: -12.0, hi: 24.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "", only: "" },
+    ParamDef { id: "mix", label: "Mix", lo: 0.0, hi: 100.0, start: 100.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "" },
+
+    ParamDef { id: "ceiling", label: "Ceiling", lo: -12.0, hi: 0.0, start: -0.3, taper: Taper.Linear, format: Format.Db, names: "", only: "" },
+    ParamDef { id: "release", label: "Release", lo: 1.0, hi: 1000.0, start: 100.0, taper: Taper.Log, format: Format.Millis, names: "", only: "" },
+    ParamDef { id: "lookahead", label: "Lookahead", lo: 0.0, hi: 20.0, start: 5.0, taper: Taper.Linear, format: Format.Millis, names: "", only: "" },
+    ParamDef { id: "true_peak", label: "True Peak", lo: 0.0, hi: 1.0, start: 1.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "" },
+    ParamDef { id: "mix", label: "Mix", lo: 0.0, hi: 100.0, start: 100.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "" },
+    ParamDef { id: "input_gain", label: "Input", lo: -12.0, hi: 24.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "", only: "" },
+    ParamDef { id: "output_gain", label: "Output", lo: -12.0, hi: 12.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "", only: "" },
+
+    ParamDef { id: "threshold", label: "Threshold", lo: -80.0, hi: 0.0, start: -40.0, taper: Taper.Linear, format: Format.Db, names: "", only: "" },
+    ParamDef { id: "ratio", label: "Ratio", lo: 1.0, hi: 100.0, start: 10.0, taper: Taper.Log, format: Format.Ratio, names: "", only: "" },
+    ParamDef { id: "attack", label: "Attack", lo: 0.01, hi: 50.0, start: 0.5, taper: Taper.Log, format: Format.Millis, names: "", only: "" },
+    ParamDef { id: "hold", label: "Hold", lo: 0.0, hi: 500.0, start: 50.0, taper: Taper.Linear, format: Format.Millis, names: "", only: "" },
+    ParamDef { id: "release", label: "Release", lo: 1.0, hi: 2000.0, start: 100.0, taper: Taper.Log, format: Format.Millis, names: "", only: "" },
+    ParamDef { id: "lookahead", label: "Lookahead", lo: 0.0, hi: 20.0, start: 5.0, taper: Taper.Linear, format: Format.Millis, names: "", only: "" },
+    ParamDef { id: "sidechain_hpf", label: "Detector HPF", lo: 20.0, hi: 500.0, start: 80.0, taper: Taper.Log, format: Format.Hertz, names: "", only: "" },
+    ParamDef { id: "mix", label: "Mix", lo: 0.0, hi: 100.0, start: 100.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "" },
+
+    ParamDef { id: "threshold", label: "Threshold", lo: -40.0, hi: 0.0, start: -15.0, taper: Taper.Linear, format: Format.Db, names: "", only: "" },
+    ParamDef { id: "ratio", label: "Ratio", lo: 0.0, hi: 2.0, start: 1.0, taper: Taper.Linear, format: Format.Choice, names: "2:1 | 4:1 | 10:1", only: "" },
+    ParamDef { id: "attack", label: "Attack", lo: 0.0, hi: 5.0, start: 5.0, taper: Taper.Linear, format: Format.Choice, names: "0.1 ms | 0.3 ms | 1 ms | 3 ms | 10 ms | 30 ms", only: "" },
+    ParamDef { id: "release", label: "Release", lo: 0.0, hi: 4.0, start: 4.0, taper: Taper.Linear, format: Format.Choice, names: "0.1 s | 0.3 s | 0.6 s | 1.2 s | Auto", only: "" },
+    ParamDef { id: "makeup", label: "Makeup", lo: 0.0, hi: 24.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "", only: "" },
+    ParamDef { id: "mix", label: "Mix", lo: 0.0, hi: 100.0, start: 100.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "" },
+    ParamDef { id: "color", label: "Color", lo: 0.0, hi: 100.0, start: 50.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "" },
+    ParamDef { id: "range", label: "Range", lo: 1.0, hi: 24.0, start: 24.0, taper: Taper.Linear, format: Format.Db, names: "", only: "" },
+    ParamDef { id: "sc_hpf", label: "Detector HPF", lo: 0.0, hi: 4.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | 60 Hz | 90 Hz | 150 Hz | 300 Hz", only: "" },
+    ParamDef { id: "output_gain", label: "Output", lo: -12.0, hi: 12.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "", only: "" },
+
+    ParamDef { id: "attack", label: "Attack", lo: -100.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "" },
+    ParamDef { id: "sustain", label: "Sustain", lo: -100.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "" },
+    ParamDef { id: "sensitivity", label: "Sense", lo: 0.0, hi: 100.0, start: 50.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "" },
+    ParamDef { id: "output_gain", label: "Output", lo: -12.0, hi: 12.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "", only: "" },
+    ParamDef { id: "mix", label: "Mix", lo: 0.0, hi: 100.0, start: 100.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "" },
+    ParamDef { id: "attack_time", label: "Attack Time", lo: 3.0, hi: 100.0, start: 30.0, taper: Taper.Log, format: Format.Millis, names: "", only: "" },
+    ParamDef { id: "sustain_time", label: "Sustain Time", lo: 20.0, hi: 2000.0, start: 2000.0, taper: Taper.Log, format: Format.Millis, names: "", only: "" },
+    ParamDef { id: "clip", label: "Clip", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "" },
+
+    ParamDef { id: "rate", label: "Rate", lo: 0.1, hi: 20.0, start: 5.0, taper: Taper.Log, format: Format.Hertz, names: "", only: "sync 0" },
+    ParamDef { id: "rate_sync", label: "Rate", lo: 0.0, hi: 19.0, start: 8.0, taper: Taper.Linear, format: Format.Choice, names: "8/1 | 4/1 | 2/1 | 1/1 | 1/2. | 1/2 | 1/2T | 1/4. | 1/4 | 1/4T | 1/8. | 1/8 | 1/8T | 1/16. | 1/16 | 1/16T | 1/32 | 1/64. | 1/64 | 1/64T", only: "sync 1" },
+    ParamDef { id: "depth", label: "Depth", lo: 0.0, hi: 100.0, start: 70.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "" },
+    ParamDef { id: "shape", label: "Shape", lo: 0.0, hi: 3.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Sine | Triangle | Square | Saw Down", only: "" },
+    ParamDef { id: "stereo_phase", label: "Stereo", lo: 0.0, hi: 180.0, start: 0.0, taper: Taper.Linear, format: Format.Degrees, names: "", only: "" },
+    ParamDef { id: "mix", label: "Mix", lo: 0.0, hi: 100.0, start: 100.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "" },
+    ParamDef { id: "sync", label: "Timebase", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Free | Sync", only: "" },
+
+    ParamDef { id: "rate", label: "Rate", lo: 0.1, hi: 20.0, start: 2.0, taper: Taper.Log, format: Format.Hertz, names: "", only: "sync 0" },
+    ParamDef { id: "rate_sync", label: "Rate", lo: 0.0, hi: 19.0, start: 8.0, taper: Taper.Linear, format: Format.Choice, names: "8/1 | 4/1 | 2/1 | 1/1 | 1/2. | 1/2 | 1/2T | 1/4. | 1/4 | 1/4T | 1/8. | 1/8 | 1/8T | 1/16. | 1/16 | 1/16T | 1/32 | 1/64. | 1/64 | 1/64T", only: "sync 1" },
+    ParamDef { id: "depth", label: "Depth", lo: 0.0, hi: 100.0, start: 80.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "" },
+    ParamDef { id: "shape", label: "Shape", lo: 0.0, hi: 3.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Sine | Triangle | Square | Random", only: "" },
+    ParamDef { id: "phase", label: "Phase", lo: 0.0, hi: 360.0, start: 0.0, taper: Taper.Linear, format: Format.Degrees, names: "", only: "" },
+    ParamDef { id: "mix", label: "Mix", lo: 0.0, hi: 100.0, start: 100.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "" },
+    ParamDef { id: "sync", label: "Timebase", lo: 0.0, hi: 1.0, start: 1.0, taper: Taper.Linear, format: Format.Choice, names: "Free | Sync", only: "" },
+
+    ParamDef { id: "rate", label: "Rate", lo: 0.1, hi: 10.0, start: 0.5, taper: Taper.Log, format: Format.Hertz, names: "", only: "sync 0" },
+    ParamDef { id: "rate_sync", label: "Rate", lo: 0.0, hi: 19.0, start: 8.0, taper: Taper.Linear, format: Format.Choice, names: "8/1 | 4/1 | 2/1 | 1/1 | 1/2. | 1/2 | 1/2T | 1/4. | 1/4 | 1/4T | 1/8. | 1/8 | 1/8T | 1/16. | 1/16 | 1/16T | 1/32 | 1/64. | 1/64 | 1/64T", only: "sync 1" },
+    ParamDef { id: "depth", label: "Depth", lo: 0.0, hi: 8.0, start: 4.0, taper: Taper.Linear, format: Format.Millis, names: "", only: "" },
+    ParamDef { id: "mix", label: "Mix", lo: 0.0, hi: 100.0, start: 50.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "" },
+    ParamDef { id: "voices", label: "Voices", lo: 0.0, hi: 3.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "1 | 2 | 3 | 4", only: "" },
+    ParamDef { id: "width", label: "Width", lo: 0.0, hi: 100.0, start: 100.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "" },
+    ParamDef { id: "feedback", label: "Feedback", lo: 0.0, hi: 90.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "" },
+    ParamDef { id: "sync", label: "Timebase", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Free | Sync", only: "" },
+    ParamDef { id: "output_gain", label: "Output", lo: -12.0, hi: 12.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "", only: "" },
+
+    ParamDef { id: "rate", label: "Rate", lo: 0.01, hi: 10.0, start: 0.3, taper: Taper.Log, format: Format.Hertz, names: "", only: "sync 0" },
+    ParamDef { id: "rate_sync", label: "Rate", lo: 0.0, hi: 19.0, start: 8.0, taper: Taper.Linear, format: Format.Choice, names: "8/1 | 4/1 | 2/1 | 1/1 | 1/2. | 1/2 | 1/2T | 1/4. | 1/4 | 1/4T | 1/8. | 1/8 | 1/8T | 1/16. | 1/16 | 1/16T | 1/32 | 1/64. | 1/64 | 1/64T", only: "sync 1" },
+    ParamDef { id: "depth", label: "Depth", lo: 0.0, hi: 10.0, start: 3.0, taper: Taper.Linear, format: Format.Millis, names: "", only: "" },
+    ParamDef { id: "feedback", label: "Feedback", lo: -90.0, hi: 90.0, start: 60.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "" },
+    ParamDef { id: "mix", label: "Mix", lo: 0.0, hi: 100.0, start: 50.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "" },
+    ParamDef { id: "width", label: "Width", lo: 0.0, hi: 100.0, start: 50.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "" },
+    ParamDef { id: "mode", label: "Mode", lo: 0.0, hi: 2.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Classic | Jet | Thru-Zero", only: "" },
+    ParamDef { id: "sync", label: "Timebase", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Free | Sync", only: "" },
+    ParamDef { id: "output_gain", label: "Output", lo: -12.0, hi: 12.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "", only: "" },
+
+    ParamDef { id: "rate", label: "Rate", lo: 0.01, hi: 10.0, start: 0.5, taper: Taper.Log, format: Format.Hertz, names: "", only: "sync 0" },
+    ParamDef { id: "rate_sync", label: "Rate", lo: 0.0, hi: 19.0, start: 8.0, taper: Taper.Linear, format: Format.Choice, names: "8/1 | 4/1 | 2/1 | 1/1 | 1/2. | 1/2 | 1/2T | 1/4. | 1/4 | 1/4T | 1/8. | 1/8 | 1/8T | 1/16. | 1/16 | 1/16T | 1/32 | 1/64. | 1/64 | 1/64T", only: "sync 1" },
+    ParamDef { id: "depth", label: "Depth", lo: 0.0, hi: 100.0, start: 70.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "" },
+    ParamDef { id: "feedback", label: "Feedback", lo: -95.0, hi: 95.0, start: 40.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "" },
+    ParamDef { id: "mix", label: "Mix", lo: 0.0, hi: 100.0, start: 50.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "" },
+    ParamDef { id: "stages", label: "Stages", lo: 0.0, hi: 3.0, start: 1.0, taper: Taper.Linear, format: Format.Choice, names: "2 | 4 | 6 | 12", only: "" },
+    ParamDef { id: "width", label: "Width", lo: 0.0, hi: 100.0, start: 50.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "" },
+    ParamDef { id: "sync", label: "Timebase", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Free | Sync", only: "" },
+    ParamDef { id: "output_gain", label: "Output", lo: -12.0, hi: 12.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "", only: "" },
+
+    ParamDef { id: "frequency", label: "Frequency", lo: 1.0, hi: 20000.0, start: 440.0, taper: Taper.Log, format: Format.Hertz, names: "", only: "" },
+    ParamDef { id: "bias", label: "Bias", lo: 0.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "" },
+    ParamDef { id: "rectify", label: "Rectify", lo: -100.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "" },
+    ParamDef { id: "spread", label: "Spread", lo: 0.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "" },
+    ParamDef { id: "modulator", label: "Modulator", lo: 0.0, hi: 5.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Sine | Triangle | Square | Saw | Noise | Random", only: "" },
+    ParamDef { id: "mix", label: "Mix", lo: 0.0, hi: 100.0, start: 100.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "" },
+    ParamDef { id: "output", label: "Output", lo: -24.0, hi: 12.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "", only: "" },
+
+    ParamDef { id: "bitdepth", label: "Bit Depth", lo: 1.0, hi: 32.0, start: 16.0, taper: Taper.Linear, format: Format.Whole, names: "", only: "" },
+    ParamDef { id: "downsample", label: "Downsample", lo: 1.0, hi: 100.0, start: 1.0, taper: Taper.Log, format: Format.Times, names: "", only: "" },
+    ParamDef { id: "mix", label: "Mix", lo: 0.0, hi: 100.0, start: 100.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "" },
+    ParamDef { id: "dither", label: "Dither", lo: 0.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "" },
+    ParamDef { id: "jitter", label: "Jitter", lo: 0.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "" },
+
+    ParamDef { id: "input", label: "Input", lo: -12.0, hi: 24.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "", only: "" },
+    ParamDef { id: "ceiling", label: "Ceiling", lo: -12.0, hi: 0.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "", only: "" },
+    ParamDef { id: "softness", label: "Softness", lo: 0.0, hi: 100.0, start: 50.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "" },
+    ParamDef { id: "shape", label: "Shape", lo: 0.0, hi: 2.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Smooth | Warm | Hard", only: "" },
+    ParamDef { id: "gain_match", label: "Gain Match", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "" },
+    ParamDef { id: "mix", label: "Mix", lo: 0.0, hi: 100.0, start: 100.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "" },
+    ParamDef { id: "output_gain", label: "Output", lo: -12.0, hi: 12.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "", only: "" },
+
+    ParamDef { id: "width2", label: "Width", lo: 0.0, hi: 400.0, start: 200.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "" },
+    ParamDef { id: "midgain", label: "Mid Gain", lo: -12.0, hi: 12.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "", only: "" },
+    ParamDef { id: "sidegain", label: "Side Gain", lo: -12.0, hi: 12.0, start: 0.0, taper: Taper.Linear, format: Format.Db, names: "", only: "" },
+    ParamDef { id: "lowcut", label: "Low Cut", lo: 20.0, hi: 500.0, start: 120.0, taper: Taper.Log, format: Format.Hertz, names: "", only: "" },
+    ParamDef { id: "mix", label: "Mix", lo: 0.0, hi: 100.0, start: 100.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "" },
+
+    ParamDef { id: "frequency", label: "Frequency", lo: 40.0, hi: 70.0, start: 60.0, taper: Taper.Linear, format: Format.Hertz, names: "", only: "" },
+    ParamDef { id: "num_harmonics", label: "Harmonics", lo: 1.0, hi: 8.0, start: 4.0, taper: Taper.Linear, format: Format.Whole, names: "", only: "" },
+    ParamDef { id: "notch_width", label: "Q", lo: 0.5, hi: 10.0, start: 5.0, taper: Taper.Linear, format: Format.Plain, names: "", only: "" },
+    ParamDef { id: "depth", label: "Depth", lo: -60.0, hi: 0.0, start: -30.0, taper: Taper.Linear, format: Format.Db, names: "", only: "" },
+    ParamDef { id: "mix", label: "Mix", lo: 0.0, hi: 100.0, start: 100.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "" },
+
+    ParamDef { id: "frequency", label: "Frequency", lo: 2000.0, hi: 16000.0, start: 7000.0, taper: Taper.Log, format: Format.Hertz, names: "", only: "" },
+    ParamDef { id: "bandwidth", label: "Bandwidth", lo: 0.1, hi: 4.0, start: 1.0, taper: Taper.Linear, format: Format.Plain, names: "", only: "" },
+    ParamDef { id: "threshold", label: "Threshold", lo: -40.0, hi: 0.0, start: -36.0, taper: Taper.Linear, format: Format.Db, names: "", only: "" },
+    ParamDef { id: "reduction", label: "Reduction", lo: 0.0, hi: 30.0, start: 8.0, taper: Taper.Linear, format: Format.Db, names: "", only: "" },
+    ParamDef { id: "listen", label: "Listen", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "" },
+    ParamDef { id: "mix", label: "Mix", lo: 0.0, hi: 100.0, start: 100.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "" },
+
+    ParamDef { id: "size", label: "Size", lo: 0.0, hi: 100.0, start: 50.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "mode2 0 1 2 3 5" },
+    ParamDef { id: "decay", label: "Decay", lo: 0.1, hi: 10.0, start: 2.0, taper: Taper.Log, format: Format.Seconds, names: "", only: "" },
+    ParamDef { id: "damping", label: "Damping", lo: 0.0, hi: 100.0, start: 50.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "mode2 0 1 2 3 5" },
+    ParamDef { id: "predelay", label: "Pre-Delay", lo: 0.0, hi: 100.0, start: 10.0, taper: Taper.Linear, format: Format.Millis, names: "", only: "" },
+    ParamDef { id: "mix", label: "Mix", lo: 0.0, hi: 100.0, start: 30.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "" },
+    ParamDef { id: "width", label: "Width", lo: 0.0, hi: 100.0, start: 100.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "mode2 0 1 2 3" },
+    ParamDef { id: "mode2", label: "Mode", lo: 0.0, hi: 5.0, start: 1.0, taper: Taper.Linear, format: Format.Choice, names: "Room | Hall | Plate | Spring | Shimmer | Haze", only: "" },
+    ParamDef { id: "highcut2", label: "High Cut", lo: 20.0, hi: 20000.0, start: 12000.0, taper: Taper.Log, format: Format.Hertz, names: "", only: "" },
+    ParamDef { id: "lowcut2", label: "Low Cut", lo: 20.0, hi: 20000.0, start: 20.0, taper: Taper.Log, format: Format.Hertz, names: "", only: "" },
+    ParamDef { id: "dry", label: "Dry", lo: 0.0, hi: 1.0, start: 1.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "" },
+    ParamDef { id: "moddepth", label: "Mod Depth", lo: 0.0, hi: 200.0, start: 20.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "" },
+    ParamDef { id: "modrate", label: "Mod Rate", lo: 0.25, hi: 4.0, start: 1.0, taper: Taper.Log, format: Format.Times, names: "", only: "" },
+    ParamDef { id: "shift1", label: "Shift 1", lo: 0.0, hi: 9.0, start: 7.0, taper: Taper.Linear, format: Format.Choice, names: "-Oct | -5th | -4th | -10c | +10c | +4th | +5th | +Oct | +Oct+5th | +2 Oct", only: "mode2 4" },
+    ParamDef { id: "shift2", label: "Shift 2", lo: 0.0, hi: 10.0, start: 10.0, taper: Taper.Linear, format: Format.Choice, names: "Off | -Oct | -5th | -4th | -10c | +10c | +4th | +5th | +Oct | +Oct+5th | +2 Oct", only: "mode2 4" },
+    ParamDef { id: "shimmer", label: "Shimmer", lo: 0.0, hi: 100.0, start: 60.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "mode2 4" },
+    ParamDef { id: "diffusion", label: "Diffusion", lo: 0.0, hi: 100.0, start: 50.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "mode2 5" },
+
+    ParamDef { id: "semitones", label: "Semitones", lo: -24.0, hi: 24.0, start: 0.0, taper: Taper.Linear, format: Format.Whole, names: "", only: "" },
+    ParamDef { id: "cents", label: "Cents", lo: -100.0, hi: 100.0, start: 0.0, taper: Taper.Linear, format: Format.Whole, names: "", only: "" },
+    ParamDef { id: "formant_preserve", label: "Formant", lo: 0.0, hi: 1.0, start: 0.0, taper: Taper.Linear, format: Format.Choice, names: "Off | On", only: "" },
+    ParamDef { id: "mix", label: "Mix", lo: 0.0, hi: 100.0, start: 100.0, taper: Taper.Linear, format: Format.Percent, names: "", only: "" }
 ]
 
 find(kind: string) -> int {
@@ -93,7 +258,7 @@ value_at(r: ParamDef, norm: float) -> float {
     if n > 1.0 { n = 1.0 }
     v = r.lo + (r.hi - r.lo) * n
     if r.taper == Taper.Log { v = r.lo * math.pow(r.hi / r.lo, n) }
-    if r.format == Format.Choice { return math.floor(v + 0.5) }
+    if r.format == Format.Choice || r.format == Format.Whole { return math.floor(v + 0.5) }
     return v
 }
 
@@ -109,18 +274,42 @@ choice_text(r: ParamDef, i: int) -> string {
     return string.substring(rest, 0, cut)
 }
 
+// Whether a parameter does anything as the device is set.
+applies(d: Device, r: ParamDef) -> bool {
+    cut = string.index_of(r.only, " ")
+    if cut < 0 { return true }
+    v = model.param_value(d, string.substring(r.only, 0, cut), 0.0)
+    return string.contains("${r.only} ", " ${(v + 0.5) as int} ") == 1
+}
+
+_whole(v: float) -> string { return "${math.floor(v + 0.5) as int}" }
+
+// Three figures or so, however small it is.
+_short(v: float) -> string {
+    if v < 1.0 && v > 0.0 { return taper.fixed(v, 2) }
+    if v < 10.0 && v != math.floor(v) { return taper.fixed(v, 1) }
+    return _whole(v)
+}
+
 value_text(r: ParamDef, v: float) -> string {
-    if r.format == Format.Choice { return choice_text(r, (v + 0.5) as int) }
-    if r.format == Format.Percent { return "${(v + 0.5) as int}%" }
-    if r.format == Format.Db { return "${taper.fixed(v, 1)} dB" }
-    if r.format == Format.Hertz {
-        if v >= 1000.0 { return "${taper.fixed(v / 1000.0, 1)} kHz" }
-        return "${(v + 0.5) as int} Hz"
+    match r.format {
+        Choice -> { return choice_text(r, (v + 0.5) as int) }
+        Percent -> { return "${_whole(v)}%" }
+        Db -> { return "${taper.fixed(v, 1)} dB" }
+        Hertz -> {
+            if v >= 1000.0 { return "${taper.fixed(v / 1000.0, 1)} kHz" }
+            return "${_short(v)} Hz"
+        }
+        Millis -> {
+            if v >= 1000.0 { return "${taper.fixed(v / 1000.0, 2)} s" }
+            return "${_short(v)} ms"
+        }
+        Seconds -> { return "${_short(v)} s" }
+        Degrees -> { return "${_whole(v)}°" }
+        Times -> { return "${taper.fixed(v, 1)}x" }
+        Ratio -> { return "${taper.fixed(v, 1)}:1" }
+        Whole -> { return _whole(v) }
+        Plain -> { return taper.fixed(v, 2) }
     }
-    if r.format == Format.Millis {
-        if v >= 1000.0 { return "${taper.fixed(v / 1000.0, 2)} s" }
-        return "${(v + 0.5) as int} ms"
-    }
-    if r.format == Format.Ratio { return "${taper.fixed(v, 1)}:1" }
-    return taper.fixed(v, 2)
+    return ""
 }

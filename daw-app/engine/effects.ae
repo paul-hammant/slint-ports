@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// effects.ae: which device is made by what. What one remembers is given to it:
+// `room_for` says how much that is, and all of it nothing is a device at rest.
+// The frames may come in pieces of any length: the sound is the same.
+
+exports ( Room, room_for, latency, run )
+
+import core.model (Device)
+import engine.dsp (Now)
+import engine.dynamics
+import engine.modulation
+import engine.pitch
+import engine.space
+import engine.tone
+
+// Floats for what it keeps, and for each side's delay lines.
+struct Room { state: int  line: int }
+
+room_for(kind: string, rate: float) -> Room {
+    if kind == "limiter" { return Room { state: dynamics.LIMITER_Z, line: dynamics.limiter_line(rate) } }
+    if kind == "gate" { return Room { state: dynamics.GATE_Z, line: dynamics.gate_line(rate) } }
+    if kind == "glue-compressor" { return Room { state: dynamics.GLUE_Z, line: dynamics.GLUE_LINE + 9 } }
+    if kind == "transient-shaper" { return Room { state: dynamics.TRANSIENT_Z, line: 0 } }
+    if kind == "chorus" { return Room { state: 16, line: modulation.chorus_line(rate) } }
+    if kind == "flanger" { return Room { state: 16, line: modulation.flanger_line(rate) } }
+    if kind == "phaser" { return Room { state: modulation.PHASER_Z, line: 0 } }
+    if kind == "ring-mod" { return Room { state: modulation.RING_Z, line: modulation.RING_LINE } }
+    if kind == "soft-clipper" { return Room { state: tone.CLIP_Z, line: tone.CLIP_LINE } }
+    if kind == "dehummer" { return Room { state: tone.HUM_Z, line: 0 } }
+    if kind == "delay" { return Room { state: 1, line: space.delay_line(rate) } }
+    if kind == "reverb" { return Room { state: space.REVERB_Z, line: space.reverb_line(rate) } }
+    if kind == "pitch-shifter" { return Room { state: 4, line: pitch.shifter_line(rate) } }
+    return Room { state: 16, line: 0 }
+}
+
+// How many frames later than it goes in a sound comes out.
+latency(kind: string, rate: float) -> int {
+    if kind == "limiter" { return dynamics.limiter_late(rate) }
+    if kind == "gate" { return dynamics.gate_late(rate) }
+    if kind == "glue-compressor" || kind == "transient-shaper" { return dynamics.GLUE_LATE }
+    if kind == "ring-mod" { return modulation.RING_LATE }
+    if kind == "soft-clipper" { return tone.CLIP_LATE }
+    if kind == "pitch-shifter" { return pitch.shifter_late(rate) }
+    return 0
+}
+
+// `n` frames of l and b, in place.
+run(d: Device, z: float[], dl: float[], dr: float[], l: float[], b: float[], n: int, now: Now) {
+    if d.kind == "utility" { tone.utility(d, l, b, n) }
+    if d.kind == "auto-filter" { tone.auto_filter(d, z, l, b, n, now) }
+    if d.kind == "distortion" { tone.distortion(d, z, l, b, n, now) }
+    if d.kind == "delay" { space.delay(d, z, dl, dr, l, b, n, now) }
+    if d.kind == "compressor" { dynamics.compressor(d, z, l, b, n, now) }
+    if d.kind == "limiter" { dynamics.limiter(d, z, dl, dr, l, b, n, now) }
+    if d.kind == "gate" { dynamics.gate(d, z, dl, dr, l, b, n, now) }
+    if d.kind == "glue-compressor" { dynamics.glue(d, z, dl, dr, l, b, n, now) }
+    if d.kind == "transient-shaper" { dynamics.transient(d, z, l, b, n, now) }
+    if d.kind == "tremolo" { modulation.tremolo(d, z, l, b, n, now) }
+    if d.kind == "autopanner" { modulation.autopanner(d, z, l, b, n, now) }
+    if d.kind == "chorus" { modulation.chorus(d, z, dl, dr, l, b, n, now) }
+    if d.kind == "flanger" { modulation.flanger(d, z, dl, dr, l, b, n, now) }
+    if d.kind == "phaser" { modulation.phaser(d, z, l, b, n, now) }
+    if d.kind == "ring-mod" { modulation.ring_mod(d, z, dl, dr, l, b, n, now) }
+    if d.kind == "soft-clipper" { tone.soft_clipper(d, z, dl, dr, l, b, n, now) }
+    if d.kind == "bitcrusher" { tone.bitcrusher(d, z, l, b, n, now) }
+    if d.kind == "widener" { tone.widener(d, z, l, b, n, now) }
+    if d.kind == "dehummer" { tone.dehummer(d, z, l, b, n, now) }
+    if d.kind == "deesser" { tone.deesser(d, z, l, b, n, now) }
+    if d.kind == "reverb" { space.reverb(d, z, dl, dr, l, b, n, now) }
+    if d.kind == "pitch-shifter" { pitch.pitch_shifter(d, z, dl, dr, l, b, n, now) }
+}

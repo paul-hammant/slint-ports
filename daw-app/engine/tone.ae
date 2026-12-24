@@ -1,0 +1,312 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// tone.ae: the devices that change what a sound is made of, or where it is:
+// utility, stereo widener, auto filter, distortion, soft clipper, bit crusher,
+// de-hummer, de-esser.
+
+exports (
+    utility, widener, auto_filter, distortion, soft_clipper, clip_curve, CLIP_Z, CLIP_LATE, CLIP_LINE, bitcrusher,
+    dehummer, HUM_Z, deesser, sibilance
+)
+
+import core.model (Device)
+import engine.dsp
+import engine.dsp (Now, TAU, val, on, choice, fresh, set, glide, pole, gain_of, db_of, blend, put)
+import std.math
+
+utility(d: Device, l: float[], b: float[], n: int) {
+    g = gain_of(val(d, "gain"))
+    bal = val(d, "balance") / 50.0
+    gl = g
+    gr = g
+    if bal > 0.0 { gl = g * (1.0 - bal) } else { gr = g * (1.0 + bal) }
+    w = val(d, "width") / 100.0
+    if on(d, "mono") { w = 0.0 }
+    for (i = 0; i < n; i++) {
+        mid = (l[i] + b[i]) / 2.0
+        side = (l[i] - b[i]) / 2.0 * w
+        l[i] = (mid + side) * gl
+        b[i] = (mid - side) * gr
+    }
+}
+
+// The sides louder, but not their low end, which stays in the middle.
+widener(d: Device, z: float[], l: float[], b: float[], n: int, now: Now) {
+    width = val(d, "width2") / 100.0
+    mid = gain_of(val(d, "midgain"))
+    side = gain_of(val(d, "sidegain"))
+    cut = math.exp(-TAU * val(d, "lowcut") / now.rate)
+    mix = val(d, "mix") / 100.0
+    first = fresh(z)
+    set(z, 1, width, first)
+    set(z, 2, mid, first)
+    set(z, 3, side, first)
+    set(z, 4, cut, first)
+    set(z, 5, mix, first)
+    a = pole(20.0, now.rate)
+    for (i = 0; i < n; i++) {
+        w = glide(z, 1, width, a)
+        mg = glide(z, 2, mid, a)
+        sg = glide(z, 3, side, a)
+        c = glide(z, 4, cut, a)
+        x = glide(z, 5, mix, a)
+        m = 0.5 * (l[i] + b[i])
+        s = 0.5 * (l[i] - b[i])
+        z[7] = c * (z[7] + s - z[6])
+        z[6] = s
+        m = m * (1.0 - x + x * mg)
+        s = s * (1.0 - x) + x * w * sg * z[7]
+        l[i] = m + s
+        b[i] = m - s
+    }
+}
+
+auto_filter(d: Device, z: float[], l: float[], b: float[], n: int, now: Now) {
+    mix = val(d, "mix") / 100.0
+    mode = choice(d, "filter_type")
+    k = 1.0 / (0.707 + val(d, "resonance") * 8.0)
+    a1, a2, a3 = dsp.svf_design(math.min_float(val(d, "frequency"), now.rate * 0.45), k, now.rate)
+    for (i = 0; i < n; i++) {
+        band, low = dsp.svf(z, 0, l[i], a1, a2, a3)
+        l[i] = blend(l[i], _mode(mode, l[i], band, low, k), mix)
+        band, low = dsp.svf(z, 2, b[i], a1, a2, a3)
+        b[i] = blend(b[i], _mode(mode, b[i], band, low, k), mix)
+    }
+}
+_mode(mode: int, x: float, band: float, low: float, k: float) -> float {
+    if mode == 0 { return low }
+    if mode == 1 { return x - k * band - low }
+    return k * band
+}
+
+distortion(d: Device, z: float[], l: float[], b: float[], n: int, now: Now) {
+    drive = 1.0 + val(d, "drive") * 0.3
+    bias = val(d, "bias") / 200.0
+    mix = val(d, "mix") / 100.0
+    out = gain_of(val(d, "output_gain"))
+    rest = dsp.tanh_(bias * drive)
+    a = math.exp(-TAU * val(d, "tone") / now.rate)          // a one-pole tone control after the curve
+    for (i = 0; i < n; i++) {
+        l[i] = blend(l[i], glide(z, 0, dsp.tanh_((l[i] + bias) * drive) - rest, a), mix) * out
+        b[i] = blend(b[i], glide(z, 1, dsp.tanh_((b[i] + bias) * drive) - rest, a), mix) * out
+    }
+}
+
+// ── Soft clipper ───────────────────────────────────────────────────────────
+
+const CLIP_LATE: int = 40               // there and back through four times the rate
+const CLIP_LINE: int = 48
+const CLIP_Z: int = 534                 // OVER_SIZE from 24
+
+_round_off(a: float, k: float) -> float {
+    if a < 0.000001 { return a }
+    if a > 1.0 { return 1.0 / math.pow(1.0 + math.pow(a, -k), 1.0 / k) }     // the same, and nothing overflows
+    return a / math.pow(1.0 + math.pow(a, k), 1.0 / k)
+}
+
+// Smooth, Warm (whose lower half gives way sooner) or Hard, by softness 0 to 1:
+// never past 1 either way.
+clip_curve(shape: int, u: float, soft: float) -> float {
+    a = math.abs_float(u)
+    y = 0.0
+    if shape == 2 {
+        w = 0.01 + 0.49 * soft
+        y = a
+        if a >= 1.0 + w { y = 1.0 } else if a > 1.0 - w { over = a - 1.0 + w  y = a - over * over / (4.0 * w) }
+    } else {
+        k = 24.0 * math.pow(2.0, -4.0 * soft)
+        if shape == 1 && u < 0.0 { k = math.max_float(0.5 * k, 1.2) }
+        y = _round_off(a, k)
+    }
+    if u < 0.0 { return -y }
+    return y
+}
+
+soft_clipper(d: Device, z: float[], dl: float[], dr: float[], l: float[], b: float[], n: int, now: Now) {
+    input = gain_of(val(d, "input"))
+    ceiling = gain_of(val(d, "ceiling"))
+    soft = val(d, "softness") / 100.0
+    shape = choice(d, "shape")
+    match_ = 0.0
+    if on(d, "gain_match") { match_ = 1.0 }
+    mix = val(d, "mix") / 100.0
+    out = gain_of(val(d, "output_gain"))
+    first = fresh(z)
+    if first { dsp.over_design(z, 24) }
+    set(z, 1, input, first)
+    set(z, 2, ceiling, first)
+    set(z, 3, soft, first)
+    set(z, 4, match_, first)
+    set(z, 5, mix, first)
+    set(z, 6, out, first)
+    a = pole(20.0, now.rate)
+    slow = math.exp(-TAU * 5.0 / (4.0 * now.rate))
+    w = z[7] as int
+    four = make([]float, 4)
+    for (i = 0; i < n; i++) {
+        g = glide(z, 1, input, a)
+        c = glide(z, 2, ceiling, a)
+        s = glide(z, 3, soft, a)
+        post = c * (1.0 + glide(z, 4, match_, a) * (1.0 / g - 1.0))
+        m = glide(z, 5, mix, a)
+        o = glide(z, 6, out, a)
+        put(dl, 0, CLIP_LINE, w, l[i])
+        w = put(dr, 0, CLIP_LINE, w, b[i])
+        from = (w - CLIP_LATE + CLIP_LINE) % CLIP_LINE
+        l[i] = blend(dl[from], _clip(z, 0, four, l[i], g / c, shape, s, slow) * post, m) * o
+        b[i] = blend(dr[from], _clip(z, 1, four, b[i], g / c, shape, s, slow) * post, m) * o
+    }
+    z[7] = w * 1.0
+}
+
+_clip(z: float[], ch: int, four: float[], x: float, pre: float, shape: int, soft: float, slow: float) -> float {
+    dsp.four_times(z, 24, ch, x, four)
+    for (k = 0; k < 4; k++) {
+        u = four[k] * pre
+        y = clip_curve(shape, u, soft)
+        // Warm's halves differ, which moves the wave off its middle: that much is taken off again.
+        even = 0.0
+        if shape == 1 { even = 0.5 * (clip_curve(1, math.abs_float(u), soft) + clip_curve(1, -math.abs_float(u), soft)) }
+        four[k] = y - glide(z, 8 + ch, even, slow)
+    }
+    return dsp.once_of_four(z, 24, ch, four)
+}
+
+// ── Bit crusher ────────────────────────────────────────────────────────────
+// A sample is held for a while, in steps. Nothing smooths it: that is the sound.
+
+bitcrusher(d: Device, z: float[], l: float[], b: float[], n: int, now: Now) {
+    bits = val(d, "bitdepth")
+    long_ = val(d, "downsample")
+    mix = val(d, "mix") / 100.0
+    dither = val(d, "dither") / 100.0
+    jitter = val(d, "jitter") / 100.0
+    first = fresh(z)
+    set(z, 1, bits, first)
+    set(z, 2, mix, first)
+    set(z, 3, dither, first)
+    set(z, 4, 1.0, first)                // the sample's age, how long it is to be, and chance
+    set(z, 5, 1.0, first)
+    set(z, 6, 1.0, first)
+    if first { z[4] = 0.0 }
+    a = pole(20.0, now.rate)
+    quick = pole(10.0, now.rate)
+    for (i = 0; i < n; i++) {
+        steps = math.pow(2.0, glide(z, 1, bits, quick) - 1.0)
+        noise = glide(z, 3, dither, a)
+        m = glide(z, 2, mix, a)
+        z[4] = z[4] + 1.0
+        if z[4] >= z[5] {
+            z[4] = z[4] - z[5]           // the part of a frame over is kept
+            if z[4] >= 1.0 { z[4] = 0.0 }
+            z[5] = math.max_float(1.0, long_ + dsp.random(z, 6) * jitter * long_ * 0.5)
+            z[7] = _step(l[i], steps, noise, z)
+            z[8] = _step(b[i], steps, noise, z)
+        }
+        l[i] = blend(l[i], z[7], m)
+        b[i] = blend(b[i], z[8], m)
+    }
+}
+_step(x: float, steps: float, noise: float, z: float[]) -> float {
+    v = 0.5 * (dsp.random(z, 6) + dsp.random(z, 6)) * noise
+    return math.floor(x * steps + v + 0.5) / steps
+}
+
+// ── De-hummer ──────────────────────────────────────────────────────────────
+// A notch on the hum and on each multiple of it, as deep as Depth.
+
+const HUM_Z: int = 72
+const EVERY: int = 16                    // frames from one design of the filters to the next
+
+dehummer(d: Device, z: float[], l: float[], b: float[], n: int, now: Now) {
+    hz = val(d, "frequency")
+    count = (val(d, "num_harmonics") + 0.5) as int
+    k = 1.0 / val(d, "notch_width")
+    deep = 1.0 - gain_of(val(d, "depth"))
+    mix = val(d, "mix") / 100.0
+    first = fresh(z)
+    set(z, 1, hz, first)
+    set(z, 2, k, first)
+    set(z, 3, mix, first)
+    for (h = 0; h < 8; h++) { if h < count { set(z, 8 + h, deep, first) } }
+    a = pole(30.0, now.rate)
+    quick = pole(20.0, now.rate)
+    for (i = 0; i < n; i++) {
+        f = glide(z, 1, hz, a)
+        kk = glide(z, 2, k, a)
+        m = glide(z, 3, mix, quick)
+        if z[4] == 0.0 {
+            for (h = 0; h < 8; h++) { z[16 + h * 3], z[17 + h * 3], z[18 + h * 3] = dsp.svf_design(f * (h + 1), kk, now.rate) }
+            z[4] = EVERY * 1.0
+        }
+        z[4] = z[4] - 1.0
+        yl = l[i]
+        yr = b[i]
+        for (h = 0; h < 8; h++) {
+            want = 0.0
+            if h < count { want = deep }
+            if want > 0.0 || z[8 + h] > 0.000001 {
+                g = glide(z, 8 + h, want, a) * kk
+                c = 16 + h * 3
+                band, _low = dsp.svf(z, 40 + h * 4, yl, z[c], z[c + 1], z[c + 2])
+                yl = yl - g * band
+                band, _low = dsp.svf(z, 42 + h * 4, yr, z[c], z[c + 1], z[c + 2])
+                yr = yr - g * band
+            }
+        }
+        l[i] = blend(l[i], yl, m)
+        b[i] = blend(b[i], yr, m)
+    }
+}
+
+// ── De-esser ───────────────────────────────────────────────────────────────
+
+// How much of a band `over` dB above the threshold is taken, in dB: three to one
+// past a soft knee, easing into `most`.
+sibilance(over: float, most: float) -> float {
+    if most <= 0.0 || over <= -3.0 { return 0.0 }
+    cut = over / 1.5
+    if over < 3.0 { cut = (over + 3.0) * (over + 3.0) / 18.0 }
+    return math.max_float(0.0, 0.5 * (cut + most - math.sqrt((cut - most) * (cut - most) + 9.0)))
+}
+
+deesser(d: Device, z: float[], l: float[], b: float[], n: int, now: Now) {
+    pitch = math.log(val(d, "frequency"))
+    k = 1.0 / val(d, "bandwidth")
+    threshold = val(d, "threshold")
+    most = val(d, "reduction")
+    mix = val(d, "mix") / 100.0
+    alone = 0.0
+    if on(d, "listen") { alone = 1.0 }
+    first = fresh(z)
+    set(z, 1, pitch, first)
+    set(z, 2, k, first)
+    set(z, 3, threshold, first)
+    set(z, 4, most, first)
+    set(z, 5, mix, first)
+    set(z, 6, alone, first)
+    a = pole(20.0, now.rate)
+    quick = pole(10.0, now.rate)
+    up = pole(0.3, now.rate)
+    down = pole(60.0, now.rate)
+    for (i = 0; i < n; i++) {
+        f = glide(z, 1, pitch, a)
+        kk = glide(z, 2, k, a)
+        if z[8] == 0.0 { z[9], z[10], z[11] = dsp.svf_design(math.exp(f), kk, now.rate)  z[8] = EVERY * 1.0 }
+        z[8] = z[8] - 1.0
+        bl, _low = dsp.svf(z, 12, l[i], z[9], z[10], z[11])
+        br, _low = dsp.svf(z, 14, b[i], z[9], z[10], z[11])
+        bl = bl * kk
+        br = br * kk
+        x = math.max_float(math.abs_float(bl), math.abs_float(br))
+        r = down
+        if x > z[7] { r = up }
+        env = db_of(glide(z, 7, x, r)) - glide(z, 3, threshold, a)
+        cut = glide(z, 5, mix, a) * (1.0 - gain_of(-sibilance(env, glide(z, 4, most, a))))
+        s = glide(z, 6, alone, quick)
+        l[i] = blend(l[i] - cut * bl, bl, s)
+        b[i] = blend(b[i] - cut * br, br, s)
+    }
+}

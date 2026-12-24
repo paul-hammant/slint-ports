@@ -18,6 +18,7 @@ struct Transport {
     out: Output
     rate: int
     fill: fn             // |from: long, n: int, l: float[], r: float[]| { }
+    behind: long         // frames from a sound going into the mix to its coming out
     playing: bool
     next: long           // the next frame to make
     origin: long         // where play was pressed
@@ -139,6 +140,7 @@ idle(t: *Transport, make_: fn) {
 heard(t: *Transport, ns: long) -> (long, bool) {
     f = t.out.heard_at
     long s = call(f, ns)
+    s = s - t.behind
     if s < t.began || t.spans.len == 0 { return t.origin, false }
     for (i = t.spans.len - 1; i >= 0; i--) {
         k = t.spans[i]
@@ -152,6 +154,7 @@ heard(t: *Transport, ns: long) -> (long, bool) {
 went_round(t: *Transport, since: long, ns: long) -> bool {
     f = t.out.heard_at
     long s = call(f, ns)
+    s = s - t.behind
     for x in t.rounds { if x > since && s >= x { return true } }
     return false
 }

@@ -2,6 +2,7 @@
 // a microphone by one clock, the microphone hearing the card.
 import core.model
 import core.model (Project, TrackKind, Asset, Clip)
+import core.devices
 import core.takes
 import engine.player
 import engine.player (Player)
@@ -128,8 +129,11 @@ main() {
     fw = spec.init()
     spec.describe(fw, "a take") {
         spec.it("is put where what was played was heard") callback {
+          for seeing in [false, true] {
             r = room()
             p = clicks()
+            // One that sees ahead has the whole song come late, and what is played to it.
+            if seeing { p.tracks[0].devices.push(devices.new_device(30, devices.find("gate"))) }
             pl = desk(r)
             render.load_sound(pl.r, 9, click_sound())
             player.set_microphone(pl, ear(r), true)
@@ -154,6 +158,7 @@ main() {
             }
             spec.assert_eq(found, 4, "four of them")
             spec.assert_true(worst <= 2.0, "to two samples: ${worst}")
+          }
         }
         spec.it("is put there too when the song was playing already, and had been round its loop") callback {
             r = room()
@@ -329,6 +334,19 @@ main() {
             p.tracks[1].arm = false
             live(pl, p, r, 600)
             spec.assert_eq(pl.r.voices.len, 0, "no note hangs")
+        }
+        spec.it("is recorded against what was heard, however late the song comes") callback {
+            r = room()
+            p = model.default_project()
+            pl = desk(r)
+            p.tracks[1].arm = true
+            p.tracks[0].devices.push(devices.new_device(30, devices.find("pitch-shifter")))
+            Reel[] none_ = []
+            player.record(pl, p, none_, takes.armed_instruments(p), r.ns)
+            live(pl, p, r, 500)
+            press(r, 64, 90, r.ns)
+            live(pl, p, r, 100)
+            spec.assert_eq_long(pl.rec.events[0].frame, 500 * 48 - 2048, "the 43 ms its window takes")
         }
         spec.it("is recorded at the song's frame sounding when each key moved") callback {
             r = room()

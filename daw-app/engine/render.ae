@@ -8,12 +8,18 @@
 // A note is a function of the time since it began, so a block can start
 // anywhere and a loop needs nothing put back. Only what truly remembers (a
 // filter, a delay line, a compressor) has state, kept by device id.
+//
+// A device that sees ahead lets its sound out late. The rest then wait for it, so
+// that all of the song stays together: everything is heard `latency` late.
 
-exports ( Renderer, new_renderer, load_sound, render_block, render_song, reset, level_of, BLOCK, note_hz, waveform, key, pedal, let_go, listens )
+exports ( Renderer, new_renderer, load_sound, render_block, render_song, reset, latency, level_of, BLOCK, note_hz, waveform, key, pedal, let_go, listens )
 
 import core.model
 import core.automation
-import core.model (Project, Track, TrackKind, Clip, MidiClip, Device, Synth, Lane)
+import core.model (Project, Track, TrackKind, Clip, MidiClip, Synth, Lane)
+import engine.dsp
+import engine.dsp (Now)
+import engine.effects
 import soundkit.wav
 import soundkit.wav (Sound)
 import std.math
@@ -24,11 +30,16 @@ const TAU: float = 6.283185307179586
 // What one device, or a track's synth filter, remembers between blocks.
 struct Memory {
     id: long
+    part: int            // which of the things that go by that id
     z: float[]           // filter and follower state
     dl: float[]          // delay lines
     dr: float[]
-    at: int
 }
+const OF_DEVICE: int = 0
+const OF_SYNTH: int = 1
+const OF_BYPASS: int = 2             // a device that is off, passing the time
+const OF_TRACK: int = 3              // a track waiting for the latest one
+const OF_SEND: int = 4               // and a send: this and up, one each
 
 struct Loaded { asset: long  sound: Sound }
 // A key held down on a keyboard, or ringing on: when it went down and up by the
@@ -94,9 +105,9 @@ _note_level(r: *Renderer, id: long, l: float[], b: float[], n: int) {
     r.levels.push(Level { id: id, l: top_l, r: top_r })
 }
 
-_memory(r: *Renderer, id: long, line: int) -> int {
-    for (i = 0; i < r.memory.len; i++) { if r.memory[i].id == id { return i } }
-    r.memory.push(Memory { id: id, z: make([]float, 8), dl: make([]float, line), dr: make([]float, line), at: 0 })
+_memory(r: *Renderer, id: long, part: int, state: int, line: int) -> int {
+    for (i = 0; i < r.memory.len; i++) { if r.memory[i].id == id && r.memory[i].part == part { return i } }
+    r.memory.push(Memory { id: id, part: part, z: make([]float, state), dl: make([]float, line), dr: make([]float, line) })
     return r.memory.len - 1
 }
 
@@ -235,7 +246,7 @@ _play_midi(p: *Project, r: *Renderer, t: Track, from: long, l: float[], b: float
         }
     }
     // One filter for the track, run on while its last note rings out.
-    mi = _memory(r, -t.id, 0)
+    mi = _memory(r, t.id, OF_SYNTH, 2, 0)
     z = r.memory[mi].z
     if sounded || math.abs_float(z[0]) > 0.00001 { _svf(z, 0, l, n, s.cutoff, 0.7 + s.resonance * 6.0, 0, rate) }
     for (i = 0; i < n; i++) { b[i] = l[i] }
@@ -320,16 +331,10 @@ _play_input(r: *Renderer, t: Track, l: float[], b: float[], n: int) {
 
 // ── Devices ────────────────────────────────────────────────────────────────
 
-_val(d: Device, id: string) -> float { return model.param_value(d, id, 0.0) }
-
-_db(v: float) -> float { return math.pow(10.0, v / 20.0) }
-
-_blend(dry: float, wet: float, mix: float) -> float { return dry + (wet - dry) * mix }
-
 // Trim, width and mono: after the devices, before the sends and the fader.
 _strip(t: Track, l: float[], b: float[], n: int) {
     if t.trim == 0.0 && t.width == 1.0 && !t.mono { return }
-    g = _db(t.trim)
+    g = dsp.gain_of(t.trim)
     w = t.width
     if t.mono { w = 0.0 }
     for (i = 0; i < n; i++) {
@@ -340,126 +345,77 @@ _strip(t: Track, l: float[], b: float[], n: int) {
     }
 }
 
-_utility(d: Device, l: float[], b: float[], n: int) {
-    g = _db(_val(d, "gain"))
-    bal = _val(d, "balance") / 50.0
-    gl = g
-    gr = g
-    if bal > 0.0 { gl = g * (1.0 - bal) } else { gr = g * (1.0 + bal) }
-    w = _val(d, "width") / 100.0
-    if _val(d, "mono") > 0.5 { w = 0.0 }
-    for (i = 0; i < n; i++) {
-        mid = (l[i] + b[i]) / 2.0
-        side = (l[i] - b[i]) / 2.0 * w
-        l[i] = (mid + side) * gl
-        b[i] = (mid - side) * gr
+// A track's chain, on frames that are already `behind` the song. One that is off
+// is still as late as when it is on, or switching it would move the track.
+_run_devices(r: *Renderer, t: Track, now: Now, behind: int, l: float[], b: float[], n: int) {
+    late = behind
+    for (k = 0; k < t.devices.len; k++) {
+        d = t.devices[k]
+        own = effects.latency(d.kind, now.rate)
+        if d.enabled {
+            room = effects.room_for(d.kind, now.rate)
+            mi = _memory(r, d.id, OF_DEVICE, room.state, room.line)
+            heard = now
+            heard.beat = now.beat - late / now.rate * now.bpm / 60.0
+            effects.run(d, r.memory[mi].z, r.memory[mi].dl, r.memory[mi].dr, l, b, n, heard)
+        } else { _wait(r, d.id, OF_BYPASS, own, l, b, n) }
+        late = late + own
     }
 }
 
-_auto_filter(r: *Renderer, d: Device, l: float[], b: float[], n: int) {
-    mix = _val(d, "mix") / 100.0
-    mi = _memory(r, d.id, 0)
-    z = r.memory[mi].z
-    mode = _val(d, "filter_type") as int
-    hz = _val(d, "frequency")
-    q = 0.707 + _val(d, "resonance") * 8.0
-    dry_l = make([]float, n)
-    dry_r = make([]float, n)
-    for (i = 0; i < n; i++) { dry_l[i] = l[i]  dry_r[i] = b[i] }
-    _svf(z, 0, l, n, hz, q, mode, r.rate * 1.0)
-    _svf(z, 2, b, n, hz, q, mode, r.rate * 1.0)
-    for (i = 0; i < n; i++) { l[i] = _blend(dry_l[i], l[i], mix)  b[i] = _blend(dry_r[i], b[i], mix) }
-}
-
-_distortion(r: *Renderer, d: Device, l: float[], b: float[], n: int) {
-    drive = 1.0 + _val(d, "drive") * 0.3
-    bias = _val(d, "bias") / 200.0
-    mix = _val(d, "mix") / 100.0
-    out = _db(_val(d, "output_gain"))
-    mi = _memory(r, d.id, 0)
-    z = r.memory[mi].z
-    // A one-pole tone control after the curve.
-    a = 1.0 - math.exp(-TAU * _val(d, "tone") / r.rate)
-    for (i = 0; i < n; i++) {
-        z[0] = z[0] + a * (_tanh((l[i] + bias) * drive) - _tanh(bias * drive) - z[0])
-        z[1] = z[1] + a * (_tanh((b[i] + bias) * drive) - _tanh(bias * drive) - z[1])
-        l[i] = _blend(l[i], z[0], mix) * out
-        b[i] = _blend(b[i], z[1], mix) * out
+// The same sound `frames` later.
+_wait(r: *Renderer, id: long, part: int, frames: int, l: float[], b: float[], n: int) {
+    if frames == 0 { return }
+    mi = _memory(r, id, part, 1, frames)
+    if r.memory[mi].dl.len != frames {           // the wait has changed: begin it again
+        r.memory[mi].dl = make([]float, frames)
+        r.memory[mi].dr = make([]float, frames)
+        r.memory[mi].z[0] = 0.0
     }
-}
-
-_tanh(x: float) -> float {
-    if x > 10.0 { return 1.0 }
-    if x < -10.0 { return -1.0 }
-    e = math.exp(2.0 * x)
-    return (e - 1.0) / (e + 1.0)
-}
-
-const DELAY_SECONDS: int = 12
-
-_delay(r: *Renderer, d: Device, l: float[], b: float[], n: int) {
-    line = r.rate * DELAY_SECONDS + 1
-    mi = _memory(r, d.id, line)
+    z = r.memory[mi].z
     dl = r.memory[mi].dl
     dr = r.memory[mi].dr
-    at = r.memory[mi].at
-    back = (_val(d, "timeMs") * r.rate / 1000.0) as int
-    if back < 1 { back = 1 }
-    if back >= line { back = line - 1 }
-    fb = _val(d, "feedback") / 100.0 * 0.98
-    mix = _val(d, "mix") / 100.0
-    w = _val(d, "stereoWidth") / 100.0
+    at = z[0] as int
     for (i = 0; i < n; i++) {
-        from = at - back
-        if from < 0 { from = from + line }
-        wl = dl[from]
-        wr = dr[from]
-        dl[at] = l[i] + wl * fb
-        dr[at] = b[i] + wr * fb
-        mid = (wl + wr) / 2.0
-        side = (wl - wr) / 2.0 * w
-        l[i] = _blend(l[i], mid + side, mix)
-        b[i] = _blend(b[i], mid - side, mix)
+        x = l[i]
+        y = b[i]
+        l[i] = dl[at]
+        b[i] = dr[at]
+        dl[at] = x
+        dr[at] = y
         at = at + 1
-        if at == line { at = 0 }
+        if at == frames { at = 0 }
     }
-    r.memory[mi].at = at
+    z[0] = at * 1.0
 }
 
-_compressor(r: *Renderer, d: Device, l: float[], b: float[], n: int) {
-    mi = _memory(r, d.id, 0)
-    z = r.memory[mi].z
-    threshold = _val(d, "threshold")
-    slope = 1.0 - 1.0 / _val(d, "ratio")
-    up = math.exp(-1000.0 / (_val(d, "attack") * r.rate))
-    down = math.exp(-1000.0 / (_val(d, "release") * r.rate))
-    gain = _val(d, "makeup_gain")
-    mix = _val(d, "mix") / 100.0
-    for (i = 0; i < n; i++) {
-        x = math.abs_float(l[i])
-        y = math.abs_float(b[i])
-        if y > x { x = y }
-        over = 0.0
-        if x > 0.00001 { over = 20.0 * math.log10(x) - threshold }
-        want = 0.0
-        if over > 0.0 { want = over * slope }
-        k = down
-        if want > z[0] { k = up }
-        z[0] = want + (z[0] - want) * k
-        g = _db(gain - z[0])
-        l[i] = _blend(l[i], l[i] * g, mix)
-        b[i] = _blend(b[i], b[i] * g, mix)
+// How late each track is in the mix: as sound reaches its devices, and after them.
+// A return waits for the latest of what is sent to it.
+struct Lateness { before: int[]  after: int[]  most: int }
+
+_lateness(p: *Project, rate: float) -> Lateness {
+    count = p.tracks.len
+    before = make([]int, count)
+    after = make([]int, count)
+    most = 0
+    for (i = 0; i < count; i++) {
+        own = 0
+        ds = p.tracks[i].devices
+        for (k = 0; k < ds.len; k++) { own = own + effects.latency(ds[k].kind, rate) }
+        after[i] = before[i] + own
+        if after[i] > most { most = after[i] }
+        ss = p.tracks[i].sends
+        for (k = 0; k < ss.len; k++) {
+            to = model.track_index(p, ss[k].target)
+            if to > i && after[i] > before[to] { before[to] = after[i] }
+        }
     }
+    return Lateness { before: before, after: after, most: most }
 }
 
-_run_device(r: *Renderer, d: Device, l: float[], b: float[], n: int) {
-    if !d.enabled { return }
-    if d.kind == "utility" { _utility(d, l, b, n) }
-    if d.kind == "auto-filter" { _auto_filter(r, d, l, b, n) }
-    if d.kind == "distortion" { _distortion(r, d, l, b, n) }
-    if d.kind == "delay" { _delay(r, d, l, b, n) }
-    if d.kind == "compressor" { _compressor(r, d, l, b, n) }
-}
+// How many frames after its place in the song a sound is heard, for what the
+// devices need to see ahead: the same for every track.
+latency(r: *Renderer, p: *Project) -> int { late = _lateness(p, r.rate * 1.0)  return late.most }
 
 // ── The mix ────────────────────────────────────────────────────────────────
 
@@ -471,6 +427,13 @@ const PIECE: int = 64
 // A frame of the song in ticks, whole or not; a hair late, so that the frame a
 // point falls on is not before it.
 _tick(p: *Project, r: *Renderer, frame: long) -> float { return model.ticks_of(p, frame / (r.rate * 1.0)) + 0.000001 }
+
+// The same `late` frames before, and never before the song.
+_tick_before(p: *Project, r: *Renderer, frame: long, late: int) -> float {
+    long f = frame - late
+    if f < 0 && late > 0 { f = 0 }
+    return _tick(p, r, f)
+}
 
 // The stretch of the grid that a frame is in, [a, b), cut at the points in it.
 // Automation is read at its two ends only, so that where a block begins or ends
@@ -543,35 +506,48 @@ _piece(r: *Renderer, p: *Project, from: long, n: int, start: long, end_: long, o
     for (i = 0; i < n; i++) { out_l[i] = 0.0  out_r[i] = 0.0 }
     // The gains move across the stretch; the rest is as it is at its beginning.
     at = _tick(p, r, start)
-    to = at
-    if !r.still { to = _tick(p, r, end_ - 1) }
     into = (from - start) as int
     of = (end_ - start) as int
+    late = _lateness(p, r.rate * 1.0)
+    now = Now { rate: r.rate * 1.0, bpm: model.bpm_at(p, at as long), beat: _tick(p, r, from) / 960.0, playing: !r.still }
 
     for (ti = 0; ti < count; ti++) {
         l = ls[ti]
         b = rs[ti]
-        t = automation.track_at(p, ti, at)
+        // Automation is of the song, and what comes through here is that much behind it.
+        t = automation.track_at(p, ti, _tick_before(p, r, start, late.before[ti]))
+        out = t
         end = t
-        if t.lanes.len > 0 { end = automation.track_at(p, ti, to) }
+        if t.lanes.len > 0 {
+            if late.after[ti] > late.before[ti] { out = automation.track_at(p, ti, _tick_before(p, r, start, late.after[ti])) }
+            end = out
+            if !r.still { end = automation.track_at(p, ti, _tick_before(p, r, end_ - 1, late.after[ti])) }
+        }
         kind = t.kind
         if kind == TrackKind.Audio && !r.still { _play_clips(p, r, ti, from, l, b, n) }
         if kind == TrackKind.Audio && t.monitor && !r.recorded { _play_input(r, t, l, b, n) }
         if kind == TrackKind.Instrument { _play_midi(p, r, t, from, l, b, n) }
-        for (k = 0; k < t.devices.len; k++) { _run_device(r, t.devices[k], l, b, n) }
+        _run_devices(r, t, now, late.before[ti], l, b, n)
 
-        _strip(t, l, b, n)
-        heard = !t.mute && model.passes_solo(p, ti)
-        if heard { _send(p, ti, true, l, b, ls, rs, n) }
+        _strip(out, l, b, n)
+        heard = !out.mute && model.passes_solo(p, ti)
+        if heard { _send(r, p, ti, true, late, l, b, ls, rs, n) }
         gl = 0.0
         gr = 0.0
         hl = 0.0
         hr = 0.0
-        if heard { gl, gr = _sides(t.gain, t.pan)  hl, hr = _sides(end.gain, end.pan) }
+        if heard { gl, gr = _sides(out.gain, out.pan)  hl, hr = _sides(end.gain, end.pan) }
         _ramp(l, gl, hl, n, into, of)
         _ramp(b, gr, hr, n, into, of)
-        if heard { _send(p, ti, false, l, b, ls, rs, n) }
-        for (i = 0; i < n; i++) { out_l[i] = out_l[i] + l[i]  out_r[i] = out_r[i] + b[i] }
+        if heard { _send(r, p, ti, false, late, l, b, ls, rs, n) }
+        if late.after[ti] == late.most { _add(l, b, out_l, out_r, 1.0, n) }
+        else {
+            // On a copy: the meter below is of now.
+            wl = _part(l, 0, n)
+            wr = _part(b, 0, n)
+            _wait(r, t.id, OF_TRACK, late.most - late.after[ti], wl, wr, n)
+            _add(wl, wr, out_l, out_r, 1.0, n)
+        }
         // One armed and not monitored shows what it is about to record.
         if kind == TrackKind.Audio && t.arm && !t.monitor && !r.recorded {
             for (i = 0; i < n; i++) { l[i] = 0.0  b[i] = 0.0 }
@@ -580,30 +556,46 @@ _piece(r: *Renderer, p: *Project, from: long, n: int, start: long, end_: long, o
         _note_level(r, t.id, l, b, n)
     }
     if !r.recorded { r.count = r.count + n  _tend(r, p) }
-    if r.click && !r.still { _metronome(r, p, from, out_l, out_r, n) }
+    if r.click && !r.still { _metronome(r, p, from - late.most, out_l, out_r, n) }
     g = 0.0
     h = 0.0
-    if !p.master_mute { g = automation.master_at(p, at)  h = automation.master_at(p, to) }
+    if !p.master_mute { g = automation.master_at(p, _tick_before(p, r, start, late.most))  h = g  if !r.still { h = automation.master_at(p, _tick_before(p, r, end_ - 1, late.most)) } }
     _ramp(out_l, g, h, n, into, of)
     _ramp(out_r, g, h, n, into, of)
     _note_level(r, 0, out_l, out_r, n)
 }
 
-_send(p: *Project, ti: int, pre: bool, l: float[], b: float[], ls: float[][], rs: float[][], n: int) {
+_send(r: *Renderer, p: *Project, ti: int, pre: bool, late: Lateness, l: float[], b: float[], ls: float[][], rs: float[][], n: int) {
     ss = p.tracks[ti].sends
     for (k = 0; k < ss.len; k++) {
         if ss[k].pre == pre {
             to = model.track_index(p, ss[k].target)
             if to > ti {
-                il = ls[to]
-                ir = rs[to]
-                for (i = 0; i < n; i++) { il[i] = il[i] + l[i] * ss[k].level  ir[i] = ir[i] + b[i] * ss[k].level }
+                wait = late.before[to] - late.after[ti]
+                if wait == 0 { _add(l, b, ls[to], rs[to], ss[k].level, n) }
+                else {
+                    wl = _part(l, 0, n)
+                    wr = _part(b, 0, n)
+                    _wait(r, p.tracks[ti].id, OF_SEND + k, wait, wl, wr, n)
+                    _add(wl, wr, ls[to], rs[to], ss[k].level, n)
+                }
             }
         }
     }
 }
 
 // A short tick on each beat, higher on the first of the bar.
+// `n` of them from `from`, on their own.
+_part(xs: float[], from: int, n: int) -> float[] {
+    out = make([]float, n)
+    for (i = 0; i < n; i++) { out[i] = xs[from + i] }
+    return out
+}
+
+_add(l: float[], b: float[], to_l: float[], to_r: float[], level: float, n: int) {
+    for (i = 0; i < n; i++) { to_l[i] = to_l[i] + l[i] * level  to_r[i] = to_r[i] + b[i] * level }
+}
+
 _metronome(r: *Renderer, p: *Project, from: long, l: float[], b: float[], n: int) {
     rate = r.rate * 1.0
     long beat = model.ticks_per_beat(p)
@@ -635,14 +627,21 @@ render_song(r: *Renderer, p: *Project, from: long, to: long) -> (float[], float[
     r.recorded = true
     long start = (model.ticks_to_seconds(p, from) * r.rate + 0.5) as long
     total = ((model.ticks_to_seconds(p, to) * r.rate + 0.5) as long - start) as int
-    l = make([]float, total)
-    b = make([]float, total)
+    // What comes out first is from before `from`: the song is made that much
+    // longer, and as much of its beginning left off.
+    late = latency(r, p)
+    l = make([]float, late + total)
+    b = make([]float, late + total)
     done = 0
-    while done < total {
+    while done < late + total {
         n = BLOCK
-        if total - done < n { n = total - done }
+        if late + total - done < n { n = late + total - done }
         render_block(r, p, start + done, n, l[done..done + n], b[done..done + n])
         done = done + n
+    }
+    if late > 0 {
+        l = _part(l, late, total)
+        b = _part(b, late, total)
     }
     r.click = was
     r.still = stood

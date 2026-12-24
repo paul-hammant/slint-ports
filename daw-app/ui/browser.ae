@@ -13,6 +13,7 @@ import scenekit.scene (within, element, clipped, text_at, text_in, text_elided, 
     touch_area, clicked, double_clicked, scrolled, width_of, height_of, hovering)
 import core.devices
 import core.model (TrackKind)
+import std.math
 import std.string
 import ui.icons
 import ui.studio
@@ -54,6 +55,20 @@ _devices(_ctx: ptr, st: *Studio, w: float, h: float) {
         } else { _nothing(_ctx, w) }
         return
     }
+    clipped(_ctx, 0.0, 85.0, w, h - 86.0) callback |box: ptr| { within(box) { _effects(st, w) } }
+}
+
+// Every effect under its group: more of them than there is room for.
+_effects(_ctx: ptr, st: *Studio, w: float) {
+    touch_area(_ctx, "Effect list") {
+        scrolled() callback |_dx: float, dy: float| {
+            st.effects_y = st.effects_y + dy * 20.0
+            st.effects_y = math.max_float(0.0, math.min_float(st.effects_y, devices.DEVICE_COUNT * 20.0))
+            studio.changed(st)
+        }
+    }
+    y = 5.0
+    if st.search == "" { y = 5.0 - st.effects_y }
     group = ""
     shown = 0
     // The groups in the order their first device comes.
@@ -79,7 +94,7 @@ _devices(_ctx: ptr, st: *Studio, w: float, h: float) {
             }
         }
     }
-    if shown == 0 { _nothing(_ctx, w) }
+    if shown == 0 { element(_ctx, 0.0, 25.0, w, 16.0) { text_in("Nothing by that name", 9.35, paint.BOLD, paint.CENTER, 0x81838a) } }
 }
 
 _nothing(_ctx: ptr, w: float) { element(_ctx, 0.0, 110.0, w, 16.0) { text_in("Nothing by that name", 9.35, paint.BOLD, paint.CENTER, 0x81838a) } }

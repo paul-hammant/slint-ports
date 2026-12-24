@@ -67,6 +67,23 @@ heard(p: *Project, r: *Renderer) -> (float, float) {
     return l[12000], b[12000]
 }
 
+// A click on the song's second quarter-second, on the first track and the third.
+two_clicks() -> (*Project, *Renderer) {
+    p, r = steady(0.0)
+    r.loaded[0].sound.samples[12000] = 0.5
+    p.tracks.push(model.new_track(40, TrackKind.Audio, "Other", 0))
+    c = p.tracks[0].clips[0]
+    c.id = 18
+    p.tracks[2].clips.push(c)
+    return p, r
+}
+only_at(xs: float[], at: int, value: float, what: string) {
+    near(xs[at], value, 0.0005, what)
+    rest = 0.0
+    for (i = 0; i < xs.len; i++) { if i != at { rest = math.max_float(rest, math.abs_float(xs[i])) } }
+    near(rest, 0.0, 0.0005, "${what}, and nowhere else")
+}
+
 with_device(kind: string, param: string, value: float) -> (*Project, *Renderer) {
     p, r = steady(0.5)
     d = devices.new_device(20, devices.find(kind))
@@ -299,6 +316,66 @@ main() {
             p.tracks[0].devices[0].enabled = false
             l, _b = heard(p, r)
             near(l, 0.5, 0.0001, "as if it were not there")
+        }
+    }
+    spec.describe(fw, "a device that sees ahead") {
+        spec.it("holds up no track but its own, nor the start of the song") callback {
+            for on in [true, false] {
+                p, r = two_clicks()
+                late = devices.new_device(20, devices.find("gate"))
+                late.enabled = on
+                p.tracks[0].devices.push(late)
+                spec.assert_eq(render.latency(r, p), 960, "20 ms, off or on")
+                l, _b = render.render_song(r, p, 0, 1920)
+                spec.assert_eq(l.len, 48000, "no longer for it")
+                only_at(l, 12000, 1.0, "both on the one frame")
+                l, _b = render.render_song(r, p, 240, 1920)
+                only_at(l, 6000, 1.0, "and from the middle")
+            }
+        }
+        spec.it("is waited for by what is sent beside it, and a return's own by the mix") callback {
+            p, r = two_clicks()
+            p.tracks[0].devices.push(devices.new_device(20, devices.find("gate")))
+            p.tracks.push(model.new_track(50, TrackKind.Return, "Room", 0))
+            p.tracks[p.tracks.len - 1].devices.push(devices.new_device(21, devices.find("limiter")))
+            p.tracks[0].sends.push(Send { target: 50, level: 0.5, pre: false })
+            p.tracks[2].sends.push(Send { target: 50, level: 0.5, pre: true })
+            spec.assert_eq(render.latency(r, p), 960 + 966, "one after the other")
+            l, _b = render.render_song(r, p, 0, 1920)
+            only_at(l, 12000, 1.5, "all four at once")
+        }
+        spec.it("leaves automation on the song, and the same in any blocks") callback {
+            p, r = steady(0.5)
+            p.tracks[0].devices.push(devices.new_device(20, devices.find("limiter")))
+            lane(p, 1, automation.target(What.Mute), 0, 0.0, 480, 1.0)
+            l, _b = render.render_song(r, p, 0, 960)
+            near(l[11900], 0.5, 0.001, "before the point")
+            near(l[12070], 0.0, 0.000001, "and just after")
+            again = render.new_renderer(RATE)
+            again.loaded = r.loaded
+            again.recorded = true
+            m = make([]float, 14000)
+            n = make([]float, 14000)
+            done = 0
+            while done < 14000 {
+                k = 333
+                if 14000 - done < k { k = 14000 - done }
+                render.render_block(again, p, done, k, m[done..done + k], n[done..done + k])
+                done = done + k
+            }
+            far = 0.0
+            for (i = 966; i < 14000; i++) { far = math.max_float(far, math.abs_float(m[i] - l[i - 966])) }
+            spec.assert_true(far < 0.0000001, "${far} apart")
+        }
+        spec.it("has the metronome wait too") callback {
+            p, r = two_clicks()
+            r.click = true
+            l = make([]float, 24000)
+            b = make([]float, 24000)
+            p.tracks[0].devices.push(devices.new_device(20, devices.find("gate")))
+            render.render_block(r, p, 0, 24000, l, b)
+            near(peak(l[0..960]), 0.0, 0.0, "not before")
+            spec.assert_true(peak(l[960..1200]) > 0.2, "the first beat, as late as the rest")
         }
     }
     spec.describe(fw, "automation") {

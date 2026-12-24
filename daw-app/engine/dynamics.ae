@@ -1,0 +1,337 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// dynamics.ae: the devices that turn a sound up and down by how loud it is:
+// compressor, limiter, gate, glue compressor, transient shaper.
+
+exports (
+    compressor, limiter, limiter_late, limiter_line, LIMITER_Z, gate, gate_late, gate_line, GATE_Z, glue, GLUE_Z, GLUE_LATE, GLUE_LINE,
+    transient, TRANSIENT_Z, glue_target, soft_clip
+)
+
+import core.model (Device)
+import engine.dsp
+import engine.dsp (Now, val, on, choice, fresh, set, glide, pole, gain_of, db_of, blend, put)
+import std.math
+
+const LOOK_MS: float = 20.0            // the furthest a limiter or a gate sees ahead
+
+_loudest(a: float, b: float) -> float { return math.max_float(math.abs_float(a), math.abs_float(b)) }
+
+compressor(d: Device, z: float[], l: float[], b: float[], n: int, now: Now) {
+    threshold = val(d, "threshold")
+    slope = 1.0 - 1.0 / val(d, "ratio")
+    up = pole(val(d, "attack"), now.rate)
+    down = pole(val(d, "release"), now.rate)
+    gain = val(d, "makeup_gain")
+    mix = val(d, "mix") / 100.0
+    for (i = 0; i < n; i++) {
+        want = math.max_float(0.0, db_of(_loudest(l[i], b[i])) - threshold) * slope
+        k = down
+        if want > z[0] { k = up }
+        g = gain_of(gain - glide(z, 0, want, k))
+        l[i] = blend(l[i], l[i] * g, mix)
+        b[i] = blend(b[i], b[i] * g, mix)
+    }
+}
+
+// ── Limiter ────────────────────────────────────────────────────────────────
+// The gain each frame needs to stay under the ceiling is held for as long as the
+// limiter looks ahead, let go of slowly, and averaged over the same stretch: so
+// the turn-down is smooth, and all there just as its peak comes out. The sound
+// is always as late as the furthest look, whatever the setting.
+
+const LIMITER_Z: int = 122             // PEAK_SIZE from 24
+const PEAK_LATE: int = 6
+
+_look(rate: float) -> int { return math.ceil(LOOK_MS * rate / 1000.0) as int }
+limiter_late(rate: float) -> int { return _look(rate) + PEAK_LATE }
+// The sound, its gain, then the queue of the least needed and the run averaged.
+limiter_line(rate: float) -> int { return 5 * (_look(rate) + 10) }
+
+limiter(d: Device, z: float[], dl: float[], dr: float[], l: float[], b: float[], n: int, now: Now) {
+    rate = now.rate
+    late = limiter_late(rate)
+    size = late + 4
+    gains = size
+    held = 2 * size
+    since = 3 * size
+    run = 4 * size
+    ceiling = gain_of(val(d, "ceiling"))
+    release = pole(val(d, "release"), rate)
+    look = (val(d, "lookahead") * rate / 1000.0 + 0.5) as int
+    if look > _look(rate) { look = _look(rate) }
+    window = look + 1
+    between = on(d, "true_peak")
+    input = gain_of(val(d, "input_gain"))
+    mix = val(d, "mix") / 100.0
+    out = gain_of(val(d, "output_gain"))
+    first = fresh(z)
+    if first { dsp.peak_design(z, 24)  z[13] = 1.0 }
+    set(z, 1, input, first)
+    set(z, 2, mix, first)
+    set(z, 3, out, first)
+    a = pole(20.0, rate)
+    w = z[4] as int
+    gw = z[5] as int
+    long head = z[6] as long            // the queue, by how many have gone through it
+    long tail = z[7] as long
+    long t = z[8] as long
+    rw = z[9] as int
+    if z[13] as int != window {         // it looks another distance: average that afresh
+        z[13] = window * 1.0
+        z[10] = 0.0
+        for (i = 0; i < window; i++) { z[10] = z[10] + dl[run + (rw - i + size) % size] }
+    }
+    for (i = 0; i < n; i++) {
+        g = glide(z, 1, input, a)
+        xl = l[i] * g
+        xr = b[i] * g
+        // Both are written, so that either way of measuring can be switched to.
+        pl = dsp.true_peak(z, 24, 0, xl)
+        pr = dsp.true_peak(z, 24, 1, xr)
+        put(dl, 0, size, w, xl)
+        w = put(dr, 0, size, w, xr)
+        peak = math.max_float(pl, pr)
+        if !between { k = (w - PEAK_LATE + size) % size  peak = _loudest(dl[k], dr[k]) }
+        need = 0.0
+        if peak > ceiling { need = math.log(ceiling / peak) }
+
+        while tail > head && dl[held + (tail - 1) % size] >= need { tail = tail - 1 }
+        dl[held + tail % size] = need
+        dl[since + tail % size] = t * 1.0
+        tail = tail + 1
+        while t - dl[since + head % size] >= window { head = head + 1 }
+        t = t + 1
+        follow = math.min_float(dl[held + head % size], z[11] * release)
+        if follow > -0.000000001 { follow = 0.0 }
+        z[11] = follow
+        gone = dl[run + (rw + 1 - window + size) % size]
+        rw = put(dl, run, size, rw, follow)
+        z[10] = z[10] + follow - gone
+        gw = put(dl, gains, size, gw, z[10] / window)
+
+        turned = dl[gains + (gw - (late - PEAK_LATE - look) + size) % size]
+        down = 1.0
+        if turned < -0.000000001 { down = math.exp(turned) }
+        from = (w - late + size) % size
+        m = glide(z, 2, mix, a)
+        o = glide(z, 3, out, a)
+        l[i] = blend(dl[from], dsp.clamp(dl[from] * down, -ceiling, ceiling), m) * o
+        b[i] = blend(dr[from], dsp.clamp(dr[from] * down, -ceiling, ceiling), m) * o
+    }
+    z[4] = w * 1.0
+    z[5] = gw * 1.0
+    z[6] = head * 1.0
+    z[7] = tail * 1.0
+    z[8] = t * 1.0
+    z[9] = rw * 1.0
+}
+
+// ── Gate ───────────────────────────────────────────────────────────────────
+// Open from the threshold up, until 2 dB under it and Hold is over; closed, the
+// level under the threshold is pushed down by the ratio.
+
+const GATE_Z: int = 16
+const SHUT_DB: float = -120.0
+
+gate_late(rate: float) -> int { return _look(rate) }
+gate_line(rate: float) -> int { return 2 * (_look(rate) + 4) }
+
+gate(d: Device, z: float[], dl: float[], dr: float[], l: float[], b: float[], n: int, now: Now) {
+    rate = now.rate
+    late = gate_late(rate)
+    size = late + 4
+    threshold = val(d, "threshold")
+    slope = val(d, "ratio") - 1.0
+    up = pole(val(d, "attack"), rate)
+    down = pole(val(d, "release"), rate)
+    hold = math.floor(val(d, "hold") * rate / 1000.0)
+    ahead = (val(d, "lookahead") * rate / 1000.0 + 0.5) as int
+    if ahead > late { ahead = late }
+    mix = val(d, "mix") / 100.0
+    first = fresh(z)
+    set(z, 1, mix, first)
+    set(z, 2, SHUT_DB, first)            // the gain, in dB
+    dsp.biquad_pass(z, 7, val(d, "sidechain_hpf"), true, rate)
+    a = pole(20.0, rate)
+    fall = pole(10.0, rate)
+    w = z[6] as int
+    for (i = 0; i < n; i++) {
+        env = math.max_float(_loudest(dsp.biquad(z, 7, 12, l[i]), dsp.biquad(z, 7, 14, b[i])), fall * z[3])
+        z[3] = env
+        level = db_of(env)
+        if level >= threshold { z[4] = 1.0  z[5] = hold } else if level < threshold - 2.0 { z[4] = 0.0 }
+        want = 0.0
+        if z[4] == 0.0 {
+            if z[5] > 0.0 { z[5] = z[5] - 1.0 } else { want = math.max_float(SHUT_DB, (level - threshold) * slope) }
+        }
+        // Opening is even in gain, so that it is over with soon; closing in dB, as a sound dies away.
+        if want > z[2] { to = gain_of(want)  z[2] = math.max_float(SHUT_DB, db_of(to + up * (gain_of(z[2]) - to))) }
+        else { glide(z, 2, want, down) }
+        put(dl, 0, size, w, l[i])
+        put(dl, size, size, w, z[2])
+        w = put(dr, 0, size, w, b[i])
+        g = gain_of(dl[size + (w - (late - ahead) + size) % size])
+        from = (w - late + size) % size
+        m = glide(z, 1, mix, a)
+        l[i] = blend(dl[from], dl[from] * g, m)
+        b[i] = blend(dr[from], dr[from] * g, m)
+    }
+    z[6] = w * 1.0
+}
+
+// ── Glue compressor ────────────────────────────────────────────────────────
+
+const GLUE_LATE: int = 32               // there and back through the oversampler
+const GLUE_Z: int = 526                 // OVER_SIZE from 16
+const GLUE_LINE: int = 40              // and in the first line, the detector's filter after it
+const RATIOS[] = [2.0, 4.0, 10.0]
+const ATTACKS[] = [0.1, 0.3, 1.0, 3.0, 10.0, 30.0]
+const RELEASES[] = [100.0, 300.0, 600.0, 1200.0, 100.0]
+const CUTS[] = [0.0, 60.0, 90.0, 150.0, 300.0]
+
+// How far down it wants a level, in dB: a soft knee 4 dB wide, the threshold lower
+// the gentler the ratio, and never more than the range.
+glue_target(d: Device, level: float) -> float {
+    ratio = RATIOS[choice(d, "ratio")]
+    over = level - val(d, "threshold") + 3.0 * (10.0 - ratio) / 8.0
+    if over <= -2.0 { return 0.0 }
+    slope = 1.0 / ratio - 1.0
+    want = slope * over
+    if over < 2.0 { want = slope * (over + 2.0) * (over + 2.0) / 8.0 }
+    return math.max_float(want, -val(d, "range"))
+}
+
+glue(d: Device, z: float[], dl: float[], dr: float[], l: float[], b: float[], n: int, now: Now) {
+    rate = now.rate
+    up = pole(ATTACKS[choice(d, "attack")], rate)
+    way = choice(d, "release")
+    down = pole(RELEASES[way], rate)
+    slow_up = pole(150.0, rate)
+    slow_down = pole(1200.0, rate)
+    cut = CUTS[choice(d, "sc_hpf")]
+    makeup = gain_of(val(d, "makeup"))
+    mix = val(d, "mix") / 100.0
+    color = val(d, "color") / 100.0
+    out = gain_of(val(d, "output_gain"))
+    first = fresh(z)
+    if first { dsp.over_design(z, 16) }
+    set(z, 1, makeup, first)
+    set(z, 2, mix, first)
+    set(z, 3, color, first)
+    set(z, 4, out, first)
+    float[] c = make([]float, 5)
+    float[] eq = dl[GLUE_LINE..GLUE_LINE + 9]        // the detector's high-pass, and what it remembers
+    if cut > 0.0 { dsp.biquad_pass(eq, 0, cut, true, rate) } else { for (i = 0; i < 9; i++) { eq[i] = 0.0 }  eq[0] = 1.0 }
+    a = pole(20.0, rate)
+    w = z[7] as int
+    for (i = 0; i < n; i++) {
+        x = _loudest(dsp.biquad(eq, 0, 5, l[i]), dsp.biquad(eq, 0, 7, b[i]))
+        want = glue_target(d, db_of(x))
+        k = down
+        if want < z[5] { k = up }
+        g = glide(z, 5, want, k)
+        if way == 4 {                   // Auto: of a quick way back and a slow one, the deeper
+            k = slow_down
+            if want < z[6] { k = slow_up }
+            g = math.min_float(g, glide(z, 6, want, k))
+        }
+        turn = gain_of(g)
+        put(dl, 0, GLUE_LINE, w, l[i])
+        w = put(dr, 0, GLUE_LINE, w, b[i])
+        _colour(c, glide(z, 3, color, a))
+        lo, hi = dsp.twice(z, 16, 0, l[i] * turn)
+        wl = dsp.once(z, 16, 0, _coloured(c, lo), _coloured(c, hi))
+        lo, hi = dsp.twice(z, 16, 1, b[i] * turn)
+        wr = dsp.once(z, 16, 1, _coloured(c, lo), _coloured(c, hi))
+        from = (w - GLUE_LATE + GLUE_LINE) % GLUE_LINE
+        mk = glide(z, 1, makeup, a)
+        m = glide(z, 2, mix, a)
+        o = glide(z, 4, out, a)
+        l[i] = blend(dl[from], wl * mk, m) * o
+        b[i] = blend(dr[from], wr * mk, m) * o
+    }
+    z[7] = w * 1.0
+}
+
+// A lopsided curve that leaves quiet sound as loud as it was: the amount, the
+// drive, the bias and its tanh, and what evens it out. Worked out again only as
+// the amount moves.
+_colour(c: float[], amount: float) {
+    if c[1] != 0.0 && math.abs_float(c[0] - amount) < 0.000001 { return }
+    c[0] = amount
+    c[1] = 1.0 + amount
+    c[2] = 0.2 * amount
+    c[3] = dsp.tanh_(c[2])
+    c[4] = 1.0 / (c[1] * (1.0 - c[3] * c[3]))
+}
+_coloured(c: float[], x: float) -> float {
+    if c[0] == 0.0 { return x }
+    return x + c[0] * ((dsp.tanh_(c[1] * x + c[2]) - c[3]) * c[4] - x)
+}
+
+// ── Transient shaper ───────────────────────────────────────────────────────
+// How far the loudness is above a copy of it that rises slowly says "a hit is
+// beginning"; how far a copy that falls slowly is above it, "a hit is dying away".
+
+const TRANSIENT_Z: int = 526
+
+// Straight to the knee, then bending to the ceiling.
+soft_clip(x: float, knee: float, ceiling: float) -> float {
+    a = math.abs_float(x)
+    if a <= knee { return x }
+    s = ceiling - knee
+    y = knee + s * dsp.tanh_((a - knee) / s)
+    if x < 0.0 { return -y }
+    return y
+}
+
+transient(d: Device, z: float[], l: float[], b: float[], n: int, now: Now) {
+    rate = now.rate
+    sense = val(d, "sensitivity") / 100.0
+    k = math.pow(2.0, (sense - 0.5) * 2.4)
+    floor = gain_of(-50.0 - 40.0 * sense)
+    ka = 0.5 * k * val(d, "attack") / 100.0
+    ks = 0.6 * k * val(d, "sustain") / 100.0
+    ms = val(d, "sustain_time")
+    if ms >= 1999.0 { ms = 10000.0 }     // the whole of the tail
+    slow = pole(val(d, "attack_time"), rate)
+    long_ = pole(ms, rate)
+    rise = pole(0.3, rate)
+    fall = pole(40.0, rate)
+    soft = pole(0.5, rate)
+    mix = val(d, "mix") / 100.0
+    out = gain_of(val(d, "output_gain"))
+    clip = on(d, "clip")
+    first = fresh(z)
+    if first { dsp.over_design(z, 16) }
+    set(z, 1, mix, first)
+    set(z, 2, out, first)
+    for (i = 3; i < 6; i++) { set(z, i, floor, first) }    // at rest: the first frame is no hit
+    a = pole(20.0, rate)
+    for (i = 0; i < n; i++) {
+        x = math.max_float(floor, _loudest(l[i], b[i]))
+        r = fall
+        if x > z[3] { r = rise }
+        env = glide(z, 3, x, r)
+        if env < z[4] { z[4] = env } else { glide(z, 4, env, slow) }
+        if env > z[5] { z[5] = env } else { glide(z, 5, env, long_) }
+        want = 0.0
+        if ka != 0.0 { want = ka * math.min_float(db_of(env / z[4]), 24.0) }
+        if ks != 0.0 { want = want + ks * math.min_float(db_of(z[5] / env), 30.0) }
+        g = gain_of(glide(z, 6, dsp.clamp(want, -30.0, 24.0), soft))
+        m = glide(z, 1, mix, a)
+        o = glide(z, 2, out, a)
+        l[i] = _clipped(z, 0, blend(l[i], l[i] * g, m) * o, clip)
+        b[i] = _clipped(z, 1, blend(b[i], b[i] * g, m) * o, clip)
+    }
+}
+
+// Through the oversampler clipped or not, so that switching it moves nothing in time.
+_clipped(z: float[], ch: int, x: float, clip: bool) -> float {
+    lo, hi = dsp.twice(z, 16, ch, x)
+    if clip { lo = soft_clip(lo, 0.85, 1.0)  hi = soft_clip(hi, 0.85, 1.0) }
+    return dsp.once(z, 16, ch, lo, hi)
+}

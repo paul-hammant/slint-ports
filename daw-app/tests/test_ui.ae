@@ -28,6 +28,7 @@ import std.spec
 import std.string
 import ui.auto
 import ui.bottom (bottom_panel)
+import ui.device_face (curve)
 import ui.browser (browser, FileRow)
 import ui.header (header)
 import ui.session
@@ -501,6 +502,61 @@ main() {
             press(b, "Remove Utility")
             spec.assert_eq(st.doc.project.tracks[0].devices.len, 1, "one left")
         }
+        spec.it("are all there to add, each with a card of its own") callback {
+            for (k = 0; k < devices.DEVICE_COUNT; k++) {
+                st = fresh()
+                b = show_bottom(st)
+                name = devices.name_of(k)
+                press(b, "Add ${name}")
+                d = st.doc.project.tracks[0].devices[0]
+                spec.assert_str_eq(d.kind, devices.kind_of(k), "added")
+                spec.assert_true(has_touch(b, "Remove ${name}"), "${name}'s card")
+                for (i = 0; i < devices.param_count(k); i++) {
+                    r = devices.param_at(k, i)
+                    first = "${name} ${r.label}"
+                    there = has_touch(b, first) || has_touch(b, "${first} ${devices.choice_text(r, 0)}")
+                    if devices.applies(d, r) { spec.assert_true(there, first) }
+                }
+            }
+        }
+        spec.it("pick from a menu what there are many of, and show the dials that count") callback {
+            st = fresh()
+            b = show_bottom(st)
+            m = show_menu(st)
+            press(b, "Add Reverb")
+            press(b, "Reverb Mode")
+            press(m, "Menu Shimmer")
+            near(model.param_value(st.doc.project.tracks[0].devices[0], "mode2", 0.0), 4.0, 0.001, "chosen")
+            spec.assert_true(has_touch(b, "Reverb Shimmer") && !has_touch(b, "Reverb Size"), "a shimmer has one, and no size")
+            studio.undo(st)
+            spec.assert_true(!has_touch(b, "Reverb Shimmer") && has_touch(b, "Reverb Size"), "and a hall the other way")
+        }
+        spec.it("swap a rate in Hertz for one in notes when they follow the song") callback {
+            st = fresh()
+            b = show_bottom(st)
+            press(b, "Add Tremolo")
+            spec.assert_true(shows(b, "5 Hz"), "free")
+            press(b, "Tremolo Timebase Sync")
+            spec.assert_true(shows(b, "1/4") && !shows(b, "5 Hz"), "a quarter note")
+        }
+        spec.it("draw what they do") callback {
+            for (k = 0; k < devices.DEVICE_COUNT; k++) {
+                for (i = 0; i < devices.param_count(k); i++) {
+                    r = devices.param_at(k, i)
+                    for v in [r.lo, r.hi] {
+                        d = devices.new_device(1, k)
+                        d.params[i].value = v
+                        ok = true
+                        for (u = 0.0; u <= 1.0; u = u + 0.05) { c = curve(d, u)  if !(c >= 0.0 && c <= 1.0) { ok = false } }
+                        spec.assert_true(ok, "${d.name}, ${r.label} at ${v}: in its frame")
+                    }
+                }
+            }
+            d = devices.new_device(1, devices.find("limiter"))
+            d.params[0].value = -9.0
+            near(curve(d, 0.5), 0.5, 0.001, "as loud as it came")
+            near(curve(d, 1.0), 0.75, 0.001, "and no louder than the ceiling")
+        }
         spec.it("shape the synth of an instrument track") callback {
             st = fresh()
             b = show_bottom(st)
@@ -558,6 +614,10 @@ main() {
             press(s, "Effects")
             refresh(s)
             spec.assert_true(shows(s, "Delay") && shows(s, "Compressor"), "all of them")
+            wheel(s, "Limiter, on the selected track", 0.0, 20.0)
+            refresh(s)
+            _x, y, _w, _h = touch_box(s, "Pitch Shifter, on the selected track")
+            spec.assert_true(y > 85.0 && y < 380.0, "down to the last: ${y}")
             st.search = "comp"
             refresh(s)
             spec.assert_false(shows(s, "Delay"), "not that one")

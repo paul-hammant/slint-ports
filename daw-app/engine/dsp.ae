@@ -1,0 +1,365 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// dsp.ae: what the devices are built of. Everything a part remembers is in
+// floats the caller owns: `z` and where in it the part's own begin.
+
+exports (
+    Now, TAU, val, on, choice, fresh, set, glide, pole, gain_of, db_of, blend, clamp, tanh_, wrap,
+    tap, tap_between, put, svf_design, svf, onepole, onepole_gain, shelf, biquad_pass, biquad, half_design, half_up, half_down, HALF_LONG, HALF_SHORT, OVER_SIZE,
+    over_design, twice, once, four_times, once_of_four, peak_design, true_peak, PEAK_SIZE, division_quarters,
+    lfo_begin, lfo_tick, random, mix_gains
+)
+
+import core.model
+import core.model (Device)
+import std.math
+
+const TAU: float = 6.283185307179586
+
+// Where the song is as a device is given its frames: `beat` in quarter notes at
+// the first of them.
+struct Now { rate: float  bpm: float  beat: float  playing: bool }
+
+// ── Parameters ─────────────────────────────────────────────────────────────
+
+val(d: Device, id: string) -> float { return model.param_value(d, id, 0.0) }
+on(d: Device, id: string) -> bool { return model.param_value(d, id, 0.0) >= 0.5 }
+choice(d: Device, id: string) -> int { return (model.param_value(d, id, 0.0) + 0.5) as int }
+
+// ── Numbers ────────────────────────────────────────────────────────────────
+
+clamp(v: float, lo: float, hi: float) -> float {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    return v
+}
+wrap(p: float) -> float { return p - math.floor(p) }
+gain_of(db: float) -> float { return math.exp(db * 0.11512925464970229) }
+db_of(g: float) -> float {
+    if g > 0.000001 { return 8.685889638065035 * math.log(g) }
+    return -120.0
+}
+blend(dry: float, wet: float, mix: float) -> float { return dry + (wet - dry) * mix }
+
+tanh_(x: float) -> float {
+    if x > 10.0 { return 1.0 }
+    if x < -10.0 { return -1.0 }
+    e = math.exp(2.0 * x)
+    return (e - 1.0) / (e + 1.0)
+}
+
+// Dry and wet at equal power, for signals as alike as `alike`.
+mix_gains(mix: float, alike: float) -> (float, float) {
+    d = 1.0 - mix
+    n = math.sqrt(d * d + mix * mix + 2.0 * mix * d * alike)
+    return d / n, mix / n
+}
+
+// The next of a run of numbers in -1..1 that looks like chance, and is the same
+// every time: the state is in z[at].
+random(z: float[], at: int) -> float {
+    long s = z[at] as long
+    s = (s * 1664525 + 1013904223) & 4294967295
+    z[at] = s * 1.0
+    return (s >> 8) / 8388608.0 - 1.0
+}
+
+// ── Values that move smoothly ──────────────────────────────────────────────
+
+// What is left after one frame of a distance closed in `ms`.
+pole(ms: float, rate: float) -> float {
+    if ms <= 0.0 { return 0.0 }
+    return math.exp(-1000.0 / (ms * rate))
+}
+
+// Whether this is the first a device is asked for: z[0] is kept for it.
+fresh(z: float[]) -> bool {
+    if z[0] != 0.0 { return false }
+    z[0] = 1.0
+    return true
+}
+set(z: float[], at: int, v: float, first: bool) { if first { z[at] = v } }
+glide(z: float[], at: int, to: float, a: float) -> float {
+    v = to + a * (z[at] - to)
+    z[at] = v
+    return v
+}
+
+// ── Delay lines ────────────────────────────────────────────────────────────
+// A ring of `len` in `xs` from `base`; `w` is where its newest is.
+
+put(xs: float[], base: int, len: int, w: int, x: float) -> int {
+    n = w + 1
+    if n >= len { n = 0 }
+    xs[base + n] = x
+    return n
+}
+
+// `d` frames before the newest, on a curve through the four around it.
+tap(xs: float[], base: int, len: int, w: int, d: float) -> float {
+    back = clamp(d, 1.0, len - 3.0)
+    n = back as int
+    f = back - n
+    i = w - n
+    if i < 0 { i = i + len }
+    a = i + 1
+    if a >= len { a = 0 }
+    c = i - 1
+    if c < 0 { c = c + len }
+    e = c - 1
+    if e < 0 { e = e + len }
+    ym = xs[base + a]
+    y0 = xs[base + i]
+    y1 = xs[base + c]
+    y2 = xs[base + e]
+    c1 = 0.5 * (y1 - ym)
+    c2 = ym - 2.5 * y0 + 2.0 * y1 - 0.5 * y2
+    c3 = 0.5 * (y2 - ym) + 1.5 * (y0 - y1)
+    return ((c3 * f + c2) * f + c1) * f + y0
+}
+
+// The same on a straight line, and right up to the newest.
+tap_between(xs: float[], base: int, len: int, w: int, d: float) -> float {
+    back = clamp(d, 0.0, len - 2.0)
+    n = back as int
+    f = back - n
+    i = w - n
+    if i < 0 { i = i + len }
+    c = i - 1
+    if c < 0 { c = c + len }
+    y0 = xs[base + i]
+    return y0 + f * (xs[base + c] - y0)
+}
+
+// ── Filters ────────────────────────────────────────────────────────────────
+
+// A state-variable filter's three gains.
+svf_design(hz: float, k: float, rate: float) -> (float, float, float) {
+    g = math.tan(TAU / 2.0 * clamp(hz, 1.0, rate * 0.49) / rate)
+    a1 = 1.0 / (1.0 + g * (g + k))
+    return a1, g * a1, g * g * a1
+}
+
+// One frame of it: the band and the low part. Two floats of `z`.
+svf(z: float[], at: int, x: float, a1: float, a2: float, a3: float) -> (float, float) {
+    s1 = z[at]
+    s2 = z[at + 1]
+    v3 = x - s2
+    v1 = a1 * s1 + a2 * v3
+    v2 = s2 + a2 * s1 + a3 * v3
+    z[at] = 2.0 * v1 - s1
+    z[at + 1] = 2.0 * v2 - s2
+    return v1, v2
+}
+
+// A one-pole low-pass; what it leaves out is the high-pass. One float.
+onepole_gain(hz: float, rate: float) -> float {
+    w = math.tan(TAU / 2.0 * clamp(hz, 0.1, rate * 0.49) / rate)
+    return w / (1.0 + w)
+}
+onepole(z: float[], at: int, x: float, g: float) -> float {
+    v = g * (x - z[at])
+    y = v + z[at]
+    z[at] = y + v
+    return y
+}
+
+// A biquad's five coefficients at z[at..at + 5): a Butterworth low- or high-pass,
+biquad_pass(z: float[], at: int, hz: float, high: bool, rate: float) {
+    w = TAU * clamp(hz, 1.0, rate * 0.45) / rate
+    c = math.cos(w)
+    a = math.sin(w) * 0.7071067811865476
+    n = 1.0 / (1.0 + a)
+    top = 1.0 - c
+    if high { top = 1.0 + c }
+    z[at] = top * 0.5 * n
+    z[at + 1] = top * n
+    if high { z[at + 1] = -top * n }
+    z[at + 2] = z[at]
+    z[at + 3] = -2.0 * c * n
+    z[at + 4] = (1.0 - a) * n
+}
+
+// or a shelf of `db` below (or above) a frequency.
+shelf(z: float[], at: int, hz: float, db: float, high: bool, rate: float) {
+    w = TAU * clamp(hz, 1.0, rate * 0.45) / rate
+    c = math.cos(w)
+    if high { c = -c }
+    g = math.exp(db * 0.05756462732485115)
+    s = 2.0 * math.sqrt(g) * math.sin(w) * 0.7071067811865476
+    n = 1.0 / ((g + 1.0) + (g - 1.0) * c + s)
+    z[at] = g * ((g + 1.0) - (g - 1.0) * c + s) * n
+    z[at + 1] = 2.0 * g * ((g - 1.0) - (g + 1.0) * c) * n
+    z[at + 2] = g * ((g + 1.0) - (g - 1.0) * c - s) * n
+    z[at + 3] = -2.0 * ((g - 1.0) + (g + 1.0) * c) * n
+    z[at + 4] = ((g + 1.0) + (g - 1.0) * c - s) * n
+    if high { z[at + 1] = -z[at + 1]  z[at + 3] = -z[at + 3] }
+}
+
+// One frame: coefficients at `c`, two floats of state at `s`.
+biquad(z: float[], c: int, s: int, x: float) -> float {
+    y = z[c] * x + z[s]
+    z[s] = z[c + 1] * x - z[c + 3] * y + z[s + 1]
+    z[s + 1] = z[c + 2] * x - z[c + 4] * y
+    return y
+}
+
+// ── Oversampling ───────────────────────────────────────────────────────────
+// A curve that bends a wave makes harmonics above what the rate can hold, and
+// they fold back as noise; so it is run at two or four times the rate. A stage
+// is a linear-phase half-band filter with `m` odd taps, m even: there and back
+// it delays by m frames.
+
+const HALF_LONG: int = 32
+const HALF_SHORT: int = 16
+// Both stages' coefficients, and their state for two channels.
+const OVER_SIZE: int = 510
+
+_bessel(v: float) -> float {
+    s = 1.0
+    t = 1.0
+    for (k = 1; k < 40; k++) { h = v / (2.0 * k)  t = t * h * h  s = s + t }
+    return s
+}
+_kaiser(x: float, beta: float) -> float { return _bessel(beta * math.sqrt(math.max_float(0.0, 1.0 - x * x))) / _bessel(beta) }
+
+// The m taps and the middle one, at z[at..at + m + 1).
+half_design(z: float[], at: int, m: int, beta: float) {
+    sum = 0.5
+    for (j = 0; j < m; j++) {
+        n = 2.0 * j - (m - 1)
+        v = math.sin(TAU / 4.0 * n) / (TAU / 2.0 * n) * _kaiser(n / (m + 1), beta)
+        z[at + j] = v
+        sum = sum + v
+    }
+    for (j = 0; j < m; j++) { z[at + j] = z[at + j] / sum }
+    z[at + m] = 0.5 / sum
+}
+
+// A stage's state is 5m + 4 floats: what came in, twice over so that it is read
+// in one run, then the odd and the even of what goes out, then where each is.
+half_up(z: float[], c: int, s: int, m: int, x: float) -> (float, float) {
+    n = m + 1
+    w = z[s] as int
+    h = s + 3
+    z[h + w] = x
+    z[h + w + n] = x
+    w = w + 1
+    if w == n { w = 0 }
+    z[s] = w * 1.0
+    acc = 0.0
+    last = h + w + n - 2
+    for (j = 0; j < m; j++) { acc = acc + z[c + j] * z[last - j] }
+    return 2.0 * acc, 2.0 * z[c + m] * z[h + w + n - 1 - m / 2]
+}
+
+half_down(z: float[], c: int, s: int, m: int, a: float, b: float) -> float {
+    w = z[s + 1] as int
+    h = s + 3 + 2 * (m + 1)
+    z[h + w] = a
+    z[h + w + m] = a
+    w = w + 1
+    if w == m { w = 0 }
+    z[s + 1] = w * 1.0
+    e = z[s + 2] as int
+    g = h + 2 * m
+    z[g + e] = b
+    e = e + 1
+    if e == m / 2 + 1 { e = 0 }
+    z[s + 2] = e * 1.0
+    acc = 0.0
+    last = h + w + m - 1
+    for (j = 0; j < m; j++) { acc = acc + z[c + j] * z[last - j] }
+    return acc + z[c + m] * z[g + e]
+}
+
+over_design(z: float[], at: int) {
+    half_design(z, at, HALF_LONG, 10.0)
+    half_design(z, at + 33, HALF_SHORT, 9.0)
+}
+
+// One frame of channel `ch` as two, and two as one: 32 frames late in all.
+twice(z: float[], at: int, ch: int, x: float) -> (float, float) { return half_up(z, at, at + 50 + ch * 152, HALF_LONG, x) }
+once(z: float[], at: int, ch: int, a: float, b: float) -> float { return half_down(z, at, at + 50 + ch * 152, HALF_LONG, a, b) }
+
+// The same by four, 40 late; the four are in `out`.
+four_times(z: float[], at: int, ch: int, x: float, out: float[]) {
+    a, b = twice(z, at, ch, x)
+    s = at + 354 + ch * 78
+    p, q = half_up(z, at + 33, s, HALF_SHORT, a)
+    out[0] = p
+    out[1] = q
+    p, q = half_up(z, at + 33, s, HALF_SHORT, b)
+    out[2] = p
+    out[3] = q
+}
+once_of_four(z: float[], at: int, ch: int, xs: float[]) -> float {
+    s = at + 354 + ch * 78
+    a = half_down(z, at + 33, s, HALF_SHORT, xs[0], xs[1])
+    b = half_down(z, at + 33, s, HALF_SHORT, xs[2], xs[3])
+    return once(z, at, ch, a, b)
+}
+
+// ── The peak between samples ───────────────────────────────────────────────
+// 48 taps in four phases, and 24 floats and a place for each of two channels.
+
+const PEAK_SIZE: int = 98
+
+peak_design(z: float[], at: int) {
+    for (i = 0; i < 48; i++) {
+        t = (i - 23.5) / 4.0
+        z[at + (i % 4) * 12 + i / 4] = math.sin(TAU / 2.0 * t) / (TAU / 2.0 * t) * _kaiser((i - 23.5) / 24.5, 7.0)
+    }
+    for (p = 0; p < 4; p++) {
+        sum = 0.0
+        for (k = 0; k < 12; k++) { sum = sum + z[at + p * 12 + k] }
+        for (k = 0; k < 12; k++) { z[at + p * 12 + k] = z[at + p * 12 + k] / sum }
+    }
+}
+
+// The loudest the wave gets about the sample six back, on the samples and between.
+true_peak(z: float[], at: int, ch: int, x: float) -> float {
+    s = at + 48 + ch * 25
+    w = z[s + 24] as int
+    z[s + w] = x
+    z[s + w + 12] = x
+    w = w + 1
+    if w == 12 { w = 0 }
+    z[s + 24] = w * 1.0
+    h = s + w
+    top = math.max_float(math.abs_float(z[h + 5]), math.abs_float(z[h + 6]))
+    for (p = 0; p < 4; p++) {
+        acc = 0.0
+        for (k = 0; k < 12; k++) { acc = acc + z[at + p * 12 + 11 - k] * z[h + k] }
+        top = math.max_float(top, math.abs_float(acc))
+    }
+    return top
+}
+
+// ── The slow wave of a modulation ──────────────────────────────────────────
+
+const DIVISIONS[] = [32.0, 16.0, 8.0, 4.0, 3.0, 2.0, 1.3333333333333333, 1.5, 1.0, 0.6666666666666666,
+    0.75, 0.5, 0.3333333333333333, 0.375, 0.25, 0.16666666666666666, 0.125, 0.09375, 0.0625, 0.041666666666666664]
+
+// How many quarter notes a "Rate Sync" value is.
+division_quarters(i: int) -> float { return DIVISIONS[i] }
+
+// Its cycles to a frame, from a device's rate, sync and rate_sync. Following the
+// song it is where the song is, so that it lands on the beat from anywhere.
+lfo_begin(d: Device, z: float[], at: int, now: Now) -> float {
+    if !on(d, "sync") { return val(d, "rate") / now.rate }
+    q = DIVISIONS[choice(d, "rate_sync")]
+    if now.playing { z[at] = wrap(now.beat / q) }
+    return now.bpm / 60.0 / q / now.rate
+}
+
+// The phase of this frame, 0 to 1, and on to the next.
+lfo_tick(z: float[], at: int, step: float) -> float {
+    p = z[at]
+    n = p + step
+    if n >= 1.0 { n = n - math.floor(n) }
+    z[at] = n
+    return p
+}

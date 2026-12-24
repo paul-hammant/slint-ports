@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// device_face.ae: the small picture on a device's card: what it does as it is
+// set, by the same laws as the sound: a curve from the level in to the level out,
+// a response over the frequencies, the wave that moves it, its echoes.
+
+exports ( face, curve )
+
+import core.model (Device)
+import engine.dynamics
+import engine.dsp
+import engine.dsp (val, on, choice, clamp)
+import engine.modulation
+import engine.tone
+import scenekit.scene (wash, line_at, tint)
+import std.math
+import ui.tokens
+
+const TAU: float = 6.283185307179586
+const STEPS: int = 96
+
+face(_ctx: ptr, d: Device, x: float, y: float, w: float, h: float, hex: int) {
+    wash(_ctx, x, y, w, h, 4.0, 0x17181b, 1.0)
+    line_at(_ctx, x + 4.0, y + h / 2.0, x + w - 4.0, y + h / 2.0, 0.5, tokens.WHITE, 0.08)
+    if d.kind == "delay" { _echoes(_ctx, val(d, "timeMs"), val(d, "feedback") / 100.0, x, y, w, h, hex)  return }
+    if d.kind == "reverb" { _tail(_ctx, d, x, y, w, h, hex)  return }
+    px = x
+    py = y
+    for (i = 0; i <= STEPS; i++) {
+        u = i * 1.0 / STEPS
+        nx = x + 4.0 + (w - 8.0) * u
+        ny = y + h - 5.0 - (h - 10.0) * curve(d, u)
+        if i > 0 { line_at(_ctx, px, py, nx, ny, 1.4, hex, 1.0) }
+        px = nx
+        py = ny
+    }
+}
+
+// Four seconds of them.
+_echoes(_ctx: ptr, ms: float, fb: float, x: float, y: float, w: float, h: float, hex: int) {
+    level = 1.0
+    for (t = 0.0; t < 4000.0; t = t + ms) {
+        bar = (h - 12.0) * level
+        tint(_ctx, x + 6.0 + (w - 12.0) * t / 4000.0, y + h - 6.0 - bar, 2.0, bar, hex, 0.95)
+        level = level * fb
+        if level < 0.02 || ms < 20.0 { return }
+    }
+}
+
+// The dry sound, the gap before the reverb, and four seconds of its going.
+_tail(_ctx: ptr, d: Device, x: float, y: float, w: float, h: float, hex: int) {
+    mix = val(d, "mix") / 100.0
+    if on(d, "dry") { tint(_ctx, x + 6.0, y + 6.0 + (h - 12.0) * mix, 2.0, (h - 12.0) * (1.0 - mix), tokens.WHITE, 0.6) }
+    before = val(d, "predelay") / 1000.0
+    for (i = 0; i < 60; i++) {
+        t = i / 15.0
+        // -60 dB is the bottom of the picture.
+        bar = (h - 12.0) * (1.0 - t / val(d, "decay")) * (0.3 + 0.7 * mix)
+        at = x + 9.0 + (w - 18.0) * (t + before) / 4.2
+        if bar > 0.5 { tint(_ctx, at, y + h - 6.0 - bar, 1.6, bar, hex, 0.9) }
+    }
+}
+
+// 0 at the foot to 1 at the top, over 0 to 1 across.
+curve(d: Device, u: float) -> float { return clamp(_curve(d, u), 0.0, 1.0) }
+
+// A level in, along a scale from `foot` dB up to 0, and a level out up it.
+_level(foot: float, db: float) -> float { return 1.0 - db / foot }
+
+// A gain on a scale 60 dB tall, unity at 0.62 of the way up it.
+_response(g: float) -> float { return 0.62 + dsp.db_of(g) / 60.0 }
+
+_curve(d: Device, u: float) -> float {
+    hz = 20.0 * math.pow(1000.0, u)
+    wave = math.sin(u * 2.0 * TAU)
+    if d.kind == "auto-filter" {
+        r = hz / val(d, "frequency")
+        re = 1.0 - r * r
+        im = r / (0.707 + val(d, "resonance") * 8.0)
+        den = math.sqrt(re * re + im * im)
+        mode = choice(d, "filter_type")
+        if mode == 1 { return _response(r * r / den) }
+        if mode == 2 { return _response(im / den) }
+        return _response(1.0 / den)
+    }
+    if d.kind == "distortion" { return 0.5 + 0.5 * dsp.tanh_((u * 2.0 - 1.0) * (1.0 + val(d, "drive") * 0.3)) }
+    if d.kind == "soft-clipper" {
+        g = dsp.gain_of(val(d, "input"))
+        c = dsp.gain_of(val(d, "ceiling"))
+        return 0.5 + 0.5 * c * tone.clip_curve(choice(d, "shape"), (u * 2.0 - 1.0) * g / c, val(d, "softness") / 100.0)
+    }
+    if d.kind == "bitcrusher" {
+        // One wave of 480 frames.
+        held = val(d, "downsample")
+        x = math.sin(TAU * math.floor(u * 480.0 / held) * held / 480.0)
+        steps = math.pow(2.0, val(d, "bitdepth") - 1.0)
+        plain = math.sin(TAU * u)
+        return 0.5 + 0.45 * dsp.blend(plain, math.floor(x * steps + 0.5) / steps, val(d, "mix") / 100.0)
+    }
+    if d.kind == "compressor" {
+        db = -60.0 + u * 60.0
+        over = math.max_float(0.0, db - val(d, "threshold"))
+        return _level(-60.0, db - over * (1.0 - 1.0 / val(d, "ratio")))
+    }
+    if d.kind == "limiter" { return _level(-36.0, math.min_float(-36.0 + u * 36.0 + val(d, "input_gain"), val(d, "ceiling"))) }
+    if d.kind == "gate" {
+        db = -80.0 + u * 80.0
+        return _level(-80.0, db + math.min_float(0.0, (db - val(d, "threshold")) * (val(d, "ratio") - 1.0)))
+    }
+    if d.kind == "glue-compressor" { db = -48.0 + u * 48.0  return _level(-48.0, db + dynamics.glue_target(d, db)) }
+    if d.kind == "transient-shaper" {
+        // A hit, and what is made of it.
+        if u < 0.08 { return 0.0 }
+        t = u - 0.08
+        hit = 1.0 + 0.7 * val(d, "attack") / 100.0 * math.exp(-t * 300.0 / val(d, "attack_time") / 2.0)
+        return 0.55 * hit * math.exp(-t * 4.0 * math.pow(3.0, -val(d, "sustain") / 100.0))
+    }
+    if d.kind == "tremolo" { return 0.05 + 0.9 * (1.0 - val(d, "mix") * val(d, "depth") / 10000.0 * (1.0 - modulation.tremolo_shape(choice(d, "shape"), 2.0 * u))) }
+    if d.kind == "autopanner" {
+        p = 4.0 * u + val(d, "phase") / 360.0
+        // Somewhere else each time round, as chance would have it.
+        held = 2.0 * dsp.wrap(math.floor(p) * 0.618) - 1.0
+        return 0.5 - 0.45 * val(d, "depth") / 100.0 * modulation.pan_shape(choice(d, "shape"), dsp.wrap(p), held)
+    }
+    if d.kind == "chorus" { return _comb(d, u * 2000.0 * (1.3 + val(d, "depth") / 2.0) / 1000.0, 0.0) }
+    if d.kind == "flanger" { return _comb(d, u * 4000.0 * (1.0 + val(d, "depth") / 2.0) / 1000.0, -0.15) }
+    if d.kind == "phaser" { return _comb(d, modulation.STAGES[choice(d, "stages")] * math.atan(hz / modulation.phaser_hz(0.0, 0.0)) / (TAU / 2.0), 0.2) }
+    if d.kind == "ring-mod" {
+        shape = choice(d, "modulator")
+        p = 3.0 * u
+        w = 2.0 * dsp.wrap(math.sin(math.floor(p * 8.0) * 12.9898) * 43758.5453) - 1.0
+        if shape < 4 { w = modulation.carrier(shape, dsp.wrap(p), 0.01) }
+        return 0.5 + 0.45 * modulation.bent(w, val(d, "rectify") / 100.0, val(d, "bias") / 100.0)
+    }
+    if d.kind == "widener" {
+        // How wide it is at each frequency: 400% at the top.
+        r = hz / val(d, "lowcut")
+        x = val(d, "mix") / 100.0
+        return (1.0 - x + x * val(d, "width2") / 100.0 * dsp.gain_of(val(d, "sidegain")) * r / math.sqrt(1.0 + r * r)) / 4.2
+    }
+    if d.kind == "dehummer" {
+        low = 20.0 * math.pow(50.0, u)
+        deep = dsp.gain_of(val(d, "depth"))
+        g = 1.0
+        for (k = 1; k <= choice(d, "num_harmonics"); k++) { g = g * (1.0 - (1.0 - deep) * _band(low / (val(d, "frequency") * k), val(d, "notch_width"))) }
+        return 0.9 + dsp.db_of(dsp.blend(1.0, g, val(d, "mix") / 100.0)) / 66.0
+    }
+    if d.kind == "deesser" {
+        g = (1.0 - dsp.gain_of(-val(d, "reduction"))) * _band(hz / val(d, "frequency"), val(d, "bandwidth"))
+        return 0.8 + dsp.db_of(1.0 - g * val(d, "mix") / 100.0) / 30.0
+    }
+    if d.kind == "pitch-shifter" { return 0.5 + 0.42 * math.sin(u * 2.0 * TAU * math.pow(2.0, (val(d, "semitones") + val(d, "cents") / 100.0) / 12.0)) }
+    return 0.5 + wave * 0.35 * dsp.gain_of(val(d, "gain"))
+}
+
+// How much of a band-pass is at `r` times its frequency.
+_band(r: float, q: float) -> float { x = q * (r - 1.0 / r)  return 1.0 / math.sqrt(1.0 + x * x) }
+
+// The dry sound with a copy that is `turns` round behind it, and its feedback.
+_comb(d: Device, turns: float, alike: float) -> float {
+    dry, wet = dsp.mix_gains(val(d, "mix") / 100.0, alike)
+    fb = val(d, "feedback") / 100.0
+    c = math.cos(TAU * turns)
+    s = -math.sin(TAU * turns)
+    // wet e / (1 - fb e), e the turn
+    den = (1.0 - fb * c) * (1.0 - fb * c) + fb * fb * s * s
+    re = dry + wet * (c - fb) / den
+    im = wet * s / den
+    return 0.7 + dsp.db_of(math.sqrt(re * re + im * im)) / 50.0
+}

@@ -1,0 +1,329 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// space.ae: the devices that give a sound somewhere to be: delay and reverb.
+
+exports ( delay, delay_line, reverb, reverb_line, REVERB_Z )
+
+import core.model (Device)
+import engine.dsp
+import engine.dsp (Now, TAU, val, on, choice, fresh, set, glide, pole, blend, put, tap_between)
+import engine.pitch
+import std.math
+
+const DELAY_SECONDS: int = 12
+
+delay_line(rate: float) -> int { return (rate * DELAY_SECONDS) as int + 1 }
+
+delay(d: Device, z: float[], dl: float[], dr: float[], l: float[], b: float[], n: int, now: Now) {
+    size = dl.len
+    back = (val(d, "timeMs") * now.rate / 1000.0) as int
+    if back < 1 { back = 1 }
+    if back >= size { back = size - 1 }
+    fb = val(d, "feedback") / 100.0 * 0.98
+    mix = val(d, "mix") / 100.0
+    w = val(d, "stereoWidth") / 100.0
+    at = z[0] as int
+    for (i = 0; i < n; i++) {
+        from = at - back
+        if from < 0 { from = from + size }
+        wl = dl[from]
+        wr = dr[from]
+        dl[at] = l[i] + wl * fb
+        dr[at] = b[i] + wr * fb
+        mid = (wl + wr) / 2.0
+        side = (wl - wr) / 2.0 * w
+        l[i] = blend(l[i], mid + side, mix)
+        b[i] = blend(b[i], mid - side, mix)
+        at = at + 1
+        if at == size { at = 0 }
+    }
+    z[0] = at * 1.0
+}
+
+// ── Reverb ─────────────────────────────────────────────────────────────────
+// Sixteen delays that feed each other, every one into all: what goes round loses
+// as much each time as takes the tail down 60 dB in the decay, and more of the
+// highs. Before them a few plain echoes and a chain of all-passes that smears
+// each sound over many frames.
+
+const LINES[] = [31.7, 37.1, 41.3, 43.9, 47.9, 53.3, 59.1, 61.7, 67.3, 71.9, 73.7, 79.3, 83.9, 89.1, 97.3, 101.9]
+const LOOPS[] = [1.3, 2.1, 1.7, 2.9, 1.1, 2.5, 3.3, 1.9, 2.3, 1.5, 3.1, 2.7, 1.2, 3.7, 2.2, 1.6]
+const SMEARS[] = [4.77, 3.59, 12.73, 9.31]
+const SHIFTS[] = [-12.0, -7.0, -5.0, -0.1, 0.1, 5.0, 7.0, 12.0, 19.0, 24.0]
+
+// What makes a mode: how the lines are scaled over Size, how loud the early
+// echoes are, the smearing before the lines and in them, how far and fast they
+// move, when the early echoes come, and how loud it all is.
+struct Mode { least: float  most: float  early: float  smear: float  loop: float  sway: float  hz: float  first: float  gap: float  gain: float }
+const MODES[] = [
+    Mode { least: 0.12, most: 0.50, early: 0.65, smear: 0.62, loop: 0.00, sway: 0.18, hz: 0.60, first: 0.060, gap: 0.0060, gain: 0.95 },
+    Mode { least: 0.35, most: 1.00, early: 0.42, smear: 0.66, loop: 0.00, sway: 0.45, hz: 0.45, first: 0.045, gap: 0.0120, gain: 0.85 },
+    Mode { least: 0.15, most: 0.48, early: 0.12, smear: 0.75, loop: 0.55, sway: 0.30, hz: 0.80, first: 0.005, gap: 0.0030, gain: 0.90 },
+    Mode { least: 0.20, most: 0.50, early: 0.00, smear: 0.50, loop: 0.00, sway: 0.40, hz: 0.50, first: 0.040, gap: 0.0220, gain: 0.85 },
+    Mode { least: 0.35, most: 1.00, early: 0.25, smear: 0.66, loop: 0.00, sway: 0.60, hz: 0.35, first: 0.000, gap: 0.0100, gain: 0.80 },
+    Mode { least: 0.40, most: 1.20, early: 0.10, smear: 0.60, loop: 0.45, sway: 1.20, hz: 0.25, first: 0.000, gap: 0.0015, gain: 0.80 }
+]
+const SPRING: int = 3
+const SHIMMER: int = 4
+const HAZE: int = 5
+
+// In z, after the few single ones: the damping and the wave of each line, the two
+// springs' chains, what the lines gave this frame, and this block's numbers.
+const DAMP: int = 16
+const WAVE: int = 32
+const CHAIN: int = 48                    // two sides of twelve stages of four
+const GAVE: int = 144
+const ECHO_AT: int = 160
+const ECHO_GAIN: int = 168
+const LONG: int = 176
+const KEEP: int = 192
+const DULL: int = 208
+const REVERB_Z: int = 224
+
+// A side's rings: the way in; then 21 alike that are written together: its eight
+// lines, their eight all-passes, the four of the way in, and its spring.
+const RINGS: int = 21
+_before(rate: float) -> int { return (rate * 0.5) as int }
+_ring(rate: float) -> int { return (rate * 0.132) as int + 8 }
+_window(rate: float) -> int { if rate > 60000.0 { return 2048 }  return 1024 }
+reverb_line(rate: float) -> int { return _before(rate) + RINGS * _ring(rate) + pitch.vocoder_size(_window(rate)) }
+
+// How much sooner than the middle a frequency dies, before Damping has its say.
+_law(hz: float) -> float { return 0.7213475204444817 * math.log(1.0 + (hz / 250.0) * (hz / 250.0)) }
+
+// Nearly a sine, for next to nothing.
+_sine(p: float) -> float {
+    x = p * 2.0 - 1.0
+    y = 4.0 * x * (1.0 - math.abs_float(x))
+    return -y * (0.775 + 0.225 * math.abs_float(y))
+}
+
+_squash(x: float) -> float {
+    c = dsp.clamp(x, -3.0, 3.0)
+    return c * (27.0 + c * c) / (27.0 + 9.0 * c * c)
+}
+
+// An all-pass on a ring whose newest is at `w`: this frame goes at `next`.
+_smear(xs: float[], base: int, size: int, w: int, next: int, x: float, d: float, g: float) -> float {
+    old = tap_between(xs, base, size, w, d - 1.0)
+    v = x + g * old
+    xs[base + next] = v
+    return old - g * v
+}
+
+// A spring's chain: twelve stages that hold back the low more than the high.
+_chain(z: float[], side: int, slot: int, x: float, a: float) -> float {
+    v = x
+    for (k = 0; k < 12; k++) {
+        s = CHAIN + side * 48 + k * 4 + slot
+        y = a * v + z[s] - a * z[s + 2]
+        z[s] = v
+        z[s + 2] = y
+        v = y
+    }
+    return v
+}
+
+// Every line into all of them, as loud together after as before.
+_mingle(z: float[]) {
+    span = 1
+    while span < 16 {
+        for (i = 0; i < 16; i = i + 2 * span) {
+            for (j = GAVE + i; j < GAVE + i + span; j++) {
+                p = z[j]
+                q = z[j + span]
+                z[j] = p + q
+                z[j + span] = p - q
+            }
+        }
+        span = span * 2
+    }
+    for (j = GAVE; j < GAVE + 16; j++) { z[j] = z[j] * 0.25 }
+}
+
+reverb(d: Device, z: float[], dl: float[], dr: float[], l: float[], b: float[], n: int, now: Now) {
+    rate = now.rate
+    kind = choice(d, "mode2")
+    md = MODES[kind]
+    size = val(d, "size") / 100.0
+    decay = val(d, "decay")
+    damping = val(d, "damping") / 100.0
+    before = val(d, "predelay") * rate / 1000.0
+    mix = val(d, "mix") / 100.0
+    width = val(d, "width") / 100.0
+    shimmer = val(d, "shimmer") / 100.0
+    haze = val(d, "diffusion") / 100.0
+    dry = on(d, "dry")
+    pre = _before(rate)
+    ring = _ring(rate)
+    win = _window(rate)
+    voc = pre + RINGS * ring
+    first = fresh(z)
+    if first { for (k = 0; k < 16; k++) { z[WAVE + k] = k / 16.0 }  pitch.vocoder_start(dl[voc..dl.len], win)  pitch.vocoder_start(dr[voc..dr.len], win) }
+    set(z, 1, mix, first)
+    set(z, 2, width, first)
+    set(z, 3, before, first)
+    a = pole(25.0, rate)
+
+    // After a silence longer than any tail there is nothing left to work out.
+    loud = false
+    for (i = 0; i < n; i++) { if math.abs_float(l[i]) > 0.000001 || math.abs_float(b[i]) > 0.000001 { loud = true } }
+    rings = 1.5 * decay + 0.6
+    if kind == SHIMMER { rings = 1.5 * decay * (1.0 + 3.0 * shimmer) + 0.6 }
+    if loud { z[6] = 0.0 } else { z[6] = z[6] + n }
+    if first && !loud { z[6] = rings * rate + 1.0  z[7] = 1.0 }
+    if z[6] > rings * rate {
+        if z[7] == 0.0 { _hush(z, dl, dr, pre, voc, win)  z[7] = 1.0 }
+        for (i = 0; i < n; i++) {
+            m = glide(z, 1, mix, a)
+            if !dry { m = 1.0 }
+            l[i] = l[i] * (1.0 - m)
+            b[i] = b[i] * (1.0 - m)
+        }
+        return
+    }
+    z[7] = 0.0
+
+    scale = md.least + (md.most - md.least) * size
+    higher = 1.0 + damping * (_law(rate / 2.0) - _law(1000.0)) * 0.85
+    for (k = 0; k < 16; k++) {
+        sec = LINES[k] * scale / 1000.0
+        z[LONG + k] = sec * rate
+        z[KEEP + k] = math.pow(10.0, -3.0 * sec / decay)
+        q = math.pow(10.0, -3.0 * sec * (higher - 1.0) / decay)
+        z[DULL + k] = (1.0 - q) / (1.0 + q)
+    }
+    for (k = 0; k < 8; k++) {
+        sec = md.first * (0.6 + size) / 1.1 + md.gap * math.pow(k + 1.0, 1.1) * (0.4 + 1.2 * size)
+        z[ECHO_AT + k] = sec * rate
+        g = md.early * math.pow(0.82, k * 1.0) * math.pow(10.0, -3.0 * sec / decay)
+        if k % 2 == 1 { g = -0.8 * g }
+        z[ECHO_GAIN + k] = g
+    }
+    sway = md.sway * val(d, "moddepth") / 100.0 * rate / 1000.0
+    step = md.hz * val(d, "modrate") / rate
+    loop_g = md.loop
+    smear_g = md.smear
+    smear_by = 0.6 + 0.6 * size
+    if kind == HAZE { loop_g = 0.35 + 0.35 * haze  smear_g = 0.45 + 0.3 * haze  smear_by = 1.0 + 5.0 * haze }
+    smear_by = smear_by * rate / 1000.0
+    coil = (28.0 + 38.0 * size) * rate / 1000.0
+    coil_g = math.pow(10.0, -3.0 * coil / rate / decay) * 0.98
+    bend = -0.55 - 0.15 * size
+    coil_lp = math.exp(-TAU * (4200.0 - 2600.0 * damping) / rate)
+    low = val(d, "lowcut2")
+    cut_low = math.exp(-TAU * low / rate)
+    cut_high = math.exp(-TAU * math.min_float(val(d, "highcut2"), 0.49 * rate) / rate)
+    shining = kind == SHIMMER && shimmer > 0.0
+    one = math.pow(2.0, SHIFTS[choice(d, "shift1")] / 12.0)
+    second = choice(d, "shift2")
+    two = 1.0
+    if second > 0 { two = math.pow(2.0, SHIFTS[second - 1] / 12.0) }
+    bed = 1.0
+    if kind == SPRING { bed = 0.3 }
+    gain = md.gain * 0.7
+    vl = dl[voc..dl.len]
+    vr = dr[voc..dr.len]
+    pw = z[4] as int
+    w = z[5] as int
+    for (i = 0; i < n; i++) {
+        put(dl, 0, pre, pw, l[i])
+        pw = put(dr, 0, pre, pw, b[i])
+        next = w + 1
+        if next == ring { next = 0 }
+        far = math.max_float(1.0, glide(z, 3, before, a)) + 1.0
+        il = dsp.tap(dl, 0, pre, pw, far)
+        ir = dsp.tap(dr, 0, pre, pw, far)
+        el = 0.0
+        er = 0.0
+        if md.early > 0.0 {
+            for (k = 0; k < 8; k = k + 2) {
+                el = el + z[ECHO_GAIN + k] * tap_between(dl, 0, pre, pw, far + z[ECHO_AT + k])
+                er = er + z[ECHO_GAIN + k] * tap_between(dr, 0, pre, pw, far + z[ECHO_AT + k] * 1.07)
+                el = el + z[ECHO_GAIN + k + 1] * tap_between(dr, 0, pre, pw, far + z[ECHO_AT + k + 1])
+                er = er + z[ECHO_GAIN + k + 1] * tap_between(dl, 0, pre, pw, far + z[ECHO_AT + k + 1] * 1.07)
+            }
+        }
+        if shining { s = z[8] * shimmer * 0.55  il = il + s  ir = ir + s }
+        for (k = 0; k < 4; k++) {
+            base = pre + (16 + k) * ring
+            il = _smear(dl, base, ring, w, next, il, SMEARS[k] * smear_by, smear_g)
+            ir = _smear(dr, base, ring, w, next, ir, SMEARS[k] * smear_by * 1.031, smear_g)
+        }
+        tl = 0.0
+        tr = 0.0
+        if kind == SPRING {
+            base = pre + 20 * ring
+            yl = glide(z, 14, tap_between(dl, base, ring, w, coil - 1.0), coil_lp)
+            yr = glide(z, 15, tap_between(dr, base, ring, w, coil * 1.137 - 1.0), coil_lp)
+            slot = next % 2
+            dl[base + next] = _chain(z, 0, slot, il + _squash(yl * coil_g), bend)
+            dr[base + next] = _chain(z, 1, slot, ir + _squash(yr * coil_g), bend)
+            tl = yl * 0.9
+            tr = yr * 0.9
+        }
+        for (k = 0; k < 16; k++) {
+            p = z[WAVE + k] + step * (1.0 + 0.07 * k)
+            if p >= 1.0 { p = p - 1.0 }
+            z[WAVE + k] = p
+            back = z[LONG + k] + sway * (1.0 + _sine(p)) + 1.0
+            y = 0.0
+            if k % 2 == 0 { y = tap_between(dl, pre + k / 2 * ring, ring, w, back) } else { y = tap_between(dr, pre + k / 2 * ring, ring, w, back) }
+            z[GAVE + k] = glide(z, DAMP + k, y, z[DULL + k]) * z[KEEP + k]
+        }
+        late_l = 0.0
+        late_r = 0.0
+        for (k = GAVE; k < GAVE + 16; k = k + 2) {
+            late_l = late_l + z[k] - z[k + 1] * 0.5
+            late_r = late_r + z[k + 1] - z[k] * 0.5
+        }
+        _mingle(z)
+        for (k = 0; k < 16; k = k + 2) {
+            g = 0.35
+            if k % 4 == 2 { g = -0.35 }
+            base = pre + k / 2 * ring
+            xl = z[GAVE + k] + il * g
+            xr = z[GAVE + k + 1] + ir * g
+            if loop_g > 0.0 {
+                xl = _smear(dl, base + 8 * ring, ring, w, next, xl, LOOPS[k] * rate / 1000.0, loop_g)
+                xr = _smear(dr, base + 8 * ring, ring, w, next, xr, LOOPS[k + 1] * rate / 1000.0, loop_g)
+            }
+            dl[base + next] = xl
+            dr[base + next] = xr
+        }
+        w = next
+        tl = (tl + bed * late_l * 0.35 + el) * gain
+        tr = (tr + bed * late_r * 0.35 + er) * gain
+        mid = 0.5 * (tl + tr)
+        if shining {
+            s = pitch.shift(vl, win, mid, one, false)
+            if second > 0 { s = 0.5 * (s + pitch.shift(vr, win, mid, two, false)) }
+            z[8] = _squash(s * 1.6) * 0.625
+        }
+        side = 0.5 * (tl - tr) * glide(z, 2, width, a)
+        tl = mid + side
+        tr = mid - side
+        if low > 20.02 { tl = tl - glide(z, 10, tl, cut_low)  tr = tr - glide(z, 11, tr, cut_low) }
+        tl = glide(z, 12, tl, cut_high)
+        tr = glide(z, 13, tr, cut_high)
+        m = glide(z, 1, mix, a)
+        left = 0.0
+        if dry { left = 1.0 - m }
+        l[i] = l[i] * left + tl * m
+        b[i] = b[i] * left + tr * m
+    }
+    z[4] = pw * 1.0
+    z[5] = w * 1.0
+}
+
+// All that was ringing, gone.
+_hush(z: float[], dl: float[], dr: float[], pre: int, voc: int, win: int) {
+    for (i = pre; i < dl.len; i++) { dl[i] = 0.0  dr[i] = 0.0 }
+    pitch.vocoder_start(dl[voc..dl.len], win)
+    pitch.vocoder_start(dr[voc..dr.len], win)
+    z[8] = 0.0
+    for (i = 10; i < WAVE; i++) { z[i] = 0.0 }
+    for (i = CHAIN; i < GAVE; i++) { z[i] = 0.0 }
+}
