@@ -5,21 +5,24 @@
 // prefs.ae: what is this computer's and not a song's: its microphone, the
 // keyboards not listened to, the count-in. A "name=value" to a line.
 
-exports ( Prefs, new_prefs, read, text, MOST_OFFSET )
+exports ( Prefs, new_prefs, read, text, MOST_OFFSET, CARDS )
 
 import core.taper
 import std.string
 
 const MOST_OFFSET: float = 100.0
+const CARDS[] = [3, 5, 10, 20]
+const CARD: int = 10
 
 struct Prefs {
     microphone: string   // its id, "" until one is chosen
     offset: float        // milliseconds a take is put earlier than reckoned
     bars: int            // counted in before a recording: 0, 1 or 2
+    card: int            // milliseconds the sound card takes at a time, one of CARDS
     deaf: string[]       // the ids of the keyboards switched off
 }
 
-new_prefs() -> *Prefs { p = heap.new(Prefs)  p.microphone = ""  return p }
+new_prefs() -> *Prefs { p = heap.new(Prefs)  p.microphone = ""  p.card = CARD  return p }
 
 read(s: string) -> *Prefs {
     p = new_prefs()
@@ -35,6 +38,7 @@ read(s: string) -> *Prefs {
             if k == "microphone" { p.microphone = v }
             if k == "keyboard-off" { p.deaf.push(v) }
             if k == "count-in" { n, bad = string.to_int(v)  if bad == "" && n >= 0 && n <= 2 { p.bars = n } }
+            if k == "card" { c, bad3 = string.to_int(v)  for ms in CARDS { if bad3 == "" && c == ms { p.card = ms } } }
             if k == "offset" { f, bad2 = string.to_float(v)  if bad2 == "" && f >= -MOST_OFFSET && f <= MOST_OFFSET { p.offset = f } }
         }
     }
@@ -42,7 +46,7 @@ read(s: string) -> *Prefs {
 }
 
 text(p: *Prefs) -> string {
-    out = "microphone=${p.microphone}\noffset=${taper.fixed(p.offset, 1)}\ncount-in=${p.bars}\n"
+    out = "microphone=${p.microphone}\noffset=${taper.fixed(p.offset, 1)}\ncount-in=${p.bars}\ncard=${p.card}\n"
     for id in p.deaf { out = "${out}keyboard-off=${id}\n" }
     return out
 }

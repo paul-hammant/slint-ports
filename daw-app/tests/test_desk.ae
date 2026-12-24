@@ -1,0 +1,254 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+//
+// The desk, between the window and the engine: that it always goes in and out by
+// the guard, that nothing slow is done inside, and that what it hands over is a
+// copy. Then with a true thread and a true mutex, both at it at once: run-tests.sh
+// has ThreadSanitizer watch that one where the compiler can.
+import core.demo
+import core.model
+import core.model (Project, TrackKind, Clip)
+import engine.desk
+import engine.desk (Desk, Guard)
+import engine.player
+import engine.recorder
+import engine.recorder (Reel)
+import engine.render
+import engine.runner
+import soundkit.keyboard
+import soundkit.keyboard (Keyboards, Port, Press)
+import soundkit.microphone (Input)
+import soundkit.speaker (Output)
+import soundkit.wav (Sound)
+import std.os
+import std.spec
+import std.sync
+
+const RATE: int = 48000
+const MS: long = 1000000
+
+// What was asked of the mocks, and how deep inside the guard it was.
+struct Calls { inside: int  deepest: int  entered: int  slow_inside: int  taped: int  ended: int  closed: int  held: int  thirsty: bool  presses: Press[]  given: int  read: int }
+
+calls() -> *Calls { return heap.new(Calls) }
+
+watching(c: *Calls) -> Guard {
+    return Guard {
+        enter: || { c.inside = c.inside + 1  c.entered = c.entered + 1  if c.inside > c.deepest { c.deepest = c.inside } },
+        leave: || { c.inside = c.inside - 1 }
+    }
+}
+_slow(c: *Calls) { if c.inside > 0 { c.slow_inside = c.slow_inside + 1 } }
+
+// A card with `held` frames to play; a thirsty one has played them by the next look.
+card(c: *Calls) -> Output {
+    return Output {
+        push: |_l: float[], _r: float[], n: int| { c.held = c.held + n  return n },
+        queued: || { n = c.held  if c.thirsty { c.held = 0 }  return n },
+        flush: || { c.held = 0 },
+        heard_at: |ns: long| { return ns * 48 / MS }
+    }
+}
+keys(c: *Calls) -> Keyboards {
+    return Keyboards {
+        scan: || { _slow(c)  Port[] out = []  out.push(Port { id: "k", name: "Keys" })  return out },
+        listen: |_i: int, _on: bool| { _slow(c)  return "" },
+        take: || { if c.given >= c.presses.len { return keyboard.no_press() }  c.given = c.given + 1  return c.presses[c.given - 1] }
+    }
+}
+mic(c: *Calls) -> Input {
+    return Input {
+        channels: 1,
+        read: |into: float[], n: int| { k = 0  while k < n && c.read > 0 { into[k] = 0.5  k = k + 1  c.read = c.read - 1 }  return k },
+        taken_at: |ns: long| { return ns * 48 / MS },
+        lost: || { long z = 0  return z },
+        close: || { _slow(c)  c.closed = c.closed + 1 }
+    }
+}
+desk_of(c: *Calls, p: *Project, g: @keep Guard) -> *Desk {
+    rec = recorder.new_recorder(|_t: ptr, _xs: float[], n: int| { _slow(c)  c.taped = c.taped + n }, |_t: ptr| { c.ended = c.ended + 1  return "" })
+    return desk.new_desk(player.new_player(render.new_renderer(RATE), card(c), keys(c), rec), p, g)
+}
+reel(track: long) -> Reel[] {
+    Reel[] out = []
+    float[] none_ = []
+    out.push(Reel { track: track, input: 0, stereo: false, path: "take ${track}.wav", tape: null, peaks: none_, top: 0.0 })
+    return out
+}
+armed() -> *Project {
+    p = model.default_project()
+    p.tracks[0].input = 0
+    p.tracks[0].arm = true
+    p.tracks[1].arm = true
+    return p
+}
+press_key(c: *Calls, pitch: int, velocity: int, ns: long) { c.presses.push(Press { any: true, msg: 0x90 | (pitch << 8) | (velocity << 16), ns: ns }) }
+
+// The mock keyboard is a plain list, so it is played under the guard.
+_play_key(d: *Desk, c: *Calls, pitch: int, velocity: int) { f = d.guard.enter  call(f)  press_key(c, pitch, velocity, os.now_monotonic_ns())  g = d.guard.leave  call(g) }
+_pushed(d: *Desk) -> long { f = d.guard.enter  call(f)  n = d.pl.at.pushed  g = d.guard.leave  call(g)  return n }
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "the desk") {
+        spec.it("goes in by the guard and out again, one deep, whatever is asked") callback {
+            c = calls()
+            p = armed()
+            d = desk_of(c, p, watching(c))
+            long[] tracks = []
+            tracks.push(p.tracks[1].id)
+            desk.score(d, p)
+            desk.set_microphone(d, mic(c))
+            desk.count_from(d, -960)
+            desk.record(d, reel(p.tracks[0].id), tracks, 0)
+            press_key(c, 60, 100, MS)
+            c.read = 480
+            desk.turn(d, 10 * MS)
+            spec.assert_true(desk.is_recording(d) && desk.records_notes(d) && desk.is_playing(d) && desk.listening(d), "all going")
+            _, _ = desk.heard(d, 10 * MS)
+            _, _ = desk.level_of(d, 0)
+            _ = desk.growth(d, p.tracks[0].id, 10 * MS, 0)
+            _ = desk.stop_recording(d, 0, 20 * MS, 0)
+            desk.set_click(d, !desk.click(d))
+            desk.play(d)
+            desk.toggle(d)
+            desk.stop(d)
+            desk.locate(d, 0)
+            desk.let_go(d)
+            _ = desk.playhead(d)
+            desk.close_microphone(d)
+            spec.assert_true(c.entered > 20, "each by it: ${c.entered}")
+            spec.assert_true(c.inside == 0 && c.deepest == 1, "and each out again")
+        }
+        spec.it("touches no disk and closes nothing while it is inside") callback {
+            c = calls()
+            p = armed()
+            d = desk_of(c, p, watching(c))
+            _ = desk.ports(d)
+            _ = desk.listen(d, 0, true)
+            desk.set_microphone(d, mic(c))
+            long[] none_ = []
+            desk.record(d, reel(p.tracks[0].id), none_, 0)
+            c.read = 960
+            desk.turn(d, 10 * MS)
+            spec.assert_eq(c.taped, 0, "heard, and not yet on the tape")
+            desk.put_on_tape(d)
+            spec.assert_eq(c.taped, 960, "until the window puts it there")
+            desk.set_microphone(d, mic(c))
+            desk.close_microphone(d)
+            desk.close_microphone(d)
+            spec.assert_eq(c.closed, 2, "each closed, once")
+            spec.assert_eq(c.slow_inside, 0, "none of it inside")
+        }
+        spec.it("loses no sound between the last look and the end") callback {
+            c = calls()
+            p = armed()
+            d = desk_of(c, p, desk.open_guard())
+            desk.set_microphone(d, mic(c))
+            long[] none_ = []
+            desk.record(d, reel(p.tracks[0].id), none_, 0)
+            c.read = 300
+            done = desk.stop_recording(d, 0, 10 * MS, 0)
+            spec.assert_true(c.taped == 300 && c.ended == 1, "on the tape before it is ended")
+            spec.assert_true(done.takes.len == 1 && done.takes[0].frames == 300, "and told")
+            spec.assert_false(desk.is_playing(d), "the song has stopped with it")
+        }
+        spec.it("plays the song as it was last told it, not as it is being edited") callback {
+            c = calls()
+            p = armed()
+            d = desk_of(c, p, desk.open_guard())
+            p.tracks[1].arm = false
+            p.tracks[0].arm = false
+            press_key(c, 60, 100, 0)
+            desk.turn(d, 0)
+            spec.assert_eq(d.pl.r.voices.len, 1, "still armed there")
+            desk.score(d, p)
+            press_key(c, 62, 100, 0)
+            desk.turn(d, 0)
+            spec.assert_eq(d.pl.r.voices.len, 1, "and then not")
+        }
+        spec.it("gives a recording so far as a copy") callback {
+            c = calls()
+            p = armed()
+            d = desk_of(c, p, desk.open_guard())
+            Reel[] none_ = []
+            long[] tracks = []
+            tracks.push(p.tracks[1].id)
+            desk.record(d, none_, tracks, 0)
+            press_key(c, 60, 100, 0)
+            desk.turn(d, 0)
+            g = desk.growth(d, p.tracks[1].id, 0, 0)
+            press_key(c, 60, 0, 0)
+            desk.turn(d, 0)
+            spec.assert_true(g.notes && !g.sound && g.events.len == 1, "as it was when asked")
+            spec.assert_eq(d.pl.rec.events.len, 2, "whatever came after")
+        }
+        spec.it("is wanted again soonest while something is played live") callback {
+            c = calls()
+            p = armed()
+            d = desk_of(c, p, desk.open_guard())
+            live = desk.turn(d, 0)
+            p.tracks[0].arm = false
+            p.tracks[1].arm = false
+            desk.score(d, p)
+            idle = desk.turn(d, 0)
+            desk.play(d)
+            playing = desk.turn(d, 0)
+            spec.assert_true(live < playing && playing < idle, "${live} < ${playing} < ${idle} ms")
+        }
+    }
+    spec.describe(fw, "the engine's thread") {
+        spec.it("turns by itself while the window edits, records and looks, until it is ended") callback {
+            c = calls()
+            c.thirsty = true
+            guard, err = desk.mutex_guard()
+            spec.assert_ok(err, "a mutex")
+            p = demo.demo_song()
+            p.tracks[3].arm = true
+            p.loop_on = true
+            p.loop_start = 0
+            p.loop_end = 240
+            d = desk_of(c, p, guard)
+            end_, bad = runner.start(d, || { return os.now_monotonic_ns() })
+            spec.assert_ok(bad, "a thread")
+            samples = make([]float, 48000)
+            snd = Sound { rate: RATE, channels: 1, frames: 48000, samples: samples }
+            desk.load_sound(d, 900, snd)
+            long[] rounds = []
+            rounds.push(0)
+            p.tracks[0].clips.push(Clip { id: 901, takes: rounds, asset: 900, name: "n${p.tracks.len}", start: 0, source_offset: 0, source_length: 48000, gain: 1.0, disabled: false })
+            seen = 0
+            for (round = 0; round < 5; round++) {
+                long[] tracks = []
+                tracks.push(p.tracks[3].id)
+                desk.record(d, reel(p.tracks[4].id), tracks, os.now_monotonic_ns())
+                // Without a pause, or the two would never meet.
+                for (i = 0; i < 150; i++) {
+                    p.tracks[i % p.tracks.len].gain = i / 150.0
+                    p.tracks[0].name = "Kick ${round} ${i}"
+                    desk.score(d, p)
+                    for t in p.tracks { _, _ = desk.level_of(d, t.id) }
+                    if snd.samples.len != 48000 { spec.assert_true(false, "its sound is still here") }
+                    desk.put_on_tape(d)
+                    // What it gave is still in hand when the next key goes down.
+                    g = desk.growth(d, p.tracks[3].id, os.now_monotonic_ns(), 0)
+                    if i % 10 == 0 {
+                        _play_key(d, c, 60 + i % 7, 100 * (i / 10 % 2))
+                        sleep(2)
+                    }
+                    seen = seen + g.events.len
+                }
+                done = desk.stop_recording(d, 0, os.now_monotonic_ns(), 0)
+                spec.assert_str_eq(done.takes[0].path, "take ${p.tracks[4].id}.wav", "whole")
+            }
+            call(end_)
+            call(end_)
+            long after_ = _pushed(d)
+            sleep(30)
+            spec.assert_true(after_ > 0, "it played")
+            spec.assert_eq_long(_pushed(d), after_, "and has ended")
+            spec.assert_true(seen > 0, "its notes were watched as they came")
+        }
+    }
+    return spec.run_summary(fw)
+}

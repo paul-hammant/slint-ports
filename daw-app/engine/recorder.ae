@@ -10,7 +10,7 @@
 // the gap between them is measured again and again and its mean taken, so that a
 // take is placed by the clocks and not by how promptly this looked.
 
-exports ( Recorder, Reel, Take, new_recorder, begin, hear, measure, note, played, finish, slipped, is_on, reel_peaks, PEAK )
+exports ( Recorder, Reel, Take, Wet, new_recorder, begin, hear, take_wet, put, measure, note, played, finish, slipped, is_on, reel_peaks, PEAK )
 
 import core.model
 import core.model (Project, Track)
@@ -21,6 +21,7 @@ import soundkit.speaker (Output)
 import soundkit.transport
 import soundkit.transport (Transport)
 
+const LOOK_NS: long = 8000000         // from one look at the clocks to the next
 const STRETCH: int = 64
 const PEAK: int = 512                // frames to one bar of the wave drawn meanwhile
 
@@ -31,10 +32,14 @@ struct Reel { track: long  input: int  stereo: bool  path: string  tape: ptr  pe
 // at, had the song run on without going round its loop.
 struct Take { track: long  path: string  start: long  frames: long  error: string }
 
+// Sound on its way to a tape. Whoever hears it must not wait for a disk.
+struct Wet { tape: ptr  xs: float[]  n: int }
+
 struct Recorder {
     on: bool
     sound: bool          // a microphone is being recorded
     reels: Reel[]
+    wet: Wet[]           // heard, and not yet on them
     write: fn            // |tape: ptr, xs: float[], n: int| { }
     end: fn              // |tape: ptr| -> string
     first: long          // the microphone's frame the tapes begin with
@@ -43,6 +48,7 @@ struct Recorder {
     pushed: long         // and how many the card had been pushed by then
     gap: float           // the card's frames ahead of the microphone's, added up
     looks: int
+    looked: long         // when the last was
     // One look is out by as much as the card asks for at a time, so its mean over
     // a stretch of them is what is watched: the first stretch and the last whole one.
     stretch: float
@@ -73,6 +79,7 @@ begin(r: *Recorder, reels: @keep Reel[], tracks: @keep long[], t: *Transport, fi
     r.frames = 0
     r.gap = 0.0
     r.looks = 0
+    r.looked = 0
     r.stretch = 0.0
     r.first_gap = 0.0
     r.last_gap = 0.0
@@ -81,10 +88,9 @@ begin(r: *Recorder, reels: @keep Reel[], tracks: @keep long[], t: *Transport, fi
     r.on = true
 }
 
-// `n` frames off the microphone, `ch` wide.
+// `n` frames off the microphone, `ch` wide: kept until they are put on the tapes.
 hear(r: *Recorder, xs: float[], n: int, ch: int) {
     if !r.on || !r.sound || n == 0 { return }
-    w = r.write
     for (k = 0; k < r.reels.len; k++) {
         q = r.reels[k]
         wide = 1
@@ -99,13 +105,24 @@ hear(r: *Recorder, xs: float[], n: int, ch: int) {
             if v > r.reels[k].top { r.reels[k].top = v }
             if (r.frames + i + 1) % PEAK == 0 { r.reels[k].peaks.push(r.reels[k].top)  r.reels[k].top = 0.0 }
         }
-        call(w, q.tape, own, n)
+        r.wet.push(Wet { tape: q.tape, xs: own, n: n })
     }
     r.frames = r.frames + n
 }
 
-// Look at both clocks at once. Neither says anything until it has started.
+// What has been heard and is on no tape yet, for `put`: in the order it came.
+take_wet(r: *Recorder) -> Wet[] {
+    out = r.wet
+    Wet[] none_ = []
+    r.wet = none_
+    return out
+}
+put(r: *Recorder, wet: Wet[]) { w = r.write  for x in wet { call(w, x.tape, x.xs, x.n) } }
+
+// Look at both clocks at once, now and then. Neither says anything until it has started.
 measure(r: *Recorder, t: *Transport, mic: Input, ns: long) {
+    if ns - r.looked < LOOK_NS { return }
+    r.looked = ns
     f = t.out.heard_at
     g = mic.taken_at
     long a = call(f, ns)
@@ -145,6 +162,7 @@ played(r: *Recorder, t: *Transport, ns: long, punch: long) -> (Played[], Pass) {
 finish(r: *Recorder, t: *Transport, late: long) -> Take[] {
     Take[] out = []
     r.on = false
+    put(r, take_wet(r))
     e = r.end
     gap = 0.0
     if r.looks > 0 { gap = r.gap / r.looks }

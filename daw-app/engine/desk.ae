@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// desk.ae: the engine as the window sees it. The engine runs on a thread of its
+// own (runner.ae), so that a window busy drawing does not hold the sound up; the
+// window asks it things, and tells it things, only here.
+//
+// Every function here goes in through the guard and out again, and is quick
+// while inside: no disk, no device opened or closed. What goes in is a copy, or
+// has been shared (see _shared); what comes out is a copy. So each function that
+// goes in leaves the work to another: all that one held is let go of before the
+// guard is.
+
+exports (
+    Desk, Guard, Growth, Finished, new_desk, turn, open_guard, mutex_guard,
+    score, play, stop, toggle, locate, count_from, is_playing, playhead, heard, listening,
+    frames_of, ticks_of, level_of, click, set_click, let_go, load_sound,
+    ports, listen, has_microphone, set_microphone, close_microphone, channels,
+    is_recording, records_notes, record, put_on_tape, stop_recording, growth
+)
+
+import core.model
+import core.model (Project)
+import core.takes (Played, Pass)
+import engine.player
+import engine.player (Player)
+import engine.recorder
+import engine.recorder (Reel, Take, Wet)
+import engine.render
+import soundkit.keyboard (Port)
+import soundkit.microphone (Input)
+import soundkit.transport
+import soundkit.wav (Sound)
+import std.sync
+
+// Two threads take turns between `enter` and `leave`.
+struct Guard { enter: fn  leave: fn }
+
+struct Desk {
+    pl: *Player          // these are touched inside the guard,
+    song: *Project       // and this, the engine's own copy
+    guard: Guard
+    rate: int            // and this never changes
+}
+
+// For when there is one thread, as in a test.
+open_guard() -> Guard { return Guard { enter: || { return }, leave: || { return } } }
+
+mutex_guard() -> Guard! {
+    m = sync.mutex_new()
+    if m == null { return open_guard(), "out of memory" }
+    return Guard { enter: || { sync.mutex_lock(m) }, leave: || { sync.mutex_unlock(m) } }
+}
+
+new_desk(pl: @keep *Player, p: *Project, guard: @keep Guard) -> *Desk {
+    d = heap.new(Desk)
+    d.pl = pl
+    d.guard = guard
+    d.rate = pl.r.rate
+    d.song = _own_copy(p)
+    return d
+}
+
+_in(d: *Desk) { f = d.guard.enter  call(f) }
+_out(d: *Desk) { f = d.guard.leave  call(f) }
+
+// ── The engine's side ──────────────────────────────────────────────────────
+
+const LIVE_WAIT: int = 1             // ms between two turns
+const PLAY_WAIT: int = 4
+const IDLE_WAIT: int = 10
+
+// One turn of the engine at `ns`: what came in is taken, what goes out topped up.
+// How many milliseconds it can wait for the next.
+turn(d: *Desk, ns: long) -> int { _in(d)  n = _turn(d, ns)  _out(d)  return n }
+_turn(d: *Desk, ns: long) -> int {
+    player.pump(d.pl, d.song, ns)
+    if player.listening(d.pl, d.song) || recorder.is_on(d.pl.rec) { return LIVE_WAIT }
+    if player.is_playing(d.pl) || d.pl.r.voices.len > 0 { return PLAY_WAIT }
+    return IDLE_WAIT
+}
+
+// ── What is handed over ────────────────────────────────────────────────────
+
+// How many hold a slice or a string is counted plainly while one thread has it,
+// and as threads need it once it is shared, with all that is inside it. To be
+// pushed into a slice is to be shared, so a copied track is, down to the names it
+// has in common with the window's; and so is to be captured by a closure, which
+// is all this is for.
+_shared(f: fn) { int _n = call(f) }
+
+_own_copy(p: *Project) -> *Project {
+    q = model.copy_project(p)
+    q.name = ""                      // and of these nothing is asked
+    q.assets = []
+    q.sections = []
+    return q
+}
+
+// The song as it is now. Edits are not heard until this is told of them.
+score(d: *Desk, p: *Project) {
+    q = _own_copy(p)
+    _in(d)
+    was = d.song
+    d.song = q
+    d.pl.song = q
+    _out(d)
+    heap.free(was)
+}
+
+load_sound(d: *Desk, asset: long, s: @keep Sound) {
+    _in(d)
+    render.load_sound(d.pl.r, asset, s)
+    _out(d)
+}
+
+// ── The transport ──────────────────────────────────────────────────────────
+
+play(d: *Desk) { _in(d)  player.play(d.pl)  _out(d) }
+stop(d: *Desk) { _in(d)  player.stop(d.pl)  _out(d) }
+toggle(d: *Desk) { _in(d)  player.toggle(d.pl)  _out(d) }
+locate(d: *Desk, tick: long) { _in(d)  player.locate(d.pl, d.song, tick)  _out(d) }
+count_from(d: *Desk, tick: long) { _in(d)  player.count_from(d.pl, d.song, tick)  _out(d) }
+is_playing(d: *Desk) -> bool { _in(d)  on = player.is_playing(d.pl)  _out(d)  return on }
+playhead(d: *Desk) -> long { _in(d)  at = player.position_ticks(d.pl, d.song)  _out(d)  return at }
+heard(d: *Desk, ns: long) -> (long, bool) { _in(d)  at, any = transport.heard(d.pl.at, ns)  _out(d)  return at, any }
+listening(d: *Desk) -> bool { _in(d)  on = player.listening(d.pl, d.song)  _out(d)  return on }
+
+// By the rate and the tempo alone: the window's own song will do.
+frames_of(d: *Desk, p: *Project, tick: long) -> long { return player.frames_of(d.pl, p, tick) }
+ticks_of(d: *Desk, p: *Project, frame: long) -> long { return player.ticks_of(d.pl, p, frame) }
+
+// ── The mix ────────────────────────────────────────────────────────────────
+
+level_of(d: *Desk, id: long) -> (float, float) { _in(d)  l, r = render.level_of(d.pl.r, id)  _out(d)  return l, r }
+click(d: *Desk) -> bool { _in(d)  on = d.pl.r.click  _out(d)  return on }
+set_click(d: *Desk, on: bool) { _in(d)  d.pl.r.click = on  _out(d) }
+let_go(d: *Desk) { _in(d)  render.let_go(d.pl.r)  _out(d) }
+
+// ── What it hears ──────────────────────────────────────────────────────────
+
+// Looking for keyboards takes a while, and has a lock of its own.
+ports(d: *Desk) -> Port[] { f = d.pl.keys.scan  Port[] out = call(f)  return out }
+listen(d: *Desk, i: int, on: bool) -> string { f = d.pl.keys.listen  string why = call(f, i, on)  return why }
+
+has_microphone(d: *Desk) -> bool { _in(d)  on = player.has_microphone(d.pl)  _out(d)  return on }
+channels(d: *Desk) -> int { _in(d)  n = d.pl.mic.channels  _out(d)  return n }
+
+// Instead of any there was, which is closed once the engine has let go of it.
+set_microphone(d: *Desk, mic: @keep Input) { _swap(d, mic, true) }
+close_microphone(d: *Desk) {
+    if !has_microphone(d) { return }
+    _swap(d, Input { channels: 0, read: || { return 0 }, taken_at: || { return 0 }, lost: || { return 0 }, close: || { return } }, false)
+}
+_swap(d: *Desk, mic: @keep Input, on: bool) {
+    _in(d)
+    was, had = player.swap_microphone(d.pl, mic, on)
+    _out(d)
+    if had { f = was.close  call(f) }
+}
+
+// ── Recording ──────────────────────────────────────────────────────────────
+
+is_recording(d: *Desk) -> bool { _in(d)  on = recorder.is_on(d.pl.rec)  _out(d)  return on }
+records_notes(d: *Desk) -> bool { _in(d)  on = recorder.is_on(d.pl.rec) && d.pl.rec.tracks.len > 0  _out(d)  return on }
+
+record(d: *Desk, reels: @keep Reel[], tracks: @keep long[], ns: long) {
+    _shared(|| { return reels.len + tracks.len })
+    _in(d)
+    player.record(d.pl, d.song, reels, tracks, ns)
+    _out(d)
+}
+
+// What has been heard since the last time, to the disk: the engine never waits
+// for one. Often, from the window.
+put_on_tape(d: *Desk) {
+    _in(d)
+    wet = recorder.take_wet(d.pl.rec)
+    _out(d)
+    recorder.put(d.pl.rec, wet)
+}
+
+struct Finished { takes: Take[]  events: Played[]  pass: Pass  tracks: long[]  slipped: long }
+
+// The recording ends and the song with it. `late` as recorder.finish has it;
+// notes before the frame `punch` are not kept.
+stop_recording(d: *Desk, late: long, ns: long, punch: long) -> Finished {
+    put_on_tape(d)
+    _in(d)
+    out = _finish(d, late, ns, punch)
+    _out(d)
+    return out
+}
+_finish(d: *Desk, late: long, ns: long, punch: long) -> Finished {
+    got = player.stop_recording(d.pl, d.song, late, ns)
+    events, pass = _notes(d, ns, punch)
+    player.stop(d.pl)
+    long[] tracks = []
+    for id in d.pl.rec.tracks { tracks.push(id) }
+    return Finished { takes: got, events: events, pass: pass, tracks: tracks, slipped: recorder.slipped(d.pl.rec) }
+}
+_notes(d: *Desk, ns: long, punch: long) -> (Played[], Pass) {
+    events, pass = recorder.played(d.pl.rec, d.pl.at, ns, punch)
+    Played[] out = []
+    for e in events { out.push(e) }
+    return out, pass
+}
+
+// What a track has so far of the recording being made: the loudness of its
+// sound, or its notes. `begun` is the frame of the song it began at.
+struct Growth { sound: bool  notes: bool  begun: long  peaks: float[]  events: Played[]  pass: Pass }
+
+growth(d: *Desk, track: long, ns: long, punch: long) -> Growth { _in(d)  g = _growth(d, track, ns, punch)  _out(d)  return g }
+_growth(d: *Desk, track: long, ns: long, punch: long) -> Growth {
+    rec = d.pl.rec
+    float[] peaks = []
+    sound = false
+    notes = false
+    for q in rec.reels { if q.track == track { sound = true  for v in q.peaks { peaks.push(v) } } }
+    for id in rec.tracks { if id == track { notes = true } }
+    events, pass = _notes(d, ns, punch)
+    return Growth { sound: sound, notes: notes, begun: rec.begun, peaks: peaks, events: events, pass: pass }
+}

@@ -20,15 +20,13 @@ import core.prefs (Prefs)
 import core.takes
 import core.takes (Played, Pass)
 import core.taper
-import engine.player
+import engine.desk
 import engine.recorder
 import engine.recorder (Reel, Take)
-import engine.render
 import scenekit.menu
 import scenekit.menu (MenuItem)
 import soundkit.keyboard (Port)
 import soundkit.microphone (Input, Device)
-import soundkit.transport
 import soundkit.wav (Sound)
 import std.path
 import std.string
@@ -47,19 +45,18 @@ begin(st: *Studio) {
 
 _keep(st: *Studio) { f = st.host.keep_prefs  call(f, prefs.text(st.prefs)) }
 _ns(st: *Studio) -> long { f = st.host.clock  long t = call(f)  return t }
-is_recording(st: *Studio) -> bool { return recorder.is_on(st.player.rec) }
+is_recording(st: *Studio) -> bool { return desk.is_recording(st.desk) }
 _project(st: *Studio) -> *Project { return st.doc.project }
 
-// Often, whatever is going on: what comes in is taken and what goes out topped
-// up. True while there is something to watch.
+// Often, whatever is going on: what the engine leaves for the window to do. True while there is something to watch.
 pump(st: *Studio) -> bool {
     long now = studio.now(st)
     if now - st.scanned >= SCAN_MS || st.scanned == 0 { scan(st) }
     _open_if_wanted(st)
-    player.pump(st.player, _project(st), _ns(st))
+    desk.put_on_tape(st.desk)
     if st.counting { _count_over(st) }
     if is_recording(st) && st.round_on && !_same_loop(st) { st.round_on = false }     // no longer a loop's length apart
-    return player.is_playing(st.player) || player.listening(st.player, _project(st))
+    return desk.is_playing(st.desk) || desk.listening(st.desk)
 }
 
 // ── Keyboards ──────────────────────────────────────────────────────────────
@@ -70,16 +67,14 @@ _deaf(st: *Studio, id: string) -> bool { for d in st.prefs.deaf { if d == id { r
 // gone leaves no note hanging.
 scan(st: *Studio) {
     st.scanned = studio.now(st)
-    f = st.player.keys.scan
-    Port[] found = call(f)
+    found = desk.ports(st.desk)
     for was in st.ports {
         there = false
         for p in found { if p.id == was.id { there = true } }
-        if !there { render.let_go(st.mix) }
+        if !there { desk.let_go(st.desk) }
     }
-    listen = st.player.keys.listen
     for (i = 0; i < found.len; i++) {
-        string why = call(listen, i, !_deaf(st, found[i].id))
+        why = desk.listen(st.desk, i, !_deaf(st, found[i].id))
         if why != "" && why != st.key_trouble { studio.say(st, why)  st.key_trouble = why  studio.changed(st) }
     }
     st.ports = found
@@ -91,7 +86,7 @@ _switch_keyboard(st: *Studio, id: string) {
     for d in st.prefs.deaf { if d == id { was = true } else { left.push(d) } }
     if !was { left.push(id) }
     st.prefs.deaf = left
-    render.let_go(st.mix)
+    desk.let_go(st.desk)
     _keep(st)
     scan(st)
     studio.changed(st)
@@ -100,12 +95,12 @@ _switch_keyboard(st: *Studio, id: string) {
 // ── The microphone ─────────────────────────────────────────────────────────
 
 _open(st: *Studio) -> string {
-    if player.has_microphone(st.player) { return "" }
+    if desk.has_microphone(st.desk) { return "" }
     if st.prefs.microphone == "" { return "choose an input under In" }
     f = st.host.microphone
     Heard h = call(f, st.prefs.microphone)
     if h.error != "" { return h.error }
-    player.set_microphone(st.player, h.input, true)
+    desk.set_microphone(st.desk, h.input)
     return ""
 }
 
@@ -119,11 +114,11 @@ _wants_microphone(p: *Project) -> bool {
 _open_if_wanted(st: *Studio) {
     wanted = _wants_microphone(_project(st))
     if !wanted {
-        if player.has_microphone(st.player) { player.set_microphone(st.player, st.player.mic, false) }
+        desk.close_microphone(st.desk)
         st.mic_trouble = ""
         return
     }
-    if player.has_microphone(st.player) || st.mic_trouble != "" || st.prefs.microphone == "" { return }
+    if desk.has_microphone(st.desk) || st.mic_trouble != "" || st.prefs.microphone == "" { return }
     why = _open(st)
     if why != "" { st.mic_trouble = why  studio.say(st, "Input: ${why}")  studio.changed(st) }
 }
@@ -131,7 +126,7 @@ _open_if_wanted(st: *Studio) {
 pick_microphone(st: *Studio, id: string) {
     if is_recording(st) { studio.say(st, "Stop recording to change the input")  studio.changed(st)  return }
     st.prefs.microphone = id
-    if player.has_microphone(st.player) { player.set_microphone(st.player, st.player.mic, false) }
+    desk.close_microphone(st.desk)
     st.mic_trouble = ""
     _keep(st)
     studio.changed(st)
@@ -147,6 +142,7 @@ pick_input(st: *Studio, track: long, input: int, stereo: bool) { studio.run(st, 
 
 const MICS_FROM: int = 1000
 const PAIRS_FROM: int = 500
+const CARDS_FROM: int = 600
 
 // None; each channel of the microphone and each pair; and under them which
 // microphone that is.
@@ -157,11 +153,11 @@ input_menu(st: *Studio, track: long, x: float, y: float) {
     f = st.host.inputs
     Device[] mics = call(f)
     // To know how many channels it has it must be opened, for as long as this.
-    held = player.has_microphone(st.player)
+    held = desk.has_microphone(st.desk)
     why = _open(st)
     ch = 0
-    if why == "" { ch = st.player.mic.channels }
-    if !held && !_wants_microphone(_project(st)) && player.has_microphone(st.player) { player.set_microphone(st.player, st.player.mic, false) }
+    if why == "" { ch = desk.channels(st.desk) }
+    if !held && !_wants_microphone(_project(st)) { desk.close_microphone(st.desk) }
     MenuItem[] m = []
     m.push(menu.item(0, "None", "", t.input < 0))
     for (c = 0; c < ch && c < 64; c++) { m.push(menu.item(1 + c, "Input ${c + 1} (Mono)", "", t.input == c && !t.input_stereo)) }
@@ -195,12 +191,28 @@ settings_menu(st: *Studio, x: float, y: float) {
     if mics.len == 0 { m.push(menu.item(-2, "This computer has no audio input", "", false)) }
     m.push(menu.rule())
     m.push(menu.item(PAIRS_FROM, "Recording offset…", "${taper.fixed(st.prefs.offset, 1)} ms", false))
+    m.push(menu.rule())
+    for ms in prefs.CARDS { m.push(menu.item(CARDS_FROM + ms, "Sound card: ${ms} ms at a time", _card_note(ms), st.prefs.card == ms)) }
     ports = st.ports
     studio.open_menu(st, m, x, y) callback |id: int| {
         if id >= 0 && id < PAIRS_FROM { _switch_keyboard(st, ports[id].id) }
         if id == PAIRS_FROM { _ask_offset(st) }
+        if id >= CARDS_FROM && id < MICS_FROM { _pick_card(st, id - CARDS_FROM) }
         if id >= MICS_FROM { pick_microphone(st, mics[id - MICS_FROM].id) }
     }
+}
+
+// Less is sooner heard; more is safer from gaps.
+_card_note(ms: int) -> string {
+    if ms == prefs.CARDS[0] { return "soonest" }
+    if ms == prefs.CARDS[prefs.CARDS.len - 1] { return "safest" }
+    return ""
+}
+_pick_card(st: *Studio, ms: int) {
+    st.prefs.card = ms
+    _keep(st)
+    studio.say(st, "The sound card will take ${ms} ms at a time when this is next opened")
+    studio.changed(st)
 }
 
 _ask_offset(st: *Studio) {
@@ -238,7 +250,7 @@ pick_take(st: *Studio, clip: long, take: int) { studio.run(st, SetClipTake { cli
 arm(st: *Studio, track: long) {
     i = model.track_index(_project(st), track)
     if i < 0 { return }
-    if is_recording(st) && _project(st).tracks[i].kind == TrackKind.Instrument && st.player.rec.tracks.len > 0 {
+    if _project(st).tracks[i].kind == TrackKind.Instrument && desk.records_notes(st.desk) {
         studio.say(st, "Stop recording to arm or disarm instrument tracks")
         studio.changed(st)
         return
@@ -267,7 +279,7 @@ _reels(st: *Studio, tracks: long[]) -> (Reel[], string) {
     for id in tracks {
         t = p.tracks[model.track_index(p, id)]
         wide = 1
-        if t.input_stereo && t.input + 1 < st.player.mic.channels { wide = 2 }
+        if t.input_stereo && t.input + 1 < desk.channels(st.desk) { wide = 2 }
         Reeled got = call(f, st.folder, t.name, wide)
         if got.error != "" { return out, got.error }
         float[] none_ = []
@@ -291,17 +303,17 @@ start(st: *Studio) {
     // From where the playhead stands; from here on when the song is going already.
     long at = studio.playhead(st)
     st.punch = NOWHERE
-    if !player.is_playing(st.player) { st.punch = player.frames_of(st.player, p, at) }
-    if st.prefs.bars > 0 && !player.is_playing(st.player) {
-        player.count_from(st.player, p, takes.bars_before(p, at, st.prefs.bars))
+    if !desk.is_playing(st.desk) { st.punch = desk.frames_of(st.desk, p, at) }
+    if st.prefs.bars > 0 && !desk.is_playing(st.desk) {
+        desk.count_from(st.desk, takes.bars_before(p, at, st.prefs.bars))
         st.counting = true
-        st.clicked = st.mix.click
-        st.mix.click = true
+        st.clicked = desk.click(st.desk)
+        desk.set_click(st.desk, true)
     }
     st.round_on = p.loop_on
     st.round_a = p.loop_start
     st.round_b = p.loop_end
-    player.record(st.player, p, reels, keys, _ns(st))
+    desk.record(st.desk, reels, keys, _ns(st))
     said = "Recording…"
     if st.counting { said = "Counting in…" }
     if why != "" { said = "Recording MIDI only: ${why}" }
@@ -313,31 +325,29 @@ _same_loop(st: *Studio) -> bool { p = _project(st)  return p.loop_on && p.loop_s
 
 // Once the place it counts to is heard, the click is the metronome's again.
 _count_over(st: *Studio) {
-    at, any = transport.heard(st.player.at, _ns(st))
-    if player.is_playing(st.player) && (!any || at < st.punch) { return }
+    at, any = desk.heard(st.desk, _ns(st))
+    if desk.is_playing(st.desk) && (!any || at < st.punch) { return }
     _click_back(st)
     if is_recording(st) { studio.say(st, "Recording…") }
     studio.changed(st)
 }
-_click_back(st: *Studio) { if st.counting { st.counting = false  st.mix.click = st.clicked } }
+_click_back(st: *Studio) { if st.counting { st.counting = false  desk.set_click(st.desk, st.clicked) } }
 
 stop(st: *Studio) {
     if !is_recording(st) { return }
     p = _project(st)
     long ns = _ns(st)
-    long rate = st.mix.rate
-    got = player.stop_recording(st.player, p, (st.prefs.offset * rate / 1000.0) as long, ns)
-    events, pass = recorder.played(st.player.rec, st.player.at, ns, st.punch)
+    long rate = st.desk.rate
+    done = desk.stop_recording(st.desk, (st.prefs.offset * rate / 1000.0) as long, ns, st.punch)
     _click_back(st)
-    player.stop(st.player)
-    if studio.playhead(st) < 0 { player.locate(st.player, p, 0) }
+    if studio.playhead(st) < 0 { desk.locate(st.desk, 0) }
 
     Command[] parts = []
     long id = p.next_id
     count = 0
     rounds = 0
     trouble = ""
-    for t in got {
+    for t in done.takes {
         if t.error != "" { trouble = "; the disk: ${t.error}" }
         made, of_it, after_ = _lay(st, t, id)
         if made.len > 0 {
@@ -347,14 +357,14 @@ stop(st: *Studio) {
             id = after_
         }
     }
-    notes = takes.record_midi(p, st.mix.rate, st.player.rec.tracks, events, pass, id)
+    notes = takes.record_midi(p, st.desk.rate, done.tracks, done.events, done.pass, id)
     for c in notes { parts.push(c) }
-    long slip = recorder.slipped(st.player.rec) * 1000 / rate
+    long slip = done.slipped * 1000 / rate
     if count > 0 && slip > 10 { trouble = "${trouble}; the computer fell behind, and it may be ${slip} ms out" }
     said = "Recording stopped: nothing was played"
     if parts.len > 0 {
         if studio.run(st, Batch { label: "Record", commands: parts }) { said = _told(count, notes.len, rounds) } else { said = "The recording was refused: ${st.status}" }
-    } else if got.len > 0 { said = "Recording stopped: no takes" }
+    } else if done.takes.len > 0 { said = "Recording stopped: no takes" }
     studio.say(st, "${said}${trouble}")
     studio.changed(st)
 }
@@ -384,16 +394,16 @@ _lay(st: *Studio, t: Take, id: long) -> (Command[], int, long) {
     if s.frames == 0 { return out, 0, id }
     long frames = s.frames
     name = p.tracks[i].name
-    rate = st.mix.rate
-    render.load_sound(st.mix, id, s)
+    rate = st.desk.rate
+    studio.hold_sound(st, id, s)
     out.push(AddAsset { asset: Asset { id: id, path: t.path, relative: "", rate: rate * 1.0, channels: s.channels, frames: frames } })
     long next = id + 1
     if st.round_on {
-        cut = takes.loop_cut(first, frames - skip, player.frames_of(st.player, p, st.round_a), player.frames_of(st.player, p, st.round_b))
+        cut = takes.loop_cut(first, frames - skip, desk.frames_of(st.desk, p, st.round_a), desk.frames_of(st.desk, p, st.round_b))
         if cut.passes.len > 0 {
             if cut.lead > 0 { out.push(_clip(st, t.track, next, id, name, first, skip, cut.lead))  next = next + 1 }
             long last = cut.passes[cut.passes.len - 1]
-            k = Clip { id: next, asset: id, name: name, start: player.ticks_of(st.player, p, cut.start), source_offset: skip + last, source_length: cut.len, gain: 1.0, disabled: false }
+            k = Clip { id: next, asset: id, name: name, start: desk.ticks_of(st.desk, p, cut.start), source_offset: skip + last, source_length: cut.len, gain: 1.0, disabled: false }
             if cut.passes.len > 1 { for at in cut.passes { k.takes.push(at - last) } }
             out.push(AddClip { track: t.track, clip: k })
             return out, cut.passes.len, next + 1
@@ -404,7 +414,7 @@ _lay(st: *Studio, t: Take, id: long) -> (Command[], int, long) {
 }
 
 _clip(st: *Studio, track: long, id: long, asset: long, name: string, at: long, skip: long, len: long) -> Command {
-    return AddClip { track: track, clip: Clip { id: id, asset: asset, name: name, start: player.ticks_of(st.player, _project(st), at), source_offset: skip, source_length: len, gain: 1.0, disabled: false } }
+    return AddClip { track: track, clip: Clip { id: id, asset: asset, name: name, start: desk.ticks_of(st.desk, _project(st), at), source_offset: skip, source_length: len, gain: 1.0, disabled: false } }
 }
 
 // ── What is growing on the timeline ────────────────────────────────────────
@@ -419,32 +429,22 @@ growing(st: *Studio, t: Track) -> Growing {
     out = Growing { on: false, start: 0, end: 0, peaks: none_, step: 0.0, notes: no_notes }
     if !is_recording(st) || st.counting { return out }
     p = _project(st)
-    rec = st.player.rec
+    g = desk.growth(st.desk, t.id, _ns(st), st.punch)
     long head = studio.playhead(st)
-    for q in rec.reels {
-        if q.track == t.id {
-            out.on = true
-            out.start = player.ticks_of(st.player, p, takes.first_kept(rec.begun, st.punch))
-            _events, pass = recorder.played(rec, st.player.at, _ns(st), st.punch)
-            if pass.looped { out.start = player.ticks_of(st.player, p, pass.a) }
-            out.end = head
-            out.peaks = q.peaks
-            out.step = player.ticks_of(st.player, p, recorder.PEAK * 1000) / 1000.0
-            return out
-        }
-    }
-    for id in rec.tracks {
-        if id == t.id {
-            events, pass = recorder.played(rec, st.player.at, _ns(st), st.punch)
-            long stop = head
-            if pass.looped { stop = player.ticks_of(st.player, p, pass.b) }
-            whole = takes.midi_clip(p, st.mix.rate, 0, "", takes.pair_notes(events, pass), pass)
-            out.on = true
-            out.start = whole.start
-            out.end = stop
-            out.notes = whole.notes
-            return out
-        }
+    if g.sound {
+        out.on = true
+        out.start = desk.ticks_of(st.desk, p, takes.first_kept(g.begun, st.punch))
+        if g.pass.looped { out.start = desk.ticks_of(st.desk, p, g.pass.a) }
+        out.end = head
+        out.peaks = g.peaks
+        out.step = desk.ticks_of(st.desk, p, recorder.PEAK * 1000) / 1000.0
+    } else if g.notes {
+        whole = takes.midi_clip(p, st.desk.rate, 0, "", takes.pair_notes(g.events, g.pass), g.pass)
+        out.on = true
+        out.start = whole.start
+        out.end = head
+        if g.pass.looped { out.end = desk.ticks_of(st.desk, p, g.pass.b) }
+        out.notes = whole.notes
     }
     return out
 }

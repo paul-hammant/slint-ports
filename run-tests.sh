@@ -20,6 +20,27 @@ unit() {   # unit part file
     fi
 }
 
+# A test that has threads, again with ThreadSanitizer watching for what the lock
+# should have covered. Not where the compiler has none.
+races() {  # races part file
+    local name aether="$ROOT/vendor/aether"; name="$1-$(basename "$2" .ae)-races"
+    echo 'int main(void) { return 0; }' >"$OUT/$name.c"
+    if ! { cc -fsanitize=thread "$OUT/$name.c" -o "$OUT/$name" && "$OUT/$name"; } >/dev/null 2>&1; then
+        echo "skip $name: no ThreadSanitizer here"; return 0
+    fi
+    if ! (cd "$ROOT/$1" && aetherc --lib . "${LIBS[@]}" "$2" "$OUT/$name.c" &&
+          cc -fsanitize=thread -O1 -g -fwrapv -w -I"$aether/include" -idirafter "$aether/runtime" -idirafter "$aether/runtime/actors" \
+              -idirafter "$aether/std/collections" -I"$aether/std/math" -I"$aether/std/string" -I"$aether/std/fs" -I"$aether/std/os" "$OUT/$name.c" "$aether/contrib/midi/aether_midi.c" \
+              -L"$aether/build" -laether -o "$OUT/$name" -pthread -lm -ldl) >"$OUT/$name.log" 2>&1; then
+        echo "FAIL $name does not build"; grep -A4 -E 'error|undefined' "$OUT/$name.log" | head -20; return 1
+    fi
+    if (cd "$ROOT/$1" && timeout 120 "$OUT/$name") >"$OUT/$name.log" 2>&1; then
+        echo "ok   $name: none"
+    else
+        echo "FAIL $name"; grep -A8 -E 'WARNING: Thread|FAIL|FATAL' "$OUT/$name.log" | cut -c1-200 | head -30; return 1
+    fi
+}
+
 app() {    # app part port
     local name="$1-app" display rc=1
     if ! (cd "$ROOT/$1" && ae build main.ae --quick --lib . "${LIBS[@]}" -DAETHER_UI_WITH_DRIVER -o "$OUT/$name" &&
@@ -67,6 +88,7 @@ parts=("$@"); [ ${#parts[@]} -gt 0 ] || parts=(scene-kit daw-app concat-app)
 jobs=(); port=9341
 for part in "${parts[@]}"; do
     for t in "$ROOT/$part"/tests/test_*.ae; do unit "$part" "tests/$(basename "$t")" & jobs+=($!); done
+    if [ "$part" = daw-app ]; then races "$part" tests/test_desk.ae & jobs+=($!); fi
     port=$((port + 1))
     if [ -f "$ROOT/$part/main.ae" ]; then app "$part" $port & jobs+=($!); fi
 done

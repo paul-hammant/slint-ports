@@ -13,8 +13,11 @@ import core.demo
 import core.model
 import core.model (TrackKind)
 import core.persist
+import core.prefs
+import engine.desk
 import engine.player
 import engine.render
+import engine.runner
 import scenekit.menu
 import scenekit.menu (menu_layer, Skin)
 import scenekit.question
@@ -44,13 +47,28 @@ const REDRAW: int = 4
 
 main() {
     mix = render.new_renderer(RATE)
-    out, no_sound = speaker.sound_card(RATE)
-    st = studio.new_studio(demo.demo_song(), player.new_player(mix, out, keyboard.midi_keyboards("Device DAW port"), host.tape_recorder(RATE)), mix, host.desktop(RATE))
+    world = host.desktop(RATE)
+    kept = world.prefs
+    string mine = call(kept)
+    out, no_sound = speaker.sound_card(RATE, prefs.read(mine).card)
+    guard, no_guard = desk.mutex_guard()
+    song = demo.demo_song()
+    engine = desk.new_desk(player.new_player(mix, out, keyboard.midi_keyboards("Device DAW port"), host.tape_recorder(RATE)), song, guard)
+    st = studio.new_studio(song, engine, world)
     session.begin(st)
     home = os_getenv("HOME")
     st.files_dir = "/"
     if home != null { st.files_dir = home }
     if no_sound != "" { studio.say(st, no_sound) }
+
+    // On its own thread, or failing that on this one, from the timer.
+    clock = || { return os.now_monotonic_ns() }
+    threaded = no_guard == ""
+    end_sound = || { return }
+    if threaded {
+        ender, no_thread = runner.start(engine, clock)
+        if no_thread == "" { end_sound = ender } else { threaded = false }
+    }
 
     z = 1.1
     if os.args_count() > 1 { _open_named(st, os.args_get(1)) }
@@ -93,22 +111,22 @@ main() {
 
         _menus(st)
         _keys(st)
-        // The sound is seen to more often than the picture: a key is heard no
-        // sooner than it is looked for.
         beat = 0
         ui.timer(PUMP_MS) callback {
+            if !threaded { desk.turn(engine, os.now_monotonic_ns()) }
             session.pump(st)
             beat = beat + 1
-            going = player.is_playing(st.player)
+            going = desk.is_playing(st.desk)
             if going && beat % REDRAW == 0 {
                 if session.is_recording(st) { studio.follow(st) }
                 studio.moved(st)
             }
             // Meters alone need no more than this.
-            if !going && beat % (REDRAW * 5) == 0 && player.listening(st.player, st.doc.project) { studio.moved(st) }
+            if !going && beat % (REDRAW * 5) == 0 && desk.listening(st.desk) { studio.moved(st) }
         }
         if os_getenv("AETHER_UI_TEST_PORT") != null { enable_test_server(9222)  studio.changed(st) }
     }
+    end_sound()
 }
 
 // The browser, with a native field over its place for one.

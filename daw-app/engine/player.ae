@@ -8,7 +8,7 @@
 // the song is playing, and to be recorded when it is.
 
 exports ( Player, new_player, play, stop, toggle, locate, pump, position_ticks, is_playing,
-    listening, set_microphone, has_microphone, record, stop_recording, count_from, frames_of, ticks_of )
+    listening, heard_live, set_microphone, swap_microphone, has_microphone, record, stop_recording, count_from, frames_of, ticks_of )
 
 import core.model
 import core.model (Project, TrackKind)
@@ -38,10 +38,11 @@ struct Player {
 
 // How far ahead the card is kept while something is played live: what is heard
 // of it is at least so late. It begins short, and is lengthened each time the
-// card is found to have run dry: some windows take longer to draw than others.
-const LIVE_MS: int = 35
-const LIVE_STEP: int = 15
-const LIVE_MOST: int = 95
+// card is found to have run dry, until nothing is played live any more.
+const LIVE_MS: int = 10
+const LIVE_STEP: int = 5
+const LIVE_MOST: int = 80
+const LIVE_BLOCK: int = 128          // and made in smaller pieces: a key waits for the next
 const GULP: int = 4096
 
 new_player(r: @keep *Renderer, out: @keep Output, keys: @keep Keyboards, rec: @keep *Recorder) -> *Player {
@@ -107,7 +108,7 @@ listening(pl: *Player, p: *Project) -> bool {
 }
 
 // Whether any of that is to be heard back at once.
-_heard_live(pl: *Player, p: *Project) -> bool {
+heard_live(pl: *Player, p: *Project) -> bool {
     for t in p.tracks {
         if render.listens(t) { return true }
         if pl.open && t.kind == TrackKind.Audio && t.input >= 0 && t.monitor { return true }
@@ -119,12 +120,20 @@ _queued(pl: *Player) -> int { q = pl.at.out.queued  int n = call(q)  return n }
 
 // The microphone to hear, instead of any there was.
 set_microphone(pl: *Player, mic: @keep Input, on: bool) {
-    if pl.open { f = pl.mic.close  call(f) }
+    was, had = swap_microphone(pl, mic, on)
+    if had { f = was.close  call(f) }
+}
+
+// The same, giving back the one there was, to be closed when there is time.
+swap_microphone(pl: *Player, mic: @keep Input, on: bool) -> (Input, bool) {
+    was = pl.mic
+    had = pl.open
     pl.mic = mic
     pl.open = on
     pl.read = 0
     float[] none_ = []
     pl.ear = none_
+    return was, had
 }
 has_microphone(pl: *Player) -> bool { return pl.open }
 
@@ -173,10 +182,14 @@ pump(pl: *Player, p: @keep *Project, ns: long) {
     pl.song = p
     _loop(pl, p)
     live = listening(pl, p)
-    pl.at.ahead_ms = transport.AHEAD_MS
-    if _heard_live(pl, p) {
+    if heard_live(pl, p) {
         if pl.fed && pl.live_ms < LIVE_MOST && _queued(pl) == 0 { pl.live_ms = pl.live_ms + LIVE_STEP }
         pl.at.ahead_ms = pl.live_ms
+        pl.at.block = LIVE_BLOCK
+    } else {
+        pl.live_ms = LIVE_MS
+        pl.at.ahead_ms = transport.AHEAD_MS
+        pl.at.block = transport.BLOCK
     }
     _listen(pl, p, ns)
     pl.fed = pl.at.playing || live

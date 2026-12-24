@@ -35,11 +35,15 @@ the presets; automation; tempo changes along the song; groups, warping and
 clip fades; Smart Fill, the assistant and MCP; stems, MP3, MIDI and Ableton export; the settings
 panel and the light theme.
 
-The engine runs on the window's own thread and not a real-time one, so a stalled
-window can make a gap in the sound, and what is played live is heard some 50 ms late or
-more: enough to find a part by, and late for playing one tightly. The recording is not
-late, whatever is heard. If a machine's sound card misreports itself, put it right with
-Recording offset, under the gear.
+The engine runs on a thread of its own, with its own copy of the song, so a window busy
+drawing does not hold the sound up. The window reaches it only through `engine/desk.ae`.
+On a virtual sound card here a key was heard after a median of 37 ms, and it was 83 ms when
+the engine shared the window's thread. Half of that is the card's: under the gear it can
+be asked to take 5 ms at a time, not 10, for 20 ms in all, from the next start. Here, with
+no graphics card and all the drawing done by the processor, 5 ms dropped 2% of the sound.
+The thread asks for no real-time priority, so a computer busy with other things can still
+make a gap. If a machine's sound card misreports itself, put takes right with Recording
+offset, under the gear.
 
 Recording has been checked against a virtual sound card whose microphone hears its
 speakers, and a stand-in for a keyboard. It has not been tried with real ones.

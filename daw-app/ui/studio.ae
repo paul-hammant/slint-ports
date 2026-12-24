@@ -17,7 +17,7 @@ exports (
     open_menu, close_menu, ask, answer, cancel_ask, rename_track, edit_tempo,
     new_song, open_song, save_song, save_as, import_audio, import_at, export_mix, adopt, title,
     snap_ticks, snap_text, snap_to, SNAP_COUNT, tick_to_x, x_to_tick, zoom_by, set_hzoom, set_vzoom, fit_song,
-    row_height, row_top, tracks_height, row_at, scroll_rows, asset_sound, note_tool, set_notes, song_folder, now, follow
+    row_height, row_top, tracks_height, row_at, scroll_rows, asset_sound, hold_sound, note_tool, set_notes, song_folder, now, follow
 )
 
 import core.command
@@ -31,12 +31,11 @@ import core.model (Project, TrackKind, Clip, MidiClip, Note, Asset, Param)
 import core.notes
 import core.persist
 import core.taper
-import engine.player
-import engine.player (Player)
+import engine.desk
+import engine.desk (Desk)
 import core.prefs
 import core.prefs (Prefs)
 import engine.render
-import engine.render (Renderer)
 import soundkit.keyboard (Port)
 import soundkit.microphone (Input)
 import soundkit.wav
@@ -72,10 +71,12 @@ struct Host {
 struct Heard { input: Input  error: string }
 struct Reeled { tape: ptr  path: string  error: string }
 
+struct Held { asset: long  sound: Sound }
+
 struct Studio {
     doc: *Document
-    player: *Player
-    mix: *Renderer
+    desk: *Desk          // the engine, on its own thread: it has a copy of the song
+    sounds: Held[]       // the song's files, as they were read
     host: Host
     watchers: *Watchers
     folder: string       // where the song is saved, "" until it is
@@ -146,11 +147,10 @@ const SNAP_COUNT: int = 6
 const SNAPS[] = [3840, 1920, 960, 480, 240, 0]
 const SNAP_NAMES[] = ["Bar", "1/2", "1/4", "1/8", "1/16", "Off"]
 
-new_studio(p: @keep *Project, pl: @keep *Player, mix: @keep *Renderer, host: @keep Host) -> *Studio {
+new_studio(p: @keep *Project, d: @keep *Desk, host: @keep Host) -> *Studio {
     st = heap.new(Studio)
     st.doc = document.new_document(p)
-    st.player = pl
-    st.mix = mix
+    st.desk = d
     st.host = host
     st.browser = true
     st.tab = 1
@@ -184,11 +184,14 @@ say(st: *Studio, what: string) { st.status = what }
 
 // ── Commands ───────────────────────────────────────────────────────────────
 
+// The engine plays the song as it was last told it.
+_edited(st: *Studio) { desk.score(st.desk, st.doc.project)  changed(st) }
+
 // Every edit goes through here. A refusal is said in the status line.
 run(st: *Studio, c: Command) -> bool {
     err = document.execute(st.doc, c, now(st))
     st.status = err
-    changed(st)
+    _edited(st)
     return err == ""
 }
 
@@ -199,7 +202,7 @@ undo(st: *Studio) {
     err = document.undo(st.doc)
     if err == "" { say(st, "Undid ${name}") } else { say(st, err) }
     _forget_gone(st)
-    changed(st)
+    _edited(st)
 }
 
 redo(st: *Studio) {
@@ -207,7 +210,7 @@ redo(st: *Studio) {
     err = document.redo(st.doc)
     if err == "" { say(st, "Redid ${name}") } else { say(st, err) }
     _forget_gone(st)
-    changed(st)
+    _edited(st)
 }
 
 // Nothing stays selected that is not there.
@@ -395,13 +398,13 @@ set_param_norm(st: *Studio, device: long, id: string, norm: float) {
 
 // ── Transport ──────────────────────────────────────────────────────────────
 
-playhead(st: *Studio) -> long { return player.position_ticks(st.player, st.doc.project) }
+playhead(st: *Studio) -> long { return desk.playhead(st.desk) }
 
-toggle_play(st: *Studio) { player.toggle(st.player)  changed(st) }
+toggle_play(st: *Studio) { desk.toggle(st.desk)  changed(st) }
 
 rewind(st: *Studio) { seek(st, 0)  st.scroll_x = 0.0  changed(st) }
 
-seek(st: *Studio, tick: long) { player.locate(st.player, st.doc.project, tick)  changed(st) }
+seek(st: *Studio, tick: long) { desk.locate(st.desk, tick)  changed(st) }
 
 toggle_loop(st: *Studio) {
     p = st.doc.project
@@ -573,7 +576,7 @@ song_folder(st: *Studio) -> string {
 
 // Show another project: its history begins here.
 adopt(st: *Studio, p: @keep *Project, folder: string) {
-    player.stop(st.player)
+    desk.stop(st.desk)
     st.doc = document.new_document(p)
     st.folder = folder
     st.clip = 0
@@ -581,7 +584,8 @@ adopt(st: *Studio, p: @keep *Project, folder: string) {
     st.scroll_x = 0.0
     st.scroll_y = 0.0
     if p.tracks.len > 0 { st.track = p.tracks[0].id }
-    player.locate(st.player, p, 0)
+    desk.score(st.desk, p)
+    desk.locate(st.desk, 0)
     changed(st)
 }
 
@@ -609,7 +613,7 @@ open_song(st: *Studio) {
     read = st.host.read_sound
     for a in p.assets {
         Sound s = call(read, a.path)
-        if s.frames > 0 { render.load_sound(st.mix, a.id, s) } else { missing = missing + 1 }
+        if s.frames > 0 { hold_sound(st, a.id, s) } else { missing = missing + 1 }
     }
     adopt(st, p, dir)
     lost = persist.left_out(text)
@@ -666,12 +670,18 @@ import_at(st: *Studio, from: string, track: long, at: long) {
         parts.push(AddTrack { index: -1, track: model.new_track(to, TrackKind.Audio, name, model.next_track_color(p)) })
     }
     parts.push(AddClip { track: to, clip: Clip { id: id + 1, asset: id, name: name, start: at, source_offset: 0, source_length: s.frames as long, gain: 1.0, disabled: false } })
-    render.load_sound(st.mix, id, s)
+    hold_sound(st, id, s)
     if run(st, Batch { label: "Import Audio", commands: parts }) { select_clip(st, id + 1) }
 }
 
+// A file's sound, to be drawn here and played there.
+hold_sound(st: *Studio, id: long, s: @keep Sound) {
+    st.sounds.push(Held { asset: id, sound: s })
+    desk.load_sound(st.desk, id, s)
+}
+
 asset_sound(st: *Studio, id: long) -> Sound {
-    for (i = 0; i < st.mix.loaded.len; i++) { if st.mix.loaded[i].asset == id { return st.mix.loaded[i].sound } }
+    for h in st.sounds { if h.asset == id { return h.sound } }
     float[] none_ = []
     return Sound { rate: 0, channels: 0, frames: 0, samples: none_ }
 }
@@ -687,8 +697,8 @@ export_mix(st: *Studio, bits: int, loop_only: bool) {
     string out = call(f, "Export mix", "${p.name}.wav")
     if out == "" { return }
     // A renderer of its own: the one that is playing goes on undisturbed.
-    r = render.new_renderer(st.mix.rate)
-    for (i = 0; i < st.mix.loaded.len; i++) { render.load_sound(r, st.mix.loaded[i].asset, st.mix.loaded[i].sound) }
+    r = render.new_renderer(st.desk.rate)
+    for h in st.sounds { render.load_sound(r, h.asset, h.sound) }
     l, b = render.render_song(r, p, from, to)
     w = st.host.write_sound
     string err = call(w, out, l, b, l.len, r.rate, bits)

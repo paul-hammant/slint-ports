@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// runner.ae: the thread the engine turns on.
+
+exports ( start )
+
+import engine.desk
+import engine.desk (Desk)
+import std.sync
+import std.worker
+
+// Turn the engine on a thread of its own by `clock`, || -> nanoseconds, until
+// what this returns is called, || { }, which waits for the last turn to end.
+// "" or why there is no thread.
+start(d: @keep *Desk, clock: @keep fn) -> fn! {
+    over = sync.atomic_new(0)
+    if over == null { return || { return }, "out of memory" }
+    going = worker.run_detached(|| {
+        while sync.atomic_load(over) == 0 {
+            long ns = call(clock)
+            sleep(desk.turn(d, ns))
+        }
+        sync.atomic_store(over, 2)
+        return null
+    })
+    if !going { return || { return }, "the sound has no thread" }
+    return || {
+        if sync.atomic_load(over) != 0 { return }
+        sync.atomic_store(over, 1)
+        while sync.atomic_load(over) != 2 { sleep(1) }
+    }
+}

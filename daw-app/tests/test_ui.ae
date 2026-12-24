@@ -5,7 +5,9 @@ import core.document
 import core.model
 import core.model (Project, TrackKind)
 import core.persist
+import core.prefs
 import core.takes
+import engine.desk
 import engine.player
 import engine.player (Player)
 import engine.recorder
@@ -120,13 +122,13 @@ mock(w: @keep *World) -> Host {
 
 studio_with(p: @keep *Project, w: @keep *World) -> *Studio {
     mix = render.new_renderer(48000)
-    st = studio.new_studio(p, player_with(w, mix), mix, mock(w))
+    st = studio.new_studio(p, desk.new_desk(player_with(w, mix), p, desk.open_guard()), mock(w))
     session.begin(st)
     return st
 }
 
 // `ms` go by, looked at every ten.
-pass_(st: *Studio, w: *World, ms: int) { for (i = 0; i < ms / 10; i++) { session.pump(st)  w.ns = w.ns + 10 * MS } }
+pass_(st: *Studio, w: *World, ms: int) { for (i = 0; i < ms / 10; i++) { desk.turn(st.desk, w.ns)  session.pump(st)  w.ns = w.ns + 10 * MS } }
 press_key(w: *World, pitch: int, velocity: int) { w.presses.push(Press { any: true, msg: 0x90 | (pitch << 8) | (velocity << 16), ns: w.ns }) }
 sound_track(st: *Studio) -> long { return st.doc.project.tracks[0].id }
 key_track(st: *Studio) -> long { return st.doc.project.tracks[1].id }
@@ -170,9 +172,9 @@ main() {
             st = fresh()
             h = show_header(st)
             spec.assert_true(press(h, "Play"), "there is a play button")
-            spec.assert_true(player.is_playing(st.player), "it plays")
+            spec.assert_true(desk.is_playing(st.desk), "it plays")
             spec.assert_true(press(h, "Stop"), "which is now a stop button")
-            spec.assert_false(player.is_playing(st.player), "it stops")
+            spec.assert_false(desk.is_playing(st.desk), "it stops")
             studio.seek(st, 3840)
             spec.assert_true(shows(h, "2.1"), "bar 2")
             press(h, "Rewind to the start")
@@ -585,7 +587,7 @@ main() {
             h = show_header(st)
             t = show_timeline(st)
             press(h, "Record")
-            spec.assert_true(session.is_recording(st) && player.is_playing(st.player), "going")
+            spec.assert_true(session.is_recording(st) && desk.is_playing(st.desk), "going")
             pass_(st, w, 500)
             press_key(w, 64, 90)
             pass_(st, w, 200)
@@ -600,7 +602,7 @@ main() {
             spec.assert_true(m.notes.len == 1 && m.notes[0].pitch == 64 && m.notes[0].velocity == 90, "the note")
             spec.assert_true(m.notes[0].length > 380 && m.notes[0].length < 390, "200 ms long: ${m.notes[0].length}")
             spec.assert_eq(st.doc.done.len, steps + 1, "one step")
-            spec.assert_false(player.is_playing(st.player), "and the song has stopped")
+            spec.assert_false(desk.is_playing(st.desk), "and the song has stopped")
             studio.undo(st)
             spec.assert_eq(notes_in(st), 0, "undone")
         }
@@ -610,10 +612,10 @@ main() {
             session.pick_microphone(st, "usb")
             session.pick_input(st, sound_track(st), 0, false)
             pass_(st, w, 50)
-            spec.assert_false(player.has_microphone(st.player), "not opened before a track is armed")
+            spec.assert_false(desk.has_microphone(st.desk), "not opened before a track is armed")
             session.arm(st, sound_track(st))
             pass_(st, w, 50)
-            spec.assert_true(player.has_microphone(st.player), "opened")
+            spec.assert_true(desk.has_microphone(st.desk), "opened")
             studio.seek(st, 960)
             session.start(st)
             pass_(st, w, 600)
@@ -658,14 +660,14 @@ main() {
             press(show_menu(st), "Menu Count in 1 bar")
             spec.assert_contains(w.kept, "count-in=1", "kept for the next time")
             press(h, "Record")
-            spec.assert_true(st.mix.click && st.counting, "clicking")
+            spec.assert_true(st.desk.pl.r.click && st.counting, "clicking")
             spec.assert_eq_long(studio.playhead(st), -3840, "from a bar before the song")
             pass_(st, w, 1000)
             press_key(w, 60, 100)
             pass_(st, w, 100)
             press_key(w, 60, 0)
             pass_(st, w, 1400)
-            spec.assert_false(st.mix.click || st.counting, "the click is off again")
+            spec.assert_false(st.desk.pl.r.click || st.counting, "the click is off again")
             press_key(w, 62, 100)
             pass_(st, w, 100)
             press_key(w, 62, 0)
@@ -721,7 +723,7 @@ main() {
             session.arm(st, sound_track(st))
             session.start(st)
             spec.assert_str_eq(st.status, "Can't record: the disk is full", "why")
-            spec.assert_false(session.is_recording(st) || player.is_playing(st.player), "nothing plays")
+            spec.assert_false(session.is_recording(st) || desk.is_playing(st.desk), "nothing plays")
         }
         spec.it("keeps the tracks it began with") callback {
             w = world()
@@ -760,7 +762,7 @@ main() {
             press(b, "Audio input")
             press(m, "Menu None")
             spec.assert_eq(st.doc.project.tracks[0].input, -1, "none")
-            spec.assert_false(player.has_microphone(st.player), "and it is not left open")
+            spec.assert_false(desk.has_microphone(st.desk), "and it is not left open")
         }
         spec.it("are keyboards, heard as they are plugged in unless switched off") callback {
             w = world()
@@ -783,11 +785,22 @@ main() {
             session.arm(st, key_track(st))
             press_key(w, 60, 100)
             pass_(st, w, 50)
-            spec.assert_true(st.mix.voices.len == 1 && st.mix.voices[0].up < 0, "held")
+            spec.assert_true(st.desk.pl.r.voices.len == 1 && st.desk.pl.r.voices[0].up < 0, "held")
             Port[] none_ = []
             w.ports = none_
             session.scan(st)
-            spec.assert_true(st.mix.voices[0].up >= 0, "let go")
+            spec.assert_true(st.desk.pl.r.voices[0].up >= 0, "let go")
+        }
+        spec.it("are heard as soon as the sound card is asked, from the next time") callback {
+            w = world()
+            st = studio_with(model.default_project(), w)
+            m = show_menu(st)
+            press(show_header(st), "Inputs")
+            press(m, "Menu Sound card: 5 ms at a time")
+            spec.assert_contains(w.kept, "card=5", "kept")
+            spec.assert_contains(st.status, "when this is next opened", "said")
+            spec.assert_eq(prefs.read(w.kept).card, 5, "read back")
+            spec.assert_eq(prefs.read("card=4").card, 10, "one it does not offer is the usual")
         }
         spec.it("have an offset typed in milliseconds") callback {
             w = world()
