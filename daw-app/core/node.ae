@@ -14,14 +14,14 @@ import std.strbuilder
 import std.string
 import std.xml
 
-// `keys` and `values` are its attributes, `kids` the *Nodes in it. `ids` is shared by a
+// `keys` and `values` are its attributes, `kids` the ones in it. `ids` is shared by a
 // whole tree: the last number given out.
 struct Counter { last: long }
 
 // What is read is no larger than this, nor deeper: a damaged file must not take all there is.
 const MOST_NODES: long = 8000000
 const DEEPEST: int = 200
-struct Node { name: string  keys: string[]  values: string[]  kids: ptr[]  ids: *Counter }
+struct Node { name: string  keys: string[]  values: string[]  kids: *Node[]  ids: *Counter }
 
 root(name: string) -> ptr { n = heap.new(Node)  n.name = name  n.ids = heap.new(Counter)  return n as ptr }
 
@@ -30,7 +30,7 @@ tag(_ctx: ptr, name: string) -> ptr {
     n = heap.new(Node)
     n.name = name
     n.ids = p.ids
-    p.kids.push(n as ptr)
+    p.kids.push(n)
     return n as ptr
 }
 attr(_ctx: ptr, key: string, v: string) { n = _ctx as *Node  n.keys.push(key)  n.values.push(v) }
@@ -72,7 +72,7 @@ _write(b: ptr, n: *Node, tabs: string) {
     for (i = 0; i < n.keys.len; i++) { strbuilder.append(b, " ${n.keys[i]}=\"${_escaped(n.values[i])}\"") }
     if n.kids.len == 0 { strbuilder.append(b, " />\n")  return }
     strbuilder.append(b, ">\n")
-    for k in n.kids { _write(b, k as *Node, "${tabs}\t") }
+    for k in n.kids { _write(b, k, "${tabs}\t") }
     strbuilder.append(b, "${tabs}</${n.name}>\n")
 }
 _escaped(s: string) -> string {
@@ -84,7 +84,7 @@ _escaped(s: string) -> string {
 }
 
 let_go(of: ptr) { n = of as *Node  heap.free(n.ids)  _free(n) }
-_free(n: *Node) { for k in n.kids { _free(k as *Node) }  heap.free(n) }
+_free(n: *Node) { for k in n.kids { _free(k) }  heap.free(n) }
 
 // null, and why, of what is not XML. Text between the tags is passed over.
 read(s: string) -> (ptr, string) {
@@ -124,7 +124,7 @@ name_of(of: ptr) -> string { n = of as *Node  return n.name }
 
 child(of: @into ptr, name: string) -> ptr {
     n = of as *Node
-    for k in n.kids { q = k as *Node  if q.name == name { return k } }
+    for k in n.kids { if k.name == name { return k as ptr } }
     return null
 }
 // By the names on the way down, "/" between them; null when there is none.
@@ -152,6 +152,6 @@ count_of(of: ptr, name: string) -> int {
     if of == null { return 0 }
     c = 0
     n = of as *Node
-    for k in n.kids { q = k as *Node  if q.name == name { c = c + 1 } }
+    for k in n.kids { if k.name == name { c = c + 1 } }
     return c
 }
