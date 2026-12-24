@@ -7316,6 +7316,10 @@ int is_empty_slice_value(const ASTNode* e) {
 void generate_expression_as_slice(CodeGenerator* gen, ASTNode* expr) {
     if (expr && type_is_sized_array(expr->node_type) && expr->node_type->array_size > 0) {
         fprintf(gen->output, "aether_slice_borrowed(aether_slice_make((void*)(");
+        /* An array literal is C's compound literal, as AST_SLICE_FROM_ARRAY
+         * makes it: bare, `f([1, 2][..])` was `(void*)({1, 2})`. */
+        if (expr->type == AST_ARRAY_LITERAL)
+            fprintf(gen->output, "(%s[])", slice_elem_c_type(expr->node_type));
         generate_expression(gen, expr);
         fprintf(gen->output, "), %d))", expr->node_type->array_size);
         return;
