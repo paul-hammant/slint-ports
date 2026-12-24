@@ -8,7 +8,7 @@
 
 exports (
     ParamDef, Taper, Format, DEVICE_COUNT, find, kind_of, name_of, group_of, param_count, param_at, param_index,
-    new_device, norm_of, value_at, value_text, choice_text, applies, may_move, pages_of, page_name, page_number, page_bands, full_label, note_name, is_instrument, sample_slots, HIDDEN, has_key
+    new_device, norm_of, value_at, value_text, choice_text, applies, may_move, label_in, point_of, lane_of_point, pages_of, page_name, page_number, page_bands, full_label, note_name, is_instrument, sample_slots, HIDDEN, has_key
 )
 
 import core.model
@@ -2228,9 +2228,36 @@ pages_of(def: int) -> string[] {
 }
 // Whether automation, or an LFO, may move it.
 may_move(def: int, r: ParamDef) -> bool {
-    if r.page == HIDDEN { return false }
+    if r.page == HIDDEN { return point_of(def, r) != "" }
     for one in BY_HAND { if one == "${KINDS[def]} ${r.id}" { return false } }
     return true
+}
+
+// What of which point of a shaper's lines a parameter is, "Volume P2 Height"; "" for one
+// that is no point's. They have no dials: they are drawn.
+point_of(def: int, r: ParamDef) -> string {
+    if KINDS[def] != "shaper" { return "" }
+    lane = lane_of_point(def, r)
+    if lane == "" { return "" }
+    cut = string.index_of(r.id, "_p")
+    rest = string.substring(r.id, cut + 2, string.length(r.id))
+    return "${lane} P${string.substring(rest, 0, string.index_of(rest, "_"))} ${r.label}"
+}
+lane_of_point(def: int, r: ParamDef) -> string {
+    if string.ends_with(r.id, "_x") == 0 && string.ends_with(r.id, "_y") == 0 && string.ends_with(r.id, "_bend") == 0 { return "" }
+    cut = string.index_of(r.id, "_p")
+    if cut < 0 { return "" }
+    i = param_index(def, "${string.substring(r.id, 0, cut)}_on")
+    if i < 0 { return "" }
+    lane = param_at(def, i)
+    return lane.page
+}
+
+// What a parameter is called away from its card.
+label_in(def: int, r: ParamDef) -> string {
+    point = point_of(def, r)
+    if point != "" { return point }
+    return full_label(r)
 }
 
 page_name(r: ParamDef) -> string {

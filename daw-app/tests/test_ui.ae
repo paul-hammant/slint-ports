@@ -885,6 +885,35 @@ main() {
             studio.changed(st)
             spec.assert_false(shows(b, "No voice yet"), "one now")
         }
+        spec.it("a shaper's point is automated or moved by its other button, and let be while others are drawn") callback {
+            st = fresh()
+            b = show_bottom(st)
+            t = with_lanes(st)
+            m = show_menu(st)
+            press(b, "Add Shaper")
+            x, y, w, h = touch_box(b, "Shaper curve")
+            press_right_at(b, "Shaper curve", w / 2.0, 7.0)
+            spec.assert_true(has_touch(m, "Menu Position ›") && has_touch(m, "Menu Bend ›"), "asked which")
+            press(m, "Menu Height ›")
+            press(m, "Menu Automate Volume P2 Height")
+            spec.assert_true(has_touch(t, "Automation of 1 Shaper Volume P2 Height"), "its lane")
+            d = st.doc.project.tracks[0].devices[0]
+            put_lane(st, 1, automation.param_target(d, "vol_p2_y"), 40.0, 40.0)
+            // The first, dragged up: the second keeps what it was set to, under its lane.
+            pointer_down(b, x + 6.0, y + h - 6.0)
+            pointer_move(b, x + 6.0, y + h / 2.0)
+            pointer_up(b, x + 6.0, y + h / 2.0)
+            d = st.doc.project.tracks[0].devices[0]
+            near(model.param_value(d, "vol_p1_y", 0.0), 50.0, 1.0, "the one drawn")
+            near(model.param_value(d, "vol_p2_y", 0.0), 100.0, 0.0001, "and not the other")
+            press_right_at(b, "Shaper curve", 6.0, h / 2.0)
+            spec.assert_false(has_touch(m, "Menu Position ›"), "an end stays at its end")
+            press(m, "Menu Height ›")
+            press(m, "Menu Move by a New LFO")
+            found = false
+            for one in st.doc.project.tracks[0].devices { for k in one.links { if k.param == "vol_p1_y" { found = true } } }
+            spec.assert_true(found, "and an LFO's")
+        }
         spec.it("a shaper's line is dragged by its points, bent, and given more of them") callback {
             st = fresh()
             b = show_bottom(st)

@@ -6,7 +6,7 @@
 // its other parameters under it, and one for the master; the drags that move
 // points, bend a line, box points and draw; and the pill that names a row.
 
-exports ( master_target, track_rows, master_row, lane_pill, extra_headers, offer, draw_row )
+exports ( master_target, track_rows, master_row, lane_pill, extra_headers, offer, offer_at, draw_row )
 
 import core.automation
 import core.command (SetLane)
@@ -606,43 +606,45 @@ _small(_ctx: ptr, x: float, y: float, icon: string, label: string, press: @keep 
 // `_ctx` is the control's own touch area.
 offer(_ctx: ptr, st: *Studio, track: long, t: Target) {
     mx, my = menu.window_xy(_ctx, 0.0, 0.0)
-    right_clicked(_ctx) callback |x: float, y: float| {
-        MenuItem[] items = []
-        items.push(menu.item(0, "Automate ${automation.name_of(t)}", "", false))
-        at = model.track_index(st.doc.project, track)
-        long[] by = []                   // the LFOs, in the order they are offered
-        may = t.what == What.Builtin && at >= 0
-        if may {
-            k = st.doc.project.tracks[at]
-            for d in k.devices {
-                if d.id == t.device && links.is_source(d) { may = false }
-                if links.is_source(d) && !links.is_head(d) { by.push(d.id) }
-            }
+    right_clicked(_ctx) callback |x: float, y: float| { offer_at(st, track, t, mx + x, my + y) }
+}
+// The same for what has no area of its own: the menu, where it is asked for.
+offer_at(st: *Studio, track: long, t: Target, x: float, y: float) {
+    MenuItem[] items = []
+    items.push(menu.item(0, "Automate ${automation.name_of(t)}", "", false))
+    at = model.track_index(st.doc.project, track)
+    long[] by = []                   // the LFOs, in the order they are offered
+    may = t.what == What.Builtin && at >= 0
+    if may {
+        k = st.doc.project.tracks[at]
+        for d in k.devices {
+            if d.id == t.device && links.is_source(d) { may = false }
+            if links.is_source(d) && !links.is_head(d) { by.push(d.id) }
         }
-        if may {
+    }
+    if may {
+        items.push(menu.rule())
+        for (i = 0; i < by.len; i++) {
+            name = "LFO"
+            if by.len > 1 { name = "LFO ${i + 1}" }
+            items.push(menu.item(1 + i, "Move by ${name}", "", _moves(st, at, by[i], t)))
+        }
+        items.push(menu.item(-1, "Move by a New LFO", "", false))
+        if t.kind == "synth-v2" {
+            d = _device_of(st, at, t.device)
             items.push(menu.rule())
-            for (i = 0; i < by.len; i++) {
-                name = "LFO"
-                if by.len > 1 { name = "LFO ${i + 1}" }
-                items.push(menu.item(1 + i, "Move by ${name}", "", _moves(st, at, by[i], t)))
-            }
-            items.push(menu.item(-1, "Move by a New LFO", "", false))
-            if t.kind == "synth-v2" {
-                d = _device_of(st, at, t.device)
-                items.push(menu.rule())
-                if routes.target_of(d, t.param) > 0 { items.push(menu.item(ROUTE_, "Modulate by ›", "", false)) }
-                if routes.may_map(devices.find(d.kind), devices.param_index(devices.find(d.kind), t.param)) { items.push(menu.item(OWN_, "Map to the Synth's Macro ›", "", false)) }
-            }
-            if _head_over(st, at, t.device) >= 0 { items.push(menu.item(MACROS_, "Map to a Macro ›", "", false)) }
+            if routes.target_of(d, t.param) > 0 { items.push(menu.item(ROUTE_, "Modulate by ›", "", false)) }
+            if routes.may_map(devices.find(d.kind), devices.param_index(devices.find(d.kind), t.param)) { items.push(menu.item(OWN_, "Map to the Synth's Macro ›", "", false)) }
         }
-        studio.open_menu(st, items, mx + x, my + y) callback |i: int| {
-            if i == 0 { studio.automate(st, track, t)  return }
-            if i == ROUTE_ { _pick_source(st, _device_of(st, at, t.device), t.param, mx + x, my + y)  return }
-            if i == OWN_ { _pick_own(st, _device_of(st, at, t.device), t.param, mx + x, my + y)  return }
-            if i == MACROS_ { _pick_macro(st, at, t, mx + x, my + y)  return }
-            if i < 0 { studio.link_new(st, track, t.device, t.param)  return }
-            if _moves(st, at, by[i - 1], t) { studio.unlink(st, by[i - 1], t.device, t.param) } else { studio.link(st, by[i - 1], t.device, t.param) }
-        }
+        if _head_over(st, at, t.device) >= 0 { items.push(menu.item(MACROS_, "Map to a Macro ›", "", false)) }
+    }
+    studio.open_menu(st, items, x, y) callback |i: int| {
+        if i == 0 { studio.automate(st, track, t)  return }
+        if i == ROUTE_ { _pick_source(st, _device_of(st, at, t.device), t.param, x, y)  return }
+        if i == OWN_ { _pick_own(st, _device_of(st, at, t.device), t.param, x, y)  return }
+        if i == MACROS_ { _pick_macro(st, at, t, x, y)  return }
+        if i < 0 { studio.link_new(st, track, t.device, t.param)  return }
+        if _moves(st, at, by[i - 1], t) { studio.unlink(st, by[i - 1], t.device, t.param) } else { studio.link(st, by[i - 1], t.device, t.param) }
     }
 }
 const MACROS_: int = 1000

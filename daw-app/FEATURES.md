@@ -45,7 +45,8 @@ And how, where it is not plain from the window. Back to [the README](README.md).
     soft clipper, tape saturation, bit crusher.
   - Movement: tremolo, auto-panner, chorus, flanger, phaser, ring mod; the character mod's
     eleven machines; trance gate, whose steps are clicked on and off; shaper, seven lines
-    over a cycle that are drawn on. Rates can follow the song's tempo.
+    over a cycle that are drawn on, and whose points can be automated or moved by an LFO (right-click
+    one). Rates can follow the song's tempo.
   - Space and pitch: delay, echo (tape loop, drum, cartridge), reverb (room, hall, plate,
     spring, shimmer, haze), grains, pitch shifter, pitch corrector.
   - Restoration: de-hummer, de-esser, de-noiser, de-clipper.
@@ -88,8 +89,7 @@ And how, where it is not plain from the window. Back to [the README](README.md).
 ## Not ported
 
 MIDI on other than Linux; AU, VST3 and CLAP plugins; the large windows the character
-devices, the spectrum and the shaper open into, with their meters; automation of a shaper's
-points; Smart Fill, the
+devices, the spectrum and the shaper open into, with their meters; Smart Fill, the
 assistant and MCP; MP3 and Ableton export; the settings panel and the light theme.
 
 ## Sound and time

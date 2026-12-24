@@ -8,6 +8,7 @@ import core.automation
 import core.command
 import core.command (Command, SetLane, AddDevice, RemoveDevice, SetTrackGain)
 import core.devices
+import core.curves
 import core.document
 import core.model
 import core.model (Project, Track, TrackKind, Lane, Target, Point, What)
@@ -47,6 +48,12 @@ song() -> *Project {
     p.tracks[1].devices.push(devices.new_device(9, devices.find("auto-filter")))
     p.next_id = 10
     return p
+}
+
+_of_shaper() -> Target[] {
+    p = model.default_project()
+    p.tracks[0].devices.push(devices.new_device(9, devices.find("shaper")))
+    return automation.targets_of(p, p.tracks[0].id)
 }
 
 main() {
@@ -111,6 +118,31 @@ main() {
             p.master_lanes.push(volume(pts("0:-3.0")))
             w, lane_now = automation.value_now(p, 0, automation.target(What.Volume), 0.0)
             spec.assert_true(w == -3.0 && lane_now, "the lane's")
+        }
+    }
+    spec.describe(fw, "a shaper's points") {
+        spec.it("are moved by lanes of their own, and called by their line") callback {
+            p = model.default_project()
+            d = devices.new_device(9, devices.find("shaper"))
+            p.tracks[0].devices.push(d)
+            t = automation.param_target(d, "vol_p2_y")
+            spec.assert_str_eq(automation.name_of(t), "Volume P2 Height", "by name")
+            spec.assert_str_eq(automation.page_of(t), "Volume points", "apart from its dials")
+            p.tracks[0].lanes.push(lane(t, pts("0:100 3840:20")))
+            now = automation.track_at(p, 0, 1920.0)
+            dots = curves.dots_of(now.devices[0], 0)
+            near(dots[1].y, 0.6, 0.001, "half of the way down")
+            near(dots[0].y, 0.0, 0.0001, "and no other")
+            // One that is taken past the next pushes no further than that.
+            p.tracks[0].lanes.push(lane(automation.param_target(d, "vol_p2_x"), pts("0:1")))
+            now = automation.track_at(p, 0, 1920.0)
+            dots = curves.dots_of(now.devices[0], 0)
+            spec.assert_true(dots[1].x <= dots[2].x && dots[2].x == 1.0, "still in their order")
+        }
+        spec.it("can be all of them moved, but not how many there are") callback {
+            n = 0
+            for t in _of_shaper() { if string.contains(automation.page_of(t), "points") == 1 { n = n + 1 }  spec.assert_false(string.contains(t.param, "_points") == 1, t.param) }
+            spec.assert_eq(n, 7 * 16 * 3, "seven lines of sixteen")
         }
     }
     spec.describe(fw, "a row") {
