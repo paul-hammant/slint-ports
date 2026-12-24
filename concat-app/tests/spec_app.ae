@@ -24,6 +24,15 @@ make_film(path: string) -> bool {
 // How bright a pixel is, its three channels added.
 lit(px: byte[], w: int, x: int, y: int) -> int { i = (y * w + x) * 4  return (px[i] as int) + (px[i + 1] as int) + (px[i + 2] as int) }
 
+// A timecode, 00:00:01:15, in seconds.
+seconds_of(code: string) -> float {
+    by = string.bytes(code)
+    two = |i: int| { return ((by[i] as int) - 48) * 10 + (by[i + 1] as int) - 48 }
+    int s = call(two, 6)
+    int f = call(two, 9)
+    return s + f / 30.0
+}
+
 // The whole name of the clip whose area's begins so.
 clip_like(start: string) -> string {
     for (i = 1; i < 60; i++) { if has("${start} ${i}") { return "${start} ${i}" } }
@@ -44,11 +53,18 @@ main() {
             spec.assert_eq(count_like("Clip "), 8, "its clips")
         }
         spec.it("keeps time while it plays, and stops where it is") callback {
+            // Between the presses it is at least this long, and at most that: by the
+            // clock, for a busy machine is slow to press.
+            long before = os.now_monotonic_ns()
             spec.assert_true(press("Play"), "play")
+            long begun = os.now_monotonic_ns()
             sleep(1500)
+            long ending = os.now_monotonic_ns()
             spec.assert_true(press("Pause"), "pause")
+            long after_ = os.now_monotonic_ns()
             at = text_inside("Timecode")
-            spec.assert_true(at >= "00:00:01:00" && at < "00:00:02:20", "a second and a half later: ${at}")
+            played = seconds_of(at)
+            spec.assert_true(played > (ending - begun) / 1000000000.0 - 0.4 && played < (after_ - before) / 1000000000.0 + 0.1, "as long as it played: ${at}")
             sleep(200)
             spec.assert_str_eq(text_inside("Timecode"), at, "and stays there")
             press("To the start")
