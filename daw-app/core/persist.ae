@@ -13,8 +13,9 @@ exports ( to_json, from_json, left_out, save, devices_to_json, devices_from_json
 import core.composer
 import core.library
 import core.model
+import core.shape
 import core.slices
-import core.model (Project, Track, TrackKind, Clip, MidiClip, MadeSet, Composer, Note, Device, Link, Sample, Slice, Param, Send, Section, Asset, Synth, Lane, Target, Point, What)
+import core.model (Project, Track, TrackKind, Clip, MidiClip, MadeSet, Composer, Curve, Shape, Shaped, Note, Device, Link, Sample, Slice, Param, Send, Section, Asset, Synth, Lane, Target, Point, What)
 import core.automation
 import core.devices
 import core.tempo
@@ -182,7 +183,7 @@ _midi(m: MidiClip) -> ptr {
     json.set(o, "notes", _notes(m.notes))
     if m.disabled { json.set(o, "disabled", _b(true)) }
     c = m.composer
-    if c.part != 0 || c.genre != 0 || c.made.len > 0 || c.row != 0 { json.set(o, "composer", _composer(c)) }
+    if c.part != 0 || c.genre != 0 || c.made.len > 0 || c.row != 0 || c.shapes.len > 0 { json.set(o, "composer", _composer(c)) }
     return o
 }
 _notes(ns: Note[]) -> ptr {
@@ -197,6 +198,57 @@ _notes(ns: Note[]) -> ptr {
         json.push(out, k)
     }
     return out
+}
+// The original's names for the sixteen, in shape.ae's order; and for whose a curve is.
+const SHAPE_FIELDS[] = [
+    "octave", "voices", "density", "length", "velocity", "vary", "nudge", "repeat", "air", "sub", "spread", "tension", "inversion", "arp",
+    "arp_pattern", "arp_octaves"
+]
+const CURVES[] = [
+    "Octave", "Voices", "Density", "Length", "Velocity", "Vary", "Nudge", "Repeat", "Air", "Sub", "Spread", "Tension", "Inversion", "Arp",
+    "ArpPattern", "ArpOctaves"
+]
+// An option is kept by its number, but octaves as so many up or down, and voices as how many.
+_first(k: int) -> int { if k == shape.OCTAVE { return -2 } if k == shape.VOICES { return 1 } return 0 }
+_shape(s: Shape) -> ptr {
+    o = json.obj()
+    for (k = 0; k < shape.KEYS; k++) {
+        if shape.options(k) > 1 { json.set(o, SHAPE_FIELDS[k], json.from_int(shape.index_of(k, s.base[k]) + _first(k))) }
+        else { float v = s.base[k]  json.set(o, SHAPE_FIELDS[k], json.num(v)) }
+    }
+    if s.curves.len == 0 { return o }
+    all = json.arr()
+    for c in s.curves {
+        q = json.obj()
+        json.set(q, "key", json.str(CURVES[c.key]))
+        ps = json.arr()
+        for x in c.points { float d = x  json.push(ps, json.num(d)) }
+        json.set(q, "points", ps)
+        json.push(all, q)
+    }
+    json.set(o, "curves", all)
+    return o
+}
+_read_shape(o: ptr, part: int) -> Shape {
+    s = shape.neutral(part)
+    for (k = 0; k < shape.KEYS; k++) {
+        if _get(o, SHAPE_FIELDS[k]) == null { continue }
+        if shape.options(k) > 1 {
+            i = _int(o, SHAPE_FIELDS[k], 0) - _first(k)
+            if i >= 0 && i < shape.options(k) { s.base[k] = shape.value_of(k, i) }
+        } else { s.base[k] = _num(o, SHAPE_FIELDS[k], 0.0) as f32 }
+    }
+    cs = _get(o, "curves")
+    for (i = 0; i < _len(cs); i++) {
+        name = _str(_at(cs, i), "key")
+        given = _get(_at(cs, i), "points")
+        f32[] ps = []
+        for (j = 0; j < _len(given); j++) { ps.push(json.get_number(_at(given, j)) as f32) }
+        of = -1
+        for (k = 0; k < shape.KEYS; k++) { if CURVES[k] == name { of = k } }
+        if of >= 0 { s.curves.push(Curve { key: of, points: ps }) }
+    }
+    return s
 }
 _composer(c: Composer) -> ptr {
     o = json.obj()
@@ -214,6 +266,18 @@ _composer(c: Composer) -> ptr {
     json.set(o, "made", made)
     if c.row > 0 { json.set(o, "playing", json.from_int(c.row - 1)) }
     json.set(o, "kept", _notes(c.kept))
+    if c.shapes.len > 0 {
+        those = json.arr()
+        for x in c.shapes {
+            k = json.obj()
+            // The clip's own notes are of no part.
+            if x.part >= 0 { json.set(k, "part", json.str(library.PARTS[x.part])) }
+            json.set(k, "shape", _shape(x.shape))
+            json.push(those, k)
+        }
+        json.set(o, "shapes", those)
+    }
+    if c.unshaped.len > 0 { json.set(o, "base", _notes(c.unshaped)) }
     return o
 }
 
@@ -740,15 +804,23 @@ _read_composer(o: ptr) -> Composer {
         // The drums' are of no part.
         if k >= 0 { sets.push(MadeSet { part: k, genre: _int(s, "genre", 0), set: _int(s, "set", 0), last: _int(s, "last", 0) }) }
     }
+    Shaped[] shapes = []
+    all = _get(o, "shapes")
+    for (i = 0; i < _len(all); i++) {
+        one = _at(all, i)
+        whose = _part(_str(one, "part"))
+        inner = _get(one, "shape")
+        if inner != null { shapes.push(Shaped { part: whose, shape: _read_shape(inner, whose) }) }
+    }
     row = 0
     v = _get(o, "playing")
     if v != null { if json.type(v) == json.JSON_NUMBER { row = _int(o, "playing", 0) + 1 } }
-    c = Composer { part: _part(_str(o, "part")), genre: _int(o, "genre", 0), made: sets, row: row, kept: _read_notes(_get(o, "kept")) }
+    c = Composer { part: _part(_str(o, "part")), genre: _int(o, "genre", 0), made: sets, row: row, kept: _read_notes(_get(o, "kept")), shapes: shapes, unshaped: _read_notes(_get(o, "base")) }
     if composer.fault(c) != "" { return none_ }
     return c
 }
 
-const KNOWN: string = " id kind name links samples slot slices chain label macro_names color gain pan trim width mono mute solo arm monitor clips midi_clips synth devices sends automation asset start source_offset source_length takes fades warp enabled mode original_bpm speed markers source beat transients_added transients_removed reverse transpose disabled length notes plugin enabled params transport master_gain master_mute tracks assets next_id sections input output state instrument_plugin master_automation composer part genre made set last playing kept "
+const KNOWN: string = " id kind name links samples slot slices chain label macro_names color gain pan trim width mono mute solo arm monitor clips midi_clips synth devices sends automation asset start source_offset source_length takes fades warp enabled mode original_bpm speed markers source beat transients_added transients_removed reverse transpose disabled length notes plugin enabled params transport master_gain master_mute tracks assets next_id sections input output state instrument_plugin master_automation composer part genre made set last playing kept shapes base "
 
 _note(out: string, what: string) -> string {
     if string.contains(out, what) == 1 { return out }

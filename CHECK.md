@@ -22,7 +22,8 @@ different sizes, and has to give the same to the last bit or near it.
 ## What this does not cover
 
 - Nobody has judged the sound by ear, or set either port beside its original, running.
-- No file saved by an original has been opened. The formats were read off its source.
+- No file saved by an original by hand has been opened. The DAW's has been through the
+  original's own loader and saver and back, with nothing lost; Concat's was read off its source.
 - Real sound cards, microphones and keyboards. The tests have a virtual card whose
   microphone hears its speakers, and a stand-in for ALSA's keyboards.
 - macOS and Windows.

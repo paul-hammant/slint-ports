@@ -8,7 +8,7 @@
 // Positions and lengths are ticks, 960 to a quarter note.
 
 exports (
-    PPQ, TrackKind, Send, Param, Device, Link, Sample, Slice, Note, MidiClip, MadeSet, Composer, Curve, Shape, Clip, Synth, What, Target, Point, Lane, Track, Section, Asset, Project,
+    PPQ, TrackKind, Send, Param, Device, Link, Sample, Slice, Note, MidiClip, MadeSet, Composer, Curve, Shape, Shaped, copy_shape, Clip, Synth, What, Target, Point, Lane, Track, Section, Asset, Project,
     new_track, new_synth, new_project, default_project, copy_project, alloc_id,
     copy_midi, copy_device, copy_sample, sample_in, called, track_index, find_clip, find_midi, find_device, find_section, asset_of,
     clip_length, clip_fades, clip_source_at, clip_ticks_at, asset_rate, ticks_to_seconds, seconds_to_ticks, seconds_of, ticks_of, bpm_at, seconds_between, ticks_per_bar, ticks_per_beat, project_end,
@@ -77,7 +77,10 @@ struct Note { id: int  pitch: int  start: long  length: long  velocity: int }
 struct Curve { key: int  points: f32[] }
 struct Shape { base: f32[]  curves: Curve[] }           // no base: as they were made. See shape.ae
 struct MadeSet { part: int  genre: int  set: int  last: int }
-struct Composer { part: int  genre: int  made: MadeSet[]  row: int  kept: Note[] }
+// `shapes` has one for each part, and NO_PART for the clip's own, that is not neutral; `unshaped`
+// is what plays as it was made, while its shape is one of those.
+struct Shaped { part: int  shape: Shape }
+struct Composer { part: int  genre: int  made: MadeSet[]  row: int  kept: Note[]  shapes: Shaped[]  unshaped: Note[] }
 
 struct MidiClip { id: long  name: string  start: long  length: long  disabled: bool  notes: Note[]  composer: Composer }
 
@@ -268,14 +271,29 @@ copy_project(p: *Project) -> *Project {
     return q
 }
 
+copy_shape(s: Shape) -> Shape {
+    f32[] base = []
+    for v in s.base { base.push(v) }
+    Curve[] curves = []
+    for c in s.curves {
+        f32[] ps = []
+        for q in c.points { ps.push(q) }
+        curves.push(Curve { key: c.key, points: ps })
+    }
+    return Shape { base: base, curves: curves }
+}
+_copy_shapes(those: Shaped[]) -> Shaped[] { Shaped[] out = []  for x in those { out.push(Shaped { part: x.part, shape: copy_shape(x.shape) }) }  return out }
+
 copy_midi(m: MidiClip) -> MidiClip {
     Note[] notes = []
     for n in m.notes { notes.push(n) }
     Note[] kept = []
     for n in m.composer.kept { kept.push(n) }
+    Note[] raw = []
+    for n in m.composer.unshaped { raw.push(n) }
     MadeSet[] made = []
     for s in m.composer.made { made.push(s) }
-    c = Composer { part: m.composer.part, genre: m.composer.genre, made: made, row: m.composer.row, kept: kept }
+    c = Composer { part: m.composer.part, genre: m.composer.genre, made: made, row: m.composer.row, kept: kept, shapes: _copy_shapes(m.composer.shapes), unshaped: raw }
     return MidiClip { id: m.id, name: m.name, start: m.start, length: m.length, disabled: m.disabled, notes: notes, composer: c }
 }
 

@@ -1,6 +1,6 @@
 // What a clip plays: its own notes, or a pattern of a set the library made for it.
 import core.command
-import core.command (Command, SetComposer)
+import core.command (Command, SetComposer, SetMidiNotes)
 import core.composer
 import core.composer (Playing)
 import core.document
@@ -9,6 +9,8 @@ import core.library
 import core.model
 import core.model (Project, TrackKind, MidiClip, Note, Composer, MadeSet)
 import core.persist
+import core.shape
+import std.fs
 import std.spec
 import std.string
 
@@ -45,7 +47,7 @@ main() {
             spec.assert_eq(composer.rows(d.project, clip(d)).len, 6, "of six")
             does(d, "Load Pattern", composer.loaded(d.project, clip(d), 3))
             spec.assert_true(plays(d, library.CHORDS, 0, 0, 3) && clip(d).composer.kept.len == 1, "another, and still its own are kept")
-            does(d, "Load Original", composer.original(clip(d)))
+            does(d, "Load Original", composer.original(d.project, clip(d)))
             spec.assert_true(composer.plays_own(clip(d)) && clip(d).notes.len == 1 && clip(d).notes[0].pitch == 60, "its own")
             for (i = 0; i < 3; i++) { document.undo(d) }
             spec.assert_true(clip(d).composer.made.len == 0 && clip(d).notes.len == 1, "a step for each")
@@ -74,7 +76,56 @@ main() {
             spec.assert_true(clip(d).composer.row == 1 && clip(d).composer.made[0].last == 0, "as it was")
         }
     }
+    spec.describe(fw, "a clip's shape") {
+        spec.it("changes what plays and not what it is made of") callback {
+            d = song()
+            s = shape.set_norm(shape.neutral(shape.NO_PART), shape.OCTAVE, 1.0)
+            does(d, "Shape Change", composer.reshaped(d.project, clip(d), s))
+            spec.assert_true(clip(d).notes[0].pitch == 84 && clip(d).composer.unshaped[0].pitch == 60, "two octaves up")
+            now = composer.sounding(d.project, clip(d))
+            spec.assert_true(now.notes[0].pitch == 60 && shape.index_of(shape.OCTAVE, shape.norm(now.shape, shape.OCTAVE)) == 4, "known for what it is")
+            does(d, "Shape Change", composer.reshaped(d.project, clip(d), shape.neutral(shape.NO_PART)))
+            spec.assert_true(clip(d).notes[0].pitch == 60 && clip(d).composer.shapes.len == 0, "and back")
+        }
+        spec.it("is each part's own, and the clip's notes have one as well") callback {
+            d = song()
+            up = shape.set_norm(shape.neutral(shape.NO_PART), shape.OCTAVE, 1.0)
+            does(d, "Shape", composer.reshaped(d.project, clip(d), up))
+            does(d, "Create", composer.created(d.project, clip(d)))
+            spec.assert_true(plays(d, library.CHORDS, 0, 0, 0) && clip(d).composer.kept[0].pitch == 60, "chords as they were made")
+            does(d, "Shape", composer.reshaped(d.project, clip(d), shape.set_norm(shape.neutral(library.CHORDS), shape.OCTAVE, 0.0)))
+            low = clip(d).notes[0].pitch
+            does(d, "Load", composer.loaded(d.project, clip(d), 4))
+            spec.assert_eq(clip(d).notes[0].pitch, low, "the next of them has it too")
+            does(d, "Original", composer.original(d.project, clip(d)))
+            spec.assert_eq(clip(d).notes[0].pitch, 84, "and the clip's own has its own")
+        }
+        spec.it("goes when the notes are edited, which stay as they are") callback {
+            d = song()
+            does(d, "Shape", composer.reshaped(d.project, clip(d), shape.set_norm(shape.neutral(shape.NO_PART), shape.OCTAVE, 1.0)))
+            ns = model.copy_midi(clip(d)).notes
+            ns[0].pitch = 70
+            document.execute(d, SetMidiNotes { clip: CLIP, notes: ns }, 0)
+            now = composer.sounding(d.project, clip(d))
+            spec.assert_true(now.notes[0].pitch == 70 && shape.is_neutral(now.shape, shape.NO_PART), "as edited")
+        }
+    }
     spec.describe(fw, "in a file") {
+        spec.it("a shape comes back, with its curves") callback {
+            d = song()
+            f32[] ps = []
+            for (i = 0; i < 17; i++) { ps.push(0.0 - 0.1 * i / 4.0) }
+            s = shape.set_curve(shape.set_norm(shape.neutral(shape.NO_PART), shape.ARP_PATTERN, 0.9), shape.VELOCITY, ps)
+            does(d, "Shape", composer.reshaped(d.project, clip(d), s))
+            text = persist.to_json(d.project)
+            spec.assert_contains(text, "\"arp_pattern\": 6", "by the original's names")
+            spec.assert_contains(text, "\"key\": \"Velocity\"", "and its curves'")
+            q, _err = persist.from_json(text)
+            c = q.tracks[0].midi[0].composer
+            spec.assert_true(c.shapes.len == 1 && c.unshaped.len == 1, "there")
+            spec.assert_true(shape.same(c.shapes[0].shape, s), "to the last bit")
+            spec.assert_str_eq(persist.left_out(text), "", "and nothing is said to be lost")
+        }
         spec.it("they come back, by the original's names") callback {
             d = song()
             does(d, "Create", composer.created(d.project, clip(d)))
@@ -86,6 +137,20 @@ main() {
             c = q.tracks[0].midi[0].composer
             spec.assert_true(c.part == library.LEAD && c.made.len == 2 && c.row == 1 && c.kept.len == 1, "all of it")
             spec.assert_str_eq(persist.left_out(text), "", "and nothing is said to be lost")
+        }
+        spec.it("that the original saved, they are as it had them, and nothing of it is lost") callback {
+            text, err = fs.read("tests/fixtures/saved-by-device.json")
+            spec.assert_str_eq(err, "", "there")
+            spec.assert_contains(text, "\"saved_with\": \"dstudio-core", "by its own code")
+            q, bad = persist.from_json(text)
+            spec.assert_str_eq(bad, "", "read")
+            spec.assert_str_eq(persist.left_out(text), "", "all of it")
+            c = q.tracks[0].midi[0].composer
+            spec.assert_true(c.part == library.BASS && c.made.len == 2 && c.row == 1 && c.kept.len == 12, "its patterns")
+            s = c.shapes[0]
+            spec.assert_true(s.part == shape.NO_PART && shape.index_of(shape.OCTAVE, s.shape.base[shape.OCTAVE]) == 4 && s.shape.curves[0].points.len == 17, "and a shape")
+            again, _e = persist.from_json(persist.to_json(q))
+            spec.assert_str_eq(persist.to_json(again), persist.to_json(q), "and written, it is the same")
         }
         spec.it("are left out where there are none, or where they cannot be") callback {
             d = song()

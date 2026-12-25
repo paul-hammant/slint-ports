@@ -6,12 +6,13 @@
 // made for it, with its own kept until they are asked for again. The patterns are not kept:
 // a set is known by its part, its genre and which it was, and is made again from those.
 
-exports ( Playing, rows, plays_own, created, loaded, original, typed, with_genre, fault )
+exports ( Playing, rows, plays_own, created, loaded, original, typed, with_genre, Sounding, sounding, reshaped, fault )
 
 import core.library
 import core.library (Pattern)
 import core.model
-import core.model (Project, MidiClip, Composer, MadeSet, Note)
+import core.model (Project, MidiClip, Composer, MadeSet, Note, Shape, Shaped)
+import core.shape
 
 // A composer, and the notes it has the clip play.
 struct Playing { composer: Composer  notes: Note[] }
@@ -31,24 +32,92 @@ rows(p: *Project, m: MidiClip) -> Pattern[] {
     return _patterns(p, m, m.composer.made[i])
 }
 
+// ── Its shape ──────────────────────────────────────────────────────────────
+
+// Whose notes play: a part's, or the clip's own.
+_source(c: Composer) -> int { if c.row == 0 { return shape.NO_PART } return c.part }
+
+_shape_of(c: Composer, part: int) -> Shape {
+    for x in c.shapes { if x.part == part { return x.shape } }
+    return shape.neutral(part)
+}
+// One that is neutral is none.
+_with_shape(c: Composer, part: int, s: Shape) -> Composer {
+    d = c
+    Shaped[] out = []
+    for x in c.shapes { if x.part != part { out.push(x) } }
+    if !shape.is_neutral(s, part) { out.push(Shaped { part: part, shape: s }) }
+    d.shapes = out
+    return d
+}
+_shaped(p: *Project, m: MidiClip, ns: Note[], s: Shape, part: int) -> Note[] { return shape.played(ns, s, part, p.key_root, p.key_minor, m.length) }
+
+_same(a: Note[], b: Note[]) -> bool {
+    if a.len != b.len { return false }
+    for (i = 0; i < a.len; i++) { if a[i].pitch != b[i].pitch || a[i].start != b[i].start || a[i].length != b[i].length || a[i].velocity != b[i].velocity { return false } }
+    return true
+}
+
+// What plays as it was made, whose it is, and the shape it has. Notes that were edited since
+// they were shaped are what they are, and have none.
+struct Sounding { notes: Note[]  part: int  shape: Shape }
+sounding(p: *Project, m: MidiClip) -> Sounding {
+    c = m.composer
+    part = _source(c)
+    s = _shape_of(c, part)
+    if !shape.is_neutral(s, part) && c.unshaped.len > 0 {
+        if _same(_shaped(p, m, c.unshaped, s, part), m.notes) { return Sounding { notes: c.unshaped, part: part, shape: s } }
+    }
+    return Sounding { notes: m.notes, part: part, shape: shape.neutral(part) }
+}
+
+// The same notes in another shape.
+reshaped(p: *Project, m: MidiClip, s: Shape) -> Playing {
+    now = sounding(p, m)
+    k = model.copy_midi(m)
+    c = _with_shape(k.composer, now.part, model.copy_shape(s))
+    Note[] raw = []
+    if !shape.is_neutral(s, now.part) { for n in now.notes { raw.push(n) } }
+    c.unshaped = raw
+    return Playing { composer: c, notes: _shaped(p, m, now.notes, s, now.part) }
+}
+
+// ── Its patterns ───────────────────────────────────────────────────────────
+
 // The same, its slices its own, with the clip's notes kept while they are what plays.
-_keeping(m: MidiClip) -> Composer {
+_keeping(p: *Project, m: MidiClip) -> Composer {
     k = model.copy_midi(m)
     c = k.composer
-    if c.row == 0 { c.kept = k.notes }
+    if c.row != 0 { return c }
+    now = sounding(p, k)
+    if shape.is_neutral(now.shape, shape.NO_PART) { c = _with_shape(c, shape.NO_PART, now.shape) }
+    Note[] own = []
+    for n in now.notes { own.push(n) }
+    c.kept = own
     return c
+}
+
+// These in place of what played, in the shape of whose they are.
+_plays(p: *Project, m: MidiClip, c: Composer, ns: Note[]) -> Playing {
+    part = _source(c)
+    s = _shape_of(c, part)
+    Note[] raw = []
+    d = c
+    if !shape.is_neutral(s, part) { for n in ns { raw.push(n) } }
+    d.unshaped = raw
+    return Playing { composer: d, notes: _shaped(p, m, ns, s, part) }
 }
 
 _playing(p: *Project, m: MidiClip, c: Composer, i: int, row: int) -> Playing {
     c.made[i].last = row
     c.row = row + 1
     ps = _patterns(p, m, c.made[i])
-    return Playing { composer: c, notes: ps[row].notes }
+    return _plays(p, m, c, ps[row].notes)
 }
 
 // Another set of the part that is shown, in the genre that is chosen; its first plays.
 created(p: *Project, m: MidiClip) -> Playing {
-    c = _keeping(m)
+    c = _keeping(p, m)
     i = _set_of(c, c.part)
     set = 0
     if i >= 0 { set = c.made[i].set + 1 } else { i = c.made.len  c.made.push(MadeSet { part: c.part }) }
@@ -58,23 +127,23 @@ created(p: *Project, m: MidiClip) -> Playing {
 
 // One of them in place of what plays. Only of a set that there is.
 loaded(p: *Project, m: MidiClip, row: int) -> Playing {
-    c = _keeping(m)
+    c = _keeping(p, m)
     return _playing(p, m, c, _set_of(c, c.part), row)
 }
 
 // The clip's own again.
-original(m: MidiClip) -> Playing {
-    c = _keeping(m)
+original(p: *Project, m: MidiClip) -> Playing {
+    c = _keeping(p, m)
     ns = c.kept
     Note[] none_ = []
     c.kept = none_
     c.row = 0
-    return Playing { composer: c, notes: ns }
+    return _plays(p, m, c, ns)
 }
 
 // Another part: what was last played of it, or a first set.
 typed(p: *Project, m: MidiClip, part: int) -> Playing {
-    c = _keeping(m)
+    c = _keeping(p, m)
     c.part = part
     i = _set_of(c, part)
     if i < 0 { i = c.made.len  c.made.push(MadeSet { part: part, genre: c.genre, set: 0, last: 0 }) }
@@ -96,6 +165,7 @@ fault(c: Composer) -> string {
         if s.part < 0 || s.part >= library.PARTS.len || s.genre < 0 || s.genre >= library.GENRES.len { return "no such part or genre" }
         if s.last < 0 || s.last >= library.SET_SIZE || s.set < 0 { return "no such pattern" }
     }
+    for x in c.shapes { why = shape.fault(x.shape)  if why != "" { return why } }
     if c.row > 0 && _set_of(c, c.part) < 0 { return "a pattern of no set" }
     return ""
 }
