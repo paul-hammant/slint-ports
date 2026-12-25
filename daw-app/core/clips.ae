@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// clips.ae: several clips at once, of sound and of notes: moved, copied, deleted, silenced.
+// Each edit is one step of undo, whatever their number.
+
+exports ( Item, items, id_of, start_of, end_of, span, offset, on_tracks, next_track, moved, laid, removed, silenced )
+
+import core.command (Command, AddClip, AddMidiClip, RemoveClip, RemoveMidiClip, MoveClip, MoveMidiClip, SetClipEnabled, Batch)
+import core.model
+import core.model (Project, Clip, MidiClip, TrackKind)
+
+// A clip as it was when it was taken, and the track it was on.
+struct Item { track: long  midi: bool  sound: Clip  notes: MidiClip }
+
+// Those there are of `ids`, in that order.
+items(p: *Project, ids: long[]) -> Item[] {
+    Item[] out = []
+    for id in ids {
+        i, j = model.find_clip(p, id)
+        if i >= 0 { out.push(Item { track: p.tracks[i].id, midi: false, sound: p.tracks[i].clips[j], notes: MidiClip { id: 0 } })  continue }
+        i, j = model.find_midi(p, id)
+        if i >= 0 { out.push(Item { track: p.tracks[i].id, midi: true, sound: Clip { id: 0 }, notes: model.copy_midi(p.tracks[i].midi[j]) }) }
+    }
+    return out
+}
+
+id_of(a: Item) -> long { if a.midi { return a.notes.id } return a.sound.id }
+start_of(a: Item) -> long { if a.midi { return a.notes.start } return a.sound.start }
+end_of(p: *Project, a: Item) -> long { if a.midi { return a.notes.start + a.notes.length } return a.sound.start + model.clip_length(p, a.sound) }
+
+// From where the first begins to where the last ends.
+span(p: *Project, those: Item[]) -> long {
+    if those.len == 0 { return 0 }
+    long lo = start_of(those[0])
+    long hi = 0
+    for a in those {
+        if start_of(a) < lo { lo = start_of(a) }
+        if end_of(p, a) > hi { hi = end_of(p, a) }
+    }
+    return hi - lo
+}
+
+// ── Where they may go ──────────────────────────────────────────────────────
+
+_fits(p: *Project, those: Item[], by: int) -> bool {
+    for a in those {
+        i = model.track_index(p, a.track)
+        if i < 0 || i + by < 0 || i + by >= p.tracks.len { return false }
+        if p.tracks[i + by].kind != p.tracks[i].kind { return false }
+    }
+    return true
+}
+
+// What they can all go by, asked to go `dt` ticks and `by` tracks: none starts before bar 1,
+// and none changes track unless each comes to one of its own kind.
+offset(p: *Project, those: Item[], dt: long, by: int) -> (long, int) {
+    long t = dt
+    for a in those { if start_of(a) + t < 0 { t = 0 - start_of(a) } }
+    if !_fits(p, those, by) { return t, 0 }
+    return t, by
+}
+
+// To the nearest tracks below (1) or above (-1) that take them all; 0 for none.
+next_track(p: *Project, those: Item[], way: int) -> int {
+    for (k = 1; k < p.tracks.len; k++) { if _fits(p, those, k * way) { return k * way } }
+    return 0
+}
+
+// The same on other tracks, by an offset that fits.
+on_tracks(p: *Project, those: Item[], by: int) -> Item[] {
+    Item[] out = []
+    for a in those {
+        b = a
+        i = model.track_index(p, a.track)
+        if i >= 0 && i + by >= 0 && i + by < p.tracks.len { b.track = p.tracks[i + by].id }
+        out.push(b)
+    }
+    return out
+}
+
+// ── The edits ──────────────────────────────────────────────────────────────
+
+_named(verb: string, n: int) -> string { if n == 1 { return "${verb} Clip" } return "${verb} ${n} Clips" }
+
+moved(p: *Project, those: Item[], dt: long, by: int) -> Command {
+    Command[] all = []
+    for a in on_tracks(p, those, by) {
+        if a.midi { all.push(MoveMidiClip { clip: a.notes.id, track: a.track, start: a.notes.start + dt }) }
+        else { all.push(MoveClip { clip: a.sound.id, track: a.track, start: a.sound.start + dt }) }
+    }
+    return Batch { label: _named("Move", all.len), commands: all }
+}
+
+// Copies, `dt` later, each on its item's track where that still is; and their ids.
+laid(p: *Project, those: Item[], dt: long, verb: string) -> (Command, long[]) {
+    Command[] all = []
+    long[] ids = []
+    for a in those {
+        if model.track_index(p, a.track) < 0 { continue }
+        long id = p.next_id + ids.len
+        long at = start_of(a) + dt
+        if at < 0 { at = 0 }
+        if a.midi {
+            m = model.copy_midi(a.notes)
+            m.id = id
+            m.start = at
+            all.push(AddMidiClip { track: a.track, clip: m })
+        } else {
+            c = a.sound
+            c.id = id
+            c.start = at
+            all.push(AddClip { track: a.track, clip: c })
+        }
+        ids.push(id)
+    }
+    return Batch { label: _named(verb, all.len), commands: all }, ids
+}
+
+removed(those: Item[]) -> Command {
+    Command[] all = []
+    for a in those { if a.midi { all.push(RemoveMidiClip { clip: a.notes.id }) } else { all.push(RemoveClip { clip: a.sound.id }) } }
+    return Batch { label: _named("Delete", all.len), commands: all }
+}
+
+// Silent if any is heard, or else heard again.
+silenced(those: Item[]) -> Command {
+    heard = false
+    for a in those { if a.midi { if !a.notes.disabled { heard = true } } else if !a.sound.disabled { heard = true } }
+    Command[] all = []
+    for a in those { all.push(SetClipEnabled { clip: id_of(a), enabled: !heard }) }
+    verb = "Enable"
+    if heard { verb = "Disable" }
+    return Batch { label: _named(verb, all.len), commands: all }
+}

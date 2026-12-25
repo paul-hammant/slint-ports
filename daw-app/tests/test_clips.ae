@@ -1,0 +1,138 @@
+// Several clips at once: where they may go together, and that each edit is one step.
+import core.clips
+import core.clips (Item)
+import core.command (Command)
+import core.document
+import core.document (Document)
+import core.model
+import core.model (Project, TrackKind, Clip, MidiClip, Note, Asset)
+import core.persist
+import std.spec
+
+const BEAT: long = 960
+
+part(id: long, beat: long) -> MidiClip {
+    Note[] ns = []
+    ns.push(Note { id: 1, pitch: 60, start: 0, length: 240, velocity: 100 })
+    return MidiClip { id: id, name: "P", start: beat * BEAT, length: BEAT * 4, notes: ns }
+}
+// Tracks: audio 1, audio 2, instrument 3, audio 4, instrument 5. A sound (20) on the first at
+// beat 4, one (21) on the second at beat 8, and notes (22) on the third at beat 0.
+song() -> *Project {
+    p = model.new_project()
+    kinds = [TrackKind.Audio, TrackKind.Audio, TrackKind.Instrument, TrackKind.Audio, TrackKind.Instrument]
+    for (i = 0; i < 5; i++) { p.tracks.push(model.new_track(i + 1, kinds[i], "T${i + 1}", i)) }
+    p.assets.push(Asset { id: 9, path: "/a.wav", relative: "", rate: 48000.0, channels: 1, frames: 96000 })
+    long[] once = []
+    for (i = 0; i < 2; i++) {
+        p.tracks[i].clips.push(Clip { id: 20 + i, asset: 9, name: "A", start: BEAT * 4 * (i + 1), source_offset: 0, source_length: 48000, gain: 1.0, takes: once })
+    }
+    p.tracks[2].midi.push(part(22, 0))
+    p.next_id = 50
+    return p
+}
+does(d: *Document, c: Command) { spec.assert_str_eq(document.execute(d, c, 0), "", "done") }
+// Each clip as id@beat/track.
+where_(p: *Project) -> string {
+    out = ""
+    for t in p.tracks {
+        for c in t.clips { long b = c.start / BEAT  out = "${out}${c.id}@${b}/${t.id} " }
+        for m in t.midi { long b = m.start / BEAT  out = "${out}${m.id}@${b}/${t.id} " }
+    }
+    return out
+}
+sounds() -> long[] { long[] ids = []  ids.push(20)  ids.push(21)  return ids }
+all_() -> long[] { ids = sounds()  ids.push(22)  return ids }
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "several clips") {
+        spec.it("go no further than the first of them can") callback {
+            p = song()
+            dt, by = clips.offset(p, clips.items(p, sounds()), 0 - BEAT * 6, 0)
+            spec.assert_true(dt == 0 - BEAT * 4 && by == 0, "to bar 1")
+        }
+        spec.it("change track only when each comes to one of its kind") callback {
+            p = song()
+            two = clips.items(p, sounds())
+            _t, by = clips.offset(p, two, 0, 1)
+            spec.assert_eq(by, 0, "one would be on an instrument")
+            _t, by = clips.offset(p, two, 0, -1)
+            spec.assert_eq(by, 0, "one would be nowhere")
+            long[] one = []
+            one.push(20)
+            _t, by = clips.offset(p, clips.items(p, one), 0, 1)
+            spec.assert_eq(by, 1, "one alone may")
+        }
+        spec.it("find the next tracks that take them all") callback {
+            p = song()
+            long[] one = []
+            one.push(21)
+            spec.assert_eq(clips.next_track(p, clips.items(p, one), 1), 2, "past the instrument")
+            spec.assert_eq(clips.next_track(p, clips.items(p, one), -1), -1, "or up")
+            spec.assert_eq(clips.next_track(p, clips.items(p, sounds()), 1), 0, "or none")
+        }
+        spec.it("move together, and back in one step") callback {
+            d = document.new_document(song())
+            was = persist.to_json(d.project)
+            does(d, clips.moved(d.project, clips.items(d.project, all_()), BEAT * 2, 0))
+            spec.assert_str_eq(where_(d.project), "20@6/1 21@10/2 22@2/3 ", "all by two beats")
+            spec.assert_str_eq(document.undo_label(d), "Move 3 Clips", "by name")
+            document.undo(d)
+            spec.assert_str_eq(persist.to_json(d.project), was, "all back")
+        }
+        spec.it("are one step for as long as a drag goes on") callback {
+            d = document.new_document(song())
+            was = clips.items(d.project, all_())
+            for (k = 1; k < 5; k++) { does(d, clips.moved(d.project, was, BEAT * k, 0)) }
+            spec.assert_str_eq(where_(d.project), "20@8/1 21@12/2 22@4/3 ", "from where they were taken")
+            document.undo(d)
+            spec.assert_str_eq(where_(d.project), "20@4/1 21@8/2 22@0/3 ", "and back there")
+        }
+        spec.it("are copied after the last of them") callback {
+            d = document.new_document(song())
+            those = clips.items(d.project, all_())
+            spec.assert_eq_long(clips.span(d.project, those), BEAT * 10, "two beats of sound from the eighth")
+            c, ids = clips.laid(d.project, those, clips.span(d.project, those), "Duplicate")
+            does(d, c)
+            spec.assert_str_eq(where_(d.project), "20@4/1 50@14/1 21@8/2 51@18/2 22@0/3 52@10/3 ", "as far apart as they were")
+            spec.assert_true(ids.len == 3 && ids[2] == 52, "and known")
+            spec.assert_str_eq(document.undo_label(d), "Duplicate 3 Clips", "by name")
+        }
+        spec.it("leave out what has no track any more, and one alone is called one") callback {
+            p = song()
+            held = clips.items(p, all_())
+            q = model.new_project()
+            q.tracks.push(model.new_track(3, TrackKind.Instrument, "Keys", 0))
+            d = document.new_document(q)
+            c, ids = clips.laid(q, held, 0, "Paste")
+            does(d, c)
+            spec.assert_true(ids.len == 1 && q.tracks[0].midi.len == 1, "the notes")
+            spec.assert_str_eq(document.undo_label(d), "Paste Clip", "one")
+        }
+        spec.it("are deleted together") callback {
+            d = document.new_document(song())
+            does(d, clips.removed(clips.items(d.project, all_())))
+            spec.assert_str_eq(where_(d.project), "", "none")
+            document.undo(d)
+            spec.assert_str_eq(where_(d.project), "20@4/1 21@8/2 22@0/3 ", "all")
+        }
+        spec.it("are all silent if any was heard, and then all heard") callback {
+            d = document.new_document(song())
+            d.project.tracks[0].clips[0].disabled = true
+            does(d, clips.silenced(clips.items(d.project, all_())))
+            spec.assert_true(d.project.tracks[0].clips[0].disabled && d.project.tracks[1].clips[0].disabled && d.project.tracks[2].midi[0].disabled, "silent")
+            does(d, clips.silenced(clips.items(d.project, all_())))
+            spec.assert_false(d.project.tracks[0].clips[0].disabled || d.project.tracks[1].clips[0].disabled || d.project.tracks[2].midi[0].disabled, "heard")
+        }
+        spec.it("are only those that there are") callback {
+            p = song()
+            long[] ids = []
+            ids.push(77)
+            ids.push(21)
+            those = clips.items(p, ids)
+            spec.assert_true(those.len == 1 && clips.id_of(those[0]) == 21, "one of the two")
+        }
+    }
+    return spec.run_summary(fw)
+}
