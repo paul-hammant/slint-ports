@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// test_far.ae: the way to the model, to a server of the test's own on this computer, and the
+// keychain's programs, by what they are run with.
+
+import core.turn
+import std.fs
+import std.os
+import std.spec
+import std.string
+import std.tcp
+import std.worker
+import ui.far
+import ui.far (Ran)
+import ui.studio (Line, Came, Vault)
+
+struct Served { server: ptr  heard: string }
+struct Box { status: int  done: bool }
+
+// One request is heard whole, and answered.
+serve(v: *Served, whole: string, answer: string) -> int {
+    server, err = tcp.listen_on("127.0.0.1", 0)
+    spec.assert_str_eq(err, "", "a server")
+    v.server = server
+    v.heard = ""
+    _r = worker.run_detached(|| {
+        s = tcp.tcp_accept_raw(server)
+        heard = ""
+        for (i = 0; i < 200 && string.contains(heard, whole) == 0; i++) {
+            data, _n, bad = tcp.read_n(s, 65536)
+            if bad != "" { break }
+            heard = "${heard}${data}"
+        }
+        v.heard = string.copy(heard)
+        _w, _e = tcp.write(s, answer)
+        tcp.tcp_close(s)
+        return null
+    })
+    return tcp.server_port(server)
+}
+answered(status: string, body: string) -> string { return "HTTP/1.1 ${status}\r\nContent-Type: application/json\r\nContent-Length: ${string.length(body)}\r\nConnection: close\r\n\r\n${body}" }
+
+asked(base: string, body: string) -> Came { l = far.line(base)  f = l.ask  Came c = call(f, "k3y", turn.MESSAGES, body)  return c }
+
+// A program that writes down how it was run.
+struct Tool { ran: string  given: string  out: string  code: int }
+tool(out: string, code: int) -> *Tool { t = heap.new(Tool)  t.ran = ""  t.given = ""  t.out = out  t.code = code  return t }
+chain(platform: string, t: @keep *Tool) -> Vault {
+    return far.keychain(platform, |program: string, args: string[], input: string| {
+        said = program
+        for a in args { said = "${said} ${a}" }
+        t.ran = said
+        t.given = string.copy(input)
+        return Ran { out: t.out, code: t.code }
+    })
+}
+read_of(v: Vault) -> string { f = v.read  string s = call(f)  return s }
+kept_in(v: Vault, key: string) -> string { f = v.keep  string s = call(f, key)  return s }
+forgotten(v: Vault) -> string { f = v.forget  string s = call(f)  return s }
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "the way to the model") {
+        spec.it("sends the key as a header, and brings back what is answered") callback {
+            v = heap.new(Served)
+            port = serve(v, "{\"a\":1}", answered("200 OK", "{\"b\":2}"))
+            c = asked("http://127.0.0.1:${port}", "{\"a\":1}")
+            spec.assert_str_eq("${c.status} ${c.text}${c.why}", "200 {\"b\":2}", "come")
+            for want in ["POST /v1/messages HTTP", "x-api-key: k3y", "anthropic-version: ${turn.VERSION}", "anthropic-beta: ${turn.FALLBACK}", "application/json"] { spec.assert_contains(string.to_lower(v.heard), string.to_lower(want), want) }
+            tcp.tcp_server_close(v.server)
+        }
+        spec.it("only looks where there is nothing to send, and brings back a refusal as it is") callback {
+            v = heap.new(Served)
+            port = serve(v, "\r\n\r\n", answered("401 Unauthorized", "{\"error\":{}}"))
+            c = asked("http://127.0.0.1:${port}", "")
+            spec.assert_true(c.status == 401 && c.text == "{\"error\":{}}" && c.why == "", "refused, not broken")
+            spec.assert_contains(v.heard, "GET /v1/messages", "looked")
+            tcp.tcp_server_close(v.server)
+        }
+        spec.it("says why when nobody is there") callback {
+            server, _e = tcp.listen_on("127.0.0.1", 0)
+            port = tcp.server_port(server)
+            tcp.tcp_server_close(server)
+            c = asked("http://127.0.0.1:${port}", "")
+            spec.assert_true(c.why != "" && c.status == 0, "why: ${c.why}")
+            spec.assert_true(string.contains(c.why, "k3y") == 0, "without the key")
+        }
+        spec.it("works apart, and tells of it on this thread") callback {
+            l = far.line("")
+            b = heap.new(Box)
+            f = l.apart
+            bool goes = call(f, || { c = heap.new(Came)  c.status = 7  return c as ptr }, |p: ptr| { c = p as *Came  b.status = c.status  b.done = true })
+            spec.assert_true(goes, "begun")
+            for (i = 0; i < 200 && !b.done; i++) { _n = worker.drain(0)  sleep(5) }
+            spec.assert_true(b.done && b.status == 7, "told")
+        }
+    }
+    spec.describe(fw, "the keychain") {
+        spec.it("is given the key as input, where nobody sees it") callback {
+            t = tool("", 0)
+            spec.assert_str_eq(kept_in(chain("linux", t), "s3cret"), "", "kept")
+            spec.assert_str_eq(t.given, "s3cret", "as it is")
+            spec.assert_str_eq(t.ran, "secret-tool store --label=Device: Anthropic API key service Device account anthropic-api-key", "and not said")
+            spec.assert_str_eq(kept_in(chain("macos", t), "s3cret"), "", "there too")
+            spec.assert_str_eq("${t.ran}: ${t.given}", "security -i: add-generic-password -U -s Device -a anthropic-api-key -w s3cret\n", "by its own words")
+        }
+        spec.it("gives it back, and forgets it") callback {
+            t = tool("s3cret\n", 0)
+            spec.assert_str_eq(read_of(chain("macos", t)), "s3cret", "without the line's end")
+            spec.assert_str_eq(read_of(chain("linux", t)), "s3cret", "on either")
+            spec.assert_str_eq(forgotten(chain("linux", t)), "", "gone")
+            spec.assert_contains(t.ran, "secret-tool clear", "so")
+        }
+        spec.it("says what is the matter when it has none, or will not") callback {
+            t = tool("", 1)
+            spec.assert_str_eq(read_of(chain("linux", t)), "", "no key")
+            spec.assert_contains(kept_in(chain("linux", t), "k"), "said no", "locked")
+            t.code = -1
+            spec.assert_contains(kept_in(chain("linux", t), "k"), "secret-tool isn't installed", "not there")
+            spec.assert_contains(kept_in(chain("windows", t), "k"), "ANTHROPIC_API_KEY", "nor any on that")
+        }
+        spec.it("is a program that is really run, and may not be there") callback {
+            r = far.tool_run("cat", ["-"], "through")
+            spec.assert_str_eq("${r.code} ${r.out}", "0 through", "its input and its output")
+            r = far.tool_run("no-such-program-here", [], "")
+            spec.assert_true(r.code != 0, "not there: ${r.code}")
+        }
+    }
+    return spec.run_summary(fw)
+}
