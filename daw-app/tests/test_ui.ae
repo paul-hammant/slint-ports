@@ -156,6 +156,7 @@ mock(w: @keep *World) -> Host {
             return Heard { input: mic_of(w), error: why }
         },
         tape: |folder: string, name: string, channels: int| { w.asked = "${w.asked}tape:${folder}:${name}:${channels} "  return Reeled { tape: null, path: "${name}.wav", error: w.no_tape } },
+        sound_file: |folder: string, name: string| { return "${folder}/${name}.wav" },
         prefs: || { return w.kept },
         keep_prefs: |text: string| { w.kept = text },
         chains: || { string[] out = []  if w.chain != "" { out.push(w.chain) }  return out },
@@ -508,6 +509,59 @@ main() {
             spec.assert_eq(st.doc.project.tracks[1].midi.len, 3, "in three")
             tools.set_tool(st, studio.SELECTOR)
             spec.assert_false(tools.has_range(st) || has_touch(t, "Marquee"), "the mark goes with its tool")
+        }
+        spec.it("makes clips one: notes as notes, and sound as a file of its own") callback {
+            w = world()
+            st = studio_with(model.default_project(), w)
+            p = st.doc.project
+            studio.add_midi_clip(st, 2, 0)
+            studio.add_midi_clip(st, 2, 3840 * 2)
+            two = studio.chosen_clips(st)
+            two.push(p.tracks[1].midi[0].id)
+            studio.choose_clips(st, two)
+            pressed(st, "j", 2, false)
+            spec.assert_true(p.tracks[1].midi.len == 1 && p.tracks[1].midi[0].length == 3840 * 3 && st.clip == p.tracks[1].midi[0].id, "one of notes")
+            studio.import_at(st, "/a/Beat.wav", 1, 0)
+            studio.import_at(st, "/a/Beat.wav", 1, 960)
+            w.asked = ""
+            pressed(st, "j", 2, false)
+            spec.assert_contains(w.asked, "write:/Audio merged.wav:72000:48000:24", "a second and a half")
+            c = p.tracks[0].clips[0]
+            spec.assert_true(p.tracks[0].clips.len == 1 && studio.asset_sound(st, c.asset).frames == 72000, "and it is held, to be played")
+            studio.undo(st)
+            spec.assert_eq(p.tracks[0].clips.len, 2, "in one step")
+            w.refuse = "the disk is full"
+            pressed(st, "j", 2, false)
+            spec.assert_true(p.tracks[0].clips.len == 2, "nothing is lost")
+            pressed(st, "Escape", 0, false)
+        }
+        spec.it("bounces a clip to a track below, or a track in its place, and writes one out") callback {
+            w = world()
+            st = studio_with(model.default_project(), w)
+            t = show_timeline(st)
+            m = show_menu(st)
+            p = st.doc.project
+            studio.add_midi_clip(st, 2, 0)
+            name = "Clip ${p.tracks[1].midi[0].name} ${st.clip}"
+            press_right(t, name)
+            press(m, "Menu Bounce to a new track")
+            spec.assert_true(p.tracks.len == 3 && p.tracks[2].kind == TrackKind.Audio && p.tracks[2].clips.len == 1, "a track of sound")
+            spec.assert_true(p.tracks[1].midi[0].disabled && st.track == p.tracks[2].id, "and the clip is silent")
+            studio.undo(st)
+            press_right_at(t, "Track 2", 60.0, 16.0)
+            press(m, "Menu Bounce in place")
+            spec.assert_true(p.tracks.len == 2 && p.tracks[1].kind == TrackKind.Audio && p.tracks[1].midi.len == 0 && p.tracks[1].clips.len == 1, "the track itself")
+            studio.undo(st)
+            spec.assert_true(p.tracks[1].kind == TrackKind.Instrument && p.tracks[1].midi.len == 1, "as it was")
+            w.save_to = "/out/One.wav"
+            w.asked = ""
+            press_right(t, name)
+            press(m, "Menu Export audio…")
+            spec.assert_contains(w.asked, "write:/out/One.wav:", "a file")
+            pressed(st, "0", 0, false)
+            studio.select_clip(st, p.tracks[1].midi[0].id)
+            pressed(st, "b", 2, false)
+            spec.assert_contains(st.status, "is heard", "a silent one is not bounced")
         }
         spec.it("loops clips, or a marker, when they are chosen") callback {
             st = fresh()

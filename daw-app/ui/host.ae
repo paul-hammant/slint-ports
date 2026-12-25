@@ -44,17 +44,22 @@ _place(name: string, under: string) -> string {
     return "${home}/${under}/device-aether"
 }
 
-// A file for a take: in "media" by the song, or while that has no folder with
+// Where a file for a take goes, or for a bounce: in "media" by the song, or while that has no folder with
 // this program's own things, where no restart empties it.
-_tape(folder: string, name: string, channels: int, rate: int) -> Reeled {
+_sound_file(folder: string, name: string) -> (string, string) {
     dir = "${folder}/media"
     if folder == "" { dir = "${_place("XDG_DATA_HOME", ".local/share")}/Unsaved recordings" }
     err = fs.mkdir_p(dir)
-    if err != "" { return Reeled { tape: null, path: "", error: "${dir}: ${err}" } }
+    if err != "" { return "", "${dir}: ${err}" }
     base = string.replace_all(name, "/", "-")
     n = 1
     while fs.file_exists("${dir}/${base} ${n}.wav") == 1 { n = n + 1 }
-    file = "${dir}/${base} ${n}.wav"
+    return "${dir}/${base} ${n}.wav", ""
+}
+
+_tape(folder: string, name: string, channels: int, rate: int) -> Reeled {
+    file, err = _sound_file(folder, name)
+    if err != "" { return Reeled { tape: null, path: "", error: err } }
     t, bad = tape.start(file, channels, rate)
     return Reeled { tape: t as ptr, path: file, error: bad }
 }
@@ -116,6 +121,7 @@ desktop(rate: int) -> Host {
         clock: || { return os.now_monotonic_ns() },
         inputs: || { return microphone.inputs() },
         microphone: |id: string| { mic, err = microphone.microphone(id, rate)  return Heard { input: mic, error: err } },
+        sound_file: |folder: string, name: string| { file, _err = _sound_file(folder, name)  return file },
         tape: |folder: string, name: string, channels: int| { return _tape(folder, name, channels, rate) },
         prefs: || { t, _e = fs.read("${_place("XDG_CONFIG_HOME", ".config")}/preferences")  return t },
         keep_prefs: |text: string| {

@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// printing.ae: Consolidate, which makes clips one; Bounce, which plays a clip through its
+// track's devices into sound, on a track below or in the track's own place; and a clip as a file.
+
+exports ( consolidate, bounce, bounce_in_place, export_clip )
+
+import core.clips
+import core.clips (Item)
+import core.command (Command, AddAsset, AddClip, AddMidiClip, AddTrack, ReplaceTrack, SetClipEnabled, Batch)
+import core.model
+import core.model (Asset, Clip)
+import core.prints
+import core.prints (Span)
+import core.stems
+import engine.render
+import soundkit.wav (Sound)
+import std.path
+import std.string
+import ui.studio
+import ui.studio (Studio)
+
+const TAIL: float = 2.0              // seconds that what rings on is given
+const SILENCE: float = 0.0001        // and where it is over
+const BITS: int = 24
+
+_no(st: *Studio, why: string) { studio.say(st, why)  studio.changed(st) }
+
+// Why it cannot be rendered, "" when it can.
+_fault(st: *Studio, s: Span) -> string {
+    for a in s.clips { if !a.midi { if studio.asset_sound(st, a.sound.asset).frames == 0 { return "the file of ${a.sound.name} is missing" } } }
+    return ""
+}
+
+_loud(x: float) -> bool { return x > SILENCE || x < -SILENCE }
+
+// Both sides of it, over the span and for as long after as it rings.
+_played(st: *Studio, s: Span, how: int) -> (float[], float[], int) {
+    p = st.doc.project
+    r = studio.renderer(st)
+    q = prints.to_play(p, s, how)
+    long end = s.end
+    if prints.rings_on(p, s, how) { end = model.seconds_to_ticks(p, model.ticks_to_seconds(p, s.end) + TAIL) }
+    l, b = render.render_song(r, q, s.start, end)
+    heap.free(q)
+    n = l.len
+    body = (model.seconds_between(p, s.start, s.end) * r.rate + 0.5) as int
+    while n > body && n > 1 { if _loud(l[n - 1]) || _loud(b[n - 1]) { break }  n = n - 1 }
+    return l, b, n
+}
+
+struct Printed { id: long  parts: Command[]  clip: Clip }
+// Into a new file by the song, called after its track, and a clip of it to go where the span
+// began; the asset is the first of `parts`. "" or why not.
+_print(st: *Studio, s: Span, how: int, name: string) -> (Printed, string) {
+    p = st.doc.project
+    Command[] parts = []
+    Printed out = Printed { id: p.next_id, parts: parts }
+    why = _fault(st, s)
+    if why != "" { return out, why }
+    l, b, n = _played(st, s, how)
+    rate = st.desk.rate
+    f = st.host.sound_file
+    string file = call(f, st.folder, "${stems.file_safe(p.tracks[model.track_index(p, s.track)].name)} ${name}")
+    if file == "" { return out, "there is nowhere to put it" }
+    w = st.host.write_sound
+    string bad = call(w, file, l, b, n, rate, BITS)
+    if bad != "" { return out, bad }
+    both = make([]float, n * 2)
+    for (i = 0; i < n; i++) { both[i * 2] = l[i]  both[i * 2 + 1] = b[i] }
+    studio.hold_sound(st, out.id, Sound { rate: rate, channels: 2, frames: n, samples: both })
+    out.parts.push(AddAsset { asset: Asset { id: out.id, path: file, relative: "", rate: rate * 1.0, channels: 2, frames: n as long } })
+    out.clip = Clip { id: out.id + 1, asset: out.id, name: "", start: s.start, source_offset: 0, source_length: n as long, gain: 1.0 }
+    return out, ""
+}
+
+_land(st: *Studio, label: string, parts: Command[], clip: long, said: string) {
+    if !studio.run(st, Batch { label: label, commands: parts }) { return }
+    studio.select_clip(st, clip)
+    studio.say(st, said)
+    studio.changed(st)
+}
+
+_chosen(st: *Studio) -> Item[] { return clips.items(st.doc.project, studio.chosen_clips(st)) }
+
+// Those that are selected, on the track of the one that is open, and all that overlap them.
+// Notes stay notes; sound becomes a file, with nothing of what its track does to it.
+consolidate(st: *Studio) {
+    p = st.doc.project
+    s, some = prints.group(p, _chosen(st))
+    if !some { _no(st, "Select clips that are heard to consolidate them")  return }
+    Command[] parts = []
+    said = "Consolidated ${s.clips.len} clips"
+    if s.clips.len == 1 { said = "Consolidated 1 clip" }
+    if s.midi {
+        id = p.next_id
+        parts.push(clips.removed(s.clips))
+        parts.push(AddMidiClip { track: s.track, clip: prints.merged_notes(s, id) })
+        _land(st, "Consolidate Clips", parts, id, said)
+        return
+    }
+    out, why = _print(st, s, prints.MATERIAL, "merged")
+    if why != "" { _no(st, "Not consolidated: ${why}")  return }
+    out.clip.name = prints.merged_name(s)
+    parts.push(out.parts[0])
+    parts.push(clips.removed(s.clips))
+    parts.push(AddClip { track: s.track, clip: out.clip })
+    _land(st, "Consolidate Clips", parts, out.clip.id, said)
+}
+
+// The clip that is open, on a track below with the same strip; it is silent itself after that.
+bounce(st: *Studio) {
+    p = st.doc.project
+    long[] one = []
+    one.push(st.clip)
+    s, some = prints.span_of(p, clips.items(p, one))
+    if !some { _no(st, "Select a clip that is heard to bounce it")  return }
+    out, why = _print(st, s, prints.BEFORE_STRIP, "bounce")
+    if why != "" { _no(st, "Not bounced: ${why}")  return }
+    out.clip.name = s.clips[0].sound.name
+    if s.midi { out.clip.name = s.clips[0].notes.name }
+    i = model.track_index(p, s.track)
+    Command[] parts = []
+    parts.push(out.parts[0])
+    parts.push(AddTrack { index: i + 1, track: prints.bounce_track(p.tracks[i], out.id + 2, out.clip) })
+    parts.push(SetClipEnabled { clip: st.clip, enabled: false })
+    _land(st, "Bounce to New Track", parts, out.clip.id, "Bounced to a new track")
+}
+
+// All that a track has, and the track becomes one of sound.
+bounce_in_place(st: *Studio, track: long) {
+    p = st.doc.project
+    s, some = prints.track_span(p, track)
+    if !some { _no(st, "That track has no clips to bounce")  return }
+    out, why = _print(st, s, prints.BEFORE_STRIP, "bounce")
+    if why != "" { _no(st, "Not bounced: ${why}")  return }
+    t = p.tracks[model.track_index(p, track)]
+    out.clip.name = string.trim(t.name)
+    Command[] parts = []
+    parts.push(out.parts[0])
+    parts.push(ReplaceTrack { track: prints.bounced_in_place(t, out.clip) })
+    _land(st, "Bounce Track in Place", parts, out.clip.id, "Bounced the track in place")
+}
+
+// As it is heard on its track, but for returns and the master's effects.
+export_clip(st: *Studio, id: long) {
+    p = st.doc.project
+    long[] one = []
+    one.push(id)
+    s, some = prints.span_of(p, clips.items(p, one))
+    if !some { _no(st, "That clip is not heard")  return }
+    why = _fault(st, s)
+    if why != "" { _no(st, "Not exported: ${why}")  return }
+    name = s.clips[0].sound.name
+    if s.midi { name = s.clips[0].notes.name }
+    f = st.host.choose_save
+    string to = call(f, "Export audio", "${stems.file_safe("${p.tracks[model.track_index(p, s.track)].name} ${name}")}.wav")
+    if to == "" { return }
+    l, b, n = _played(st, s, prints.AS_HEARD)
+    w = st.host.write_sound
+    string bad = call(w, to, l, b, n, st.desk.rate, BITS)
+    if bad == "" { _no(st, "Exported ${path.basename(to)}") } else { _no(st, "Not exported: ${bad}") }
+}

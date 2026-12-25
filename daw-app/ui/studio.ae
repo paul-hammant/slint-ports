@@ -18,7 +18,7 @@ exports (
     new_song, open_song, open_from, open_last, keep_prefs, open_live, save_song, save_as, import_audio, import_at, export_mix, export_stems, export_live, wav_of, mp3_of, export_midi, adopt, title,
     track_now, master_now, bpm_now,  is_automated, put_lane, automate, power_lane, toggle_arm_lanes, toggle_lanes, keep_writing, master_h, open_extras, EXTRA_H,
     snap_ticks, snap_text, snap_to, SNAP_COUNT, tick_to_x, x_to_tick, zoom_by, set_hzoom, set_vzoom, fit_song,
-    row_height, row_top, tracks_height, row_at, scroll_rows, asset_sound, hold_sound, note_tool, set_notes, song_folder, now, follow
+    row_height, row_top, tracks_height, row_at, scroll_rows, asset_sound, hold_sound, renderer, note_tool, set_notes, song_folder, now, follow
 )
 
 import core.automation
@@ -114,6 +114,7 @@ struct Host {
     inputs: fn           // || -> Device[], the microphones there are
     microphone: fn       // |id| -> Heard
     tape: fn             // |song folder, name, channels| -> Reeled: a file begun, for a take
+    sound_file: fn       // |song folder, name| -> string: where a new one is to go, "" for nowhere
     prefs: fn            // || -> string, what keep_prefs was last given
     keep_prefs: fn       // |text| { }
     // Chains kept to be used again, a file to each
@@ -1447,7 +1448,7 @@ asset_sound(st: *Studio, id: long) -> Sound {
 }
 
 // One of its own, that has every sound: the one that is playing goes on undisturbed.
-_renderer(st: *Studio) -> *Renderer {
+renderer(st: *Studio) -> *Renderer {
     r = render.new_renderer(st.desk.rate)
     for h in st.sounds { render.load_sound(r, h.asset, h.sound)  render.load_halves(r, h.asset, h.halves) }
     return r
@@ -1478,7 +1479,7 @@ export_stems(st: *Studio, s: Sort) {
     g = st.host.new_folder
     string dir = call(g, under, "${p.name} Stems")
     if dir == "" { say(st, "Not exported: no folder could be made in ${under}")  changed(st)  return }
-    r = _renderer(st)
+    r = renderer(st)
     for (n = 0; n < those.len; n++) {
         q = stems.alone(p, those[n])
         l, b = render.render_song(r, q, 0, to)
@@ -1515,7 +1516,7 @@ _live_into(st: *Studio, dir: string, name: string, g: Plan) -> string {
     p = st.doc.project
     m = st.host.make_folder
     for sub in [live_set.INFO_DIR, live_plan.RENDERS] { string why = call(m, "${dir}/${sub}")  if why != "" { return why } }
-    r = _renderer(st)
+    r = renderer(st)
     long to = live_plan.bars_end(p)
     long frames = 0
     string[] made = []
@@ -1569,7 +1570,7 @@ export_mix(st: *Studio, s: Sort, loop_only: bool) {
     f = st.host.choose_save
     string out = call(f, "Export mix", "${p.name}${_ending(s)}")
     if out == "" { return }
-    r = _renderer(st)
+    r = renderer(st)
     l, b = render.render_song(r, p, from, to)
     err = _put_out(st, out, l, b, r.rate, s)
     if err == "" { say(st, "Exported ${path.basename(out)}") } else { say(st, "Not exported: ${err}") }

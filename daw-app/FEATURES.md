@@ -10,6 +10,10 @@ And how, where it is not plain from the window. Back to [the README](README.md).
   the clips and automation under them along when that is set; loop, snapping, zoom.
 - The Marquee tool, beside the pencil: drag a stretch of time across tracks, clips and all, and
   cut, copy, duplicate, split, loop or delete just that. `Ctrl+L` loops what is selected.
+- Consolidate (`Ctrl+J`) makes clips one, notes as notes and sound as a new file; Bounce
+  (`Ctrl+B`) plays a clip through its track's devices onto a track below; a track can be
+  bounced in its own place, and a clip written out (their right-click menus). The window waits
+  while one is rendered, where the original goes on.
 - Smart Fill: while it is on, drag over a gap in a track to fill it with chords, a bass, a
   lead or an arp in the feel of a genre, in the song's key and note for note as the original
   has them (`core/library.ae`); or to record into it, round and round if you like.
@@ -97,7 +101,7 @@ And how, where it is not plain from the window. Back to [the README](README.md).
   songs, whether playing goes back to where it began, the theme, effect windows; the input, its
   mute, the buffer and the recording offset; the instrument of new tracks and the keyboards.
 - Keys as the original has them, where there is the same to do, each to be changed, looked for
-  or left out in the settings; or those of six other programs, by its own table of them.
+  or left out in the settings; or those of eight other programs, by its own table of them.
 - A light theme: every colour is written for the dark, and turned
   as it is drawn, by the original's own rule.
 - An Ableton Live project (File menu), for Live 11 and later: each track played into a file
@@ -118,7 +122,7 @@ And how, where it is not plain from the window. Back to [the README](README.md).
 
 ## Not ported
 
-- Timeline: clips looped, joined, or bounced to sound, and tracks bounced; Smart Fill's description of a part, which is the
+- Timeline: clips looped; Smart Fill's description of a part, which is the
   assistant's to write.
 - Clips of notes: the Patterns, Shape and Scale tabs, and the drums' step sequencer; notes
   painted; a new key taking the notes with it.
