@@ -8,6 +8,7 @@ And how, where it is not plain from the window. Back to [the README](README.md).
   duplicated, cut, copied, pasted and silenced, several at once if you like (Shift-click them, or
   draw a box over an empty part of the lanes; Alt-drag copies); markers, named, coloured, reordered and copied, which take
   the clips and automation under them along when that is set; loop, snapping, zoom.
+- A clip's scale, its own or the song's, of seventeen kinds: its rows are lit, or shown alone.
 - The step sequencer: a clip on a Drum Rack is played by steps, a row for each pad, and any
   other clip of notes can be, a row for each pitch. Steps are painted, and pulled for how hard,
   how late, how often and how long; rows are muted and soloed; there are nine rates, swing, and
@@ -139,7 +140,7 @@ And how, where it is not plain from the window. Back to [the README](README.md).
 
 - Timeline: Smart Fill's description of a part, which is the
   assistant's to write.
-- Clips of notes: scales; notes painted.
+- Clips of notes: several notes picked, moved and painted at once.
 - Playing the computer's own keys as a keyboard, for which see [`GAPS.md`](../GAPS.md); MIDI on other than Linux.
 - AU, VST3 and CLAP plugins.
 - The assistant, and MCP.

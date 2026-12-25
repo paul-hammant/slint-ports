@@ -13,10 +13,11 @@ exports ( to_json, from_json, left_out, save, devices_to_json, devices_from_json
 import core.composer
 import core.library
 import core.model
+import core.scale
 import core.shape
 import core.slices
 import core.steps
-import core.model (Project, Track, TrackKind, Clip, MidiClip, MadeSet, Composer, Rounds, Cell, Grid, Curve, Shape, Shaped, Note, Device, Link, Sample, Slice, Param, Send, Section, Asset, Synth, Lane, Target, Point, What)
+import core.model (Project, Track, TrackKind, Clip, MidiClip, MadeSet, Composer, Rounds, Cell, Grid, ScaleView, Curve, Shape, Shaped, Note, Device, Link, Sample, Slice, Param, Send, Section, Asset, Synth, Lane, Target, Point, What)
 import core.automation
 import core.devices
 import core.tempo
@@ -186,6 +187,18 @@ _midi(m: MidiClip) -> ptr {
     if m.disabled { json.set(o, "disabled", _b(true)) }
     c = m.composer
     if m.rounds.there { json.set(o, "loop", _rounds(m.rounds, "span")) }
+    if m.scale.own || m.scale.lit || m.scale.fold {
+        v = json.obj()
+        if m.scale.own {
+            k = json.obj()
+            json.set(k, "root", json.from_int(m.scale.root))
+            json.set(k, "kind", json.from_int(m.scale.kind))
+            json.set(v, "key", k)
+        }
+        if m.scale.lit { json.set(v, "highlight", _b(true)) }
+        if m.scale.fold { json.set(v, "fold", _b(true)) }
+        json.set(o, "scale", v)
+    }
     if m.grid.steps > 0 { json.set(o, "pattern", _grid(m.grid)) }
     if c.part != 0 || c.genre != 0 || c.made.len > 0 || c.row != 0 || c.shapes.len > 0 { json.set(o, "composer", _composer(c)) }
     return o
@@ -232,6 +245,17 @@ _read_grid(o: ptr) -> Grid {
     g.soloed = _read_keys(_get(o, "soloed"))
     if steps.fault(g) != "" { return Grid { steps: 0 } }
     return g
+}
+
+_read_scale(o: ptr) -> ScaleView {
+    none_ = ScaleView { own: false }
+    if o == null { return none_ }
+    if json.type(o) != json.JSON_OBJECT { return none_ }
+    s = ScaleView { own: false, lit: _bool(o, "highlight"), fold: _bool(o, "fold") }
+    k = _get(o, "key")
+    if k != null { if json.type(k) == json.JSON_OBJECT { s.own = true  s.root = _int(k, "root", -1)  s.kind = _int(k, "kind", -1) } }
+    if scale.fault(s) != "" { return none_ }
+    return s
 }
 
 // The last of them is a clip of sound's length, and of notes the span it had.
@@ -727,7 +751,7 @@ _read_track(o: ptr, ours: bool) -> Track {
     ms = _get(o, "midi_clips")
     for (i = 0; i < _len(ms); i++) {
         m = _at(ms, i)
-        t.midi.push(MidiClip { id: _long(m, "id", 0), name: _str(m, "name"), start: _long(m, "start", 0), length: _long(m, "length", 1), disabled: _bool(m, "disabled"), notes: _read_notes(_get(m, "notes")), composer: _read_composer(_get(m, "composer")), rounds: _read_rounds(_get(m, "loop"), "span"), grid: _read_grid(_get(m, "pattern")) })
+        t.midi.push(MidiClip { id: _long(m, "id", 0), name: _str(m, "name"), start: _long(m, "start", 0), length: _long(m, "length", 1), disabled: _bool(m, "disabled"), notes: _read_notes(_get(m, "notes")), composer: _read_composer(_get(m, "composer")), rounds: _read_rounds(_get(m, "loop"), "span"), grid: _read_grid(_get(m, "pattern")), scale: _read_scale(_get(m, "scale")) })
     }
     one, ok = _read_device(_get(o, "instrument_plugin"), ours)
     if ok && devices.is_instrument(devices.find(one.kind)) { t.devices.push(one) }
@@ -885,7 +909,7 @@ _read_composer(o: ptr) -> Composer {
     return c
 }
 
-const KNOWN: string = " id kind name links samples slot slices chain label macro_names color gain pan trim width mono mute solo arm monitor clips midi_clips synth devices sends automation asset start source_offset source_length takes fades warp enabled mode original_bpm speed markers source beat transients_added transients_removed reverse transpose disabled length notes plugin enabled params transport master_gain master_mute tracks assets next_id sections input output state instrument_plugin master_automation composer part genre made set last playing kept shapes base loop on end span pattern kept_pattern rate steps swing rows cells key step velocity offset repeat tie muted soloed "
+const KNOWN: string = " id kind name links samples slot slices chain label macro_names color gain pan trim width mono mute solo arm monitor clips midi_clips synth devices sends automation asset start source_offset source_length takes fades warp enabled mode original_bpm speed markers source beat transients_added transients_removed reverse transpose disabled length notes plugin enabled params transport master_gain master_mute tracks assets next_id sections input output state instrument_plugin master_automation composer part genre made set last playing kept shapes base loop on end span pattern kept_pattern rate steps swing rows cells key step velocity offset repeat tie muted soloed scale root highlight fold "
 
 _note(out: string, what: string) -> string {
     if string.contains(out, what) == 1 { return out }

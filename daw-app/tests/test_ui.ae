@@ -2023,6 +2023,36 @@ main() {
             spec.assert_eq_long(p.tracks[1].midi[0].length, 3840 * 4, "and as long as it was")
         }
     }
+    spec.describe(fw, "a clip's scale") {
+        spec.it("lights its rows, and folds the others away so that notes go from one of them to the next") callback {
+            st = fresh()
+            g = show_bottom(st)
+            m = show_menu(st)
+            p = st.doc.project
+            studio.add_midi_clip(st, 2, 0)
+            spec.assert_true(!has_touch(g, "Scale rows only") && shows(g, "Major"), "not lit")
+            press(g, "Show scale")
+            press(g, "Scale root")
+            press(m, "Menu D")
+            press(g, "Scale type")
+            press(m, "Menu Major Pentatonic")
+            press(g, "Scale rows only")
+            c = p.tracks[1].midi[0]
+            spec.assert_true(c.scale.lit && c.scale.fold && c.scale.root == 3 && c.scale.kind == 11, "D pentatonic")
+            x, y, _w, _h = touch_box(g, "Note grid")
+            pointer_down(g, x + 10.0, y + 35.0)
+            pointer_up(g, x + 10.0, y + 35.0)
+            n = p.tracks[1].midi[0].notes[0]
+            in_scale = 0
+            for k in [2, 4, 6, 9, 11] { if n.pitch % 12 == k { in_scale = 1 } }
+            spec.assert_eq(in_scale, 1, "a note of it")
+            for (i = 0; i < 5; i++) { drag_to(g, "Note 1", 0.0, 10.0) }
+            spec.assert_eq(p.tracks[1].midi[0].notes[0].pitch, n.pitch - 12, "five rows down is an octave")
+            press(g, "Show scale")
+            c = p.tracks[1].midi[0]
+            spec.assert_true(!c.scale.lit && !c.scale.fold && c.scale.own, "and all are back")
+        }
+    }
     spec.describe(fw, "the step sequencer") {
         spec.it("is what a new clip on a drum rack has: its steps are switched, all alike in one stroke") callback {
             st = fresh()

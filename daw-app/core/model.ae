@@ -8,7 +8,7 @@
 // Positions and lengths are ticks, 960 to a quarter note.
 
 exports (
-    PPQ, TrackKind, Send, Param, Device, Link, Sample, Slice, Note, MidiClip, MadeSet, Composer, Cell, Grid, copy_grid, step_ticks, grid_length, tiled_notes, Curve, Shape, Shaped, copy_shape, Clip, Synth, What, Target, Point, Lane, Track, Section, Asset, Project,
+    PPQ, TrackKind, Send, Param, Device, Link, Sample, Slice, Note, MidiClip, MadeSet, Composer, Cell, Grid, ScaleView, copy_grid, step_ticks, grid_length, tiled_notes, Curve, Shape, Shaped, copy_shape, Clip, Synth, What, Target, Point, Lane, Track, Section, Asset, Project,
     new_track, new_synth, new_project, default_project, copy_project, alloc_id,
     copy_midi, copy_device, copy_sample, sample_in, called, track_index, find_clip, find_midi, find_device, find_section, asset_of,
     clip_length, content_length, Rounds, goes_round, rounds_fault, tick_in_round, played_notes, clip_fades, clip_source_at, clip_ticks_at, asset_rate, ticks_to_seconds, seconds_to_ticks, seconds_of, ticks_of, bpm_at, seconds_between, ticks_per_bar, ticks_per_beat, project_end,
@@ -97,7 +97,11 @@ struct Composer { part: int  genre: int  made: MadeSet[]  row: int  kept: Note[]
 struct Rounds { there: bool  on: bool  start: long  end: long  length: long }
 const LEAST_ROUND: long = 60
 
-struct MidiClip { id: long  name: string  start: long  length: long  disabled: bool  notes: Note[]  composer: Composer  rounds: Rounds  grid: Grid }
+// How a clip shows its scale: see scale.ae. Its `root` and `kind` are the song's unless they
+// are its `own`; its rows are `lit`, and the others gone while they `fold`.
+struct ScaleView { own: bool  root: int  kind: int  lit: bool  fold: bool }
+
+struct MidiClip { id: long  name: string  start: long  length: long  disabled: bool  notes: Note[]  composer: Composer  rounds: Rounds  grid: Grid  scale: ScaleView }
 
 // An audio clip: where it starts in ticks, and which frames of its file it plays.
 struct Clip {
@@ -310,7 +314,7 @@ copy_midi(m: MidiClip) -> MidiClip {
     MadeSet[] made = []
     for s in m.composer.made { made.push(s) }
     c = Composer { part: m.composer.part, genre: m.composer.genre, made: made, row: m.composer.row, kept: kept, shapes: _copy_shapes(m.composer.shapes), unshaped: raw, kept_grid: copy_grid(m.composer.kept_grid) }
-    return MidiClip { id: m.id, name: m.name, start: m.start, length: m.length, disabled: m.disabled, notes: notes, composer: c, rounds: m.rounds, grid: copy_grid(m.grid) }
+    return MidiClip { id: m.id, name: m.name, start: m.start, length: m.length, disabled: m.disabled, notes: notes, composer: c, rounds: m.rounds, grid: copy_grid(m.grid), scale: m.scale }
 }
 copy_grid(g: Grid) -> Grid {
     Cell[] cells = []

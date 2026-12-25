@@ -11,7 +11,7 @@ exports (
     SetTrackGain, SetTrackPan, SetTrackTrim, SetTrackWidth, SetTrackMono, SetTrackFlag, SetTrackInput, SetTrackOutput,
     SetMasterGain, SetMasterMute, AddSection, RemoveSection, SetSection, MoveSection, AddAsset, RemoveAsset,
     AddClip, RemoveClip, MoveClip, TrimClip, SetClipEnabled, SetClipGain, SetClipTake, SetClipFades, SetClipWarp,
-    AddMidiClip, RemoveMidiClip, MoveMidiClip, ResizeMidiClip, SetMidiNotes, SetComposer, SetGrid, SetMidiContent, SetRounds,
+    AddMidiClip, RemoveMidiClip, MoveMidiClip, ResizeMidiClip, SetMidiNotes, SetComposer, SetGrid, SetMidiContent, SetClipScale, SetRounds,
     SetTempo, SetTempoMap, SetTimeSignature, SetLoop, SetProjectKey, SetSynth,
     AddDevice, RemoveDevice, MoveDevice, SetDeviceEnabled, SetDeviceParam, SetDeviceParams, SetDeviceKey, SetDeviceLinks, SetDeviceSample, SetDeviceChain, SetDeviceNames, SetSend, ClearSend, SetLane, Batch,
     Flag, apply, label, coalesce_key, split_clip, duplicate_track, delete_clip, move_clip, MIN_CLIP
@@ -25,10 +25,11 @@ import core.model
 import core.warp
 import core.warp (Warp)
 import core.slices
+import core.scale
 import core.steps
 import core.tempo
 import core.tempo (TempoPoint)
-import core.model (Project, Track, TrackKind, Clip, MidiClip, Composer, Rounds, Grid, Note, Device, Link, Sample, Slice, Param, Send, Section, Asset, Synth, Lane, Target)
+import core.model (Project, Track, TrackKind, Clip, MidiClip, Composer, Rounds, Grid, ScaleView, Note, Device, Link, Sample, Slice, Param, Send, Section, Asset, Synth, Lane, Target)
 import std.math
 import std.string
 
@@ -76,6 +77,8 @@ struct SetMidiNotes { clip: long  notes: Note[] }
 // How a clip goes round; and `length`, how long one of notes is with that.
 struct SetRounds { clip: long  rounds: Rounds  length: long }
 // What the clip plays, and what it has it from; `label` says which of that changed.
+// How it shows its scale.
+struct SetClipScale { clip: long  scale: ScaleView }
 // The grid that a clip is played by, and with it its notes; of no steps, it is notes alone.
 struct SetGrid { clip: long  grid: Grid }
 // Both as they are, which is how either is undone.
@@ -116,7 +119,7 @@ type Command = AddTrack | RemoveTrack | ReplaceTrack | RenameTrack | MoveTrack |
     | SetTrackGain | SetTrackPan | SetTrackTrim | SetTrackWidth | SetTrackMono | SetTrackFlag | SetTrackInput | SetTrackOutput | SetMasterGain | SetMasterMute
     | AddSection | RemoveSection | SetSection | MoveSection | AddAsset | RemoveAsset
     | AddClip | RemoveClip | MoveClip | TrimClip | SetClipEnabled | SetClipGain | SetClipTake | SetClipFades | SetClipWarp
-    | AddMidiClip | RemoveMidiClip | MoveMidiClip | ResizeMidiClip | SetMidiNotes | SetComposer | SetGrid | SetMidiContent | SetRounds
+    | AddMidiClip | RemoveMidiClip | MoveMidiClip | ResizeMidiClip | SetMidiNotes | SetComposer | SetGrid | SetMidiContent | SetClipScale | SetRounds
     | SetTempo | SetTempoMap | SetTimeSignature | SetLoop | SetProjectKey | SetSynth
     | AddDevice | RemoveDevice | MoveDevice | SetDeviceEnabled | SetDeviceParam | SetDeviceParams | SetDeviceKey | SetDeviceLinks | SetDeviceSample | SetDeviceChain | SetDeviceNames
     | SetSend | ClearSend | SetLane | Batch
@@ -162,6 +165,7 @@ label(c: Command) -> string {
         SetComposer -> c.label
         SetGrid -> _grid_label(c)
         SetMidiContent -> c.label
+        SetClipScale -> "Clip Scale"
         SetRounds -> "Clip Loop"
         SetMidiNotes -> "Edit Notes"
         SetTempo -> "Tempo Change"
@@ -239,6 +243,7 @@ coalesce_key(c: Command) -> string {
         SetComposer -> _composer_key(c)
         SetGrid -> _grid_key(c)
         SetMidiContent -> ""
+        SetClipScale -> ""
         SetRounds -> "rounds:${c.clip}"
         Batch -> _batch_key(c)
         _ -> ""
@@ -301,6 +306,7 @@ apply(p: *Project, c: Command) -> Command! {
         SetComposer -> { return _set_composer(p, c) }
         SetGrid -> { return _set_grid(p, c) }
         SetMidiContent -> { return _set_midi_content(p, c) }
+        SetClipScale -> { return _set_clip_scale(p, c) }
         SetRounds -> { return _set_rounds(p, c) }
         SetTempo -> { return _set_tempo(p, c) }
         SetTempoMap -> { return _set_tempo_map(p, c) }
@@ -702,6 +708,7 @@ _add_midi_clip(p: *Project, c: AddMidiClip) -> Command! {
     why = _notes_fault(c.clip.notes)
     if why == "" { why = model.rounds_fault(c.clip.rounds) }
     if why == "" { why = steps.fault(c.clip.grid) }
+    if why == "" { why = scale.fault(c.clip.scale) }
     if why != "" { return _refused(why) }
     p.tracks[i].midi.push(c.clip)
     _saw(p, c.clip.id)
@@ -757,6 +764,15 @@ _set_midi_notes(p: *Project, c: SetMidiNotes) -> Command! {
     return _done(SetMidiContent { clip: c.clip, notes: m.notes, grid: m.grid, label: "Edit Notes" })
 }
 
+_set_clip_scale(p: *Project, c: SetClipScale) -> Command! {
+    i, j = model.find_midi(p, c.clip)
+    if i < 0 { return _refused("no clip ${c.clip}") }
+    why = scale.fault(c.scale)
+    if why != "" { return _refused(why) }
+    was = p.tracks[i].midi[j].scale
+    p.tracks[i].midi[j].scale = c.scale
+    return _done(SetClipScale { clip: c.clip, scale: was })
+}
 _grid_label(c: SetGrid) -> string { if c.grid.steps == 0 { return "Convert to MIDI Clip" } return "Edit Step Sequencer" }
 _grid_key(c: SetGrid) -> string { if c.grid.steps == 0 { return "" } return "grid:${c.clip}" }
 _set_grid(p: *Project, c: SetGrid) -> Command! {
@@ -1293,7 +1309,7 @@ split_clip(p: *Project, clip: long, at: long) -> Command! {
     parts.push(SetMidiNotes { clip: m.id, notes: left })
     parts.push(ResizeMidiClip { clip: m.id, start: m.start, length: cut })
     if m.rounds.on { parts.push(SetRounds { clip: m.id, rounds: to_left, length: cut }) }
-    tail = MidiClip { id: p.next_id, name: m.name, start: at, length: m.length - cut, disabled: m.disabled, notes: rest, rounds: to_right }
+    tail = MidiClip { id: p.next_id, name: m.name, start: at, length: m.length - cut, disabled: m.disabled, notes: rest, rounds: to_right, scale: m.scale }
     parts.push(AddMidiClip { track: p.tracks[i].id, clip: tail })
     return _done(Batch { label: "Split Clip", commands: parts })
 }

@@ -1,0 +1,68 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// scale.ae: how a clip of notes shows its scale: a root and a kind, its own or the song's, with
+// the rows of it lit, and those alone if they are folded. It changes no notes.
+
+exports ( ROOTS, KINDS, Key, root_name, kind_name, of_song, shown, holds, is_root, pitch_of, rows, fault )
+
+import core.model
+import core.model (Project, MidiClip, ScaleView)
+import std.string
+
+// As they are spelt, and which of the twelve each is.
+const ROOTS[] = ["C", "C#", "Db", "D", "D#", "Eb", "E", "F", "F#", "Gb", "G", "G#", "Ab", "A", "A#", "Bb", "B"]
+const PITCHES[] = [0, 1, 1, 2, 3, 3, 4, 5, 6, 6, 7, 8, 8, 9, 10, 10, 11]
+const KINDS[] = [
+    "Major", "Minor", "Dorian", "Phrygian", "Lydian", "Mixolydian", "Locrian", "Harmonic Minor", "Melodic Minor", "Harmonic Major",
+    "Phrygian Dominant", "Major Pentatonic", "Minor Pentatonic", "Blues", "Whole Tone", "Diminished (Whole–Half)", "Diminished (Half–Whole)"
+]
+// Which of the twelve from the root each has.
+const HAS[] = [
+    "x-x-xx-x-x-x", "x-xx-x-xx-x-", "x-xx-x-x-xx-", "xx-x-x-xx-x-", "x-x-x-xx-x-x", "x-x-xx-x-xx-", "xx-x-xx-x-x-", "x-xx-x-xx--x", "x-xx-x-x-x-x",
+    "x-x-xx-xx--x", "xx--xx-xx-x-", "x-x-x--x-x--", "x--x-x-x--x-", "x--x-xxx--x-", "x-x-x-x-x-x-", "x-xx-xx-xx-x", "xx-xx-xx-xx-"
+]
+
+// Which of those.
+struct Key { root: int  kind: int }
+
+root_name(k: Key) -> string { return ROOTS[k.root] }
+kind_name(k: Key) -> string { return KINDS[k.kind] }
+pitch_of(k: Key) -> int { return PITCHES[k.root] }
+
+// The song's, by its sharps; C major of one that has none.
+of_song(root: int, minor: bool) -> Key {
+    k = Key { root: 0, kind: 0 }
+    if root < 0 { return k }
+    for (i = ROOTS.len - 1; i >= 0; i--) { if PITCHES[i] == root % 12 { k.root = i } }
+    if minor { k.kind = 1 }
+    return k
+}
+shown(p: *Project, m: MidiClip) -> Key {
+    if m.scale.own { return Key { root: m.scale.root, kind: m.scale.kind } }
+    return of_song(p.key_root, p.key_minor)
+}
+
+holds(k: Key, pitch: int) -> bool { return string.char_at(HAS[k.kind], (pitch - pitch_of(k) + 24) % 12) == 120 }
+is_root(k: Key, pitch: int) -> bool { return pitch % 12 == pitch_of(k) }
+
+// The pitches that have a row, the highest first: every one, or while they are folded those of
+// the scale and of any note that is not in it.
+rows(p: *Project, m: MidiClip) -> int[] {
+    k = shown(p, m)
+    folded = m.scale.lit && m.scale.fold
+    int[] out = []
+    for (pitch = 127; pitch >= 0; pitch--) {
+        there = !folded
+        if folded { there = holds(k, pitch) }
+        if !there { for n in m.notes { if n.pitch == pitch { there = true } } }
+        if there { out.push(pitch) }
+    }
+    return out
+}
+
+fault(s: ScaleView) -> string {
+    if s.own && (s.root < 0 || s.root >= ROOTS.len || s.kind < 0 || s.kind >= KINDS.len) { return "no such scale" }
+    return ""
+}

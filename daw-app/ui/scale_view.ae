@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// scale_view.ae: a clip's scale in the piano roll: its rows lit, a button over the keys that
+// folds the others away, and at the foot a switch, its root and its kind.
+
+exports ( lit_row, lit_key, fold_button, scale_foot )
+
+import core.command (SetClipScale)
+import core.model
+import core.model (MidiClip, ScaleView)
+import core.scale
+import core.scale (Key)
+import scenekit.menu
+import scenekit.menu (MenuItem)
+import scenekit.paint
+import scenekit.scene (element, text_at, text_in, tint, wash, touch_area, clicked, hovering)
+import ui.studio
+import ui.studio (Studio)
+import ui.tokens
+import ui.widgets (switch_)
+
+_shows(st: *Studio, m: MidiClip, s: ScaleView) {
+    studio.end_gesture(st)
+    studio.run(st, SetClipScale { clip: m.id, scale: s })
+    studio.end_gesture(st)
+}
+
+lit_row(_ctx: ptr, m: MidiClip, k: Key, pitch: int, x: float, y: float, w: float, h: float, hex: int) {
+    if !m.scale.lit || !scale.holds(k, pitch) { return }
+    a = 0.08
+    if scale.is_root(k, pitch) { a = 0.22 }
+    tint(_ctx, x, y, w, h, hex, a)
+}
+// At the end of its key, which is at `x`.
+lit_key(_ctx: ptr, m: MidiClip, k: Key, pitch: int, x: float, y: float, h: float, hex: int) {
+    if !m.scale.lit || !scale.holds(k, pitch) { return }
+    w = 3.0
+    if scale.is_root(k, pitch) { w = 6.0 }
+    tint(_ctx, x - w, y, w, h, hex, 1.0)
+}
+
+fold_button(_ctx: ptr, st: *Studio, m: MidiClip, x: float, y: float, hex: int) {
+    if !m.scale.lit { return }
+    element(_ctx, x, y, 44.0, 12.0) {
+        fill = 0x2f3036
+        ink = 0xc9c9cc
+        if hovering("Scale rows only") { fill = 0x3a3b42 }
+        if m.scale.fold { fill = hex  ink = paint.darker(hex, 4.5) | tokens.KEEP }
+        wash(0.0, 0.0, 44.0, 12.0, 4.0, fill, 1.0)
+        text_in("Scale", 8.5, paint.BOLD, paint.CENTER, ink)
+        touch_area("Scale rows only") { clicked() callback { s = m.scale  s.fold = !s.fold  _shows(st, m, s) } }
+    }
+}
+
+scale_foot(_ctx: ptr, st: *Studio, m: MidiClip, x: float, hex: int) {
+    k = scale.shown(st.doc.project, m)
+    text_at(_ctx, x, 11.0, "Scale", 10.0, paint.BOLD, tokens.BRIGHT)
+    switch_(_ctx, x + 34.0, 5.5, m.scale.lit, hex, "Show scale") callback {
+        s = m.scale
+        s.lit = !s.lit
+        if !s.lit { s.fold = false }
+        _shows(st, m, s)
+    }
+    root = scale.root_name(k)
+    kind = scale.kind_name(k)
+    w = paint.text_width(root, 10.0) + 7.0
+    text_at(_ctx, x, 27.0, root, 10.0, paint.BOLD, hex)
+    text_at(_ctx, x + w, 27.0, kind, 10.0, paint.BOLD, hex)
+    element(_ctx, x - 2.0, 18.0, w, 18.0) {
+        mx, my = menu.window_xy(0.0, 18.0)
+        touch_area("Scale root") {
+            clicked() callback {
+                MenuItem[] items = []
+                for (i = 0; i < scale.ROOTS.len; i++) { r = Key { root: i, kind: 0 }  items.push(menu.item(i, scale.root_name(r), "", i == k.root)) }
+                studio.open_menu(st, items, mx, my) callback |i: int| { s = m.scale  s.own = true  s.root = i  s.kind = k.kind  _shows(st, m, s) }
+            }
+        }
+    }
+    element(_ctx, x + w - 2.0, 18.0, paint.text_width(kind, 10.0) + 6.0, 18.0) {
+        mx, my = menu.window_xy(0.0, 18.0)
+        touch_area("Scale type") {
+            clicked() callback {
+                MenuItem[] items = []
+                for (i = 0; i < scale.KINDS.len; i++) { r = Key { root: 0, kind: i }  items.push(menu.item(i, scale.kind_name(r), "", i == k.kind)) }
+                studio.open_menu(st, items, mx, my) callback |i: int| { s = m.scale  s.own = true  s.root = k.root  s.kind = i  _shows(st, m, s) }
+            }
+        }
+    }
+}

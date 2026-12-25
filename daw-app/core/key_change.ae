@@ -6,8 +6,9 @@
 
 exports ( shift, clip_count, with_notes )
 
-import core.command (Command, SetMidiNotes, SetProjectKey, Batch)
+import core.command (Command, SetMidiNotes, SetClipScale, SetProjectKey, Batch)
 import core.model
+import core.scale
 import core.model (Project)
 
 // Semitones from one root to another, the shorter way: -5 to 6.
@@ -21,14 +22,19 @@ clip_count(p: *Project) -> int { n = 0  for t in p.tracks { n = n + t.midi.len }
 
 // One step. A clip that is played by steps keeps its rows, and a note that would leave the keyboard stays where it is.
 with_notes(p: *Project, root: int, minor: bool) -> Command {
-    by = shift(p.key_root, root)
     Command[] all = []
     for t in p.tracks {
         for m in t.midi {
-            if by == 0 || m.notes.len == 0 || m.grid.steps > 0 { continue }
-            ns = model.copy_midi(m).notes
-            for (i = 0; i < ns.len; i++) { to = ns[i].pitch + by  if to >= 0 && to <= 127 { ns[i].pitch = to } }
-            all.push(SetMidiNotes { clip: m.id, notes: ns })
+            // From the clip's own key, when it has one.
+            if !m.scale.own && p.key_root < 0 { continue }
+            by = shift(scale.pitch_of(scale.shown(p, m)), root)
+            if by != 0 && m.notes.len > 0 && m.grid.steps == 0 {
+                ns = model.copy_midi(m).notes
+                for (i = 0; i < ns.len; i++) { to = ns[i].pitch + by  if to >= 0 && to <= 127 { ns[i].pitch = to } }
+                all.push(SetMidiNotes { clip: m.id, notes: ns })
+            }
+            to_root = scale.of_song(root, minor).root
+            if m.scale.own && m.scale.root != to_root { s = m.scale  s.root = to_root  all.push(SetClipScale { clip: m.id, scale: s }) }
         }
     }
     all.push(SetProjectKey { root: root, minor: minor })
