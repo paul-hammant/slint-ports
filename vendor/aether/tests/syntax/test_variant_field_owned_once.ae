@@ -1,0 +1,58 @@
+// A struct that a call returns, given to a field of a variant that is passed
+// where a sum is taken: `apply(b, Add { d: mk(1) })`. The argument's temporary
+// owns the variant and what is in it, and the statement held the call's result
+// in a temporary as well, so it was released twice; what `apply` had kept of it
+// was freed under it, in a closure before the caller went on.
+
+struct Part { v: int }
+struct Data { id: int parts: Part[] }
+struct Mid { data: Data name: string }
+struct Add { at: int data: Data }
+struct Deep { mid: Mid }
+struct Del { at: int }
+type Edit = Add | Deep | Del
+struct Box { all: Data[] }
+
+of(id: int, first: int) -> Data {
+    Part[] ps = []
+    for (i = 0; i < 40; i++) {
+        ps.push(Part { v: first + i })
+    }
+    return Data { id: id, parts: ps }
+}
+mk(id: int) -> Data { return of(id, 0) }
+
+apply(b: *Box, e: Edit) -> bool {
+    match e {
+        Add -> { b.all.push(e.data) }
+        Deep -> { b.all.push(e.mid.data) }
+        Del -> { return false }
+    }
+    return true
+}
+take(b: *Box, a: Add) { b.all.push(a.data) }
+
+each(f: fn) { call(f) }
+
+in_a_function(b: *Box) { apply(b, Add { at: 0, data: mk(1) }) }
+
+main() {
+    b = heap.new(Box)
+    in_a_function(b)
+    each(|| { _ok = apply(b, Add { at: 0, data: mk(2) }) })
+    each(|| { if apply(b, Deep { mid: Mid { data: mk(3), name: "x${b.all.len}" } }) { return } })
+    // One that is only borrowed is as it was: its field takes nothing more.
+    each(|| { take(b, Add { at: 0, data: mk(4) }) })
+    // Others of that size, which would be where what was freed too soon had been.
+    Data[] others = []
+    for (i = 0; i < 16; i++) { others.push(of(i, 1000)) }
+    sum = others.len - 16
+    for d in b.all {
+        for p in d.parts { sum = sum + p.v }
+    }
+    if b.all.len != 4 || sum != 4 * 780 {
+        println("FAIL: ${b.all.len} of them, ${sum}")
+        exit(1)
+    }
+    println("PASS: a variant's field is owned once")
+}
