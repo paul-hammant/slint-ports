@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// composer.ae: what a clip of notes plays: its own, or a pattern of a set that the library
+// made for it, with its own kept until they are asked for again. The patterns are not kept:
+// a set is known by its part, its genre and which it was, and is made again from those.
+
+exports ( Playing, rows, plays_own, created, loaded, original, typed, with_genre, fault )
+
+import core.library
+import core.library (Pattern)
+import core.model
+import core.model (Project, MidiClip, Composer, MadeSet, Note)
+
+// A composer, and the notes it has the clip play.
+struct Playing { composer: Composer  notes: Note[] }
+
+plays_own(m: MidiClip) -> bool { return m.composer.row == 0 }
+
+_set_of(c: Composer, part: int) -> int { for (i = 0; i < c.made.len; i++) { if c.made[i].part == part { return i } } return -1 }
+
+_patterns(p: *Project, m: MidiClip, made: MadeSet) -> Pattern[] {
+    return library.create_set(made.part, made.genre, p.key_root, p.key_minor, made.set, m.length, model.ticks_per_bar(p))
+}
+// Those of the part that is shown; none until some are made.
+rows(p: *Project, m: MidiClip) -> Pattern[] {
+    Pattern[] none_ = []
+    i = _set_of(m.composer, m.composer.part)
+    if i < 0 { return none_ }
+    return _patterns(p, m, m.composer.made[i])
+}
+
+// The same, its slices its own, with the clip's notes kept while they are what plays.
+_keeping(m: MidiClip) -> Composer {
+    k = model.copy_midi(m)
+    c = k.composer
+    if c.row == 0 { c.kept = k.notes }
+    return c
+}
+
+_playing(p: *Project, m: MidiClip, c: Composer, i: int, row: int) -> Playing {
+    c.made[i].last = row
+    c.row = row + 1
+    ps = _patterns(p, m, c.made[i])
+    return Playing { composer: c, notes: ps[row].notes }
+}
+
+// Another set of the part that is shown, in the genre that is chosen; its first plays.
+created(p: *Project, m: MidiClip) -> Playing {
+    c = _keeping(m)
+    i = _set_of(c, c.part)
+    set = 0
+    if i >= 0 { set = c.made[i].set + 1 } else { i = c.made.len  c.made.push(MadeSet { part: c.part }) }
+    c.made[i] = MadeSet { part: c.part, genre: c.genre, set: set, last: 0 }
+    return _playing(p, m, c, i, 0)
+}
+
+// One of them in place of what plays. Only of a set that there is.
+loaded(p: *Project, m: MidiClip, row: int) -> Playing {
+    c = _keeping(m)
+    return _playing(p, m, c, _set_of(c, c.part), row)
+}
+
+// The clip's own again.
+original(m: MidiClip) -> Playing {
+    c = _keeping(m)
+    ns = c.kept
+    Note[] none_ = []
+    c.kept = none_
+    c.row = 0
+    return Playing { composer: c, notes: ns }
+}
+
+// Another part: what was last played of it, or a first set.
+typed(p: *Project, m: MidiClip, part: int) -> Playing {
+    c = _keeping(m)
+    c.part = part
+    i = _set_of(c, part)
+    if i < 0 { i = c.made.len  c.made.push(MadeSet { part: part, genre: c.genre, set: 0, last: 0 }) }
+    return _playing(p, m, c, i, c.made[i].last)
+}
+
+// For the next set that is made.
+with_genre(m: MidiClip, genre: int) -> Playing {
+    k = model.copy_midi(m)
+    k.composer.genre = genre
+    return Playing { composer: k.composer, notes: k.notes }
+}
+
+// Why it cannot be, "" when it can: of one from a file.
+fault(c: Composer) -> string {
+    if c.part < 0 || c.part >= library.PARTS.len || c.genre < 0 || c.genre >= library.GENRES.len { return "no such part or genre" }
+    if c.row < 0 || c.row > library.SET_SIZE { return "no such pattern" }
+    for s in c.made {
+        if s.part < 0 || s.part >= library.PARTS.len || s.genre < 0 || s.genre >= library.GENRES.len { return "no such part or genre" }
+        if s.last < 0 || s.last >= library.SET_SIZE || s.set < 0 { return "no such pattern" }
+    }
+    if c.row > 0 && _set_of(c, c.part) < 0 { return "a pattern of no set" }
+    return ""
+}

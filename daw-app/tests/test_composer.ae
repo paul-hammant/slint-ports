@@ -1,0 +1,108 @@
+// What a clip plays: its own notes, or a pattern of a set the library made for it.
+import core.command
+import core.command (Command, SetComposer)
+import core.composer
+import core.composer (Playing)
+import core.document
+import core.document (Document)
+import core.library
+import core.model
+import core.model (Project, TrackKind, MidiClip, Note, Composer, MadeSet)
+import core.persist
+import std.spec
+import std.string
+
+const CLIP: long = 20
+
+song() -> *Document {
+    p = model.new_project()
+    p.tracks.push(model.new_track(1, TrackKind.Instrument, "Keys", 0))
+    Note[] ns = []
+    ns.push(Note { id: 1, pitch: 60, start: 0, length: 960, velocity: 100 })
+    p.tracks[0].midi.push(MidiClip { id: CLIP, name: "Own", start: 0, length: 3840 * 4, notes: ns })
+    p.next_id = 50
+    return document.new_document(p)
+}
+clip(d: *Document) -> MidiClip { return d.project.tracks[0].midi[0] }
+does(d: *Document, what: string, x: Playing) { spec.assert_str_eq(document.execute(d, SetComposer { clip: CLIP, composer: x.composer, notes: x.notes, label: what }, 0), "", what) }
+// Whether the clip plays that row of that set.
+plays(d: *Document, part: int, genre: int, set: int, row: int) -> bool {
+    want = library.create_set(part, genre, -1, false, set, 3840 * 4, 3840)[row].notes
+    got = clip(d).notes
+    if want.len != got.len { return false }
+    for (i = 0; i < got.len; i++) { if want[i].pitch != got[i].pitch || want[i].start != got[i].start { return false } }
+    return true
+}
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "a clip's patterns") {
+        spec.it("are made in place of its notes, which come back") callback {
+            d = song()
+            spec.assert_eq(composer.rows(d.project, clip(d)).len, 0, "none at first")
+            does(d, "Create Patterns", composer.created(d.project, clip(d)))
+            spec.assert_true(plays(d, library.CHORDS, 0, 0, 0) && !composer.plays_own(clip(d)), "the first of a set")
+            spec.assert_eq(composer.rows(d.project, clip(d)).len, 6, "of six")
+            does(d, "Load Pattern", composer.loaded(d.project, clip(d), 3))
+            spec.assert_true(plays(d, library.CHORDS, 0, 0, 3) && clip(d).composer.kept.len == 1, "another, and still its own are kept")
+            does(d, "Load Original", composer.original(clip(d)))
+            spec.assert_true(composer.plays_own(clip(d)) && clip(d).notes.len == 1 && clip(d).notes[0].pitch == 60, "its own")
+            for (i = 0; i < 3; i++) { document.undo(d) }
+            spec.assert_true(clip(d).composer.made.len == 0 && clip(d).notes.len == 1, "a step for each")
+        }
+        spec.it("are others the next time, in the genre that was chosen since") callback {
+            d = song()
+            does(d, "Create", composer.created(d.project, clip(d)))
+            does(d, "Genre", composer.with_genre(clip(d), 11))
+            spec.assert_true(plays(d, library.CHORDS, 0, 0, 0), "a genre alone changes nothing that plays")
+            does(d, "Create", composer.created(d.project, clip(d)))
+            spec.assert_true(plays(d, library.CHORDS, 11, 1, 0) && clip(d).composer.made.len == 1, "the second set, of that genre")
+        }
+        spec.it("are of each part, which is gone back to as it was left") callback {
+            d = song()
+            does(d, "Create", composer.created(d.project, clip(d)))
+            does(d, "Load", composer.loaded(d.project, clip(d), 2))
+            does(d, "Type", composer.typed(d.project, clip(d), library.BASS))
+            spec.assert_true(plays(d, library.BASS, 0, 0, 0), "a set of the other at once")
+            does(d, "Type", composer.typed(d.project, clip(d), library.CHORDS))
+            spec.assert_true(plays(d, library.CHORDS, 0, 0, 2), "and the third of the first")
+        }
+        spec.it("do not change a clip they are worked out from") callback {
+            d = song()
+            does(d, "Create", composer.created(d.project, clip(d)))
+            _x = composer.loaded(d.project, clip(d), 4)
+            spec.assert_true(clip(d).composer.row == 1 && clip(d).composer.made[0].last == 0, "as it was")
+        }
+    }
+    spec.describe(fw, "in a file") {
+        spec.it("they come back, by the original's names") callback {
+            d = song()
+            does(d, "Create", composer.created(d.project, clip(d)))
+            does(d, "Type", composer.typed(d.project, clip(d), library.LEAD))
+            text = persist.to_json(d.project)
+            spec.assert_contains(text, "\"part\": \"Lead\"", "a part by name")
+            q, err = persist.from_json(text)
+            spec.assert_str_eq(err, "", "read")
+            c = q.tracks[0].midi[0].composer
+            spec.assert_true(c.part == library.LEAD && c.made.len == 2 && c.row == 1 && c.kept.len == 1, "all of it")
+            spec.assert_str_eq(persist.left_out(text), "", "and nothing is said to be lost")
+        }
+        spec.it("are left out where there are none, or where they cannot be") callback {
+            d = song()
+            text = persist.to_json(d.project)
+            spec.assert_eq(string.contains(text, "composer"), 0, "none")
+            bad = string.replace_all(text, "\"name\": \"Own\"", "\"name\": \"Own\", \"composer\": {\"part\": \"Kazoo\", \"genre\": 900, \"made\": [], \"kept\": []}")
+            q, _err = persist.from_json(bad)
+            spec.assert_true(q.tracks[0].midi.len == 1 && q.tracks[0].midi[0].composer.genre == 0, "the clip alone")
+        }
+        spec.it("are not taken by the song when they cannot be") callback {
+            d = song()
+            Note[] none_ = []
+            MadeSet[] made = []
+            c = Composer { part: 0, genre: 0, made: made, row: 3, kept: none_ }
+            _b, err = command.apply(d.project, SetComposer { clip: CLIP, composer: c, notes: none_, label: "x" })
+            spec.assert_contains(err, "no set", "said why")
+        }
+    }
+    return spec.run_summary(fw)
+}

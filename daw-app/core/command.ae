@@ -11,13 +11,14 @@ exports (
     SetTrackGain, SetTrackPan, SetTrackTrim, SetTrackWidth, SetTrackMono, SetTrackFlag, SetTrackInput, SetTrackOutput,
     SetMasterGain, SetMasterMute, AddSection, RemoveSection, SetSection, MoveSection, AddAsset, RemoveAsset,
     AddClip, RemoveClip, MoveClip, TrimClip, SetClipEnabled, SetClipGain, SetClipTake, SetClipFades, SetClipWarp,
-    AddMidiClip, RemoveMidiClip, MoveMidiClip, ResizeMidiClip, SetMidiNotes,
+    AddMidiClip, RemoveMidiClip, MoveMidiClip, ResizeMidiClip, SetMidiNotes, SetComposer,
     SetTempo, SetTempoMap, SetTimeSignature, SetLoop, SetProjectKey, SetSynth,
     AddDevice, RemoveDevice, MoveDevice, SetDeviceEnabled, SetDeviceParam, SetDeviceParams, SetDeviceKey, SetDeviceLinks, SetDeviceSample, SetDeviceChain, SetDeviceNames, SetSend, ClearSend, SetLane, Batch,
     Flag, apply, label, coalesce_key, split_clip, duplicate_track, delete_clip, move_clip, MIN_CLIP
 )
 
 import core.automation
+import core.composer
 import core.devices
 import core.links
 import core.model
@@ -26,7 +27,7 @@ import core.warp (Warp)
 import core.slices
 import core.tempo
 import core.tempo (TempoPoint)
-import core.model (Project, Track, TrackKind, Clip, MidiClip, Note, Device, Link, Sample, Slice, Param, Send, Section, Asset, Synth, Lane, Target)
+import core.model (Project, Track, TrackKind, Clip, MidiClip, Composer, Note, Device, Link, Sample, Slice, Param, Send, Section, Asset, Synth, Lane, Target)
 import std.math
 import std.string
 
@@ -71,6 +72,8 @@ struct RemoveMidiClip { clip: long }
 struct MoveMidiClip { clip: long  track: long  start: long }
 struct ResizeMidiClip { clip: long  start: long  length: long }
 struct SetMidiNotes { clip: long  notes: Note[] }
+// What the clip plays, and what it has it from; `label` says which of that changed.
+struct SetComposer { clip: long  composer: Composer  notes: Note[]  label: string }
 struct SetTempo { bpm: float  at: long }                // of the change in effect at a tick, when there are any
 struct SetTempoMap { points: TempoPoint[]  bpm: float } // the changes; with none, the one tempo, 0 for the one at bar 1
 struct SetTimeSignature { num: int  den: int }
@@ -106,7 +109,7 @@ type Command = AddTrack | RemoveTrack | ReplaceTrack | RenameTrack | MoveTrack |
     | SetTrackGain | SetTrackPan | SetTrackTrim | SetTrackWidth | SetTrackMono | SetTrackFlag | SetTrackInput | SetTrackOutput | SetMasterGain | SetMasterMute
     | AddSection | RemoveSection | SetSection | MoveSection | AddAsset | RemoveAsset
     | AddClip | RemoveClip | MoveClip | TrimClip | SetClipEnabled | SetClipGain | SetClipTake | SetClipFades | SetClipWarp
-    | AddMidiClip | RemoveMidiClip | MoveMidiClip | ResizeMidiClip | SetMidiNotes
+    | AddMidiClip | RemoveMidiClip | MoveMidiClip | ResizeMidiClip | SetMidiNotes | SetComposer
     | SetTempo | SetTempoMap | SetTimeSignature | SetLoop | SetProjectKey | SetSynth
     | AddDevice | RemoveDevice | MoveDevice | SetDeviceEnabled | SetDeviceParam | SetDeviceParams | SetDeviceKey | SetDeviceLinks | SetDeviceSample | SetDeviceChain | SetDeviceNames
     | SetSend | ClearSend | SetLane | Batch
@@ -149,6 +152,7 @@ label(c: Command) -> string {
         RemoveMidiClip -> "Delete Clip"
         MoveMidiClip -> "Move Clip"
         ResizeMidiClip -> "Resize Clip"
+        SetComposer -> c.label
         SetMidiNotes -> "Edit Notes"
         SetTempo -> "Tempo Change"
         SetTempoMap -> _tempo_label(c.points.len)
@@ -278,6 +282,7 @@ apply(p: *Project, c: Command) -> Command! {
         MoveMidiClip -> { return _move_midi_clip(p, c) }
         ResizeMidiClip -> { return _resize_midi_clip(p, c) }
         SetMidiNotes -> { return _set_midi_notes(p, c) }
+        SetComposer -> { return _set_composer(p, c) }
         SetTempo -> { return _set_tempo(p, c) }
         SetTempoMap -> { return _set_tempo_map(p, c) }
         SetTimeSignature -> { return _set_time_signature(p, c) }
@@ -726,6 +731,18 @@ _set_midi_notes(p: *Project, c: SetMidiNotes) -> Command! {
     was = p.tracks[i].midi[j].notes
     p.tracks[i].midi[j].notes = c.notes
     return _done(SetMidiNotes { clip: c.clip, notes: was })
+}
+
+_set_composer(p: *Project, c: SetComposer) -> Command! {
+    i, j = model.find_midi(p, c.clip)
+    if i < 0 { return _refused("no clip ${c.clip}") }
+    why = _notes_fault(c.notes)
+    if why == "" { why = composer.fault(c.composer) }
+    if why != "" { return _refused(why) }
+    m = p.tracks[i].midi[j]
+    p.tracks[i].midi[j].notes = c.notes
+    p.tracks[i].midi[j].composer = c.composer
+    return _done(SetComposer { clip: c.clip, composer: m.composer, notes: m.notes, label: c.label })
 }
 
 _set_tempo(p: *Project, c: SetTempo) -> Command! {

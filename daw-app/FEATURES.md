@@ -17,6 +17,9 @@ And how, where it is not plain from the window. Back to [the README](README.md).
 - Smart Fill: while it is on, drag over a gap in a track to fill it with chords, a bass, a
   lead or an arp in the feel of a genre, in the song's key and note for note as the original
   has them (`core/library.ae`); or to record into it, round and round if you like.
+- A clip's patterns, at the left of its notes: six at a time of chords, basses, leads or arps,
+  from the original's own library, played in place of what the clip has until its Original is
+  asked for again.
 - Piano roll: draw, move, resize, velocity, quantise.
 - Mixer: faders, pan, sends, mute, solo, meters.
 - Warping: a clip of sound opened in the Clip tab follows the song's tempo, from its own,
@@ -124,7 +127,7 @@ And how, where it is not plain from the window. Back to [the README](README.md).
 
 - Timeline: clips looped; Smart Fill's description of a part, which is the
   assistant's to write.
-- Clips of notes: the Patterns, Shape and Scale tabs, and the drums' step sequencer; notes
+- Clips of notes: the Shape and Scale tabs, and the drums' step sequencer and grooves; notes
   painted; a new key taking the notes with it.
 - Playing the computer's own keys as a keyboard; MIDI on other than Linux.
 - AU, VST3 and CLAP plugins.

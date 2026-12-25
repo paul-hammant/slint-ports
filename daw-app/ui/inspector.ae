@@ -5,7 +5,7 @@
 // inspector.ae: the selected track, at the left of the bottom panel: its strip
 // (trim, width, pan, mono) or its sends, its buttons, its fader and meters.
 
-exports ( inspector, INSPECTOR_W, fader_of, level_at )
+exports ( inspector, track_title, INSPECTOR_W, fader_of, level_at )
 
 import scenekit.menu
 import scenekit.menu (MenuItem)
@@ -35,17 +35,16 @@ fader_of(gain: float) -> float { return taper.fader_from_db(taper.gain_to_db(gai
 // A meter's height for the loudest sample, on the fader's own scale.
 level_at(v: float) -> float { return taper.fader_from_db(taper.gain_to_db(v)) }
 
-inspector(_ctx: ptr, st: *Studio) {
+// Its number, kind and name, along the top of the panel. False when no track is selected.
+track_title(_ctx: ptr, st: *Studio) -> bool {
     i = studio.selected_track(st)
     if i < 0 {
         text_at(_ctx, 37.0, 14.0, "No track selected", 10.0, paint.BOLD, tokens.BRIGHT)
-        return
+        return false
     }
-    t = studio.track_now(st, i)
+    t = st.doc.project.tracks[i]
     id = t.id
-    hex = model.track_color(t.color)
-    ink = paint.mix(hex, 0x7d7e80, 0.62)
-    wash(_ctx, 0.0, 5.5, 3.4, 16.0, 1.7, hex, 1.0)
+    wash(_ctx, 0.0, 5.5, 3.4, 16.0, 1.7, model.track_color(t.color), 1.0)
     text_at(_ctx, 10.5, 13.5, "${i + 1}", 9.0, paint.BOLD, tokens.BRIGHT)
     icon = icons.WAVE
     if t.kind == TrackKind.Instrument { icon = icons.KEYS }
@@ -56,6 +55,15 @@ inspector(_ctx: ptr, st: *Studio) {
         text_elided(0.0, 10.5, 130.0, t.name, 10.0, paint.BOLD, tokens.BRIGHT)
         touch_area("Selected track's name") { double_clicked() callback { studio.rename_track(st, id) } }
     }
+    return true
+}
+
+inspector(_ctx: ptr, st: *Studio) {
+    if !track_title(_ctx, st) { return }
+    t = studio.track_now(st, studio.selected_track(st))
+    id = t.id
+    hex = model.track_color(t.color)
+    ink = paint.mix(hex, 0x7d7e80, 0.62)
     text_at(_ctx, 12.0, 35.0, "Out", 9.5, paint.BOLD, 0x7d7e82)
     element(_ctx, 34.0, 27.0, 124.0, 16.0) {
         fill = tokens.CONTROL

@@ -8,7 +8,7 @@
 // Positions and lengths are ticks, 960 to a quarter note.
 
 exports (
-    PPQ, TrackKind, Send, Param, Device, Link, Sample, Slice, Note, MidiClip, Clip, Synth, What, Target, Point, Lane, Track, Section, Asset, Project,
+    PPQ, TrackKind, Send, Param, Device, Link, Sample, Slice, Note, MidiClip, MadeSet, Composer, Clip, Synth, What, Target, Point, Lane, Track, Section, Asset, Project,
     new_track, new_synth, new_project, default_project, copy_project, alloc_id,
     copy_midi, copy_device, copy_sample, sample_in, called, track_index, find_clip, find_midi, find_device, find_section, asset_of,
     clip_length, clip_fades, clip_source_at, clip_ticks_at, asset_rate, ticks_to_seconds, seconds_to_ticks, seconds_of, ticks_of, bpm_at, seconds_between, ticks_per_bar, ticks_per_beat, project_end,
@@ -70,7 +70,14 @@ struct Slice { start: float  gain: float  pan: float  pitch: float }
 
 struct Note { id: int  pitch: int  start: long  length: long  velocity: int }
 
-struct MidiClip { id: long  name: string  start: long  length: long  disabled: bool  notes: Note[] }
+// A set of patterns that was made for a clip, by what makes it again (see library.ae), and
+// which of it played last. And what a clip has of them: the part and genre that are chosen,
+// the last set of each part, which one plays, 1 for the first and 0 for the clip's own notes,
+// and those while another does. See composer.ae.
+struct MadeSet { part: int  genre: int  set: int  last: int }
+struct Composer { part: int  genre: int  made: MadeSet[]  row: int  kept: Note[] }
+
+struct MidiClip { id: long  name: string  start: long  length: long  disabled: bool  notes: Note[]  composer: Composer }
 
 // An audio clip: where it starts in ticks, and which frames of its file it plays.
 struct Clip {
@@ -262,7 +269,12 @@ copy_project(p: *Project) -> *Project {
 copy_midi(m: MidiClip) -> MidiClip {
     Note[] notes = []
     for n in m.notes { notes.push(n) }
-    return MidiClip { id: m.id, name: m.name, start: m.start, length: m.length, disabled: m.disabled, notes: notes }
+    Note[] kept = []
+    for n in m.composer.kept { kept.push(n) }
+    MadeSet[] made = []
+    for s in m.composer.made { made.push(s) }
+    c = Composer { part: m.composer.part, genre: m.composer.genre, made: made, row: m.composer.row, kept: kept }
+    return MidiClip { id: m.id, name: m.name, start: m.start, length: m.length, disabled: m.disabled, notes: notes, composer: c }
 }
 
 copy_lane(l: Lane) -> Lane {
