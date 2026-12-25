@@ -1,0 +1,259 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// ai_apps.ae: AI apps let in to the song that is open, while that is allowed: who asks, whether
+// they may, and what is done for them. It is all on the window's thread, a little at a time.
+
+exports ( pump, allow, shut, status_text, copy_setup )
+
+import core.actions
+import core.document
+import core.mcp
+import core.persist
+import engine.desk
+import scenekit.question
+import std.json
+import std.string
+import ui.session
+import ui.studio
+import ui.studio (Studio, Wire, Caller, Apps)
+
+const MOST: int = 16                 // that are connected at once
+const HELLO_BYTES: int = 16384
+const CALL_BYTES: int = 1048576
+const HELLO_MS: long = 5000          // to say who it is
+const ASK_MS: long = 120000          // for the person to say whether it may
+const CHECK_MS: long = 5000          // between looks at whether the file still says where this is
+
+shut(st: *Studio) {
+    a = st.apps
+    if a.port == 0 { return }
+    for c in a.callers { f = a.wire.drop  call(f, c.id) }
+    Caller[] none_ = []
+    a.callers = none_
+    f = a.wire.shut
+    call(f, a.posted)
+    a.port = 0
+}
+
+_open(st: *Studio) {
+    a = st.apps
+    if a.failed { return }
+    f = a.wire.open
+    int port = call(f)
+    g = a.wire.secret
+    string secret = call(g)
+    if port <= 0 || secret == "" { a.failed = true  studio.say(st, "Couldn't let AI apps connect")  studio.changed(st)  return }
+    a.port = port
+    a.secret = secret
+    a.checked = studio.now(st)
+    h = a.wire.post
+    string text = call(h, port, secret)
+    a.posted = text
+    studio.changed(st)
+}
+
+// Whether they may at all. Not any more: who was allowed is forgotten, and is asked about anew.
+allow(st: *Studio, on: bool) {
+    a = st.apps
+    st.prefs.ai_apps = on
+    a.failed = false
+    if !on {
+        string[] none_ = []
+        string[] nobody = []
+        st.prefs.ai_allowed = none_
+        a.denied = nobody
+        a.last = ""
+        shut(st)
+    }
+    studio.keep_prefs(st)
+    studio.changed(st)
+}
+
+status_text(st: *Studio) -> string {
+    a = st.apps
+    if a.failed { return "Couldn't start; turn it off and on again." }
+    if !st.prefs.ai_apps { return "AI apps such as Claude Desktop can read and edit your project once this is on." }
+    if a.last != "" { return "On. Last used by ${a.last}." }
+    return "On. Waiting for an AI app; Copy setup gives it what it needs."
+}
+copy_setup(st: *Studio) {
+    f = st.apps.wire.copy
+    call(f)
+    studio.say(st, "Copied. Paste it into your AI app's MCP settings (Claude Desktop: Settings › Developer › Edit Config)")
+    studio.changed(st)
+}
+
+// ── A little at a time ─────────────────────────────────────────────────────
+
+pump(st: *Studio) {
+    a = st.apps
+    if !st.prefs.ai_apps { if a.port != 0 { shut(st) }  return }
+    if a.port == 0 { _open(st) }
+    if a.port == 0 { return }
+    long now = studio.now(st)
+    if now - a.checked >= CHECK_MS { a.checked = now  f = a.wire.repost  call(f, a.posted) }
+    f = a.wire.knock
+    int id = call(f)
+    if id > 0 {
+        if a.callers.len >= MOST { g = a.wire.drop  call(g, id) } else { a.callers.push(Caller { id: id, since: now, heard: "", client: "", known: false, out: "", waits: "" }) }
+    }
+    Caller[] left = []
+    for one in a.callers {
+        c, stays = _turn(st, one, now)
+        if stays { left.push(c) } else { g = a.wire.drop  call(g, c.id) }
+    }
+    a.callers = left
+}
+
+// What is said by one, answered; and whether it is still there.
+_turn(st: *Studio, one: Caller, now: long) -> (Caller, bool) {
+    a = st.apps
+    c = one
+    if c.out != "" {
+        f = a.wire.say
+        int n = call(f, c.id, c.out)
+        if n < 0 { return c, false }
+        c.out = string.substring(c.out, n, string.length(c.out))
+        if c.out != "" || c.ends { return c, c.out != "" }
+        return c, true
+    }
+    if c.waits != "" {
+        if now - c.since < ASK_MS { return c, true }
+        // It is told so, and it is not done after that.
+        c.waits = ""
+        c.out = _line(mcp.fault_text("Device didn't answer in time, so nothing was done. Is a dialog open in Device?"))
+        return c, true
+    }
+    f = a.wire.hear
+    string more = call(f, c.id)
+    if more != "" { c.heard = "${c.heard}${more}" }
+    most = CALL_BYTES
+    if !c.known { most = HELLO_BYTES }
+    cut = string.index_of(c.heard, "\n")
+    if cut < 0 && string.length(c.heard) > most || cut > most {
+        why = "Request exceeded maximum size."
+        if !c.known { why = "Device refused the connection." }
+        return _ending(c, why), true
+    }
+    if cut < 0 {
+        if !c.known && now - c.since >= HELLO_MS { return c, false }
+        g = a.wire.gone
+        bool over = call(g, c.id)
+        return c, !over
+    }
+    line = string.substring(c.heard, 0, cut)
+    c.heard = string.substring(c.heard, cut + 1, string.length(c.heard))
+    if c.known { return _called(st, c, line, now), true }
+    v, bad = json.parse(line)
+    ok = bad == ""
+    if ok { ok = mcp.same_secret(persist.text_of(v, "secret"), a.secret) }
+    if !ok { return _ending(c, "Device refused the connection."), true }
+    c.known = true
+    c.client = persist.text_of(v, "client")
+    if c.client == "" { c.client = "AI app" }
+    return c, true
+}
+_line(s: string) -> string { return "${s}\n" }
+_ending(one: Caller, why: string) -> Caller { c = one  c.out = _line(mcp.fault_text(why))  c.ends = true  return c }
+
+_has(those: string[], s: string) -> bool { for k in those { if k == s { return true } } return false }
+
+// Done, refused, or kept till the person has said.
+_called(st: *Studio, one: Caller, text: string, now: long) -> Caller {
+    a = st.apps
+    c = one
+    a.last = c.client
+    if _has(a.denied, c.client) { c.out = _line(mcp.fault_text("You chose not to let ${c.client} change projects in Device this session."))  return c }
+    if _has(st.prefs.ai_allowed, c.client) { c.out = _line(_done(st, text))  return c }
+    if a.asking != "" && a.asking != c.client || a.asking == "" && question.is_asking(st.asking) {
+        c.out = _line(mcp.fault_text("Device is asking about something else; try again in a moment."))
+        return c
+    }
+    c.waits = text
+    c.since = now
+    if a.asking == "" {
+        a.asking = c.client
+        who = c.client
+        question.confirm(st.asking, "Let ${who} change your projects?", "It can read the song that is open, edit it and play it.\nEach of its edits is one step to undo.", "Allow", "Don't allow", |yes: bool| { _answered(st, who, yes) })
+        studio.changed(st)
+    }
+    return c
+}
+
+_answered(st: *Studio, who: string, yes: bool) {
+    a = st.apps
+    a.asking = ""
+    if yes { st.prefs.ai_allowed.push(who)  studio.keep_prefs(st) } else { a.denied.push(who) }
+    for (i = 0; i < a.callers.len; i++) {
+        c = a.callers[i]
+        if c.waits == "" || c.client != who { continue }
+        if yes { c.out = _line(_done(st, c.waits)) } else { c.out = _line(mcp.fault_text("You chose not to let ${who} change projects in Device.")) }
+        c.waits = ""
+        a.callers[i] = c
+    }
+    studio.changed(st)
+}
+
+// ── What is done ───────────────────────────────────────────────────────────
+
+_done(st: *Studio, text: string) -> string {
+    v, bad = json.parse(text)
+    if bad != "" { return mcp.fault_text("Device was sent what it can't read: ${bad}") }
+    name = persist.text_of(v, "name")
+    args = persist.field(v, "arguments")
+    if args == null { args = json.obj() }
+    if name == "get_project" { return mcp.answer_text(actions.state_of(st.doc.project)) }
+    if name == "get_builtin_devices" { return mcp.answer_text(actions.builtin_devices(args)) }
+    if name == "apply_actions" { return _apply(st, args) }
+    if name == "undo" || name == "redo" { return _step(st, name) }
+    if name == "transport" { return _transport(st, persist.text_of(args, "action")) }
+    return mcp.fault_text("Device has no tool \"${name}\"")
+}
+
+_apply(st: *Studio, args: ptr) -> string {
+    if session.is_recording(st) { return mcp.fault_text("Device is recording; try again when it stops.") }
+    list = persist.field(args, "actions")
+    there = list != null
+    if there { there = json.type(list) == json.JSON_ARRAY }
+    if !there { return mcp.fault_text("Nothing was changed: apply_actions needs `actions`, a list of actions.") }
+    x = actions.plan(st.doc.project, list, "AI App Edit")
+    if x.why != "" { return mcp.fault_text("Nothing was changed: ${x.why}") }
+    studio.end_gesture(st)
+    if x.said.len > 0 { if !studio.run(st, x.step) { return mcp.fault_text("Nothing was changed: ${st.status}") } }
+    studio.end_gesture(st)
+    told = ""
+    done = json.arr()
+    for s in x.said { json.push(done, json.str(s))  if told != "" { told = "${told} " }  told = "${told}${s}" }
+    for s in x.notes { if told != "" { told = "${told} " }  told = "${told}${s}" }
+    if told != "" { studio.say(st, told)  studio.changed(st) }
+    o = json.obj()
+    json.set(o, "applied", done)
+    json.set(o, "highlighted", json.from_int(x.notes.len))
+    json.set(o, "next_id_hint", json.from_int(st.doc.project.next_id))
+    return mcp.answer_text(o)
+}
+
+_or_null(s: string) -> ptr { if s == "" { return json.null_value() } return json.str(s) }
+_step(st: *Studio, way: string) -> string {
+    label = document.undo_label(st.doc)
+    if way == "redo" { label = document.redo_label(st.doc) }
+    if label == "" { return mcp.fault_text("There is nothing to ${way}.") }
+    if way == "undo" { studio.undo(st) } else { studio.redo(st) }
+    o = json.obj()
+    done = "undid"
+    if way == "redo" { done = "redid" }
+    json.set(o, done, json.str(label))
+    json.set(o, "next_undo", _or_null(document.undo_label(st.doc)))
+    json.set(o, "next_redo", _or_null(document.redo_label(st.doc)))
+    return mcp.answer_text(o)
+}
+
+_transport(st: *Studio, want: string) -> string {
+    if want != "play" && want != "stop" { return mcp.fault_text("transport needs `action`: \"play\" or \"stop\".") }
+    if (want == "play") != desk.is_playing(st.desk) { session.stop_play(st) }
+    o = json.obj()
+    json.set(o, "playing", persist.flag(want == "play"))
+    return mcp.answer_text(o)
+}

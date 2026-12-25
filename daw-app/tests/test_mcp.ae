@@ -1,0 +1,72 @@
+// The protocol an AI app speaks, line by line.
+import core.mcp
+import core.mcp (Relay)
+import core.persist
+import std.json
+import std.spec
+import std.string
+
+struct Heard { client: string  text: string  answer: string }
+
+rpc(id: int, method: string, params: string) -> string { return "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"${method}\",\"params\":${params}}" }
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "the relay") {
+        spec.it("answers what it can with no Device running, and says nothing to what is no question") callback {
+            r = mcp.new_relay()
+            h = heap.new(Heard)
+            h.answer = ""
+            ask = |_c: string, text: string| { h.text = text  return "" }
+            a = mcp.relay_line(r, rpc(1, "initialize", "{\"clientInfo\":{\"name\":\"Claude Desktop\"}}"), ask)
+            spec.assert_contains(a, "\"protocolVersion\":\"2025-06-18\"", "which it speaks")
+            spec.assert_contains(a, "\"id\":1", "to that question")
+            spec.assert_str_eq(r.client, "Claude Desktop", "who asks")
+            spec.assert_str_eq(mcp.relay_line(r, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", ask), "", "told, not asked")
+            spec.assert_str_eq(mcp.relay_line(r, "  ", ask), "", "nothing")
+            a = mcp.relay_line(r, rpc(2, "tools/list", "{}"), ask)
+            v, _e = json.parse(a)
+            ts = persist.field(persist.field(v, "result"), "tools")
+            names = ""
+            for (i = 0; i < json.array_size(ts); i++) { names = "${names}${persist.text_of(persist.item(ts, i), "name")} " }
+            spec.assert_str_eq(names, "get_project get_builtin_devices apply_actions undo redo transport ", "all six")
+            spec.assert_contains(a, "set_automation_lane", "with what may be done")
+        }
+        spec.it("has a call asked of the one that runs, and gives its answer, or its fault") callback {
+            r = mcp.new_relay()
+            h = heap.new(Heard)
+            h.answer = mcp.answer_text(json.from_int(7))
+            ask = |c: string, text: string| { h.client = c  h.text = text  return h.answer }
+            a = mcp.relay_line(r, rpc(3, "tools/call", "{\"name\":\"undo\",\"arguments\":{\"n\":[1,2]}}"), ask)
+            spec.assert_str_eq(h.text, "{\"name\":\"undo\",\"arguments\":{\"n\":[1,2]}}", "as it was asked")
+            spec.assert_str_eq(h.client, "AI app", "by one of no name")
+            spec.assert_contains(a, "\"text\":\"7\"", "the answer")
+            spec.assert_contains(a, "\"isError\":false", "no fault")
+            h.answer = mcp.fault_text(mcp.NOT_RUNNING)
+            a = mcp.relay_line(r, rpc(4, "tools/call", "{\"name\":\"undo\"}"), ask)
+            spec.assert_contains(a, "\"isError\":true", "a fault")
+            spec.assert_contains(a, "isn't reachable", "said")
+        }
+        spec.it("says what is wrong with what is not a message, and goes on") callback {
+            r = mcp.new_relay()
+            ask = |_c: string, _t: string| { return "" }
+            spec.assert_contains(mcp.relay_line(r, "not json", ask), "-32700", "not to be read")
+            spec.assert_contains(mcp.relay_line(r, "[1]", ask), "-32600", "several at once")
+            spec.assert_contains(mcp.relay_line(r, rpc(5, "window/close", "{}"), ask), "-32601", "no such thing")
+        }
+    }
+    spec.describe(fw, "the secret") {
+        spec.it("is right or wrong as a whole, and nothing is never right") callback {
+            spec.assert_true(mcp.same_secret("abc123", "abc123"), "right")
+            for s in ["abc124", "abc12", "abc1234", ""] { spec.assert_false(mcp.same_secret(s, "abc123"), s) }
+            spec.assert_false(mcp.same_secret("", ""), "none")
+        }
+        spec.it("is in the file with where to go") callback {
+            port, s = mcp.posted(mcp.post(4242, "feed", 9))
+            spec.assert_true(port == 4242 && s == "feed", "both")
+            port, s = mcp.posted("rubbish")
+            spec.assert_true(port == 0 && s == "", "neither")
+        }
+    }
+    return spec.run_summary(fw)
+}

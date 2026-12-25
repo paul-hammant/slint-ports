@@ -1,0 +1,84 @@
+// The real way in, on this computer: a socket and a file.
+import core.mcp
+import std.fs
+import std.os
+import std.spec
+import std.string
+import std.tcp
+import ui.door
+import ui.studio (Wire)
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "the door") {
+        spec.it("is where the file says, which only its owner can read, and is gone when it is shut") callback {
+            file = "/tmp/device-door-${os.getpid()}/in/mcp.json"
+            w = door.wire(file)
+            f = w.open
+            int port = call(f)
+            spec.assert_true(port > 0, "a port")
+            g = w.secret
+            string secret = call(g)
+            spec.assert_eq(string.length(secret), 32, "128 bits")
+            h = w.post
+            string text = call(h, port, secret)
+            kept, _e = fs.read(file)
+            spec.assert_str_eq(kept, text, "there")
+            info, _k, _e2 = fs.stat(file, 1)
+            spec.assert_eq(info.mode & 511, 384, "to be read by nobody else")
+            k = w.knock
+            int nobody = call(k)
+            spec.assert_eq(nobody, 0, "nobody yet")
+            s, err = tcp.connect("127.0.0.1", port)
+            spec.assert_str_eq(err, "", "reached")
+            _n, _e3 = tcp.write(s, "hello\nthere")
+            int who = 0
+            for (i = 0; i < 50 && who == 0; i++) { int c = call(k)  who = c  if who == 0 { sleep(10) } }
+            spec.assert_true(who > 0, "somebody")
+            r = w.hear
+            heard = ""
+            for (i = 0; i < 50 && string.length(heard) < 11; i++) { string more = call(r, who)  heard = "${heard}${more}"  sleep(5) }
+            spec.assert_str_eq(heard, "hello\nthere", "all it said")
+            t = w.say
+            int took = call(t, who, "answer\n")
+            spec.assert_eq(took, 7, "all of it taken")
+            back, _e4 = tcp.read(s, 100)
+            spec.assert_str_eq(back, "answer\n", "and come")
+            tcp.tcp_close(s)
+            q = w.gone
+            bool over = false
+            for (i = 0; i < 50 && !over; i++) { string _m = call(r, who)  bool o = call(q, who)  over = o  sleep(5) }
+            spec.assert_true(over, "gone")
+            x = w.shut
+            call(x, text)
+            spec.assert_eq(fs.exists(file), 0, "the file too")
+            _s, err = tcp.connect("127.0.0.1", port)
+            spec.assert_true(err != "", "and nobody is let in")
+        }
+        spec.it("leaves the file of another that is running, and takes the place of one that is not") callback {
+            file = "/tmp/device-door-${os.getpid()}/b/mcp.json"
+            a = door.wire(file)
+            b = door.wire(file)
+            f = a.open
+            int pa = call(f)
+            f = b.open
+            int pb = call(f)
+            g = a.post
+            string ta = call(g, pa, "aa")
+            g = b.post
+            string tb = call(g, pb, "bb")
+            r = a.repost
+            call(r, ta)
+            now, _e = fs.read(file)
+            spec.assert_str_eq(now, tb, "the last to begin")
+            x = b.shut
+            call(x, tb)
+            call(r, ta)
+            now, _e = fs.read(file)
+            spec.assert_str_eq(now, ta, "then the other")
+            x = a.shut
+            call(x, ta)
+        }
+    }
+    return spec.run_summary(fw)
+}

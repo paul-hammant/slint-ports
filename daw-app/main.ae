@@ -32,9 +32,11 @@ import std.os (os_getenv)
 import ui
 import ui (window, zstack, vstack, hstack, text, btn, textfield, spacer, weight, width, height, margin, bg_color, text_color,
     corner_radius, font_size, font_bold, enable_test_server)
+import ui.ai_apps
 import ui.bottom (bottom_panel)
 import ui.browser (browser)
 import ui.device_window (device_window, window_size, WINDOW_W)
+import ui.door
 import ui.header (header)
 import ui.host
 import ui.printing
@@ -56,6 +58,8 @@ const PUMP_MS: int = 8
 const REDRAW: int = 4
 
 main() {
+    // As an AI app starts it: no window, only what it passes on.
+    if os.args_count() > 1 { if os.args_get(1) == "mcp" { door.relay(host.apps_file())  return } }
     mix = render.new_renderer(RATE)
     world = host.desktop(RATE)
     kept = world.prefs
@@ -65,6 +69,7 @@ main() {
     song = demo.demo_song()
     engine = desk.new_desk(player.new_player(mix, out, keyboard.midi_keyboards("Device DAW port"), host.tape_recorder(RATE)), song, guard)
     st = studio.new_studio(song, engine, world)
+    st.apps.wire = door.wire(host.apps_file())
     session.begin(st)
     load_keys(st)
     home = os_getenv("HOME")
@@ -134,6 +139,7 @@ main() {
             session.pump(st)
             note_edit.let_go(st)
             typing.look(st)
+            ai_apps.pump(st)
             beat = beat + 1
             going = desk.is_playing(st.desk)
             if going && beat % REDRAW == 0 {
@@ -145,6 +151,7 @@ main() {
         }
         if os_getenv("AETHER_UI_TEST_PORT") != null { enable_test_server(9222)  studio.changed(st) }
     }
+    ai_apps.shut(st)
     end_sound()
 }
 

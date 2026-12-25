@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// mcp.ae: the Model Context Protocol, by which an AI app is told what it may ask of a program:
+// JSON-RPC 2.0, a message to a line. This answers what can be with no song open, and has the
+// rest asked of the Device that is running.
+
+exports ( Relay, new_relay, relay_line, setup_text, hello, call_text, answer_text, fault_text, answer_of, post, posted, same_secret, NOT_RUNNING, NO_ANSWER )
+
+import core.actions
+import core.persist
+import std.json
+import std.string
+
+const VERSION: string = "2025-06-18"
+const NOT_RUNNING: string = "Device isn't reachable. Open Device and turn on Settings › General › Let AI apps control Device, then try again."
+const NO_ANSWER: string = "Device closed the connection before answering. If this call was a change it may or may not have been made: check with get_project before trying again."
+
+// Which app asks, as it calls itself.
+struct Relay { client: string }
+new_relay() -> *Relay { r = heap.new(Relay)  r.client = "AI app"  return r }
+
+_text(o: ptr) -> string { t = json.encode(o) or ""  return t }
+_parsed(s: string) -> ptr { v, _e = json.parse(s)  return v }
+
+// ── What there is to ask ───────────────────────────────────────────────────
+
+const EMPTY: string = "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}"
+const DEVICES_IN: string = "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Only devices whose id, name, kind or category contains this (any case).\"},\"ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Device ids to return in full, with parameters.\"}},\"additionalProperties\":false}"
+const TRANSPORT_IN: string = "{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{\"action\":{\"enum\":[\"play\",\"stop\"]}}}"
+
+_tool(name: string, about: string, schema: ptr, reads: bool) -> ptr {
+    o = json.obj()
+    json.set(o, "name", json.str(name))
+    json.set(o, "description", json.str(about))
+    json.set(o, "inputSchema", schema)
+    if reads { json.set(o, "annotations", _parsed("{\"readOnlyHint\":true}")) }
+    return o
+}
+_tools() -> ptr {
+    a = json.arr()
+    json.push(a, _tool("get_project", "The open Device project: tempo, time signature, tracks with their clips, MIDI notes, devices (effects and instrument, with changed parameters), sends and the project's audio files. Positions are ticks (960 per quarter note). `next_id_hint` is the id the next new object gets. Read this before apply_actions so you use real ids.", _parsed(EMPTY), true))
+    json.push(a, _tool("get_builtin_devices", "The built-in effects and instruments you can add with an `add_builtin_device` action. Without `ids` it lists each device's id, name, kind and category (narrow it with `query`, e.g. \"reverb\" or \"Dynamics\"). Pass `ids` to get those devices' parameters as [id, min, max, default, name] before setting them.", _parsed(DEVICES_IN), true))
+    edits = json.obj()
+    json.set(edits, "type", json.str("object"))
+    json.set(edits, "required", _parsed("[\"actions\"]"))
+    inner = json.obj()
+    json.set(inner, "actions", actions.schema())
+    json.set(edits, "properties", inner)
+    json.push(a, _tool("apply_actions", "Change the project. All actions are checked together first and applied as ONE undo step (\"AI App Edit\"); if any action is invalid nothing changes and the error says which one. To refer to a track or clip you create in the same call, give it the id `next_id_hint` from get_project (then +1 for each further new object) instead of 0. `highlight` shows its note at the foot of Device's window; `explain` is ignored here (say it to the user yourself).", edits, false))
+    json.push(a, _tool("undo", "Undo the last change in Device (any change, not only yours).", _parsed(EMPTY), false))
+    json.push(a, _tool("redo", "Redo the last undone change.", _parsed(EMPTY), false))
+    json.push(a, _tool("transport", "Start or stop playback.", _parsed(TRANSPORT_IN), false))
+    return a
+}
+
+// ── Between the AI app and here ────────────────────────────────────────────
+
+_reply(id: ptr, key: string, what: ptr) -> string {
+    o = json.obj()
+    json.set(o, "jsonrpc", json.str("2.0"))
+    json.set(o, "id", id)
+    json.set(o, key, what)
+    return _text(o)
+}
+_error(id: ptr, code: int, why: string) -> string {
+    e = json.obj()
+    json.set(e, "code", json.from_int(code))
+    json.set(e, "message", json.str(why))
+    return _reply(id, "error", e)
+}
+// A copy, for a value goes with what it was read in.
+_copy(v: ptr) -> ptr { return _parsed(_text(v)) }
+
+_plain(name: string) -> string {
+    out = ""
+    for (i = 0; i < string.length(name) && i < 60; i++) { if string.char_at(name, i) >= 32 && string.char_at(name, i) != 127 { out = "${out}${string.substring(name, i, i + 1)}" } }
+    if out == "" { return "AI app" }
+    return out
+}
+
+// One message in, and what to answer: "" for nothing. `ask` is |client, call| -> string, the
+// answer of the Device that runs, as answer_text or fault_text wrote it.
+relay_line(r: *Relay, line: string, ask: fn) -> string {
+    if string.trim(line) == "" { return "" }
+    msg, bad = json.parse(line)
+    if bad != "" { return _error(json.null_value(), -32700, bad) }
+    if json.type(msg) != json.JSON_OBJECT { return _error(json.null_value(), -32600, "expected one JSON-RPC message per line") }
+    id = persist.field(msg, "id")
+    if id == null { return "" }                       // it is only being told something
+    id = _copy(id)
+    method = persist.text_of(msg, "method")
+    params = persist.field(msg, "params")
+    if method == "initialize" {
+        if params != null {
+            who = persist.field(params, "clientInfo")
+            if who != null { if persist.text_of(who, "name") != "" { r.client = _plain(persist.text_of(who, "name")) } }
+        }
+        return _reply(id, "result", _parsed("{\"protocolVersion\":\"${VERSION}\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"device\",\"title\":\"Device\",\"version\":\"0.1.0\"},\"instructions\":\"Device is a digital audio workstation. Call get_project first, then apply_actions to edit.\"}"))
+    }
+    if method == "ping" { return _reply(id, "result", json.obj()) }
+    if method == "tools/list" { o = json.obj()  json.set(o, "tools", _tools())  return _reply(id, "result", o) }
+    if method != "tools/call" { return _error(id, -32601, "unknown method ${method}") }
+    name = ""
+    args = "{}"
+    if params != null {
+        name = persist.text_of(params, "name")
+        given = persist.field(params, "arguments")
+        if given != null { args = _text(given) }
+    }
+    string said = call(ask, r.client, call_text(name, args))
+    text, failed = answer_of(said)
+    one = json.obj()
+    json.set(one, "type", json.str("text"))
+    json.set(one, "text", json.str(text))
+    list = json.arr()
+    json.push(list, one)
+    o = json.obj()
+    json.set(o, "content", list)
+    json.set(o, "isError", persist.flag(failed))
+    return _reply(id, "result", o)
+}
+
+// What an AI app is set up with, to start this program for it.
+setup_text(program: string) -> string {
+    one = json.obj()
+    json.set(one, "command", json.str(program))
+    json.set(one, "args", _parsed("[\"mcp\"]"))
+    in_ = json.obj()
+    json.set(in_, "device", one)
+    o = json.obj()
+    json.set(o, "mcpServers", in_)
+    t = json.pretty(_text(o), 2) or ""
+    return t
+}
+
+// ── Between here and the Device that runs ──────────────────────────────────
+// A line each way: first the secret and who asks, and then calls, one at a time.
+
+hello(secret: string, client: string) -> string {
+    o = json.obj()
+    json.set(o, "secret", json.str(secret))
+    json.set(o, "client", json.str(client))
+    return _text(o)
+}
+call_text(name: string, args: string) -> string {
+    o = json.obj()
+    json.set(o, "name", json.str(name))
+    v = _parsed(args)
+    if v == null { v = json.obj() }
+    json.set(o, "arguments", v)
+    return _text(o)
+}
+answer_text(v: ptr) -> string { o = json.obj()  json.set(o, "ok", v)  return _text(o) }
+fault_text(why: string) -> string { o = json.obj()  json.set(o, "error", json.str(why))  return _text(o) }
+// What was answered, and whether that is a fault.
+answer_of(line: string) -> (string, bool) {
+    v, bad = json.parse(line)
+    if bad != "" { return NO_ANSWER, true }
+    e = persist.field(v, "error")
+    if e != null { return persist.text_of(v, "error"), true }
+    ok = persist.field(v, "ok")
+    if ok == null { return "null", false }
+    return _text(ok), false
+}
+
+// Where it listens, and the secret, as a file has them that only this user can read.
+post(port: int, secret: string, pid: int) -> string {
+    o = json.obj()
+    json.set(o, "port", json.from_int(port))
+    json.set(o, "secret", json.str(secret))
+    json.set(o, "pid", json.from_int(pid))
+    return _text(o)
+}
+posted(text: string) -> (int, string) {
+    v, bad = json.parse(text)
+    if bad != "" { return 0, "" }
+    return persist.int_of(v, "port", 0), persist.text_of(v, "secret")
+}
+// Without stopping at the first that differs, which would tell how much was right.
+same_secret(a: string, b: string) -> bool {
+    n = string.length(a)
+    if n == 0 || n != string.length(b) { return false }
+    off = 0
+    for (i = 0; i < n; i++) { off = off | (string.char_at(a, i) ^ string.char_at(b, i)) }
+    return off == 0
+}

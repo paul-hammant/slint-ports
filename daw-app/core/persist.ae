@@ -8,7 +8,10 @@
 // This port knows less than that app does. What it does not know is not kept,
 // so `left_out` names it, and the shell says so before a save would lose it.
 
-exports ( to_json, from_json, left_out, save, devices_to_json, devices_from_json, FORMAT, PROJECT_FILE, EXTENSION )
+exports (
+    field, item, text_of, num_of, int_of, long_of, is_set, flag, read_track, read_clip, read_midi_clip, read_notes, numbered, read_synth, read_target, read_lane, synth_json, target_json,
+    to_json, from_json, left_out, save, devices_to_json, devices_from_json, FORMAT, PROJECT_FILE, EXTENSION
+)
 
 import core.composer
 import core.library
@@ -38,7 +41,7 @@ const WAVES[] = ["saw", "square", "triangle", "sine"]
 
 // ── Writing ────────────────────────────────────────────────────────────────
 
-_b(v: bool) -> ptr { if v { return json.boolean(1) } return json.boolean(0) }
+flag(v: bool) -> ptr { if v { return json.boolean(1) } return json.boolean(0) }
 
 _adsr(a: float, d: float, s: float, r: float) -> ptr {
     o = json.obj()
@@ -62,7 +65,7 @@ _osc(wave: int, cents: float, level: float) -> ptr {
 
 // The original's synth has more to it than ours: the rest is written as what
 // ours sounds like (its second oscillator, sub, noise and LFO at nothing).
-_synth(s: Synth) -> ptr {
+synth_json(s: Synth) -> ptr {
     o = json.obj()
     oscs = json.arr()
     json.push(oscs, _osc(s.wave, 0.0, 1.0))
@@ -101,7 +104,7 @@ _synth(s: Synth) -> ptr {
 const MODE_NAMES[] = ["auto", "drums", "melody", "vocal", "repitch"]
 _warp(w: Warp) -> ptr {
     o = json.obj()
-    json.set(o, "enabled", _b(w.on))
+    json.set(o, "enabled", flag(w.on))
     json.set(o, "mode", json.str(MODE_NAMES[w.mode]))
     json.set(o, "original_bpm", json.num(warp.bpm_of(w)))
     json.set(o, "speed", json.num(warp.speed_of(w)))
@@ -119,7 +122,7 @@ _warp(w: Warp) -> ptr {
     r = json.arr()
     for v in w.removed { json.push(r, json.from_int(v)) }
     json.set(o, "transients_removed", r)
-    json.set(o, "reverse", _b(w.reverse))
+    json.set(o, "reverse", flag(w.reverse))
     json.set(o, "transpose", json.from_int(w.transpose as long))
     return o
 }
@@ -131,22 +134,22 @@ _read_warp(o: ptr, frames: long) -> Warp {
     plain = Warp { on: false }
     if o == null { return plain }
     w = Warp { on: false }
-    w.on = _bool(o, "enabled")
-    mode = _str(o, "mode")
+    w.on = is_set(o, "enabled")
+    mode = text_of(o, "mode")
     for (i = 0; i < MODE_NAMES.len; i++) { if MODE_NAMES[i] == mode { w.mode = i } }
-    w.bpm = _num(o, "original_bpm", 120.0)
-    w.speed = _num(o, "speed", 1.0)
-    k = _get(o, "markers")
-    for (i = 0; i < _len(k); i++) { m = _at(k, i)  ms.push(Marker { source: _long(m, "source", 0), beat: _num(m, "beat", 0.0) }) }
-    k = _get(o, "transients_added")
-    for (i = 0; i < _len(k); i++) { added.push(json.get_long(_at(k, i))) }
-    k = _get(o, "transients_removed")
-    for (i = 0; i < _len(k); i++) { removed.push(json.get_long(_at(k, i))) }
+    w.bpm = num_of(o, "original_bpm", 120.0)
+    w.speed = num_of(o, "speed", 1.0)
+    k = field(o, "markers")
+    for (i = 0; i < _count(k); i++) { m = item(k, i)  ms.push(Marker { source: long_of(m, "source", 0), beat: num_of(m, "beat", 0.0) }) }
+    k = field(o, "transients_added")
+    for (i = 0; i < _count(k); i++) { added.push(json.get_long(item(k, i))) }
+    k = field(o, "transients_removed")
+    for (i = 0; i < _count(k); i++) { removed.push(json.get_long(item(k, i))) }
     w.markers = ms
     w.added = added
     w.removed = removed
-    w.reverse = _bool(o, "reverse")
-    w.transpose = _int(o, "transpose", 0)
+    w.reverse = is_set(o, "reverse")
+    w.transpose = int_of(o, "transpose", 0)
     if warp.fault(w, frames) != "" { return plain }
     return w
 }
@@ -160,7 +163,7 @@ _clip(c: Clip) -> ptr {
     json.set(o, "source_offset", json.from_int(c.source_offset))
     json.set(o, "source_length", json.from_int(c.source_length))
     json.set(o, "gain", json.num(c.gain))
-    if c.disabled { json.set(o, "disabled", _b(true)) }
+    if c.disabled { json.set(o, "disabled", flag(true)) }
     if c.fade_in != 0 || c.fade_out != 0 {
         f = json.obj()
         json.set(f, "in", json.from_int(c.fade_in))
@@ -184,7 +187,7 @@ _midi(m: MidiClip) -> ptr {
     json.set(o, "start", json.from_int(m.start))
     json.set(o, "length", json.from_int(m.length))
     json.set(o, "notes", _notes(m.notes))
-    if m.disabled { json.set(o, "disabled", _b(true)) }
+    if m.disabled { json.set(o, "disabled", flag(true)) }
     c = m.composer
     if m.rounds.there { json.set(o, "loop", _rounds(m.rounds, "span")) }
     if m.scale.own || m.scale.lit || m.scale.fold {
@@ -195,8 +198,8 @@ _midi(m: MidiClip) -> ptr {
             json.set(k, "kind", json.from_int(m.scale.kind))
             json.set(v, "key", k)
         }
-        if m.scale.lit { json.set(v, "highlight", _b(true)) }
-        if m.scale.fold { json.set(v, "fold", _b(true)) }
+        if m.scale.lit { json.set(v, "highlight", flag(true)) }
+        if m.scale.fold { json.set(v, "fold", flag(true)) }
         json.set(o, "scale", v)
     }
     if m.grid.steps > 0 { json.set(o, "pattern", _grid(m.grid)) }
@@ -226,23 +229,23 @@ _grid(g: Grid) -> ptr {
     if g.soloed.len > 0 { json.set(o, "soloed", _keys(g.soloed)) }
     return o
 }
-_read_keys(a: ptr) -> int[] { int[] out = []  for (i = 0; i < _len(a); i++) { out.push(json.get_number(_at(a, i)) as int) }  return out }
+_read_keys(a: ptr) -> int[] { int[] out = []  for (i = 0; i < _count(a); i++) { out.push(json.get_number(item(a, i)) as int) }  return out }
 // None, of one that cannot be: the notes are the clip's all the same.
 _read_grid(o: ptr) -> Grid {
     if o == null { return Grid { steps: 0 } }
     if json.type(o) != json.JSON_OBJECT { return Grid { steps: 0 } }
-    g = steps.new_grid(_str(o, "rows") == "Pitches")
+    g = steps.new_grid(text_of(o, "rows") == "Pitches")
     g.rate = -1
-    for (i = 0; i < steps.RATES.len; i++) { if steps.RATES[i] == _str(o, "rate") { g.rate = i } }
-    g.steps = _int(o, "steps", 0)
-    g.swing = _num(o, "swing", 0.0)
-    cs = _get(o, "cells")
-    for (i = 0; i < _len(cs); i++) {
-        c = _at(cs, i)
-        g.cells.push(Cell { key: _int(c, "key", -1), step: _int(c, "step", -1), velocity: _int(c, "velocity", 100), offset: _int(c, "offset", 0), repeat: _int(c, "repeat", 1), tie: _int(c, "tie", 0) })
+    for (i = 0; i < steps.RATES.len; i++) { if steps.RATES[i] == text_of(o, "rate") { g.rate = i } }
+    g.steps = int_of(o, "steps", 0)
+    g.swing = num_of(o, "swing", 0.0)
+    cs = field(o, "cells")
+    for (i = 0; i < _count(cs); i++) {
+        c = item(cs, i)
+        g.cells.push(Cell { key: int_of(c, "key", -1), step: int_of(c, "step", -1), velocity: int_of(c, "velocity", 100), offset: int_of(c, "offset", 0), repeat: int_of(c, "repeat", 1), tie: int_of(c, "tie", 0) })
     }
-    g.muted = _read_keys(_get(o, "muted"))
-    g.soloed = _read_keys(_get(o, "soloed"))
+    g.muted = _read_keys(field(o, "muted"))
+    g.soloed = _read_keys(field(o, "soloed"))
     if steps.fault(g) != "" { return Grid { steps: 0 } }
     return g
 }
@@ -251,9 +254,9 @@ _read_scale(o: ptr) -> ScaleView {
     none_ = ScaleView { own: false }
     if o == null { return none_ }
     if json.type(o) != json.JSON_OBJECT { return none_ }
-    s = ScaleView { own: false, lit: _bool(o, "highlight"), fold: _bool(o, "fold") }
-    k = _get(o, "key")
-    if k != null { if json.type(k) == json.JSON_OBJECT { s.own = true  s.root = _int(k, "root", -1)  s.kind = _int(k, "kind", -1) } }
+    s = ScaleView { own: false, lit: is_set(o, "highlight"), fold: is_set(o, "fold") }
+    k = field(o, "key")
+    if k != null { if json.type(k) == json.JSON_OBJECT { s.own = true  s.root = int_of(k, "root", -1)  s.kind = int_of(k, "kind", -1) } }
     if scale.fault(s) != "" { return none_ }
     return s
 }
@@ -261,7 +264,7 @@ _read_scale(o: ptr) -> ScaleView {
 // The last of them is a clip of sound's length, and of notes the span it had.
 _rounds(r: Rounds, last: string) -> ptr {
     o = json.obj()
-    json.set(o, "on", _b(r.on))
+    json.set(o, "on", flag(r.on))
     json.set(o, "start", json.from_int(r.start))
     json.set(o, "end", json.from_int(r.end))
     if r.length > 0 || last == "length" { json.set(o, last, json.from_int(r.length)) }
@@ -271,7 +274,7 @@ _read_rounds(o: ptr, last: string) -> Rounds {
     none_ = Rounds { there: false }
     if o == null { return none_ }
     if json.type(o) != json.JSON_OBJECT { return none_ }
-    r = Rounds { there: true, on: _bool(o, "on"), start: _long(o, "start", 0), end: _long(o, "end", 0), length: _long(o, last, 0) }
+    r = Rounds { there: true, on: is_set(o, "on"), start: long_of(o, "start", 0), end: long_of(o, "end", 0), length: long_of(o, last, 0) }
     if model.rounds_fault(r) != "" || last == "length" && r.length <= 0 { return none_ }
     return r
 }
@@ -321,18 +324,18 @@ _shape(s: Shape) -> ptr {
 _read_shape(o: ptr, part: int) -> Shape {
     s = shape.neutral(part)
     for (k = 0; k < shape.KEYS; k++) {
-        if _get(o, SHAPE_FIELDS[k]) == null { continue }
+        if field(o, SHAPE_FIELDS[k]) == null { continue }
         if shape.options(k) > 1 {
-            i = _int(o, SHAPE_FIELDS[k], 0) - _first(k)
+            i = int_of(o, SHAPE_FIELDS[k], 0) - _first(k)
             if i >= 0 && i < shape.options(k) { s.base[k] = shape.value_of(k, i) }
-        } else { s.base[k] = _num(o, SHAPE_FIELDS[k], 0.0) as f32 }
+        } else { s.base[k] = num_of(o, SHAPE_FIELDS[k], 0.0) as f32 }
     }
-    cs = _get(o, "curves")
-    for (i = 0; i < _len(cs); i++) {
-        name = _str(_at(cs, i), "key")
-        given = _get(_at(cs, i), "points")
+    cs = field(o, "curves")
+    for (i = 0; i < _count(cs); i++) {
+        name = text_of(item(cs, i), "key")
+        given = field(item(cs, i), "points")
         f32[] ps = []
-        for (j = 0; j < _len(given); j++) { ps.push(json.get_number(_at(given, j)) as f32) }
+        for (j = 0; j < _count(given); j++) { ps.push(json.get_number(item(given, j)) as f32) }
         of = -1
         for (k = 0; k < shape.KEYS; k++) { if CURVES[k] == name { of = k } }
         if of >= 0 { s.curves.push(Curve { key: of, points: ps }) }
@@ -385,7 +388,7 @@ _device(d: Device) -> ptr {
     if devices.is_instrument(devices.find(d.kind)) { kind = "instrument" }
     json.set(g, "kind", json.str(kind))
     json.set(o, "plugin", g)
-    json.set(o, "enabled", _b(d.enabled))
+    json.set(o, "enabled", flag(d.enabled))
     ps = json.obj()
     for v in d.params { json.set(ps, v.id, json.num(v.value)) }
     json.set(o, "params", ps)
@@ -437,15 +440,18 @@ _device(d: Device) -> ptr {
 
 const WHATS[] = ["volume", "pan", "mute", "trim", "width", "mono", "device_on", "synth", "builtin"]
 
+target_json(t: Target) -> ptr {
+    g = json.obj()
+    json.set(g, "kind", json.str(WHATS[t.what as int]))
+    if t.what == What.Synth { json.set(g, "param", json.str(t.param)) }
+    if t.what == What.DeviceOn || t.what == What.Builtin { json.set(g, "device", json.from_int(t.device)) }
+    if t.what == What.DeviceOn { json.set(g, "name", json.str(t.name)) }
+    if t.what == What.Builtin { json.set(g, "device_type", json.str(t.kind))  json.set(g, "param", json.str(t.param)) }
+    return g
+}
 _lanes(ls: Lane[]) -> ptr {
     out = json.arr()
     for l in ls {
-        g = json.obj()
-        json.set(g, "kind", json.str(WHATS[l.target.what as int]))
-        if l.target.what == What.Synth { json.set(g, "param", json.str(l.target.param)) }
-        if l.target.what == What.DeviceOn || l.target.what == What.Builtin { json.set(g, "device", json.from_int(l.target.device)) }
-        if l.target.what == What.DeviceOn { json.set(g, "name", json.str(l.target.name)) }
-        if l.target.what == What.Builtin { json.set(g, "device_type", json.str(l.target.kind))  json.set(g, "param", json.str(l.target.param)) }
         ps = json.arr()
         for q in l.points {
             k = json.obj()
@@ -455,8 +461,8 @@ _lanes(ls: Lane[]) -> ptr {
             json.push(ps, k)
         }
         o = json.obj()
-        json.set(o, "target", g)
-        json.set(o, "enabled", _b(l.on))
+        json.set(o, "target", target_json(l.target))
+        json.set(o, "enabled", flag(l.on))
         json.set(o, "points", ps)
         json.push(out, o)
     }
@@ -477,15 +483,15 @@ _track(t: Track) -> ptr {
     json.set(o, "pan", json.num(t.pan))
     if t.trim != 0.0 { json.set(o, "trim", json.num(t.trim)) }
     if t.width != 1.0 { json.set(o, "width", json.num(t.width)) }
-    if t.mono { json.set(o, "mono", _b(true)) }
-    json.set(o, "mute", _b(t.mute))
-    json.set(o, "solo", _b(t.solo))
-    json.set(o, "arm", _b(t.arm))
-    json.set(o, "monitor", _b(t.monitor))
+    if t.mono { json.set(o, "mono", flag(true)) }
+    json.set(o, "mute", flag(t.mute))
+    json.set(o, "solo", flag(t.solo))
+    json.set(o, "arm", flag(t.arm))
+    json.set(o, "monitor", flag(t.monitor))
     if t.input >= 0 {
         k = json.obj()
         json.set(k, "channel", json.from_int(t.input))
-        json.set(k, "stereo", _b(t.input_stereo))
+        json.set(k, "stereo", flag(t.input_stereo))
         json.set(o, "input", k)
     }
     clips = json.arr()
@@ -494,7 +500,7 @@ _track(t: Track) -> ptr {
     midi = json.arr()
     for m in t.midi { json.push(midi, _midi(m)) }
     json.set(o, "midi_clips", midi)
-    json.set(o, "synth", _synth(t.synth))
+    json.set(o, "synth", synth_json(t.synth))
     devs = json.arr()
     // The original keeps the instrument apart from the chain.
     for d in t.devices { if devices.is_instrument(devices.find(d.kind)) { json.set(o, "instrument_plugin", _device(d)) } else { json.push(devs, _device(d)) } }
@@ -504,7 +510,7 @@ _track(t: Track) -> ptr {
         k = json.obj()
         json.set(k, "target", json.from_int(s.target))
         json.set(k, "level", json.num(s.level))
-        if s.pre { json.set(k, "pre_fader", _b(true)) }
+        if s.pre { json.set(k, "pre_fader", flag(true)) }
         json.push(sends, k)
     }
     json.set(o, "sends", sends)
@@ -539,7 +545,7 @@ to_json(p: *Project) -> string {
             o2 = json.obj()
             json.set(o2, "time", json.from_int(q.at))
             json.set(o2, "bpm", json.num(q.bpm))
-            if q.ramp { json.set(o2, "ramp", _b(true)) }
+            if q.ramp { json.set(o2, "ramp", flag(true)) }
             json.push(ps, o2)
         }
         json.set(t, "tempo", ps)
@@ -548,18 +554,18 @@ to_json(p: *Project) -> string {
     json.set(sig, "numerator", json.from_int(p.sig_num))
     json.set(sig, "denominator", json.from_int(p.sig_den))
     json.set(t, "time_signature", sig)
-    json.set(t, "loop_enabled", _b(p.loop_on))
+    json.set(t, "loop_enabled", flag(p.loop_on))
     json.set(t, "loop_start", json.from_int(p.loop_start))
     json.set(t, "loop_end", json.from_int(p.loop_end))
     if p.key_root >= 0 {
         k = json.obj()
         json.set(k, "root", json.from_int(p.key_root))
-        json.set(k, "minor", _b(p.key_minor))
+        json.set(k, "minor", flag(p.key_minor))
         json.set(t, "key", k)
     }
     json.set(o, "transport", t)
     json.set(o, "master_gain", json.num(p.master_gain))
-    if p.master_mute { json.set(o, "master_mute", _b(true)) }
+    if p.master_mute { json.set(o, "master_mute", flag(true)) }
     if p.master_lanes.len > 0 { json.set(o, "master_automation", _lanes(p.master_lanes)) }
     tracks = json.arr()
     for tr in p.tracks { json.push(tracks, _track(tr)) }
@@ -593,61 +599,61 @@ to_json(p: *Project) -> string {
 
 // ── Reading ────────────────────────────────────────────────────────────────
 
-_get(o: ptr, k: string) -> ptr { v, _e = json.object_get(o, k)  return v }
-_num(o: ptr, k: string, d: float) -> float { v = _get(o, k)  if v == null { return d } return json.get_number(v) }
-_long(o: ptr, k: string, d: long) -> long { v = _get(o, k)  if v == null { return d } return json.get_long(v) }
-_int(o: ptr, k: string, d: int) -> int { return _long(o, k, d) as int }
-_bool(o: ptr, k: string) -> bool { v = _get(o, k)  if v == null { return false } return json.get_bool(v) == 1 }
-_str(o: ptr, k: string) -> string { v = _get(o, k)  if v == null { return "" } return json.get_string(v) or "" }
-_len(a: ptr) -> int { if a == null { return 0 } return json.array_size(a) }
-_at(a: ptr, i: int) -> ptr { v, _e = json.array_get(a, i)  return v }
+field(o: ptr, k: string) -> ptr { v, _e = json.object_get(o, k)  return v }
+num_of(o: ptr, k: string, d: float) -> float { v = field(o, k)  if v == null { return d } return json.get_number(v) }
+long_of(o: ptr, k: string, d: long) -> long { v = field(o, k)  if v == null { return d } return json.get_long(v) }
+int_of(o: ptr, k: string, d: int) -> int { return long_of(o, k, d) as int }
+is_set(o: ptr, k: string) -> bool { v = field(o, k)  if v == null { return false } return json.get_bool(v) == 1 }
+text_of(o: ptr, k: string) -> string { v = field(o, k)  if v == null { return "" } return json.get_string(v) or "" }
+_count(a: ptr) -> int { if a == null { return 0 } return json.array_size(a) }
+item(a: ptr, i: int) -> ptr { v, _e = json.array_get(a, i)  return v }
 
 // A length of time, whatever the file says of it.
 _ticks_in(o: ptr, k: string) -> long {
-    v = _long(o, k, 0)
+    v = long_of(o, k, 0)
     if v < 0 { return 0 }
     if v > automation.MOST_TICKS { return automation.MOST_TICKS }
     return v
 }
 
-_read_synth(o: ptr) -> Synth {
+read_synth(o: ptr) -> Synth {
     s = model.new_synth()
     if o == null { return s }
-    oscs = _get(o, "osc")
-    if _len(oscs) > 0 {
-        w = _str(_at(oscs, 0), "wave")
+    oscs = field(o, "osc")
+    if _count(oscs) > 0 {
+        w = text_of(item(oscs, 0), "wave")
         for (i = 0; i < 4; i++) { if WAVES[i] == w { s.wave = i } }
     }
-    f = _get(o, "filter")
-    if f != null { s.cutoff = _num(f, "cutoff_hz", s.cutoff)  s.resonance = _num(f, "resonance", s.resonance) }
-    e = _get(o, "amp_env")
+    f = field(o, "filter")
+    if f != null { s.cutoff = num_of(f, "cutoff_hz", s.cutoff)  s.resonance = num_of(f, "resonance", s.resonance) }
+    e = field(o, "amp_env")
     if e != null {
-        s.attack = _num(e, "attack", s.attack)
-        s.decay = _num(e, "decay", s.decay)
-        s.sustain = _num(e, "sustain", s.sustain)
-        s.release = _num(e, "release", s.release)
+        s.attack = num_of(e, "attack", s.attack)
+        s.decay = num_of(e, "decay", s.decay)
+        s.sustain = num_of(e, "sustain", s.sustain)
+        s.release = num_of(e, "release", s.release)
     }
-    s.output = _num(o, "output", s.output)
+    s.output = num_of(o, "output", s.output)
     return s
 }
 
 // What a lane in the file moves; false when it is nothing this port has.
-_read_target(o: ptr) -> (Target, bool) {
+read_target(o: ptr) -> (Target, bool) {
     out = automation.target(What.Volume)
-    g = _get(o, "target")
+    g = field(o, "target")
     if g == null { return out, false }
-    kind = _str(g, "kind")
+    kind = text_of(g, "kind")
     for w in [What.Volume, What.Pan, What.Mute, What.Trim, What.Width, What.Mono] { if WHATS[w as int] == kind { return automation.target(w), true } }
     if kind == "synth" {
-        out = automation.synth_target(_str(g, "param"))
+        out = automation.synth_target(text_of(g, "param"))
         return out, automation.name_of(out) != out.param
     }
-    out.device = _long(g, "device", 0)
-    if kind == "device_on" { out.what = What.DeviceOn  out.name = _str(g, "name")  return out, true }
+    out.device = long_of(g, "device", 0)
+    if kind == "device_on" { out.what = What.DeviceOn  out.name = text_of(g, "name")  return out, true }
     if kind == "builtin" {
         out.what = What.Builtin
-        out.kind = _str(g, "device_type")
-        out.param = _str(g, "param")
+        out.kind = text_of(g, "device_type")
+        out.param = text_of(g, "param")
         d = devices.find(out.kind)
         if d >= 0 { return out, devices.param_index(d, out.param) >= 0 }
     }
@@ -655,118 +661,121 @@ _read_target(o: ptr) -> (Target, bool) {
 }
 
 // One to a target; the first there is.
+read_lane(o: ptr, t: Target) -> Lane {
+    Point[] ps = []
+    qs = field(o, "points")
+    for (j = 0; j < _count(qs); j++) { q = item(qs, j)  ps.push(Point { at: long_of(q, "time", 0), value: num_of(q, "value", 0.0), curve: num_of(q, "curve", 0.0) }) }
+    return Lane { target: t, on: is_set(o, "enabled"), points: automation.repair(t, ps) }
+}
 _read_lanes(a: ptr, master: bool) -> Lane[] {
     Lane[] out = []
-    for (i = 0; i < _len(a); i++) {
-        o = _at(a, i)
-        t, ok = _read_target(o)
+    for (i = 0; i < _count(a); i++) {
+        o = item(a, i)
+        t, ok = read_target(o)
         if master && t.what != What.Volume { ok = false }
         for l in out { if automation.same(l.target, t) { ok = false } }
-        if ok {
-            Point[] ps = []
-            qs = _get(o, "points")
-            for (j = 0; j < _len(qs); j++) { q = _at(qs, j)  ps.push(Point { at: _long(q, "time", 0), value: _num(q, "value", 0.0), curve: _num(q, "curve", 0.0) }) }
-            out.push(Lane { target: t, on: _bool(o, "enabled"), points: automation.repair(t, ps) })
-        }
+        if ok { out.push(read_lane(o, t)) }
     }
     return out
 }
 
 // A device of the file; false for one this port has not got.
 _read_device(d: ptr, ours: bool) -> (Device, bool) {
-    g = _get(d, "plugin")
-    def = devices.find(_str(g, "id"))
+    g = field(d, "plugin")
+    def = devices.find(text_of(g, "id"))
     if def >= 0 {
         Param[] params = []
-        vs = _get(d, "params")
+        vs = field(d, "params")
         for (j = 0; j < devices.param_count(def); j++) {
             r = devices.param_at(def, j)
             v = r.start
-            if vs != null { v = _num(vs, r.id, r.start) }
+            if vs != null { v = num_of(vs, r.id, r.start) }
             // A delay this port wrote before it could follow the song did not.
-            if ours && r.id == "sync" && devices.kind_of(def) == "delay" && _get(vs, "sync") == null { v = 0.0 }
+            if ours && r.id == "sync" && devices.kind_of(def) == "delay" && field(vs, "sync") == null { v = 0.0 }
             params.push(Param { id: r.id, value: v })
         }
         Link[] ks = []
-        all = _get(d, "links")
-        for (j = 0; j < _len(all); j++) {
-            e = _at(all, j)
-            moved = _str(_get(e, "param"), "builtin")
-            if moved != "" { ks.push(Link { target: _long(e, "target", 0), param: moved, lo: _num(e, "min", 0.0), hi: _num(e, "max", 0.0), slot: _int(e, "slot", 0) }) }
+        all = field(d, "links")
+        for (j = 0; j < _count(all); j++) {
+            e = item(all, j)
+            moved = text_of(field(e, "param"), "builtin")
+            if moved != "" { ks.push(Link { target: long_of(e, "target", 0), param: moved, lo: num_of(e, "min", 0.0), hi: num_of(e, "max", 0.0), slot: int_of(e, "slot", 0) }) }
         }
         string[] names = []
-        said = _get(d, "macro_names")
-        for (j = 0; j < _len(said) && j < 8; j++) { names.push(json.get_string(_at(said, j)) or "") }
+        said = field(d, "macro_names")
+        for (j = 0; j < _count(said) && j < 8; j++) { names.push(json.get_string(item(said, j)) or "") }
         Sample[] ss = []
-        held = _get(d, "samples")
-        for (j = 0; j < _len(held); j++) {
-            e = _at(held, j)
+        held = field(d, "samples")
+        for (j = 0; j < _count(held); j++) {
+            e = item(held, j)
             Slice[] cuts = []
-            cs = _get(e, "slices")
-            for (k = 0; k < _len(cs); k++) { q = _at(cs, k)  cuts.push(Slice { start: _num(q, "start", 0.0), gain: _num(q, "gain", 0.0), pan: _num(q, "pan", 0.0), pitch: _num(q, "pitch", 0.0) }) }
-            slot = _int(e, "slot", 0)
-            if slot >= 0 && slot < devices.sample_slots(def) && slices.fault(cuts) == "" { ss.push(Sample { slot: slot, asset: _long(e, "asset", 0), name: _str(e, "name"), slices: cuts }) }
+            cs = field(e, "slices")
+            for (k = 0; k < _count(cs); k++) { q = item(cs, k)  cuts.push(Slice { start: num_of(q, "start", 0.0), gain: num_of(q, "gain", 0.0), pan: num_of(q, "pan", 0.0), pitch: num_of(q, "pitch", 0.0) }) }
+            slot = int_of(e, "slot", 0)
+            if slot >= 0 && slot < devices.sample_slots(def) && slices.fault(cuts) == "" { ss.push(Sample { slot: slot, asset: long_of(e, "asset", 0), name: text_of(e, "name"), slices: cuts }) }
         }
-        return Device { id: _long(d, "id", 0), kind: devices.kind_of(def), name: devices.name_of(def), enabled: _bool(d, "enabled"), params: params, key: _long(d, "sidechain", 0), preset: _str(d, "preset"), links: ks, samples: ss, chain: _long(d, "chain", 0), label: _str(d, "label"), macros: names }, true
+        return Device { id: long_of(d, "id", 0), kind: devices.kind_of(def), name: devices.name_of(def), enabled: is_set(d, "enabled"), params: params, key: long_of(d, "sidechain", 0), preset: text_of(d, "preset"), links: ks, samples: ss, chain: long_of(d, "chain", 0), label: text_of(d, "label"), macros: names }, true
     }
     return devices.new_device(0, 0), false
 }
 
 // `ours`: the file was written by this port.
-_read_track(o: ptr, ours: bool) -> Track {
+read_clip(c: ptr) -> Clip {
+    long[] takes = []
+    ts = field(c, "takes")
+    for (j = 0; j < _count(ts); j++) { takes.push(json.get_long(item(ts, j))) }
+    long fi = 0
+    long fo = 0
+    f = field(c, "fades")
+    if f != null { fi = _ticks_in(f, "in")  fo = _ticks_in(f, "out") }
+    return Clip {
+        id: long_of(c, "id", 0), asset: long_of(c, "asset", 0), name: text_of(c, "name"), start: long_of(c, "start", 0),
+        source_offset: long_of(c, "source_offset", 0), source_length: long_of(c, "source_length", 0),
+        gain: num_of(c, "gain", 1.0), disabled: is_set(c, "disabled"), takes: takes, fade_in: fi, fade_out: fo, warp: _read_warp(field(c, "warp"), FAR), rounds: _read_rounds(field(c, "loop"), "length")
+    }
+}
+read_midi_clip(m: ptr) -> MidiClip {
+    return MidiClip { id: long_of(m, "id", 0), name: text_of(m, "name"), start: long_of(m, "start", 0), length: long_of(m, "length", 1), disabled: is_set(m, "disabled"), notes: read_notes(field(m, "notes")), composer: _read_composer(field(m, "composer")), rounds: _read_rounds(field(m, "loop"), "span"), grid: _read_grid(field(m, "pattern")), scale: _read_scale(field(m, "scale")) }
+}
+// A track as the original has it.
+read_track(o: ptr) -> Track { return _track_from(o, false) }
+_track_from(o: ptr, ours: bool) -> Track {
     kind = TrackKind.Audio
-    k = _str(o, "kind")
+    k = text_of(o, "kind")
     if k == "instrument" { kind = TrackKind.Instrument }
     if k == "return" { kind = TrackKind.Return }
     if k == "group" { kind = TrackKind.Group }
-    t = model.new_track(_long(o, "id", 0), kind, _str(o, "name"), _int(o, "color", 0))
-    t.gain = _num(o, "gain", 1.0)
-    t.pan = _num(o, "pan", 0.0)
-    t.trim = _num(o, "trim", 0.0)
-    t.width = _num(o, "width", 1.0)
-    t.mono = _bool(o, "mono")
-    t.mute = _bool(o, "mute")
-    t.solo = _bool(o, "solo")
-    t.arm = _bool(o, "arm")
-    t.monitor = _bool(o, "monitor")
-    in_ = _get(o, "input")
-    if in_ != null { if json.type(in_) == json.JSON_OBJECT { t.input = _int(in_, "channel", 0)  t.input_stereo = _bool(in_, "stereo") } }
-    t.synth = _read_synth(_get(o, "synth"))
-    cs = _get(o, "clips")
-    for (i = 0; i < _len(cs); i++) {
-        c = _at(cs, i)
-        long[] takes = []
-        ts = _get(c, "takes")
-        for (j = 0; j < _len(ts); j++) { takes.push(json.get_long(_at(ts, j))) }
-        long fi = 0
-        long fo = 0
-        f = _get(c, "fades")
-        if f != null { fi = _ticks_in(f, "in")  fo = _ticks_in(f, "out") }
-        t.clips.push(Clip {
-            id: _long(c, "id", 0), asset: _long(c, "asset", 0), name: _str(c, "name"), start: _long(c, "start", 0),
-            source_offset: _long(c, "source_offset", 0), source_length: _long(c, "source_length", 0),
-            gain: _num(c, "gain", 1.0), disabled: _bool(c, "disabled"), takes: takes, fade_in: fi, fade_out: fo, warp: _read_warp(_get(c, "warp"), FAR), rounds: _read_rounds(_get(c, "loop"), "length")
-        })
-    }
-    ms = _get(o, "midi_clips")
-    for (i = 0; i < _len(ms); i++) {
-        m = _at(ms, i)
-        t.midi.push(MidiClip { id: _long(m, "id", 0), name: _str(m, "name"), start: _long(m, "start", 0), length: _long(m, "length", 1), disabled: _bool(m, "disabled"), notes: _read_notes(_get(m, "notes")), composer: _read_composer(_get(m, "composer")), rounds: _read_rounds(_get(m, "loop"), "span"), grid: _read_grid(_get(m, "pattern")), scale: _read_scale(_get(m, "scale")) })
-    }
-    one, ok = _read_device(_get(o, "instrument_plugin"), ours)
+    t = model.new_track(long_of(o, "id", 0), kind, text_of(o, "name"), int_of(o, "color", 0))
+    t.gain = num_of(o, "gain", 1.0)
+    t.pan = num_of(o, "pan", 0.0)
+    t.trim = num_of(o, "trim", 0.0)
+    t.width = num_of(o, "width", 1.0)
+    t.mono = is_set(o, "mono")
+    t.mute = is_set(o, "mute")
+    t.solo = is_set(o, "solo")
+    t.arm = is_set(o, "arm")
+    t.monitor = is_set(o, "monitor")
+    in_ = field(o, "input")
+    if in_ != null { if json.type(in_) == json.JSON_OBJECT { t.input = int_of(in_, "channel", 0)  t.input_stereo = is_set(in_, "stereo") } }
+    t.synth = read_synth(field(o, "synth"))
+    cs = field(o, "clips")
+    for (i = 0; i < _count(cs); i++) { t.clips.push(read_clip(item(cs, i))) }
+    ms = field(o, "midi_clips")
+    for (i = 0; i < _count(ms); i++) { t.midi.push(read_midi_clip(item(ms, i))) }
+    one, ok = _read_device(field(o, "instrument_plugin"), ours)
     if ok && devices.is_instrument(devices.find(one.kind)) { t.devices.push(one) }
-    ds = _get(o, "devices")
-    for (i = 0; i < _len(ds); i++) {
-        d, ok = _read_device(_at(ds, i), ours)
+    ds = field(o, "devices")
+    for (i = 0; i < _count(ds); i++) {
+        d, ok = _read_device(item(ds, i), ours)
         if ok && !devices.is_instrument(devices.find(d.kind)) { t.devices.push(d) }
     }
-    ss = _get(o, "sends")
-    for (i = 0; i < _len(ss); i++) {
-        s = _at(ss, i)
-        t.sends.push(Send { target: _long(s, "target", 0), level: _num(s, "level", 1.0), pre: _bool(s, "pre_fader") })
+    ss = field(o, "sends")
+    for (i = 0; i < _count(ss); i++) {
+        s = item(ss, i)
+        t.sends.push(Send { target: long_of(s, "target", 0), level: num_of(s, "level", 1.0), pre: is_set(s, "pre_fader") })
     }
-    if _get(o, "output") != null { t.output = _long(o, "output", 0) }
-    t.lanes = _read_lanes(_get(o, "automation"), false)
+    if field(o, "output") != null { t.output = long_of(o, "output", 0) }
+    t.lanes = _read_lanes(field(o, "automation"), false)
     return t
 }
 
@@ -774,46 +783,46 @@ from_json(text: string) -> *Project! {
     env, err = json.parse(text)
     if err != "" { return null, err }
     defer json.free(env)
-    if _str(env, "format") != FORMAT { return null, "not a Device project" }
-    version = _int(env, "schema_version", 0)
+    if text_of(env, "format") != FORMAT { return null, "not a Device project" }
+    version = int_of(env, "schema_version", 0)
     if version > SCHEMA_VERSION { return null, "project schema ${version} is newer than ${SCHEMA_VERSION}, the newest this reads" }
-    o = _get(env, "project")
+    o = field(env, "project")
     if o == null { return null, "the project file is damaged: it has no project" }
     p = model.new_project()
-    p.name = _str(o, "name")
-    t = _get(o, "transport")
+    p.name = text_of(o, "name")
+    t = field(o, "transport")
     if t != null {
-        p.bpm = _num(t, "bpm", 120.0)
-        qs = _get(t, "tempo")
+        p.bpm = num_of(t, "bpm", 120.0)
+        qs = field(t, "tempo")
         TempoPoint[] ps = []
-        for (i = 0; i < _len(qs); i++) { q = _at(qs, i)  ps.push(TempoPoint { at: _long(q, "time", 0), bpm: _num(q, "bpm", p.bpm), ramp: _bool(q, "ramp"), seconds: 0.0 }) }
+        for (i = 0; i < _count(qs); i++) { q = item(qs, i)  ps.push(TempoPoint { at: long_of(q, "time", 0), bpm: num_of(q, "bpm", p.bpm), ramp: is_set(q, "ramp"), seconds: 0.0 }) }
         p.tempo = tempo.timed(tempo.repair(ps))
         if p.tempo.len > 0 { p.bpm = p.tempo[0].bpm }
-        sig = _get(t, "time_signature")
-        if sig != null { p.sig_num = _int(sig, "numerator", 4)  p.sig_den = _int(sig, "denominator", 4) }
-        p.loop_on = _bool(t, "loop_enabled")
-        p.loop_start = _long(t, "loop_start", 0)
-        p.loop_end = _long(t, "loop_end", p.loop_end)
-        k = _get(t, "key")
-        if json.type(k) == json.JSON_OBJECT { p.key_root = _int(k, "root", 0)  p.key_minor = _bool(k, "minor") }
+        sig = field(t, "time_signature")
+        if sig != null { p.sig_num = int_of(sig, "numerator", 4)  p.sig_den = int_of(sig, "denominator", 4) }
+        p.loop_on = is_set(t, "loop_enabled")
+        p.loop_start = long_of(t, "loop_start", 0)
+        p.loop_end = long_of(t, "loop_end", p.loop_end)
+        k = field(t, "key")
+        if json.type(k) == json.JSON_OBJECT { p.key_root = int_of(k, "root", 0)  p.key_minor = is_set(k, "minor") }
     }
-    p.master_gain = _num(o, "master_gain", 1.0)
-    p.master_mute = _bool(o, "master_mute")
-    p.master_lanes = _read_lanes(_get(o, "master_automation"), true)
-    ts = _get(o, "tracks")
-    ours = _str(env, "saved_with") == WRITER
-    for (i = 0; i < _len(ts); i++) { p.tracks.push(_read_track(_at(ts, i), ours)) }
-    fs_ = _get(o, "assets")
-    for (i = 0; i < _len(fs_); i++) {
-        a = _at(fs_, i)
-        p.assets.push(Asset { id: _long(a, "id", 0), path: _str(a, "absolute_path"), relative: _str(a, "relative_path"), rate: _num(a, "sample_rate", 48000.0), channels: _int(a, "channels", 2), frames: _long(a, "frames", 0) })
+    p.master_gain = num_of(o, "master_gain", 1.0)
+    p.master_mute = is_set(o, "master_mute")
+    p.master_lanes = _read_lanes(field(o, "master_automation"), true)
+    ts = field(o, "tracks")
+    ours = text_of(env, "saved_with") == WRITER
+    for (i = 0; i < _count(ts); i++) { p.tracks.push(_track_from(item(ts, i), ours)) }
+    fs_ = field(o, "assets")
+    for (i = 0; i < _count(fs_); i++) {
+        a = item(fs_, i)
+        p.assets.push(Asset { id: long_of(a, "id", 0), path: text_of(a, "absolute_path"), relative: text_of(a, "relative_path"), rate: num_of(a, "sample_rate", 48000.0), channels: int_of(a, "channels", 2), frames: long_of(a, "frames", 0) })
     }
-    ss = _get(o, "sections")
-    for (i = 0; i < _len(ss); i++) {
-        s = _at(ss, i)
-        p.sections.push(Section { id: _long(s, "id", 0), name: _str(s, "name"), color: _int(s, "color", 0), length: _long(s, "length", 3840) })
+    ss = field(o, "sections")
+    for (i = 0; i < _count(ss); i++) {
+        s = item(ss, i)
+        p.sections.push(Section { id: long_of(s, "id", 0), name: text_of(s, "name"), color: int_of(s, "color", 0), length: long_of(s, "length", 3840) })
     }
-    p.next_id = _long(o, "next_id", 1)
+    p.next_id = long_of(o, "next_id", 1)
     _past_every_id(p)
     _mend_outputs(p)
     if p.bpm <= 0.0 || p.sig_num <= 0 || p.sig_den <= 0 { return null, "the project file is damaged: no tempo or time signature" }
@@ -862,19 +871,27 @@ devices_from_json(text: string) -> (string, Device[]) {
     o, err = json.parse(text)
     if err != "" { return "", out }
     defer json.free(o)
-    ds = _get(o, "devices")
-    for (i = 0; i < _len(ds); i++) { d, ok = _read_device(_at(ds, i), false)  if ok { out.push(d) } }
-    return _str(o, "name"), out
+    ds = field(o, "devices")
+    for (i = 0; i < _count(ds); i++) { d, ok = _read_device(item(ds, i), false)  if ok { out.push(d) } }
+    return text_of(o, "name"), out
 }
 
 // ── What is not kept ───────────────────────────────────────────────────────
 
 const FAR: long = 1000000000000          // where a file ends that is not known yet
-_read_notes(ns: ptr) -> Note[] {
+// Notes of no number get the next after the last there is.
+numbered(ns: Note[]) -> Note[] {
+    next = 0
+    for n in ns { if n.id > next { next = n.id } }
     Note[] out = []
-    for (i = 0; i < _len(ns); i++) {
-        n = _at(ns, i)
-        out.push(Note { id: _int(n, "id", 0), pitch: _int(n, "pitch", 60), start: _long(n, "start", 0), length: _long(n, "length", 1), velocity: _int(n, "velocity", 100) })
+    for n in ns { q = n  if q.id == 0 { next = next + 1  q.id = next }  out.push(q) }
+    return out
+}
+read_notes(ns: ptr) -> Note[] {
+    Note[] out = []
+    for (i = 0; i < _count(ns); i++) {
+        n = item(ns, i)
+        out.push(Note { id: int_of(n, "id", 0), pitch: int_of(n, "pitch", 60), start: long_of(n, "start", 0), length: long_of(n, "length", 1), velocity: int_of(n, "velocity", 100) })
     }
     return out
 }
@@ -887,24 +904,24 @@ _read_composer(o: ptr) -> Composer {
     if o == null { return none_ }
     if json.type(o) != json.JSON_OBJECT { return none_ }
     MadeSet[] sets = []
-    ms = _get(o, "made")
-    for (i = 0; i < _len(ms); i++) {
-        s = _at(ms, i)
-        k = _part(_str(s, "part"))
-        if k >= 0 || _str(s, "part") == "" { sets.push(MadeSet { part: k, genre: _int(s, "genre", 0), set: _int(s, "set", 0), last: _int(s, "last", 0) }) }
+    ms = field(o, "made")
+    for (i = 0; i < _count(ms); i++) {
+        s = item(ms, i)
+        k = _part(text_of(s, "part"))
+        if k >= 0 || text_of(s, "part") == "" { sets.push(MadeSet { part: k, genre: int_of(s, "genre", 0), set: int_of(s, "set", 0), last: int_of(s, "last", 0) }) }
     }
     Shaped[] shapes = []
-    all = _get(o, "shapes")
-    for (i = 0; i < _len(all); i++) {
-        one = _at(all, i)
-        whose = _part(_str(one, "part"))
-        inner = _get(one, "shape")
+    all = field(o, "shapes")
+    for (i = 0; i < _count(all); i++) {
+        one = item(all, i)
+        whose = _part(text_of(one, "part"))
+        inner = field(one, "shape")
         if inner != null { shapes.push(Shaped { part: whose, shape: _read_shape(inner, whose) }) }
     }
     row = 0
-    v = _get(o, "playing")
-    if v != null { if json.type(v) == json.JSON_NUMBER { row = _int(o, "playing", 0) + 1 } }
-    c = Composer { part: _part(_str(o, "part")), genre: _int(o, "genre", 0), made: sets, row: row, kept: _read_notes(_get(o, "kept")), shapes: shapes, unshaped: _read_notes(_get(o, "base")), kept_grid: _read_grid(_get(o, "kept_pattern")) }
+    v = field(o, "playing")
+    if v != null { if json.type(v) == json.JSON_NUMBER { row = int_of(o, "playing", 0) + 1 } }
+    c = Composer { part: _part(text_of(o, "part")), genre: int_of(o, "genre", 0), made: sets, row: row, kept: read_notes(field(o, "kept")), shapes: shapes, unshaped: read_notes(field(o, "base")), kept_grid: _read_grid(field(o, "kept_pattern")) }
     if composer.fault(c) != "" { return none_ }
     return c
 }
@@ -934,7 +951,7 @@ _unknown(o: ptr, out: string) -> string {
         k, v, _e = json.object_entry(o, i)
         lost = string.contains(KNOWN, " ${k} ") == 0
         // Known to be there, and still not kept.
-        if k == "instrument_plugin" { lost = !devices.is_instrument(devices.find(_str(_get(v, "plugin"), "id"))) }
+        if k == "instrument_plugin" { lost = !devices.is_instrument(devices.find(text_of(field(v, "plugin"), "id"))) }
         if lost && _says(v) { found = _note(found, string.replace_all(k, "_", " ")) }
     }
     return found
@@ -943,14 +960,14 @@ _unknown(o: ptr, out: string) -> string {
 // The lanes that move something this port has not got, by what it is called there.
 _lost_lanes(a: ptr, out: string) -> string {
     found = out
-    for (i = 0; i < _len(a); i++) {
-        _t, ok = _read_target(_at(a, i))
-        g = _get(_at(a, i), "target")
+    for (i = 0; i < _count(a); i++) {
+        _t, ok = read_target(item(a, i))
+        g = field(item(a, i), "target")
         if !ok && g == null { found = _note(found, "automation of nothing") }
         if !ok && g != null {
-            name = _str(g, "param")
-            if name == "" { name = _str(g, "name") }
-            if name == "" { name = _str(g, "kind") }
+            name = text_of(g, "param")
+            if name == "" { name = text_of(g, "name") }
+            if name == "" { name = text_of(g, "kind") }
             found = _note(found, "automation of ${string.replace_all(name, "_", " ")}")
         }
     }
@@ -963,28 +980,28 @@ left_out(text: string) -> string {
     env, err = json.parse(text)
     if err != "" { return "" }
     defer json.free(env)
-    o = _get(env, "project")
+    o = field(env, "project")
     if o == null { return "" }
     out = _unknown(o, "")
-    out = _lost_lanes(_get(o, "master_automation"), out)
-    ts = _get(o, "tracks")
-    for (i = 0; i < _len(ts); i++) {
-        k = _at(ts, i)
-        if _str(k, "kind") == "group" { out = _note(out, "groups (kept as audio tracks)") }
+    out = _lost_lanes(field(o, "master_automation"), out)
+    ts = field(o, "tracks")
+    for (i = 0; i < _count(ts); i++) {
+        k = item(ts, i)
+        if text_of(k, "kind") == "group" { out = _note(out, "groups (kept as audio tracks)") }
         out = _unknown(k, out)
-        out = _lost_lanes(_get(k, "automation"), out)
-        cs = _get(k, "clips")
-        for (j = 0; j < _len(cs); j++) { out = _unknown(_at(cs, j), out) }
-        ms = _get(k, "midi_clips")
-        for (j = 0; j < _len(ms); j++) {
-            out = _unknown(_at(ms, j), out)
-            c = _get(_at(ms, j), "composer")
+        out = _lost_lanes(field(k, "automation"), out)
+        cs = field(k, "clips")
+        for (j = 0; j < _count(cs); j++) { out = _unknown(item(cs, j), out) }
+        ms = field(k, "midi_clips")
+        for (j = 0; j < _count(ms); j++) {
+            out = _unknown(item(ms, j), out)
+            c = field(item(ms, j), "composer")
             if c != null { if json.type(c) == json.JSON_OBJECT { out = _unknown(c, out) } }
         }
-        ds = _get(k, "devices")
-        for (j = 0; j < _len(ds); j++) {
-            g = _get(_at(ds, j), "plugin")
-            if devices.find(_str(g, "id")) < 0 { out = _note(out, "the device ${_str(g, "name")}") }
+        ds = field(k, "devices")
+        for (j = 0; j < _count(ds); j++) {
+            g = field(item(ds, j), "plugin")
+            if devices.find(text_of(g, "id")) < 0 { out = _note(out, "the device ${text_of(g, "name")}") }
         }
     }
     return out

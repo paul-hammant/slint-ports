@@ -1,0 +1,123 @@
+// What an AI app may ask for: checked, all or none, and one step.
+import core.actions
+import core.actions (Planned)
+import core.devices
+import core.document
+import core.document (Document)
+import core.model
+import core.model (Project, TrackKind, Asset, Clip, MidiClip, Note)
+import core.persist
+import std.json
+import std.spec
+import std.string
+
+// As the examples have it: an audio track 1, an instrument track 2, a return 4, a file 5, a
+// clip of it 6, one of notes 7, and a compressor 8.
+song() -> *Project {
+    p = model.new_project()
+    p.tracks.push(model.new_track(1, TrackKind.Audio, "Audio", 0))
+    p.tracks.push(model.new_track(2, TrackKind.Instrument, "Keys", 1))
+    p.tracks.push(model.new_track(4, TrackKind.Return, "Echo", 2))
+    p.assets.push(Asset { id: 5, path: "/a/Take 1.wav", relative: "", rate: 48000.0, channels: 1, frames: 96000 })
+    long[] none_ = []
+    p.tracks[0].clips.push(Clip { id: 6, asset: 5, name: "Take", start: 0, source_offset: 0, source_length: 48000, gain: 1.0, takes: none_ })
+    Note[] ns = []
+    ns.push(Note { id: 1, pitch: 60, start: 0, length: 480, velocity: 100 })
+    p.tracks[1].midi.push(MidiClip { id: 7, name: "Riff", start: 0, length: 3840, notes: ns })
+    p.tracks[0].devices.push(devices.new_device(8, devices.find("compressor")))
+    p.next_id = 9
+    return p
+}
+asked(p: *Project, text: string) -> Planned { v, err = json.parse(text)  spec.assert_str_eq(err, "", text)  return actions.plan(p, v, "AI App Edit") }
+edit(p: *Project, command: string) -> Planned { return asked(p, "[{\"type\":\"edit\",\"command\":${command}}]") }
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "actions") {
+        spec.it("are done as one step, said in words, and the song is as it was till then") callback {
+            d = document.new_document(song())
+            x = asked(d.project, "[{\"type\":\"edit\",\"command\":{\"op\":\"add_track\",\"index\":null,\"track\":{\"id\":0,\"kind\":\"audio\",\"name\":\"Drums\",\"color\":\"#3a7bd5\"}}},{\"type\":\"set_track_volume_db\",\"track\":1,\"db\":-6},{\"type\":\"edit\",\"command\":{\"op\":\"set_tempo\",\"bpm\":128.0}},{\"type\":\"explain\",\"text\":\"Done.\"}]")
+            spec.assert_str_eq(x.why, "", "may be")
+            spec.assert_true(x.said.len == 3 && d.project.tracks.len == 3, "nothing yet")
+            spec.assert_str_eq("${x.said[0]} ${x.said[1]} ${x.said[2]}", "Added an audio track, Drums. Set Audio volume to -6.0 dB. Changed tempo to 128 BPM.", "as the original says it")
+            document.execute(d, x.step, 0)
+            spec.assert_true(d.project.tracks.len == 4 && d.project.tracks[3].id == 9 && d.project.bpm == 128.0, "all of it")
+            spec.assert_str_eq(document.undo_label(d), "AI App Edit", "by name")
+            document.undo(d)
+            spec.assert_true(d.project.tracks.len == 3 && d.project.bpm == 120.0, "and none")
+        }
+        spec.it("are none of them done when one cannot be, and it says which") callback {
+            p = song()
+            x = asked(p, "[{\"type\":\"edit\",\"command\":{\"op\":\"set_tempo\",\"bpm\":90}},{\"type\":\"edit\",\"command\":{\"op\":\"set_tempo\",\"bpm\":5000}}]")
+            spec.assert_contains(x.why, "action 1 is invalid", "the second")
+            spec.assert_contains(edit(p, "{\"op\":\"self_destruct\"}").why, "unknown op", "no such")
+            spec.assert_contains(edit(p, "{\"op\":\"set_track_pan\",\"track\":1}").why, "missing field `pan`", "not enough")
+            spec.assert_contains(edit(p, "{\"op\":\"set_track_pan\",\"track\":1,\"pan\":\"left\"}").why, "not a number", "not that")
+            spec.assert_contains(asked(p, "[7]").why, "unknown action", "not one")
+            spec.assert_contains(asked(p, "[{\"type\":\"highlight\",\"target\":\"window.self_destruct\",\"note\":\"\"}]").why, "unknown UI target", "nowhere")
+        }
+        spec.it("may name what an earlier one makes") callback {
+            p = song()
+            x = asked(p, "[{\"type\":\"edit\",\"command\":{\"op\":\"add_track\",\"track\":{\"id\":9,\"kind\":\"audio\",\"name\":\"Vox\"}}},{\"type\":\"edit\",\"command\":{\"op\":\"set_track_pan\",\"track\":9,\"pan\":-0.25}},{\"type\":\"highlight\",\"target\":\"track:9:volume\",\"note\":\"here\"}]")
+            spec.assert_str_eq(x.why, "", "may be")
+            spec.assert_true(x.said[1] == "Panned Vox 25% left." && x.notes[0] == "here", "said")
+        }
+        spec.it("are every one that they are told of in the schema, as it is told") callback {
+            v = actions.schema()
+            one = persist.item(persist.field(persist.field(v, "items"), "oneOf"), 0)
+            help = persist.text_of(persist.field(persist.field(one, "properties"), "command"), "description")
+            tried = 0
+            at = 0
+            n = string.length(help)
+            while at < n {
+                end = at
+                while end < n { if string.char_at(help, end) == 10 { break }  end = end + 1 }
+                l = string.substring(help, at, end)
+                at = end + 1
+                if string.starts_with(l, "{") == 0 { continue }
+                cut = string.index_of(l, "} - ")
+                if cut >= 0 { l = string.substring(l, 0, cut + 1) }
+                spec.assert_str_eq(edit(song(), l).why, "", l)
+                tried = tried + 1
+            }
+            spec.assert_eq(tried, 32, "all of them")
+        }
+        spec.it("add a device with what it is set to, and put a file on a pad") callback {
+            d = document.new_document(song())
+            spec.assert_str_eq(asked(d.project, "[{\"type\":\"add_builtin_device\",\"track\":2,\"device\":\"synth-v2\"}]").said[0], "Set the instrument of Keys to Synth V2.", "said")
+            x = asked(d.project, "[{\"type\":\"add_builtin_device\",\"track\":2,\"device\":\"drum-rack\"},{\"type\":\"load_sample\",\"device\":9,\"slot\":2,\"asset\":5},{\"type\":\"add_builtin_device\",\"track\":1,\"device\":\"compressor\",\"index\":0,\"params\":{\"threshold\":-900}}]")
+            spec.assert_str_eq(x.why, "", "may be")
+            document.execute(d, x.step, 0)
+            k = d.project.tracks[1].devices[0]
+            spec.assert_true(k.kind == "drum-rack" && k.samples[0].slot == 16 && k.samples[0].name == "Take 1", "the third pad's first")
+            c = d.project.tracks[0].devices[0]
+            r = devices.param_at(devices.find("compressor"), devices.param_index(devices.find("compressor"), "threshold"))
+            spec.assert_true(model.param_value(c, "threshold", 0.0) == r.lo, "no less than it goes to")
+            spec.assert_contains(asked(d.project, "[{\"type\":\"add_builtin_device\",\"track\":1,\"device\":\"compressor\",\"params\":{\"wobble\":1}}]").why, "no such parameter", "not one of its")
+            spec.assert_contains(asked(d.project, "[{\"type\":\"add_builtin_device\",\"track\":1,\"device\":\"synth-v2\"}]").why, "instrument track", "not there")
+        }
+    }
+    spec.describe(fw, "the song, told") {
+        spec.it("has its tracks, clips, notes and what of a device is not as it comes") callback {
+            p = song()
+            p.tracks[0].devices[0].params[0].value = p.tracks[0].devices[0].params[0].value - 1.0
+            o = actions.state_of(p)
+            text = json.encode(o) or ""
+            for want in ["\"tempo_bpm\":120", "\"time_signature\":\"4/4\"", "\"next_id_hint\":9", "\"name\":\"Take 1\"", "\"notes\":[[1,60,0,480,100]]", "\"builtin\":\"compressor\"", "\"volume_db\":0"] { spec.assert_contains(text, want, want) }
+            t = persist.item(persist.field(o, "tracks"), 0)
+            ps = persist.field(persist.item(persist.field(t, "devices"), 0), "params")
+            spec.assert_eq(json.object_size(ps), 1, "that one alone")
+        }
+        spec.it("lists the devices there are, or some, or those asked for with all they have") callback {
+            q, _e = json.parse("{}")
+            spec.assert_eq(json.array_size(actions.builtin_devices(q)), devices.DEVICE_COUNT, "all")
+            q, _e = json.parse("{\"query\":\"Reverb\"}")
+            some = actions.builtin_devices(q)
+            spec.assert_true(json.array_size(some) >= 1 && persist.field(persist.item(some, 0), "params") == null, "in short")
+            q, _e = json.parse("{\"ids\":[\"compressor\"]}")
+            one = actions.builtin_devices(q)
+            spec.assert_true(json.array_size(one) == 1 && json.array_size(persist.field(persist.item(one, 0), "params")) > 3, "in full")
+        }
+    }
+    return spec.run_summary(fw)
+}

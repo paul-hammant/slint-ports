@@ -14,6 +14,12 @@ And how, where it is not plain from the window. Back to [the README](README.md).
   pitch, has the clip's ends to drag, and Smart Quantize puts notes on the grid they were
   played to, as the original does.
 - The window's zoom, from half to twice, with Ctrl and + or −, or in the View menu.
+- AI apps can read and edit the open song by the Model Context Protocol, once Settings › General ›
+  Let AI apps control Device is on: Copy setup gives what to paste into one. It has the
+  original's six tools and all of the edits it documents, checked together and done as one step
+  to undo. Each app is asked about once; only programs of this user on this computer get in; and
+  it is off till it is switched on. What an app points at is said at the foot of the window, not
+  lit up in it as the original does.
 - Musical typing: K, or the piano in the header, and the computer's keys play the open clip's
   instrument, once its notes were last pressed. If another window is gone to while one is held,
   a press in this one's timeline lets go of it.
@@ -153,7 +159,7 @@ And how, where it is not plain from the window. Back to [the README](README.md).
   assistant's to write.
 - MIDI on other than Linux.
 - AU, VST3 and CLAP plugins.
-- The assistant, and MCP.
+- The assistant: its own panel, with a model behind it.
 - The settings' pages for plugins, downloads and privacy.
 
 ## Sound and time

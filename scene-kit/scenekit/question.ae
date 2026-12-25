@@ -4,15 +4,18 @@
 // The app asks and is told the answer; what is asked is plain state, so a test
 // answers it with no window. `show_asked` puts it in one.
 
-exports ( Question, new_question, ask, answer, cancel, is_asking, show_asked, watch_typing )
+exports ( Question, new_question, ask, confirm,  answer, cancel, is_asking, show_asked, watch_typing )
 
 import ui
-import ui (textfield, hstack, spacer, btn, margin, width, bg_color, corner_radius, text, text_color, font_bold)
+import ui (textfield, hstack, vstack, spacer, btn, margin, width, bg_color, corner_radius, text, text_color, font_bold)
 
 struct Question {
     title: string        // "" while nothing is asked
     text: string
     done: fn             // |text: string| { }
+    yes: string          // a choice, not a text: what its two buttons say, "" for a text
+    no: string
+    chosen: fn           // |yes: bool| { }
     typing: bool         // a native field has the keys
     shown: int           // the overlay it is in, 0 while there is none
 }
@@ -22,13 +25,26 @@ new_question() -> *Question {
     q.title = ""
     q.text = ""
     q.done = |_t: string| { return }
+    q.yes = ""
+    q.no = ""
+    q.chosen = |_y: bool| { return }
     return q
 }
 
 ask(q: *Question, title: string, text: string, done: @keep fn) {
+    q.yes = ""
     q.title = title
     q.text = text
     q.done = done
+}
+
+// One of two, with `text` said under the title. Put away is no.
+confirm(q: *Question, title: string, text: string, yes: string, no: string, chosen: @keep fn) {
+    q.title = title
+    q.text = text
+    q.yes = yes
+    q.no = no
+    q.chosen = chosen
 }
 
 is_asking(q: *Question) -> bool { return q.title != "" }
@@ -37,12 +53,21 @@ is_asking(q: *Question) -> bool { return q.title != "" }
 answer(q: *Question, text: string) -> bool {
     if q.title == "" { return false }
     f = q.done
+    g = q.chosen
+    choice = q.yes != ""
     q.title = ""
-    call(f, text)
+    q.yes = ""
+    if choice { call(g, true) } else { call(f, text) }
     return true
 }
 
-cancel(q: *Question) { q.title = "" }
+cancel(q: *Question) {
+    choice = q.title != "" && q.yes != ""
+    g = q.chosen
+    q.title = ""
+    q.yes = ""
+    if choice { call(g, false) }
+}
 
 // Plain keys belong to the app except while a field has them.
 watch_typing(q: *Question, field: Widget) {
@@ -57,21 +82,42 @@ show_asked(q: *Question, answered: @keep fn, cancelled: @keep fn) {
         return
     }
     if q.shown > 0 { return }
+    if q.yes != "" {
+        both = ui.root_vstack(0) {
+            width(340)
+            bg_color(0.13, 0.133, 0.153, 1.0)
+            corner_radius(8.0)
+            vstack(10) {
+                margin(16, 16, 16, 16)
+                text(q.title) { text_color(1.0, 1.0, 1.0)  font_bold() }
+                text(q.text) { text_color(0.7, 0.71, 0.73) }
+                hstack(8) {
+                    spacer()
+                    btn(q.no) callback { call(cancelled) }
+                    btn(q.yes) callback { call(answered, "") }
+                }
+            }
+        }
+        q.shown = ui.overlay(0, both, "center", 0, 0)
+        return
+    }
     typed = q.text
-    card = ui.root_vstack(10) {
-        margin(16, 16, 16, 16)
+    card = ui.root_vstack(0) {
         width(300)
         bg_color(0.13, 0.133, 0.153, 1.0)
         corner_radius(8.0)
-        text(q.title) { text_color(1.0, 1.0, 1.0)  font_bold() }
-        field = textfield("") callback |s: string| { typed = s }
-        ui.set_text(field, q.text)
-        watch_typing(q, field)
-        ui.on_submit(field) callback |s: string| { call(answered, s) }
-        hstack(8) {
-            spacer()
-            btn("Cancel") callback { call(cancelled) }
-            btn("OK") callback { call(answered, typed) }
+        vstack(10) {
+            margin(16, 16, 16, 16)
+            text(q.title) { text_color(1.0, 1.0, 1.0)  font_bold() }
+            field = textfield("") callback |s: string| { typed = s }
+            ui.set_text(field, q.text)
+            watch_typing(q, field)
+            ui.on_submit(field) callback |s: string| { call(answered, s) }
+            hstack(8) {
+                spacer()
+                btn("Cancel") callback { call(cancelled) }
+                btn("OK") callback { call(answered, typed) }
+            }
         }
     }
     q.shown = ui.overlay(0, card, "center", 0, 0)

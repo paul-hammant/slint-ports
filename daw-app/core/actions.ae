@@ -1,0 +1,629 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// actions.ae: what an AI app may ask to have done to a song: a list of actions, in the
+// original's own words, each checked on a copy of the song before any is done to it; and the
+// song told to it, small enough to be read.
+
+exports ( Planned, plan, state_of, builtin_devices, schema )
+
+import core.automation
+import core.command
+import core.command (Command, AddTrack, RemoveTrack, RenameTrack, SetTrackGain, SetTrackPan, SetTrackFlag, SetTrackOutput, SetMasterGain, SetTempo,
+    SetTimeSignature, SetLoop, AddClip, RemoveClip, MoveClip, TrimClip, SetClipGain, AddMidiClip, RemoveMidiClip, MoveMidiClip, ResizeMidiClip,
+    SetMidiNotes, AddDevice, RemoveDevice, MoveDevice, SetDeviceEnabled, SetDeviceParam, SetDeviceParams, SetDeviceSample, SetSynth, SetSend,
+    ClearSend, SetLane, Batch, Flag)
+import core.devices
+import core.links
+import core.model
+import core.model (Project, Track, TrackKind, Device, Param, Sample, Lane)
+import core.persist
+import core.taper
+import std.json
+import std.math
+import std.path
+import std.string
+
+// All of it as one step, and a sentence for each; or `why` not, and nothing.
+// `notes` are what it says of places in the window.
+struct Planned { step: Command  said: string[]  notes: string[]  why: string }
+
+// ── Reading ────────────────────────────────────────────────────────────────
+
+_no(why: string) -> Command! { return SetMasterGain { gain: 1.0 }, why }
+_ok(c: Command) -> Command! { return c }
+
+// What of these a thing lacks, "" for nothing: each has to be a number, but for those in WORDS.
+const WORDS: string = " op name param kind "
+const THINGS: string = " track_ clip_ notes params sends lane target enabled mute solo "
+_lacks(o: ptr, names: string) -> string {
+    rest = names
+    while rest != "" {
+        cut = string.index_of(rest, " ")
+        one = rest
+        rest = ""
+        if cut >= 0 { rest = string.substring(one, cut + 1, string.length(one))  one = string.substring(one, 0, cut) }
+        v = persist.field(o, one)
+        if v == null { return "missing field `${one}`" }
+        if string.contains(WORDS, " ${one} ") == 1 { if json.type(v) != json.JSON_STRING { return "`${one}` is not a text" } }
+        else if string.contains(THINGS, " ${one} ") == 0 { if json.type(v) != json.JSON_NUMBER { return "`${one}` is not a number" } }
+    }
+    return ""
+}
+_is_object(v: ptr) -> bool { if v == null { return false } return json.type(v) == json.JSON_OBJECT }
+_is_list(v: ptr) -> bool { if v == null { return false } return json.type(v) == json.JSON_ARRAY }
+
+// A model often numbers no note it makes: those of 0, or of none, get the next there is.
+_numbered(p: *Project, id: long, clip_: bool) -> long { if id != 0 || !clip_ { return id } return p.next_id }
+
+// ── One action ─────────────────────────────────────────────────────────────
+
+_track(p: *Project, o: ptr) -> int { return model.track_index(p, persist.long_of(o, "track", 0)) }
+
+_with_params(d: Device, o: ptr, clamped: bool) -> (Device, string) {
+    def = devices.find(d.kind)
+    q = model.copy_device(d)
+    vs = persist.field(o, "params")
+    if vs == null { return q, "" }
+    if json.type(vs) != json.JSON_OBJECT { return q, "`params` is not an object" }
+    known = 0
+    for (i = 0; i < devices.param_count(def); i++) {
+        r = devices.param_at(def, i)
+        v = persist.field(vs, r.id)
+        if v == null { continue }
+        known = known + 1
+        float to = json.get_number(v)
+        if clamped { to = math.max_float(math.min_float(r.lo, r.hi), math.min_float(math.max_float(r.lo, r.hi), to)) }
+        set = false
+        for (k = 0; k < q.params.len; k++) { if q.params[k].id == r.id { q.params[k].value = to  set = true } }
+        if !set { q.params.push(Param { id: r.id, value: to }) }
+    }
+    if known != json.object_size(vs) { return q, "${d.name} has no such parameter" }
+    return q, ""
+}
+
+_edit(p: *Project, o: ptr) -> Command! {
+    op = persist.text_of(o, "op")
+    if op == "add_track" {
+        v = persist.field(o, "track")
+        if !_is_object(v) { return _no("missing field `track`") }
+        why = _lacks(v, "name kind")
+        if why != "" { return _no(why) }
+        kind = persist.text_of(v, "kind")
+        if kind != "audio" && kind != "instrument" && kind != "return" && kind != "group" { return _no("unknown track kind `${kind}`") }
+        t = persist.read_track(v)
+        if t.id == 0 { t.id = p.next_id }
+        at = p.tracks.len
+        i = persist.field(o, "index")
+        if i != null { if json.type(i) == json.JSON_NUMBER { at = json.get_long(i) as int } }
+        return _ok(AddTrack { index: at, track: t })
+    }
+    if op == "add_clip" || op == "add_midi_clip" {
+        v = persist.field(o, "clip")
+        if !_is_object(v) { return _no("missing field `clip`") }
+        why = _lacks(o, "track")
+        if why != "" { return _no(why) }
+        track = persist.long_of(o, "track", 0)
+        if op == "add_clip" {
+            why = _lacks(v, "asset name start source_offset source_length")
+            if why != "" { return _no(why) }
+            c = persist.read_clip(v)
+            if c.id == 0 { c.id = p.next_id }
+            return _ok(AddClip { track: track, clip: c })
+        }
+        why = _lacks(v, "name start length notes")
+        if why != "" { return _no(why) }
+        m = persist.read_midi_clip(v)
+        if m.id == 0 { m.id = p.next_id }
+        m.notes = persist.numbered(m.notes)
+        return _ok(AddMidiClip { track: track, clip: m })
+    }
+    need = _needs(op)
+    if need == "?" { return _no("unknown op `${op}`") }
+    why = _lacks(o, need)
+    if why != "" { return _no(why) }
+    long track = persist.long_of(o, "track", 0)
+    long clip = persist.long_of(o, "clip", 0)
+    long device = persist.long_of(o, "device", 0)
+    long start = persist.long_of(o, "start", 0)
+    if op == "remove_track" { return _ok(RemoveTrack { track: track }) }
+    if op == "rename_track" { return _ok(RenameTrack { track: track, name: persist.text_of(o, "name") }) }
+    if op == "set_track_gain" { return _ok(SetTrackGain { track: track, gain: persist.num_of(o, "gain", 1.0) }) }
+    if op == "set_track_pan" { return _ok(SetTrackPan { track: track, pan: persist.num_of(o, "pan", 0.0) }) }
+    if op == "set_track_mute" { return _ok(SetTrackFlag { track: track, flag: Flag.Mute, on: persist.is_set(o, "mute") }) }
+    if op == "set_track_solo" { return _ok(SetTrackFlag { track: track, flag: Flag.Solo, on: persist.is_set(o, "solo") }) }
+    if op == "set_track_output" { return _ok(SetTrackOutput { track: track, output: persist.long_of(o, "output", 0) }) }
+    if op == "set_master_gain" { return _ok(SetMasterGain { gain: persist.num_of(o, "gain", 1.0) }) }
+    if op == "set_tempo" { return _ok(SetTempo { bpm: persist.num_of(o, "bpm", 120.0), at: 0 }) }
+    if op == "set_time_signature" { return _ok(SetTimeSignature { num: persist.int_of(o, "numerator", 4), den: persist.int_of(o, "denominator", 4) }) }
+    if op == "set_loop" { return _ok(SetLoop { on: persist.is_set(o, "enabled"), start: start, end: persist.long_of(o, "end", 0) }) }
+    if op == "remove_clip" { return _ok(RemoveClip { clip: clip }) }
+    if op == "move_clip" { return _ok(MoveClip { clip: clip, track: track, start: start }) }
+    if op == "trim_clip" { return _ok(TrimClip { clip: clip, start: start, source_offset: persist.long_of(o, "source_offset", 0), source_length: persist.long_of(o, "source_length", 0) }) }
+    if op == "set_clip_gain" { return _ok(SetClipGain { clip: clip, gain: persist.num_of(o, "gain", 1.0) }) }
+    if op == "remove_midi_clip" { return _ok(RemoveMidiClip { clip: clip }) }
+    if op == "move_midi_clip" { return _ok(MoveMidiClip { clip: clip, track: track, start: start }) }
+    if op == "resize_midi_clip" { return _ok(ResizeMidiClip { clip: clip, start: start, length: persist.long_of(o, "length", 0) }) }
+    if op == "set_midi_notes" {
+        if !_is_list(persist.field(o, "notes")) { return _no("`notes` is not a list") }
+        return _ok(SetMidiNotes { clip: clip, notes: persist.numbered(persist.read_notes(persist.field(o, "notes"))) })
+    }
+    if op == "remove_device" { return _ok(RemoveDevice { device: device }) }
+    if op == "set_device_enabled" { return _ok(SetDeviceEnabled { device: device, enabled: persist.is_set(o, "enabled") }) }
+    if op == "set_device_param" { return _ok(SetDeviceParam { device: device, param: persist.text_of(o, "param"), value: persist.num_of(o, "value", 0.0) }) }
+    if op == "set_device_params" {
+        i, j = model.find_device(p, device)
+        if i < 0 { return _no("no device ${device}") }
+        d, bad = _with_params(p.tracks[i].devices[j], o, false)
+        if bad != "" { return _no(bad) }
+        return _ok(SetDeviceParams { device: device, params: d.params, preset: persist.text_of(o, "preset") })
+    }
+    if op == "move_device" {
+        i, j = model.find_device(p, device)
+        if i < 0 { return _no("no device ${device}") }
+        at = persist.int_of(o, "index", 0)
+        if p.tracks[i].id != track {
+            // To another track: what automation it had stays behind, and goes.
+            to = model.track_index(p, track)
+            if to < 0 { return _no("no track ${track}") }
+            if p.tracks[to].devices.len > 0 { if devices.is_instrument(devices.find(p.tracks[to].devices[0].kind)) { at = at + 1 } }
+            d = model.copy_device(p.tracks[i].devices[j])
+            if links.is_source(d) || devices.is_instrument(devices.find(d.kind)) { return _no("only an effect goes to another track") }
+            d.chain = 0
+            Command[] parts = []
+            parts.push(RemoveDevice { device: device })
+            parts.push(AddDevice { track: track, index: at, device: d })
+            return _ok(Batch { label: "Move Device", commands: parts })
+        }
+        // Its instrument, which is first, is not counted.
+        if p.tracks[i].devices.len > 0 { if devices.is_instrument(devices.find(p.tracks[i].devices[0].kind)) { at = at + 1 } }
+        return _ok(MoveDevice { device: device, index: at })
+    }
+    if op == "set_synth_params" {
+        if !_is_object(persist.field(o, "params")) { return _no("`params` is not an object") }
+        return _ok(SetSynth { track: track, synth: persist.read_synth(persist.field(o, "params")) })
+    }
+    if op == "set_sends" { return _sends(p, o, track) }
+    return _lane(o, track)
+}
+
+// What each has to have; "?" of one there is not.
+const OPS[] = [
+    "remove_track", "track", "rename_track", "track name", "set_track_gain", "track gain", "set_track_pan", "track pan",
+    "set_track_mute", "track mute", "set_track_solo", "track solo", "set_track_output", "track", "set_master_gain", "gain", "set_tempo", "bpm",
+    "set_time_signature", "numerator denominator", "set_loop", "enabled start end", "remove_clip", "clip", "move_clip", "clip track start",
+    "trim_clip", "clip start source_offset source_length", "set_clip_gain", "clip gain", "remove_midi_clip", "clip", "move_midi_clip", "clip track start",
+    "resize_midi_clip", "clip start length", "set_midi_notes", "clip notes", "remove_device", "device", "set_device_enabled", "device enabled",
+    "set_device_param", "device param value", "set_device_params", "device params", "move_device", "device track index",
+    "set_synth_params", "track params", "set_sends", "track sends", "set_automation_lane", "target"
+]
+_needs(op: string) -> string { for (i = 0; i < OPS.len; i = i + 2) { if OPS[i] == op { return OPS[i + 1] } } return "?" }
+
+// Those that are there now go, but for the ones that are given.
+_sends(p: *Project, o: ptr, track: long) -> Command! {
+    i = model.track_index(p, track)
+    if i < 0 { return _no("no track ${track}") }
+    ss = persist.field(o, "sends")
+    if !_is_list(ss) { return _no("`sends` is not a list") }
+    Command[] parts = []
+    for s in p.tracks[i].sends { parts.push(ClearSend { track: track, target: s.target }) }
+    for (k = 0; k < json.array_size(ss); k++) {
+        s = persist.item(ss, k)
+        why = _lacks(s, "target_ level")
+        if persist.field(s, "target") == null || persist.field(s, "level") == null { return _no("a send has a `target` and a `level`") }
+        parts.push(SetSend { track: track, target: persist.long_of(s, "target", 0), level: persist.num_of(s, "level", 0.0) })
+    }
+    return _ok(Batch { label: "Send Level Change", commands: parts })
+}
+
+_lane(o: ptr, track: long) -> Command! {
+    at, ok = persist.read_target(o)
+    if !ok { return _no("no such automation target") }
+    v = persist.field(o, "lane")
+    if !_is_object(v) { return _ok(SetLane { track: track, target: at, there: false, lane: Lane { target: at }, index: -1, written: false }) }
+    own, ok = persist.read_target(v)
+    if !ok { return _no("no such automation target") }
+    if !automation.same(own, at) { return _no("the lane is of another target") }
+    return _ok(SetLane { track: track, target: at, there: true, lane: persist.read_lane(v, at), index: -1, written: false })
+}
+
+_add_builtin(p: *Project, o: ptr) -> Command! {
+    why = _lacks(o, "track")
+    if why != "" { return _no(why) }
+    kind = persist.text_of(o, "device")
+    def = devices.find(kind)
+    if def < 0 { return _no("no built-in device \"${kind}\"") }
+    i = _track(p, o)
+    if i < 0 { return _no("no track ${persist.long_of(o, "track", 0)}") }
+    t = p.tracks[i]
+    d, bad = _with_params(devices.new_device(p.next_id, def), o, true)
+    if bad != "" { return _no(bad) }
+    has = false
+    if t.devices.len > 0 { has = devices.is_instrument(devices.find(t.devices[0].kind)) }
+    if devices.is_instrument(def) {
+        if t.kind != TrackKind.Instrument { return _no("an instrument goes on an instrument track") }
+        Command[] parts = []
+        if has { parts.push(RemoveDevice { device: t.devices[0].id }) }
+        parts.push(AddDevice { track: t.id, index: 0, device: d })
+        return _ok(Batch { label: "Add ${d.name}", commands: parts })
+    }
+    at = t.devices.len
+    if persist.field(o, "index") != null { at = persist.int_of(o, "index", 0)  if has { at = at + 1 } }
+    if at < 0 || at > t.devices.len { return _no("a chain has no place ${at}") }
+    return _ok(AddDevice { track: t.id, index: at, device: d })
+}
+
+_stem(file: string) -> string {
+    name = path.basename(file)
+    for (i = string.length(name) - 1; i > 0; i--) { if string.char_at(name, i) == 46 { return string.substring(name, 0, i) } }
+    return name
+}
+
+_load_sample(p: *Project, o: ptr) -> Command! {
+    why = _lacks(o, "device slot asset")
+    if why != "" { return _no(why) }
+    long id = persist.long_of(o, "asset", 0)
+    a = model.asset_of(p, id)
+    if a < 0 { return _no("no audio file ${id}") }
+    long device = persist.long_of(o, "device", 0)
+    i, j = model.find_device(p, device)
+    if i < 0 { return _no("no device ${device}") }
+    slot = persist.int_of(o, "slot", 0)
+    // A pad has several sounds: its first.
+    if p.tracks[i].devices[j].kind == "drum-rack" { slot = slot * devices.LAYERS }
+    return _ok(SetDeviceSample { device: device, slot: slot, there: true, sample: Sample { slot: slot, asset: id, name: _stem(p.assets[a].path) } })
+}
+
+// ── All of them ────────────────────────────────────────────────────────────
+
+const PLACES[] = [
+    "header.sounds_toggle", "transport.rewind", "transport.play", "transport.record", "transport.loop", "transport.automation_arm", "transport.bar",
+    "transport.time", "transport.bpm", "transport.tap", "transport.key", "transport.time_signature", "transport.metronome", "header.master_volume",
+    "header.assistant_toggle", "header.mixer_toggle", "header.editor_toggle", "header.musical_typing", "header.settings", "browser.search",
+    "browser.library", "browser.devices", "browser.files", "timeline.returns", "timeline.master_toggle", "timeline.overview", "timeline.smart_fill",
+    "timeline.automation_toggle", "timeline.draw_mode", "timeline.tool", "timeline.vertical_zoom", "timeline.horizontal_zoom", "timeline.snap",
+    "timeline.add_track", "timeline.ruler", "inspector.input", "inspector.output", "inspector.trim", "inspector.width", "inspector.pan",
+    "inspector.mono", "inspector.fader", "devices.add_device"
+]
+const PARTS[] = ["header", "mute", "solo", "arm", "pan", "volume", "lane"]
+_is_place(p: *Project, s: string) -> bool {
+    for x in PLACES { if x == s { return true } }
+    for t in p.tracks { for x in PARTS { if s == "track:${t.id}:${x}" { return true } } }
+    return false
+}
+
+// `actions` is a list of them. Nothing is done to `p`.
+plan(p: *Project, actions: ptr, label: string) -> Planned {
+    q = model.copy_project(p)
+    Command[] parts = []
+    string[] said = []
+    string[] notes = []
+    why = ""
+    string[] places = []
+    for (i = 0; i < json.array_size(actions) && why == ""; i++) {
+        o = persist.item(actions, i)
+        kind = ""
+        if _is_object(o) { kind = persist.text_of(o, "type") }
+        if kind == "explain" { continue }
+        if kind == "highlight" { places.push(persist.text_of(o, "target"))  notes.push(persist.text_of(o, "note"))  continue }
+        c, bad = _one(q, kind, o)
+        if bad == "" {
+            // The song as it was is told of what went.
+            before = _said_before(q, c)
+            _back, bad = command.apply(q, c)
+            if bad == "" { parts.push(c)  said.push(_describe(q, c, before)) }
+        }
+        if bad != "" { why = "action ${i} is invalid: ${bad}" }
+    }
+    // One may point at a track that it makes.
+    for s in places { if why == "" && !_is_place(q, s) { why = "unknown UI target \"${s}\"" } }
+    if why != "" { Command[] none_ = []  string[] nothing = []  string[] no_notes = []  return Planned { step: Batch { label: label, commands: none_ }, said: nothing, notes: no_notes, why: why } }
+    return Planned { step: Batch { label: label, commands: parts }, said: said, notes: notes, why: "" }
+}
+
+_one(p: *Project, kind: string, o: ptr) -> Command! {
+    if kind == "edit" {
+        c = persist.field(o, "command")
+        if !_is_object(c) { return _no("missing field `command`") }
+        return _edit(p, c)
+    }
+    if kind == "set_track_volume_db" {
+        why = _lacks(o, "track db")
+        if why != "" { return _no(why) }
+        return _ok(SetTrackGain { track: persist.long_of(o, "track", 0), gain: taper.db_to_gain(persist.num_of(o, "db", 0.0)) })
+    }
+    if kind == "add_builtin_device" { return _add_builtin(p, o) }
+    if kind == "load_sample" { return _load_sample(p, o) }
+    return _no("unknown action `${kind}`")
+}
+
+// ── In words ───────────────────────────────────────────────────────────────
+
+_name(p: *Project, id: long) -> string { i = model.track_index(p, id)  if i < 0 { return "track ${id}" } return p.tracks[i].name }
+_clip_name(p: *Project, id: long) -> string {
+    i, j = model.find_clip(p, id)
+    if i >= 0 { return p.tracks[i].clips[j].name }
+    i, j = model.find_midi(p, id)
+    if i >= 0 { return p.tracks[i].midi[j].name }
+    return "clip"
+}
+_device_name(p: *Project, id: long) -> string { i, j = model.find_device(p, id)  if i < 0 { return "a device" } return model.called(p.tracks[i].devices[j]) }
+
+// What a command takes away or renames, by name, while it is there.
+_said_before(p: *Project, c: Command) -> string {
+    return match c {
+        RemoveTrack -> _name(p, c.track)
+        RenameTrack -> _name(p, c.track)
+        MoveClip -> _clip_name(p, c.clip)
+        MoveMidiClip -> _clip_name(p, c.clip)
+        RemoveDevice -> _device_name(p, c.device)
+        _ -> ""
+    }
+}
+const KIND_WORDS[] = ["an audio", "an instrument", "a return", "a group"]
+_kind_of(t: Track) -> string {
+    if t.kind == TrackKind.Instrument { return KIND_WORDS[1] }
+    if t.kind == TrackKind.Return { return KIND_WORDS[2] }
+    if t.kind == TrackKind.Group { return KIND_WORDS[3] }
+    return KIND_WORDS[0]
+}
+_db(gain: float) -> string { return string.replace_all(taper.fixed(taper.gain_to_db(gain), 1), "−", "-") }
+_side(pan: float) -> string {
+    if math.abs_float(pan) < 0.005 { return "centre" }
+    way = "right"
+    if pan < 0.0 { way = "left" }
+    return "${math.floor(math.abs_float(pan) * 100.0 + 0.5) as int}% ${way}"
+}
+_moved(p: *Project, before: string, track: long, start: long) -> string { return "Moved ${before} to bar ${taper.fixed(1.0 + start * 1.0 / model.ticks_per_bar(p), 2)} on ${_name(p, track)}." }
+_flagged(p: *Project, c: SetTrackFlag) -> string {
+    verb = "Muted"
+    if c.flag == Flag.Solo { verb = "Soloed" }
+    if !c.on { verb = "Un${string.to_lower(verb)}" }
+    return "${verb} ${_name(p, c.track)}."
+}
+// Several that are one thing: a new instrument, in place of another.
+_batched(p: *Project, c: Batch) -> string {
+    last = c.commands[c.commands.len - 1]
+    said = "${c.label}."
+    match last { AddDevice -> { if devices.is_instrument(devices.find(last.device.kind)) { said = "Set the instrument of ${_name(p, last.track)} to ${last.device.name}." } }  _ -> { } }
+    return said
+}
+_short(v: float) -> string { if v == math.floor(v) { return "${v as long}" } return taper.fixed(v, 2) }
+_describe(p: *Project, c: Command, before: string) -> string {
+    return match c {
+        AddTrack -> "Added ${_kind_of(c.track)} track, ${c.track.name}."
+        RemoveTrack -> "Deleted ${before}."
+        RenameTrack -> "Renamed ${before} to ${c.name}."
+        SetTrackGain -> "Set ${_name(p, c.track)} volume to ${_db(c.gain)} dB."
+        SetTrackPan -> "Panned ${_name(p, c.track)} ${_side(c.pan)}."
+        SetTrackFlag -> _flagged(p, c)
+        SetMasterGain -> "Set master volume to ${_db(c.gain)} dB."
+        SetTempo -> "Changed tempo to ${_short(c.bpm)} BPM."
+        SetTimeSignature -> "Changed time signature to ${c.num}/${c.den}."
+        MoveClip -> _moved(p, before, c.track, c.start)
+        MoveMidiClip -> _moved(p, before, c.track, c.start)
+        AddDevice -> "Added ${c.device.name} to ${_name(p, c.track)}."
+        RemoveDevice -> "Removed ${before}."
+        SetDeviceParam -> "Set ${_device_name(p, c.device)} ${c.param} to ${_short(c.value)}."
+        SetDeviceSample -> "Loaded ${c.sample.name} into a sample slot."
+        Batch -> _batched(p, c)
+        _ -> "${command.label(c)}."
+    }
+}
+
+// ── The song, told ─────────────────────────────────────────────────────────
+
+_tenth(v: float) -> ptr { if v < -200.0 { return json.str("-inf") } return json.num(math.floor(v * 10.0 + 0.5) / 10.0) }
+
+_device(d: Device) -> ptr {
+    def = devices.find(d.kind)
+    o = json.obj()
+    json.set(o, "id", json.from_int(d.id))
+    json.set(o, "builtin", json.str(d.kind))
+    json.set(o, "name", json.str(model.called(d)))
+    json.set(o, "enabled", persist.flag(d.enabled))
+    if d.preset != "" { json.set(o, "preset", json.str(d.preset)) }
+    if d.chain != 0 { json.set(o, "chain", json.from_int(d.chain)) }
+    // Only what is not as it comes.
+    ps = json.obj()
+    for (i = 0; i < devices.param_count(def); i++) {
+        r = devices.param_at(def, i)
+        v = model.param_value(d, r.id, r.start)
+        if math.abs_float(v - r.start) > 0.0000002 { json.set(ps, r.id, json.num(v)) }
+    }
+    json.set(o, "params", ps)
+    ss = json.arr()
+    for s in d.samples {
+        k = json.obj()
+        json.set(k, "slot", json.from_int(s.slot))
+        json.set(k, "asset", json.from_int(s.asset))
+        json.set(k, "name", json.str(s.name))
+        json.push(ss, k)
+    }
+    json.set(o, "samples", ss)
+    return o
+}
+
+const TRACK_KINDS[] = ["audio", "instrument", "return", "group"]
+_track_kind(t: Track) -> string {
+    if t.kind == TrackKind.Instrument { return TRACK_KINDS[1] }
+    if t.kind == TrackKind.Return { return TRACK_KINDS[2] }
+    if t.kind == TrackKind.Group { return TRACK_KINDS[3] }
+    return TRACK_KINDS[0]
+}
+
+state_of(p: *Project) -> ptr {
+    o = json.obj()
+    json.set(o, "tempo_bpm", json.num(p.bpm))
+    json.set(o, "time_signature", json.str("${p.sig_num}/${p.sig_den}"))
+    json.set(o, "ppq", json.from_int(model.PPQ))
+    json.set(o, "note_format", json.str("midi_clips[].notes entries are [id, pitch, start_ticks, length_ticks, velocity]"))
+    json.set(o, "master_volume_db", _tenth(taper.gain_to_db(p.master_gain)))
+    files = json.arr()
+    for a in p.assets {
+        k = json.obj()
+        json.set(k, "id", json.from_int(a.id))
+        json.set(k, "name", json.str(_stem(a.path)))
+        json.set(k, "seconds", json.num(math.floor(a.frames / a.rate * 100.0 + 0.5) / 100.0))
+        json.set(k, "frames", json.from_int(a.frames))
+        json.push(files, k)
+    }
+    json.set(o, "assets", files)
+    all = json.arr()
+    for (i = 0; i < p.tracks.len; i++) { json.push(all, _told(p, p.tracks[i], i + 1)) }
+    json.set(o, "tracks", all)
+    json.set(o, "next_id_hint", json.from_int(p.next_id))
+    return o
+}
+_told(p: *Project, t: Track, number: int) -> ptr {
+    o = json.obj()
+    json.set(o, "id", json.from_int(t.id))
+    json.set(o, "number", json.from_int(number))
+    json.set(o, "name", json.str(t.name))
+    json.set(o, "kind", json.str(_track_kind(t)))
+    json.set(o, "color", json.from_int(t.color))
+    json.set(o, "volume_db", _tenth(taper.gain_to_db(t.gain)))
+    json.set(o, "pan", json.num(t.pan))
+    json.set(o, "mute", persist.flag(t.mute))
+    json.set(o, "solo", persist.flag(t.solo))
+    if t.output != 0 { json.set(o, "output", json.from_int(t.output)) } else { json.set(o, "output", json.null_value()) }
+    ss = json.arr()
+    for s in t.sends { k = json.obj()  json.set(k, "target", json.from_int(s.target))  json.set(k, "level", json.num(s.level))  json.push(ss, k) }
+    json.set(o, "sends", ss)
+    ds = json.arr()
+    own = false
+    for d in t.devices { if devices.is_instrument(devices.find(d.kind)) { json.set(o, "instrument", _device(d))  own = true } else { json.push(ds, _device(d)) } }
+    if !own { json.set(o, "instrument", json.null_value()) }
+    json.set(o, "devices", ds)
+    ls = json.arr()
+    for l in t.lanes {
+        k = json.obj()
+        json.set(k, "target", persist.target_json(l.target))
+        json.set(k, "enabled", persist.flag(l.on))
+        json.set(k, "points", json.from_int(l.points.len))
+        json.push(ls, k)
+    }
+    json.set(o, "automation", ls)
+    bar = model.ticks_per_bar(p) * 1.0
+    cs = json.arr()
+    for c in t.clips {
+        k = json.obj()
+        json.set(k, "id", json.from_int(c.id))
+        json.set(k, "name", json.str(c.name))
+        json.set(k, "start_bar", json.num(1.0 + c.start / bar))
+        json.set(k, "length_seconds", json.num(c.source_length / model.asset_rate(p, c.asset)))
+        json.push(cs, k)
+    }
+    json.set(o, "clips", cs)
+    if t.kind == TrackKind.Instrument { json.set(o, "synth", persist.synth_json(t.synth)) } else { json.set(o, "synth", json.null_value()) }
+    ms = json.arr()
+    for m in t.midi {
+        k = json.obj()
+        json.set(k, "id", json.from_int(m.id))
+        json.set(k, "name", json.str(m.name))
+        json.set(k, "start_bar", json.num(1.0 + m.start / bar))
+        json.set(k, "start_ticks", json.from_int(m.start))
+        json.set(k, "length_ticks", json.from_int(m.length))
+        ns = json.arr()
+        for n in m.notes {
+            a = json.arr()
+            for v in [n.id as long, n.pitch as long, n.start, n.length, n.velocity as long] { json.push(a, json.from_int(v)) }
+            json.push(ns, a)
+        }
+        json.set(k, "notes", ns)
+        json.push(ms, k)
+    }
+    json.set(o, "midi_clips", ms)
+    return o
+}
+
+// ── What it may add ────────────────────────────────────────────────────────
+
+_kind_word(def: int) -> string { if devices.is_instrument(def) { return "instrument" } return "effect" }
+_among(list: ptr, id: string) -> bool {
+    for (i = 0; i < json.array_size(list); i++) { v = persist.item(list, i)  if json.type(v) == json.JSON_STRING { if (json.get_string(v) or "") == id { return true } } }
+    return false
+}
+// A short list, of those that `query` finds; or of `ids` all, with their parameters.
+builtin_devices(args: ptr) -> ptr {
+    out = json.arr()
+    ids = persist.field(args, "ids")
+    full = _is_list(ids)
+    q = string.to_lower(persist.text_of(args, "query"))
+    for (def = 0; def < devices.DEVICE_COUNT; def++) {
+        id = devices.kind_of(def)
+        if full { if !_among(ids, id) { continue } }
+        else if q != "" {
+            all = string.to_lower("${id}\n${devices.name_of(def)}\n${_kind_word(def)}\n${devices.group_of(def)}")
+            if string.contains(all, q) == 0 { continue }
+        }
+        o = json.obj()
+        json.set(o, "id", json.str(id))
+        json.set(o, "name", json.str(devices.name_of(def)))
+        json.set(o, "kind", json.str(_kind_word(def)))
+        json.set(o, "category", json.str(devices.group_of(def)))
+        if full {
+            ps = json.arr()
+            for (i = 0; i < devices.param_count(def); i++) {
+                r = devices.param_at(def, i)
+                a = json.arr()
+                json.push(a, json.str(r.id))
+                for v in [r.lo, r.hi, r.start] { json.push(a, json.num(v)) }
+                json.push(a, json.str(r.label))
+                json.push(ps, a)
+            }
+            json.set(o, "params", ps)
+        }
+        json.push(out, o)
+    }
+    return out
+}
+
+// ── What it is told of the actions ─────────────────────────────────────────
+
+const HELP[] = [
+    "Edit command, one of these ops. The ids and values are examples: use ids from the project state. Positions and lengths are ticks (960 per quarter note).",
+    "{\"op\":\"add_track\",\"index\":0,\"track\":{\"id\":0,\"kind\":\"audio\",\"name\":\"Drums\",\"color\":5,\"gain\":1,\"pan\":0,\"mute\":false,\"solo\":false,\"clips\":[]}} - id 0 = new; index may be left out (last); kind audio|instrument; color is an integer 0..12: 0 sky, 1 periwinkle, 2 violet, 3 purple, 4 pink, 5 orange, 6 teal, 7 coral, 8 amber, 9 lime, 10 green, 11 mint, 12 aqua",
+    "{\"op\":\"remove_track\",\"track\":1}",
+    "{\"op\":\"rename_track\",\"track\":1,\"name\":\"Vocals\"}",
+    "{\"op\":\"set_track_gain\",\"track\":1,\"gain\":0.5} - linear 0..3.98",
+    "{\"op\":\"set_track_pan\",\"track\":1,\"pan\":-0.25} - -1..1",
+    "{\"op\":\"set_track_mute\",\"track\":1,\"mute\":true}",
+    "{\"op\":\"set_track_solo\",\"track\":1,\"solo\":true}",
+    "{\"op\":\"set_master_gain\",\"gain\":0.8} - linear 0..3.98",
+    "{\"op\":\"set_tempo\",\"bpm\":128} - 20..999",
+    "{\"op\":\"set_time_signature\",\"numerator\":3,\"denominator\":4}",
+    "{\"op\":\"set_loop\",\"enabled\":true,\"start\":0,\"end\":15360}",
+    "{\"op\":\"add_clip\",\"track\":1,\"clip\":{\"id\":0,\"asset\":5,\"name\":\"Take\",\"start\":0,\"source_offset\":0,\"source_length\":48000,\"gain\":1}} - audio track; asset is an assets[].id; source_offset and source_length are frames of that file",
+    "{\"op\":\"move_clip\",\"clip\":6,\"track\":1,\"start\":3840} - audio clips",
+    "{\"op\":\"trim_clip\",\"clip\":6,\"start\":0,\"source_offset\":0,\"source_length\":24000} - audio clips; frames as in add_clip",
+    "{\"op\":\"set_clip_gain\",\"clip\":6,\"gain\":0.5} - audio clips; linear 0..3.98",
+    "{\"op\":\"remove_clip\",\"clip\":6} - audio clips",
+    "{\"op\":\"add_midi_clip\",\"track\":2,\"clip\":{\"id\":0,\"name\":\"Bass\",\"start\":0,\"length\":3840,\"notes\":[{\"id\":0,\"pitch\":36,\"start\":0,\"length\":480,\"velocity\":100}]}} - instrument track; notes as in set_midi_notes",
+    "{\"op\":\"move_midi_clip\",\"clip\":7,\"track\":2,\"start\":3840}",
+    "{\"op\":\"resize_midi_clip\",\"clip\":7,\"start\":0,\"length\":7680}",
+    "{\"op\":\"remove_midi_clip\",\"clip\":7}",
+    "{\"op\":\"set_midi_notes\",\"clip\":7,\"notes\":[{\"id\":0,\"pitch\":60,\"start\":0,\"length\":480,\"velocity\":100}]} - replaces all notes; id 0 = new note; pitch 0..127 (60 = C4); start is relative to the clip; velocity 1..127",
+    "{\"op\":\"set_device_param\",\"device\":8,\"param\":\"threshold\",\"value\":-18} - device ids are in tracks[].devices and instrument; value in the param's unit",
+    "{\"op\":\"set_device_params\",\"device\":8,\"params\":{\"threshold\":-18,\"ratio\":4}} - several at once; may also name a \"preset\"",
+    "{\"op\":\"set_device_enabled\",\"device\":8,\"enabled\":false}",
+    "{\"op\":\"move_device\",\"device\":8,\"track\":2,\"index\":0}",
+    "{\"op\":\"remove_device\",\"device\":8}",
+    "{\"op\":\"set_synth_params\",\"track\":2,\"params\":{\"osc\":[{\"wave\":\"saw\",\"shape\":0,\"octave\":0,\"semitones\":0,\"fine_cents\":-5,\"level\":0.6},{\"wave\":\"square\",\"shape\":0,\"octave\":0,\"semitones\":0,\"fine_cents\":5,\"level\":0.5}],\"cross_fm\":0,\"sub_level\":0,\"noise_level\":0,\"filter\":{\"mode\":\"low_pass\",\"cutoff_hz\":2093,\"resonance\":0.1,\"key_track\":1,\"env_amount\":0},\"amp_env\":{\"attack\":0.005,\"decay\":0.2,\"sustain\":0.6,\"release\":0.25},\"filter_env\":{\"attack\":0.005,\"decay\":0.3,\"sustain\":0,\"release\":0.3},\"lfo\":{\"wave\":\"sine\",\"rate_hz\":5,\"to_pitch_cents\":0,\"to_cutoff_oct\":0,\"to_amp\":0},\"voice\":{\"polyphony\":16,\"glide\":0,\"unison\":1,\"unison_detune_cents\":12},\"output\":1,\"preset\":\"Init\"}} - only heard on a track whose instrument is null (else use set_device_params on its instrument); send the track's whole synth object with your changes",
+    "{\"op\":\"set_sends\",\"track\":1,\"sends\":[{\"target\":4,\"level\":0.5}]} - replaces all; target is a return track; level 0..1",
+    "{\"op\":\"set_track_output\",\"track\":1,\"output\":4} - a return or group track, or null for the master",
+    "{\"op\":\"set_automation_lane\",\"track\":1,\"target\":{\"kind\":\"volume\"},\"lane\":{\"target\":{\"kind\":\"volume\"},\"enabled\":true,\"points\":[{\"time\":0,\"value\":-60,\"curve\":0},{\"time\":3840,\"value\":0,\"curve\":0}]}} - replaces the lane; both targets must be the same; volume is in dB -60..6; track null = the master (volume only)",
+    "{\"op\":\"set_automation_lane\",\"track\":1,\"target\":{\"kind\":\"builtin\",\"device\":8,\"device_type\":\"compressor\",\"param\":\"threshold\"},\"lane\":{\"target\":{\"kind\":\"builtin\",\"device\":8,\"device_type\":\"compressor\",\"param\":\"threshold\"},\"enabled\":true,\"points\":[{\"time\":0,\"value\":-18,\"curve\":0}]}} - a built-in device's parameter, in its unit; device_type is the device's builtin id",
+    "{\"op\":\"set_automation_lane\",\"track\":1,\"target\":{\"kind\":\"pan\"},\"lane\":null} - lane null deletes it; pan is -1..1"
+]
+_help() -> string { out = HELP[0]  for (i = 1; i < HELP.len; i++) { out = "${out}\n${HELP[i]}" }  return out }
+
+const SCHEMA: string = "{\"type\":\"array\",\"items\":{\"oneOf\":[{\"type\":\"object\",\"required\":[\"type\",\"command\"],\"properties\":{\"type\":{\"const\":\"edit\"},\"command\":{\"type\":\"object\",\"required\":[\"op\"],\"description\":\"\"}}},{\"type\":\"object\",\"required\":[\"type\",\"track\",\"db\"],\"properties\":{\"type\":{\"const\":\"set_track_volume_db\"},\"track\":{\"type\":\"integer\",\"minimum\":1},\"db\":{\"type\":\"number\",\"maximum\":12}}},{\"type\":\"object\",\"required\":[\"type\",\"track\",\"device\"],\"description\":\"Add a built-in device (builtin_devices[].id): effects go into the track's chain at index (end when absent); instruments (synth, sampler, drum rack...) replace an instrument track's instrument. params: {param_id: value}.\",\"properties\":{\"type\":{\"const\":\"add_builtin_device\"},\"track\":{\"type\":\"integer\",\"minimum\":1},\"device\":{\"type\":\"string\"},\"index\":{\"type\":\"integer\",\"minimum\":0},\"params\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"number\"}}}},{\"type\":\"object\",\"required\":[\"type\",\"device\",\"slot\",\"asset\"],\"description\":\"Load a project audio file (assets[].id) into a sample slot: the Sampler's slot 0, or a Drum Rack pad (slot = pad).\",\"properties\":{\"type\":{\"const\":\"load_sample\"},\"device\":{\"type\":\"integer\",\"minimum\":1},\"slot\":{\"type\":\"integer\",\"minimum\":0},\"asset\":{\"type\":\"integer\",\"minimum\":1}}},{\"type\":\"object\",\"required\":[\"type\",\"target\",\"note\"],\"properties\":{\"type\":{\"const\":\"highlight\"},\"target\":{\"type\":\"string\",\"description\":\"One of UI_TARGETS or track:<id>:<header|mute|solo|arm|pan|volume|lane>\",\"examples\":[\"header.sounds_toggle\",\"transport.rewind\",\"transport.play\",\"transport.record\",\"transport.loop\",\"transport.automation_arm\",\"transport.bar\",\"transport.time\",\"transport.bpm\",\"transport.tap\",\"transport.key\",\"transport.time_signature\",\"transport.metronome\",\"header.master_volume\",\"header.assistant_toggle\",\"header.mixer_toggle\",\"header.editor_toggle\",\"header.musical_typing\",\"header.settings\",\"browser.search\",\"browser.library\",\"browser.devices\",\"browser.files\",\"timeline.returns\",\"timeline.master_toggle\",\"timeline.overview\",\"timeline.smart_fill\",\"timeline.automation_toggle\",\"timeline.draw_mode\",\"timeline.tool\",\"timeline.vertical_zoom\",\"timeline.horizontal_zoom\",\"timeline.snap\",\"timeline.add_track\",\"timeline.ruler\",\"inspector.input\",\"inspector.output\",\"inspector.trim\",\"inspector.width\",\"inspector.pan\",\"inspector.mono\",\"inspector.fader\",\"devices.add_device\"]},\"note\":{\"type\":\"string\"}}},{\"type\":\"object\",\"required\":[\"type\",\"text\"],\"properties\":{\"type\":{\"const\":\"explain\"},\"text\":{\"type\":\"string\"}}}]}}"
+// Of `actions`: a list of them.
+schema() -> ptr {
+    v, _e = json.parse(SCHEMA)
+    edit = persist.item(persist.field(persist.field(v, "items"), "oneOf"), 0)
+    json.set(persist.field(persist.field(edit, "properties"), "command"), "description", json.str(_help()))
+    return v
+}

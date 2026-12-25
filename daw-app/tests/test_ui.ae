@@ -36,6 +36,7 @@ import scenekit.scene (Surface, headless, press, press_double, press_right, pres
 import std.math
 import std.spec
 import std.string
+import ui.ai_apps
 import ui.auto
 import ui.bottom (bottom_panel)
 import engine.modulation
@@ -54,7 +55,7 @@ import ui.selection
 import ui.studio
 import ui.tools
 import ui.typing
-import ui.studio (Studio, Host, Heard, Reeled)
+import ui.studio (Studio, Host, Heard, Reeled, Wire)
 import ui.timeline (timeline)
 
 // What the mock was asked for, a word each; and what it is to answer.
@@ -327,6 +328,27 @@ fill_drag(t: *Surface, lane: string, from: float, to: float) {
     pointer_up(t, x + to, y + 12.0)
 }
 
+// A way in for AI apps that is no socket: who comes, what they say, and what they were told.
+struct FakeWire { open: bool  posted: bool  copied: bool  comes: bool  says: string  told: string  dropped: int }
+mock_wire(st: @keep *Studio) -> *FakeWire {
+    v = heap.new(FakeWire)
+    v.says = ""
+    v.told = ""
+    st.apps.wire = Wire {
+        open: || { v.open = true  return 4242 },
+        secret: || { return "s3cret" },
+        post: |_p: int, _s: string| { v.posted = true  return "there" },
+        repost: |_t: string| { return },
+        shut: |_t: string| { v.open = false },
+        knock: || { if v.comes { v.comes = false  return 1 }  return 0 },
+        hear: |_id: int| { t = v.says  v.says = ""  return t },
+        gone: |_id: int| { return false },
+        say: |_id: int, t: string| { v.told = "${v.told}${t}"  return string.length(t) },
+        drop: |_id: int| { v.dropped = v.dropped + 1 },
+        copy: || { v.copied = true }
+    }
+    return v
+}
 midi_in(p: *Project, track: int) -> int { return p.tracks[track].midi.len }
 // On each beat, one higher than the last.
 four() -> Note[] {
@@ -2258,6 +2280,80 @@ main() {
             spec.assert_true(p.tracks[1].midi[0].length == 3840 && shows(g, "Plays once"), "once, to the loop's end")
             press(g, "Clip loops")
             spec.assert_eq_long(p.tracks[1].midi[0].length, 3840 * 4, "and as long as it was")
+        }
+    }
+    spec.describe(fw, "AI apps") {
+        spec.it("are not listened to until that is allowed, and not after") callback {
+            st = fresh()
+            v = mock_wire(st)
+            ai_apps.pump(st)
+            spec.assert_true(!v.open && st.apps.port == 0, "shut")
+            b = show_settings(st, 0)
+            spec.assert_true(has_touch(b, "Let AI apps control Device") && !has_touch(b, "Copy setup for AI apps"), "to be allowed")
+            press(b, "Let AI apps control Device")
+            ai_apps.pump(st)
+            spec.assert_true(v.open && v.posted, "let in, and told where")
+            press(b, "Copy setup for AI apps")
+            spec.assert_true(v.copied, "set up")
+            press(b, "Let AI apps control Device")
+            ai_apps.pump(st)
+            spec.assert_true(!v.open && st.apps.port == 0, "shut again")
+        }
+        spec.it("are refused without the secret, and dropped when they say nothing") callback {
+            w = world()
+            st = studio_with(model.default_project(), w)
+            v = mock_wire(st)
+            ai_apps.allow(st, true)
+            v.comes = true
+            v.says = "{\"secret\":\"guess\",\"client\":\"X\"}\n"
+            for (i = 0; i < 5; i++) { ai_apps.pump(st) }
+            spec.assert_contains(v.told, "refused", "told so")
+            spec.assert_true(v.dropped == 1 && st.apps.callers.len == 0, "and gone")
+            v.comes = true
+            ai_apps.pump(st)
+            w.clock = w.clock + 6000
+            ai_apps.pump(st)
+            spec.assert_eq(v.dropped, 2, "one that is silent")
+        }
+        spec.it("are each asked about once, and then may edit, a step at a time") callback {
+            w = world()
+            st = studio_with(model.default_project(), w)
+            v = mock_wire(st)
+            ai_apps.allow(st, true)
+            v.comes = true
+            v.says = "{\"secret\":\"s3cret\",\"client\":\"Claude Desktop\"}\n{\"name\":\"apply_actions\",\"arguments\":{\"actions\":[{\"type\":\"edit\",\"command\":{\"op\":\"set_tempo\",\"bpm\":99}}]}}\n"
+            for (i = 0; i < 6; i++) { ai_apps.pump(st) }
+            spec.assert_true(st.asking.title == "Let Claude Desktop change your projects?" && v.told == "" && st.doc.project.bpm == 120.0, "asked, and nothing done")
+            studio.answer(st, "")
+            for (i = 0; i < 3; i++) { ai_apps.pump(st) }
+            spec.assert_contains(v.told, "Changed tempo to 99 BPM.", "done, and told")
+            near(st.doc.project.bpm, 99.0, 0.001, "ninety-nine")
+            v.told = ""
+            v.says = "{\"name\":\"undo\",\"arguments\":{}}\n{\"name\":\"undo\",\"arguments\":{}}\n{\"name\":\"wobble\",\"arguments\":{}}\n"
+            for (i = 0; i < 9; i++) { ai_apps.pump(st) }
+            spec.assert_contains(v.told, "\"undid\":\"AI App Edit\"", "undone, with no more asking")
+            spec.assert_contains(v.told, "nothing to undo", "not twice")
+            spec.assert_contains(v.told, "no tool", "and nothing else")
+            near(st.doc.project.bpm, 120.0, 0.001, "as it was")
+            spec.assert_eq(st.prefs.ai_allowed.len, 1, "remembered")
+            ai_apps.allow(st, false)
+            spec.assert_eq(st.prefs.ai_allowed.len, 0, "till it is switched off")
+        }
+        spec.it("may be told no, and are not asked about again") callback {
+            st = fresh()
+            v = mock_wire(st)
+            ai_apps.allow(st, true)
+            v.comes = true
+            v.says = "{\"secret\":\"s3cret\",\"client\":\"Y\"}\n{\"name\":\"get_project\"}\n"
+            for (i = 0; i < 6; i++) { ai_apps.pump(st) }
+            studio.cancel_ask(st)
+            for (i = 0; i < 2; i++) { ai_apps.pump(st) }
+            spec.assert_contains(v.told, "chose not to let Y", "no")
+            v.told = ""
+            v.says = "{\"name\":\"get_project\"}\n"
+            for (i = 0; i < 3; i++) { ai_apps.pump(st) }
+            spec.assert_contains(v.told, "this session", "still no")
+            spec.assert_str_eq(st.asking.title, "", "unasked")
         }
     }
     spec.describe(fw, "several effects") {

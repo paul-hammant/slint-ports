@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// door.ae: the real way in for AI apps, on this computer alone: a port of its own that no other
+// computer can reach, and a file only this user can read that says which, with a secret. And
+// `relay`, which is this program as an AI app starts it: it has no window, and passes on what
+// it is asked to the Device that has.
+
+exports ( wire, relay )
+
+import core.mcp
+import core.mcp (Relay)
+import std.cryptography
+import std.fs
+import std.io
+import std.os
+import std.path
+import std.string
+import std.tcp
+import ui
+import ui.studio (Wire)
+
+const HERE: string = "127.0.0.1"
+const AT_ONCE: int = 65536
+const OWNERS: int = 384               // 0600
+const PATIENCE: int = 125000         // milliseconds: a person may have to be asked
+
+struct Socket { id: int  sock: ptr  over: bool }
+struct Door { server: ptr  next: int  sockets: Socket[] }
+
+_find(d: *Door, id: int) -> int { for (i = 0; i < d.sockets.len; i++) { if d.sockets[i].id == id { return i } } return -1 }
+
+// Whole, or not at all; and from the first nobody else's to read.
+_write_private(file: string, text: string) -> string {
+    if file == "" { return "nowhere to put it" }
+    _m = fs.mkdir_p(path.dirname(file))
+    part = "${file}.${os.getpid()}.part"
+    _u, _k, _e = fs.unlink(part)
+    fd, _kind, why = fs.create_exclusive(part, OWNERS)
+    if why != "" { return why }
+    bad = io.fd_write(fd, string.bytes(text))
+    _c = io.fd_close(fd)
+    if bad != 0 { _v, _k2, _e2 = fs.unlink(part)  return "not written" }
+    return fs.rename(part, file)
+}
+_is_there(port: int) -> bool {
+    if port <= 0 { return false }
+    s, err = tcp.connect_timeout(HERE, port, 250)
+    if err != "" { return false }
+    tcp.tcp_close(s)
+    return true
+}
+
+wire(file: string) -> Wire {
+    d = heap.new(Door)
+    Socket[] none_ = []
+    d.sockets = none_
+    return Wire {
+        open: || {
+            server, err = tcp.listen_on(HERE, 0)
+            if err != "" { return 0 }
+            d.server = server
+            return tcp.server_port(server)
+        },
+        secret: || { s, _e = cryptography.random_hex(16)  return s },
+        post: |port: int, secret: string| {
+            text = mcp.post(port, secret, os.getpid())
+            _w = _write_private(file, text)
+            return text
+        },
+        // Of several Devices the last to begin is the one in the file; when that has gone, another is.
+        repost: |text: string| {
+            now, _e = fs.read(file)
+            if now == text { return }
+            port, _s = mcp.posted(now)
+            if !_is_there(port) { _w = _write_private(file, text) }
+        },
+        shut: |text: string| {
+            for s in d.sockets { tcp.tcp_close(s.sock) }
+            Socket[] nobody = []
+            d.sockets = nobody
+            if d.server != null { tcp.tcp_server_close(d.server)  d.server = null }
+            now, _e = fs.read(file)
+            if now == text { _u, _k, _w = fs.unlink(file) }
+        },
+        knock: || {
+            if d.server == null { return 0 }
+            if tcp.tcp_server_poll_raw(d.server, 0) <= 0 { return 0 }
+            s = tcp.tcp_accept_raw(d.server)
+            if s == null { return 0 }
+            d.next = d.next + 1
+            d.sockets.push(Socket { id: d.next, sock: s, over: false })
+            return d.next
+        },
+        hear: |id: int| {
+            i = _find(d, id)
+            if i < 0 { return "" }
+            ready, err = tcp.poll(d.sockets[i].sock, 0)
+            if err != "" { d.sockets[i].over = true  return "" }
+            if !ready { return "" }
+            data, _n, bad = tcp.read_n(d.sockets[i].sock, AT_ONCE)
+            if bad != "" { if bad != "timeout" { d.sockets[i].over = true }  return "" }
+            return data
+        },
+        gone: |id: int| { i = _find(d, id)  if i < 0 { return true } return d.sockets[i].over },
+        say: |id: int, text: string| {
+            i = _find(d, id)
+            if i < 0 { return -1 }
+            n, err = tcp.write_some(d.sockets[i].sock, string.bytes(text))
+            if err != "" { return -1 }
+            return n
+        },
+        drop: |id: int| {
+            Socket[] left = []
+            for s in d.sockets { if s.id == id { tcp.tcp_close(s.sock) } else { left.push(s) } }
+            d.sockets = left
+        },
+        copy: || { _c = ui.clipboard_write(mcp.setup_text(os.argv0())) }
+    }
+}
+
+// ── As an AI app starts it ─────────────────────────────────────────────────
+
+struct Link { sock: ptr }
+
+_drop(k: *Link) { if k.sock != null { tcp.tcp_close(k.sock) }  k.sock = null }
+
+// Between calls nothing is said, so anything to be read now is the end of it.
+_reach(k: *Link, file: string, client: string) -> bool {
+    if k.sock != null {
+        ready, err = tcp.poll(k.sock, 0)
+        if err == "" && !ready { return true }
+        _drop(k)
+    }
+    text, bad = fs.read(file)
+    if bad != "" { return false }
+    port, secret = mcp.posted(text)
+    if port <= 0 { return false }
+    s, err = tcp.connect_timeout(HERE, port, 2000)
+    if err != "" { return false }
+    k.sock = s
+    _n, bad = tcp.write_all(s, string.bytes("${mcp.hello(secret, client)}\n"))
+    if bad != "" { _drop(k)  return false }
+    return true
+}
+
+// A call is made once at most: after that nobody can tell from a failure whether it was done,
+// and an edit done twice is worse than an error.
+_asked(k: *Link, file: string, client: string, text: string) -> string {
+    if string.length(text) + 1 > 1048576 { return mcp.fault_text("That call is too large for Device (over 1 MB). Split it into several smaller ones.") }
+    if !_reach(k, file, client) { return mcp.fault_text(mcp.NOT_RUNNING) }
+    _n, bad = tcp.write_all(k.sock, string.bytes("${text}\n"))
+    if bad != "" { _drop(k)  return mcp.fault_text(mcp.NOT_RUNNING) }
+    said = ""
+    while true {
+        ready, err = tcp.poll(k.sock, PATIENCE)
+        if err != "" || !ready { break }
+        data, _m, over = tcp.read_n(k.sock, AT_ONCE)
+        if over == "timeout" { continue }
+        if over != "" { break }
+        said = "${said}${data}"
+        if string.ends_with(data, "\n") == 1 { return string.trim(said) }
+    }
+    _drop(k)
+    return mcp.fault_text(mcp.NO_ANSWER)
+}
+
+// Till there is no more to read.
+relay(file: string) {
+    k = heap.new(Link)
+    r = mcp.new_relay()
+    ask = |client: string, text: string| { return _asked(k, file, client, text) }
+    while true {
+        line, last, err = io.fd_read_line_status(0)
+        if err != "" { break }
+        answer = mcp.relay_line(r, line, ask)
+        if answer != "" { _o = io.stdout_write("${answer}\n") }
+        if last { break }
+    }
+    _drop(k)
+}
