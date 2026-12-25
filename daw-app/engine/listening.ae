@@ -1,0 +1,307 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// listening.ae: a sound measured, and said in a paragraph, for an assistant that cannot hear:
+// how loud (ITU-R BS.1770), how its energy is spread, and what key and tempo it may have. Only
+// the words go anywhere.
+
+exports ( Measured, measure, words, MOST_SECONDS )
+
+import core.taper
+import engine.fft
+import std.math
+import std.string
+
+const MOST_SECONDS: float = 30.0
+const PI: float = 3.141592653589793
+const NOTES[] = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"]
+// Krumhansl-Kessler key profiles, tonic first.
+const MAJOR[] = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88]
+const MINOR[] = [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17]
+const EDGES[] = [20.0, 250.0, 2000.0, 6000.0, 20000.0]
+const BANDS[] = ["low (20-250 Hz)", "low-mid (250-2000 Hz)", "high-mid (2000-6000 Hz)", "high (6000-20000 Hz)"]
+
+// `silent` with nothing else measured. `gated`: too quiet all through for a loudness. `key` is
+// a pitch class, -1 for none, and `bpm` 0 for none.
+struct Measured {
+    seconds: float
+    silent: bool
+    gated: bool
+    lufs: float
+    peak: float          // these in dBFS
+    rms: float
+    bands: float[]       // a share each
+    centre: float        // Hz
+    key: int
+    minor: bool
+    sure: float
+    bpm: float
+}
+
+_log2(v: float) -> float { return math.log(v) / 0.6931471805599453 }
+_db(v: float) -> float { if v > 0.0 { return 20.0 * math.log10(v) } return -150.0 }
+
+measure(l: float[], r: float[], rate: float) -> Measured {
+    n = l.len
+    if n > (MOST_SECONDS * rate) as int { n = (MOST_SECONDS * rate) as int }
+    bands = make([]float, 4)
+    m = Measured { seconds: n / math.max_float(rate, 1.0), silent: false, gated: true, lufs: 0.0, peak: 0.0, rms: 0.0, bands: bands, centre: 0.0, key: -1, minor: false, sure: 0.0, bpm: 0.0 }
+    top = 0.0
+    sum = 0.0
+    for (i = 0; i < n; i++) {
+        top = math.max_float(top, math.max_float(math.abs_float(l[i]), math.abs_float(r[i])))
+        sum = sum + l[i] * l[i] + r[i] * r[i]
+    }
+    level = 0.0
+    if n > 0 { level = math.sqrt(sum / (2.0 * n)) }
+    m.peak = _db(top)
+    m.rms = _db(level)
+    m.silent = m.rms < -70.0
+    if m.silent { return m }
+    m.lufs, m.gated = _loudness(l, r, n, rate)
+    mono = make([]float, n)
+    for (i = 0; i < n; i++) { mono[i] = 0.5 * (l[i] + r[i]) }
+    m = _spectrum(m, mono, rate)
+    m.bpm = _tempo(mono, rate)
+    return m
+}
+
+// ── Loudness ───────────────────────────────────────────────────────────────
+
+// A second-order filter: its five numbers from `at` in `k`, and what it holds from `at` in `z`.
+_filter(k: float[], at: int, z: float[], to: int, x: float) -> float {
+    y = k[at] * x + z[to]
+    z[to] = k[at + 1] * x - k[at + 3] * y + z[to + 1]
+    z[to + 1] = k[at + 2] * x - k[at + 4] * y
+    return y
+}
+// The two K-weighting stages at any rate.
+_weighting(rate: float) -> float[] {
+    k = math.tan(PI * 1681.974450955533 / rate)
+    q = 0.7071752369554196
+    vh = math.pow(10.0, 3.999843853973347 / 20.0)
+    vb = math.pow(vh, 0.4996667741545416)
+    a = 1.0 + k / q + k * k
+    k2 = math.tan(PI * 38.13547087602444 / rate)
+    q2 = 0.5003270373238773
+    a2 = 1.0 + k2 / q2 + k2 * k2
+    float[] out = []
+    out.push((vh + vb * k / q + k * k) / a)
+    out.push(2.0 * (k * k - vh) / a)
+    out.push((vh - vb * k / q + k * k) / a)
+    out.push(2.0 * (k * k - 1.0) / a)
+    out.push((1.0 - k / q + k * k) / a)
+    out.push(1.0)
+    out.push(-2.0)
+    out.push(1.0)
+    out.push(2.0 * (k2 * k2 - 1.0) / a2)
+    out.push((1.0 - k2 / q2 + k2 * k2) / a2)
+    return out
+}
+_lk(z: float) -> float { return 10.0 * math.log10(z) - 0.691 }
+// The mean of the blocks louder than that; 0 where there are none.
+_over(blocks: float[], least: float) -> float {
+    sum = 0.0
+    n = 0
+    for z in blocks { if z > 0.0 { if _lk(z) > least { sum = sum + z  n = n + 1 } } }
+    if n == 0 { return 0.0 }
+    return sum / n
+}
+// Of blocks of 400 ms every 100, but for those far under the rest; and whether that is none.
+_loudness(l: float[], r: float[], n: int, rate: float) -> (float, bool) {
+    step = (0.1 * rate + 0.5) as int
+    if step == 0 || n < 4 * step { return 0.0, true }
+    k = _weighting(rate)
+    z = make([]float, 8)
+    float[] steps = []
+    acc = 0.0
+    for (i = 0; i < n; i++) {
+        a = _filter(k, 5, z, 2, _filter(k, 0, z, 0, l[i]))
+        b = _filter(k, 5, z, 6, _filter(k, 0, z, 4, r[i]))
+        acc = acc + a * a + b * b
+        if (i + 1) % step == 0 { steps.push(acc / step)  acc = 0.0 }
+    }
+    float[] blocks = []
+    for (i = 0; i + 4 <= steps.len; i++) { blocks.push((steps[i] + steps[i + 1] + steps[i + 2] + steps[i + 3]) / 4.0) }
+    first = _over(blocks, -70.0)
+    if first == 0.0 { return 0.0, true }
+    second = _over(blocks, _lk(first) - 10.0)
+    if second == 0.0 { return 0.0, true }
+    return _lk(second), false
+}
+
+// ── Spectrum and key ───────────────────────────────────────────────────────
+
+const WIDE: int = 4096
+const NARROW: int = 1024
+
+struct Bench { n: int  co: float[]  window: float[]  re: float[]  im: float[]  pow: float[] }
+_bench(n: int) -> *Bench {
+    b = heap.new(Bench)
+    b.n = n
+    co = make([]float, n)
+    fft.turns(co, n)
+    b.co = co
+    w = make([]float, n)
+    for (i = 0; i < n; i++) { w[i] = 0.5 - 0.5 * math.cos(2.0 * PI * i / n) }
+    b.window = w
+    b.re = make([]float, n)
+    b.im = make([]float, n)
+    b.pow = make([]float, n / 2)
+    return b
+}
+// How much there is at each frequency from `at`, into b.pow.
+_look(b: *Bench, mono: float[], at: int) {
+    for (i = 0; i < b.n; i++) {
+        v = 0.0
+        if at + i < mono.len { v = mono[at + i] }
+        b.re[i] = v * b.window[i]
+        b.im[i] = 0.0
+    }
+    fft.transform(b.re, b.im, b.co, b.n, -1.0)
+    for (k = 0; k < b.n / 2; k++) { b.pow[k] = b.re[k] * b.re[k] + b.im[k] * b.im[k] }
+}
+// How many looks there are, `hop` apart: one at least.
+_looks(len: int, n: int, hop: int) -> int { if len <= n { return 1 } return (len - n) / hop + 1 }
+
+_spectrum(m0: Measured, mono: float[], rate: float) -> Measured {
+    m = m0
+    b = _bench(WIDE)
+    total = make([]float, WIDE / 2)
+    for (at = 0; at < _looks(mono.len, WIDE, WIDE / 2); at++) {
+        _look(b, mono, at * WIDE / 2)
+        for (k = 0; k < WIDE / 2; k++) { total[k] = total[k] + b.pow[k] }
+    }
+    heap.free(b)
+    sum = 0.0
+    weighed = 0.0
+    chroma = make([]float, 12)
+    shares = make([]float, 4)
+    for (k = 1; k < WIDE / 2; k++) {
+        hz = k * rate / WIDE
+        p = total[k]
+        for (i = 0; i < 4; i++) { if hz >= EDGES[i] && hz < EDGES[i + 1] { shares[i] = shares[i] + p  sum = sum + p  weighed = weighed + p * hz } }
+        if hz >= 55.0 && hz < 5000.0 {
+            c = math.floor(69.0 + 12.0 * _log2(hz / 440.0) + 0.5) as int % 12
+            chroma[c] = chroma[c] + math.sqrt(p)
+        }
+    }
+    if sum > 0.0 {
+        for (i = 0; i < 4; i++) { shares[i] = shares[i] / sum }
+        m.centre = weighed / sum
+    }
+    m.bands = shares
+    m.key, m.minor, m.sure = _key(chroma)
+    return m
+}
+
+// How alike they are, `shape` turned to begin at `tonic`.
+_alike(chroma: float[], minor: bool, tonic: int) -> float {
+    ma = 0.0
+    mb = 0.0
+    shape = make([]float, 12)
+    for (i = 0; i < 12; i++) {
+        k = (i + 12 - tonic) % 12
+        if minor { shape[i] = MINOR[k] } else { shape[i] = MAJOR[k] }
+        ma = ma + chroma[i] / 12.0
+        mb = mb + shape[i] / 12.0
+    }
+    num = 0.0
+    da = 0.0
+    db = 0.0
+    for (i = 0; i < 12; i++) {
+        num = num + (chroma[i] - ma) * (shape[i] - mb)
+        da = da + (chroma[i] - ma) * (chroma[i] - ma)
+        db = db + (shape[i] - mb) * (shape[i] - mb)
+    }
+    if da <= 0.0 || db <= 0.0 { return 0.0 }
+    return num / math.sqrt(da * db)
+}
+_key(chroma: float[]) -> (int, bool, float) {
+    best = -1
+    minor = false
+    sure = -2.0
+    for (t = 0; t < 12; t++) {
+        a = _alike(chroma, false, t)
+        if a > sure { best = t  minor = false  sure = a }
+        a = _alike(chroma, true, t)
+        if a > sure { best = t  minor = true  sure = a }
+    }
+    if sure < 0.5 { return -1, false, 0.0 }
+    return best, minor, sure
+}
+
+// ── Tempo ──────────────────────────────────────────────────────────────────
+
+const HOP: int = 512
+// How like itself it is, so many looks on.
+_again(env: float[], lag: int, energy: float) -> float {
+    sum = 0.0
+    for (i = 0; i + lag < env.len; i++) { sum = sum + env[i] * env[i + lag] }
+    return sum / energy
+}
+// From how much comes in anew at each look: the time after which that is most like itself,
+// from 60 to 200 to the minute and sooner near 120. 0 where nothing is clear.
+_tempo(mono: float[], rate: float) -> float {
+    if mono.len < (rate as int) * 3 { return 0.0 }
+    b = _bench(NARROW)
+    was = make([]float, NARROW / 2)
+    n = _looks(mono.len, NARROW, HOP)
+    env = make([]float, n)
+    mean = 0.0
+    for (at = 0; at < n; at++) {
+        _look(b, mono, at * HOP)
+        more = 0.0
+        for (k = 0; k < NARROW / 2; k++) {
+            v = math.sqrt(b.pow[k])
+            if v > was[k] { more = more + v - was[k] }
+            was[k] = v
+        }
+        env[at] = more
+        mean = mean + more / n
+    }
+    heap.free(b)
+    energy = 0.0
+    for (i = 0; i < n; i++) { env[i] = math.max_float(env[i] - mean, 0.0)  energy = energy + env[i] * env[i] }
+    if energy <= 0.0 { return 0.0 }
+    fps = rate / HOP
+    lo = math.floor(fps * 60.0 / 200.0) as int
+    hi = math.ceil(fps * 60.0 / 60.0) as int
+    if lo < 1 { lo = 1 }
+    if hi > n / 2 { hi = n / 2 }
+    lag = 0
+    most = 0.0
+    raw = 0.0
+    for (i = lo; i <= hi; i++) {
+        a = _again(env, i, energy)
+        off = _log2(60.0 * fps / i / 120.0) / 0.9
+        w = a * math.exp(-0.5 * off * off)
+        if w > most { lag = i  raw = a  most = w }
+    }
+    if lag == 0 || raw < 0.1 { return 0.0 }
+    // Between looks, by the parabola through it and those beside it.
+    x = _again(env, lag - 1, energy)
+    y = _again(env, lag + 1, energy)
+    d = x - 2.0 * raw + y
+    shift = 0.0
+    if math.abs_float(d) > 0.000000000001 { shift = math.max_float(-0.5, math.min_float(0.5, 0.5 * (x - y) / d)) }
+    return 60.0 * fps / (lag + shift)
+}
+
+// ── Words ──────────────────────────────────────────────────────────────────
+
+_n(v: float, places: int) -> string { return string.replace_all(taper.fixed(v, places), "−", "-") }
+words(m: Measured) -> string {
+    s = "${_n(m.seconds, 1)} s analysed. "
+    if m.silent { return "${s}It is silent." }
+    if m.gated { s = "${s}Loudness too low to measure" } else { s = "${s}Integrated loudness ${_n(m.lufs, 1)} LUFS" }
+    s = "${s}, sample peak ${_n(m.peak, 1)} dBFS, RMS ${_n(m.rms, 1)} dBFS, crest factor ${_n(m.peak - m.rms, 1)} dB. Energy by band: "
+    for (i = 0; i < 4; i++) { if i > 0 { s = "${s}, " }  s = "${s}${BANDS[i]} ${_n(m.bands[i] * 100.0, 0)}%" }
+    s = "${s}. Spectral centroid ${_n(m.centre, 0)} Hz. "
+    mode = "major"
+    if m.minor { mode = "minor" }
+    if m.key >= 0 { s = "${s}Key guess ${NOTES[m.key]} ${mode} (confidence ${_n(m.sure, 2)}). " } else { s = "${s}No clear key. " }
+    if m.bpm > 0.0 { return "${s}Tempo guess ${_n(m.bpm, 0)} BPM." }
+    return "${s}No clear beat."
+}
