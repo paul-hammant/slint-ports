@@ -26,7 +26,7 @@ import core.clips
 import core.clips (Item)
 import core.command
 import core.command (Command, AddTrack, RemoveTrack, RenameTrack, SetTrackGain, SetTrackPan, SetTrackFlag, SetMasterGain,
-    AddAsset, AddClip, AddMidiClip, SetMidiNotes, ResizeMidiClip, SetTempo, SetTempoMap, SetLoop, AddDevice, RemoveDevice, SetDeviceParam, SetDeviceParams, SetDeviceKey, SetDeviceLinks, SetSend, Batch, Flag, SetLane, SetTrackTrim, SetTrackWidth, SetTrackMono, SetDeviceEnabled, SetSynth)
+    AddAsset, AddClip, AddMidiClip, SetMidiNotes, SetRounds, ResizeMidiClip, SetTempo, SetTempoMap, SetLoop, AddDevice, RemoveDevice, SetDeviceParam, SetDeviceParams, SetDeviceKey, SetDeviceLinks, SetSend, Batch, Flag, SetLane, SetTrackTrim, SetTrackWidth, SetTrackMono, SetDeviceEnabled, SetSynth)
 import core.devices
 import core.groups
 import core.links
@@ -41,6 +41,7 @@ import core.live_set
 import core.curves (Dot)
 import core.document
 import core.document (Document)
+import core.going_round (Going)
 import core.keymap
 import core.keymap (Keymap)
 import core.meters
@@ -281,7 +282,9 @@ struct Studio {
     grab_tick: long
     grab_track: long
     grabbed: bool
+    going: Going         // the clip that is being made to go round, as it was
     loop_from: long
+    loop_scale: float    // units to a tick while a clip's loop is dragged in its editor, or 0
     lanes_surface: *Surface
     taps: long[]
     tempo_from: float
@@ -794,7 +797,7 @@ add_midi_clip(st: *Studio, track: long, at: long) {
     p = st.doc.project
     id = p.next_id
     Note[] none_ = []
-    m = MidiClip { id: id, name: "MIDI", start: at, length: model.ticks_per_bar(p), disabled: false, notes: none_ }
+    m = MidiClip { id: id, name: "MIDI", start: at, length: model.ticks_per_bar(p), disabled: false, notes: none_, rounds: model.goes_round(model.ticks_per_bar(p)) }
     if run(st, AddMidiClip { track: track, clip: m }) { st.tab = 0  select_clip(st, id) }
 }
 
@@ -1191,6 +1194,8 @@ note_tool(st: *Studio, what: string) {
         Command[] parts = []
         parts.push(ResizeMidiClip { clip: m.id, start: m.start, length: m.length * 2 })
         parts.push(SetMidiNotes { clip: m.id, notes: notes.double(m.notes, m.length) })
+        // What went round the whole of it goes round the whole of it still.
+        if m.rounds.there && m.rounds.start == 0 && m.rounds.end == m.length { r = m.rounds  r.end = m.length * 2  parts.push(SetRounds { clip: m.id, rounds: r, length: m.length * 2 }) }
         run(st, Batch { label: "Double Clip", commands: parts })
     }
 }

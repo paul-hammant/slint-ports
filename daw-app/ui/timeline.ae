@@ -19,9 +19,10 @@ import core.clips (Item)
 import core.command
 import core.command (SetTrackGain, SetTrackPan, SetTrackColor, TrimClip, ResizeMidiClip,
     SetClipFades, SetLoop, Flag)
+import core.going_round
 import core.groups
 import core.model
-import core.model (Project, Track, TrackKind, Clip, MidiClip, What)
+import core.model (Project, Track, TrackKind, Clip, MidiClip, Rounds, What)
 import core.taper
 import engine.desk
 import core.tempo
@@ -33,6 +34,7 @@ import std.math
 import ui.auto
 import ui.icons
 import ui.lanes
+import ui.loop_view (toggle_loop)
 import ui.marker_band (marker_band)
 import ui.lanes (offer, lane_pill)
 import ui.printing
@@ -417,6 +419,7 @@ _clips(_ctx: ptr, st: *Studio, i: int, w: float) {
         if x < w && x + cw > 0.0 {
             _clip_box(_ctx, st, x, y, cw, c.id, c.name, hex, c.disabled, c.start, t.id) {
                 _wave(st, c, cw, hex)
+                _turns(st, c.rounds, model.content_length(p, c), len)
                 _fades(st, c, x, cw)
             }
             _audio_edges(_ctx, st, x, y, cw, c)
@@ -429,10 +432,21 @@ _clips(_ctx: ptr, st: *Studio, i: int, w: float) {
         if x < w && x + cw > 0.0 {
             _clip_box(_ctx, st, x, y, cw, m.id, m.name, hex, m.disabled, m.start, t.id) {
                 _dots(st, m, cw, hex)
+                _turns(st, m.rounds, m.length, m.length)
             }
             _midi_edges(_ctx, st, x, y, cw, m)
         }
     }
+}
+
+// A notch at each place that a clip goes round.
+_turns(_ctx: ptr, st: *Studio, r: Rounds, content: long, length: long) {
+    if !r.on { return }
+    long end = r.end
+    if content < end { end = content }
+    long turn = end - r.start
+    if turn <= 0 || turn * st.px_per_tick < 3.0 { return }
+    for (long t = end; t < length; t = t + turn) { tint(_ctx, t * st.px_per_tick - 0.5, 1.0, 1.0, st.row_h - 3.0, 0x000000, 0.35) }
 }
 
 // The box, its name and its handle; the block draws what is in it.
@@ -579,7 +593,9 @@ _audio_edges(_ctx: ptr, st: *Studio, x: float, y: float, w: float, c: Clip) {
         long by = studio.snap_to(st, c.start + (dx / st.px_per_tick) as long) - c.start
         _trim(st, c, by, 0, phase)
     }
-    _edge(_ctx, x + w - EDGE, y, st.row_h, "End of clip ${c.id}") callback |phase: int, dx: float| {
+    _corner(_ctx, st, x + w, y, c.id)
+    _edge(_ctx, x + w - EDGE, y + CORNER, st.row_h - CORNER, "End of clip ${c.id}") callback |phase: int, dx: float| {
+        if c.rounds.on { _extend(st, c.id, c.start, phase, dx)  return }
         long len = model.clip_length(st.doc.project, c)
         long by = studio.snap_to(st, c.start + len + (dx / st.px_per_tick) as long) - c.start - len
         _trim(st, c, 0, by, phase)
@@ -609,12 +625,37 @@ _trim(st: *Studio, c: Clip, head: long, tail: long, phase: int) {
 
 _midi_edges(_ctx: ptr, st: *Studio, x: float, y: float, w: float, m: MidiClip) {
     if w < EDGE * 3.0 { return }
-    _edge(_ctx, x + w - EDGE, y, st.row_h, "End of clip ${m.id}") callback |phase: int, dx: float| {
+    _corner(_ctx, st, x + w, y, m.id)
+    _edge(_ctx, x + w - EDGE, y + CORNER, st.row_h - CORNER, "End of clip ${m.id}") callback |phase: int, dx: float| {
         if phase == scene.DRAG_START { return }
         long end = studio.snap_to(st, m.start + m.length + (dx / st.px_per_tick) as long)
         if end - m.start >= command.MIN_CLIP { studio.run(st, ResizeMidiClip { clip: m.id, start: m.start, length: end - m.start }) }
         if phase == scene.DRAG_END { studio.end_gesture(st) }
     }
+}
+
+// The top of a clip's end, that is dragged for it to go round as far as that.
+const CORNER: float = 8.0
+_corner(_ctx: ptr, st: *Studio, end: float, y: float, clip: long) {
+    i, j = model.find_clip(st.doc.project, clip)
+    long start = 0
+    if i >= 0 { start = st.doc.project.tracks[i].clips[j].start } else { i, j = model.find_midi(st.doc.project, clip)  start = st.doc.project.tracks[i].midi[j].start }
+    label = "Loop clip ${clip}"
+    element(_ctx, end - 10.0, y, 10.0, CORNER) {
+        if hovering(label) { path_icon(icons.LOOP, 0.0, 0.0, 9.0, 1.4, 0x000000) }
+        touch_area(label) { dragged() callback |phase: int, px: float, _y: float| { _extend(st, clip, start, phase, px - 10.0) } }
+    }
+}
+_extend(st: *Studio, clip: long, start: long, phase: int, dx: float) {
+    if phase == scene.DRAG_START {
+        studio.end_gesture(st)
+        g, _there = going_round.going(st.doc.project, clip)
+        st.going = g
+        return
+    }
+    long end = studio.snap_to(st, start + st.going.length + (dx / st.px_per_tick) as long)
+    if end - start != st.going.length || phase == scene.DRAG_MOVE { studio.run(st, going_round.extended(st.going, end - start)) }
+    if phase == scene.DRAG_END { studio.end_gesture(st) }
 }
 
 _edge(_ctx: ptr, x: float, y: float, h: float, label: string, pull: @keep fn) {
@@ -730,7 +771,9 @@ _wave(_ctx: ptr, st: *Studio, c: Clip, w: float, hex: int) {
     for (i = 0; i < b - a; i++) {
         v = pk[i] * h
         if v < 0.6 { v = 0.6 }
-        tint(_ctx, (a + i) * 1.0, top + (h - v) / 2.0, 0.8, v, ink, 0.9)
+        dark = 0.9
+        if c.rounds.on && (a + i) >= c.rounds.end * st.px_per_tick { dark = 0.5 }
+        tint(_ctx, (a + i) * 1.0, top + (h - v) / 2.0, 0.8, v, ink, dark)
     }
 }
 
@@ -746,13 +789,17 @@ _dots(_ctx: ptr, st: *Studio, m: MidiClip, w: float, hex: int) {
     // Few pitches are drawn in the middle, not spread over the clip.
     if span < 6 { hi = hi + (6 - span) / 2  span = 6 }
     ink = paint.darker(hex, 4.5) | tokens.KEEP
-    for n in m.notes {
+    heard, once = model.played_notes(m)
+    for (k = 0; k < heard.len; k++) {
+        n = heard[k]
+        a = 0.9
+        if k >= once { a = 0.5 }
         if n.start < m.length {
             nw = n.length * st.px_per_tick
             x = n.start * st.px_per_tick
             if x + nw > w { nw = w - x }
             if nw < 1.0 { nw = 1.0 }
-            tint(_ctx, x, top + (h - 1.6) * (hi - n.pitch) / span, nw, 1.6, ink, 0.9)
+            tint(_ctx, x, top + (h - 1.6) * (hi - n.pitch) / span, nw, 1.6, ink, a)
         }
     }
 }
@@ -772,6 +819,7 @@ _clip_menu(st: *Studio, id: long, disabled: bool, x: float, y: float) {
     if disabled { items.push(menu.item(2, "Enable", "0", false)) } else { items.push(menu.item(2, "Disable", "0", false)) }
     items.push(menu.item(9, "To the track above", "", false))
     items.push(menu.item(10, "To the track below", "", false))
+    if alone { g, _t = going_round.going(st.doc.project, id)  items.push(menu.item(14, "Goes round", "", g.rounds.on)) }
     items.push(menu.item(11, "Consolidate", "Ctrl+J", false))
     if alone { items.push(menu.item(12, "Bounce to a new track", "Ctrl+B", false))  items.push(menu.item(13, "Export audio…", "", false)) }
     if alone { if ci >= 0 { items.push(menu.item(4, "Send to Sampler", "", false)) } else { items.push(menu.item(5, "Export MIDI…", "", false)) } }
@@ -789,6 +837,7 @@ _clip_menu(st: *Studio, id: long, disabled: bool, x: float, y: float) {
         if i == 3 { studio.delete_selected(st) }
         if i == 9 { selection.shift_track(st, -1) }
         if i == 10 { selection.shift_track(st, 1) }
+        if i == 14 { toggle_loop(st, id) }
         if i == 11 { printing.consolidate(st) }
         if i == 12 { printing.bounce(st) }
         if i == 13 { printing.export_clip(st, id) }

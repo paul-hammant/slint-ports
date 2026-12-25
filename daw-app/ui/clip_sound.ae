@@ -21,6 +21,7 @@ import scenekit.scene (within, element, clipped, faded, text_at, text_in, tint, 
 import soundkit.wav
 import std.math
 import std.string
+import ui.loop_view (loop_bar, loop_foot)
 import ui.studio
 import ui.studio (Studio, Pulling)
 import ui.tokens
@@ -42,7 +43,7 @@ clip_sound(_ctx: ptr, st: *Studio, c: Clip) {
     hex = model.track_color(p.tracks[i].color)
     _tools(_ctx, st, c)
     tint(_ctx, 0.0, 26.5, w, 0.5, tokens.SEPARATOR, 1.0)
-    long len = model.clip_length(p, c)
+    long len = model.content_length(p, c)      // once
     if len < 1 { len = 1 }
     scale = w / len
     // While a marker is pulled the clip may be longer or shorter, and the view holds still.
@@ -51,13 +52,16 @@ clip_sound(_ctx: ptr, st: *Studio, c: Clip) {
     clipped(_ctx, 0.0, 27.0, w, h - 27.0 - FOOT_H) callback |box: ptr| {
         within(box) {
             _bars(st, c, len, w, h - 27.0 - FOOT_H, scale)
+            loop_bar(st, c.id, 0.5, scale, hex)
             element(0.0, LANE_Y - 27.0, w, lane_h) { _lane(st, c, len, scale, w, lane_h, hex) }
             element(0.0, ROW_Y - 27.0, w, ROW_H) { _row(st, c, scale, w, lane_h, hex) }
-            x = (studio.playhead(st) - c.start) * scale
+            at = (studio.playhead(st) - c.start) * 1.0
+            if at < model.clip_length(p, c) { at = model.tick_in_round(c.rounds, at, len) }
+            x = at * scale
             if x >= 0.0 && x < w { tint(x, 0.0, 1.0, h, tokens.WHITE, 0.7) }
         }
     }
-    element(_ctx, 0.0, h - FOOT_H, w, FOOT_H) { _foot(st, c, len, hex) }
+    element(_ctx, 0.0, h - FOOT_H, w, FOOT_H) { _foot(st, c, model.clip_length(p, c), hex) }
 }
 
 _tools(_ctx: ptr, st: *Studio, c: Clip) {
@@ -121,7 +125,7 @@ _bars(_ctx: ptr, st: *Studio, c: Clip, len: long, w: float, h: float, scale: flo
     while t <= upto {
         x = (t - c.start) * scale
         a = 0.10
-        if t % bar == 0 { a = 0.3  text_at(_ctx, x + 4.0, 7.0, "${t / bar + 1}", 7.75, paint.BOLD, 0xbdbdbd) }
+        if t % bar == 0 { a = 0.3  text_at(_ctx, x + 4.0, 9.5, "${t / bar + 1}", 7.75, paint.BOLD, 0xbdbdbd) }
         tint(_ctx, x, 0.0, 0.5, h, tokens.WHITE, a)
         t = t + beat
     }
@@ -131,13 +135,14 @@ _bars(_ctx: ptr, st: *Studio, c: Clip, len: long, w: float, h: float, scale: flo
 }
 _seek(st: *Studio, c: Clip, ticks: float) { long at = c.start + math.max_float(0.0, ticks) as long  studio.seek(st, at) }
 
+_once(c: Clip) -> Clip { k = c  k.rounds.on = false  return k }
 _lane(_ctx: ptr, st: *Studio, c: Clip, len: long, scale: float, w: float, h: float, hex: int) {
     p = st.doc.project
     s = studio.asset_sound(st, c.asset)
     wide = math.min_float(w, len * scale)
     wash(_ctx, 0.0, 0.0, wide, h, 0.0, hex, 0.10)
     if s.frames > 0 {
-        pk = wave_view.heard_peaks(p, c, s, 0, wide as int, scale)
+        pk = wave_view.heard_peaks(p, _once(c), s, 0, wide as int, scale)
         for (i = 0; i < pk.len; i++) { v = math.max_float(0.6, pk[i] * (h - 8.0))  tint(_ctx, i * 1.0, (h - v) / 2.0, 0.8, v, hex, 0.9) }
     }
     if c.warp.on { for t in warping.transients_in(st, c) { tint(_ctx, model.clip_ticks_at(p, c, t * 1.0) * scale, 0.0, 0.7, h, tokens.WHITE, 0.28) } }
@@ -194,6 +199,7 @@ _foot(_ctx: ptr, st: *Studio, c: Clip, len: long, hex: int) {
     _drag(_ctx, 200.0, "Clip gain", db, 0.1,
         |v: float| { studio.run(st, SetClipGain { clip: c.id, gain: math.min_float(taper.db_to_gain(6.0), taper.db_to_gain(v)) }) },
         |st_: *Studio| { return }, st)
+    loop_foot(_ctx, st, c.id, 440.0, hex)
     text_at(_ctx, 310.0, 11.0, "Tune", 10.0, paint.BOLD, tokens.BRIGHT)
     ink = hex
     if !warping.may_transpose(c) { ink = 0x6a6c72 }

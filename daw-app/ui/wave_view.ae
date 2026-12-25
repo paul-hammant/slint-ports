@@ -10,11 +10,25 @@ import core.model
 import core.model (Project, Clip)
 import soundkit.wav
 import soundkit.wav (Sound)
+import std.math
 
 // Of the units from `a` to `b` across, `scale` of them to a tick from its start.
 heard_peaks(p: *Project, c: Clip, s: Sound, a: int, b: int, scale: float) -> float[] {
     if b <= a { float[] none_ = []  return none_ }
     out = make([]float, b - a)
+    if c.rounds.on {
+        long whole = model.content_length(p, c)
+        for (i = a; i < b; i++) {
+            t = model.tick_in_round(c.rounds, i / scale, whole)
+            f = model.clip_source_at(p, c, t)
+            g = model.clip_source_at(p, c, math.min_float(whole * 1.0, t + 1.0 / scale))
+            long lo = math.min_float(f, g) as long
+            long hi = math.max_float(f, g) as long
+            one = wav.peaks(s, lo, hi - lo, 1)
+            out[i - a] = one[0]
+        }
+        return out
+    }
     f = model.clip_source_at(p, c, a / scale)
     for (i = a; i < b; i++) {
         g = model.clip_source_at(p, c, (i + 1) / scale)

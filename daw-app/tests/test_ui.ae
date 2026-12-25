@@ -1971,6 +1971,58 @@ main() {
             spec.assert_true(p.key_root == 4 && p.tracks[1].midi[0].notes[0].pitch == first + 2, "or the key alone")
         }
     }
+    spec.describe(fw, "a clip's loop") {
+        spec.it("fills a clip that is drawn out longer, by its corner or, once it goes round, its end") callback {
+            st = fresh()
+            t = show_timeline(st)
+            p = st.doc.project
+            studio.import_at(st, "/a/Beat.wav", 1, 0)          // a second: two beats
+            c = p.tracks[0].clips[0]
+            studio.set_hzoom(st, 0.4)
+            st.snap = 2
+            drag_to(t, "End of clip ${c.id}", 1920 * st.px_per_tick, 0.0)
+            spec.assert_eq_long(model.clip_length(p, p.tracks[0].clips[0]), 1920, "no longer than its file")
+            drag_to(t, "Loop clip ${c.id}", 3840 * st.px_per_tick, 0.0)
+            r = p.tracks[0].clips[0].rounds
+            spec.assert_true(r.on && r.end == 1920 && r.length == 1920 * 3, "but three times round")
+            spec.assert_str_eq(document.undo_label(st.doc), "Clip Loop", "one step")
+            drag_to(t, "End of clip ${c.id}", 0.0 - 1920 * st.px_per_tick, 0.0)
+            spec.assert_eq_long(model.clip_length(p, p.tracks[0].clips[0]), 1920 * 2, "and two")
+            press_right(t, "Clip Beat ${c.id}")
+            m = show_menu(st)
+            press(m, "Menu Goes round")
+            spec.assert_eq_long(model.clip_length(p, p.tracks[0].clips[0]), 1920, "or once")
+            press_right(t, "Clip Beat ${c.id}")
+            press(m, "Menu Goes round")
+            spec.assert_eq_long(model.clip_length(p, p.tracks[0].clips[0]), 1920 * 2, "and as before")
+        }
+        spec.it("is there in a new clip of notes, and set in its editor") callback {
+            st = fresh()
+            t = show_timeline(st)
+            g = show_bottom(st)
+            p = st.doc.project
+            studio.add_midi_clip(st, 2, 0)
+            id = st.clip
+            drag_to(t, "End of clip ${id}", 3840 * 3 * st.px_per_tick, 0.0)
+            spec.assert_true(p.tracks[1].midi[0].length == 3840 * 4 && p.tracks[1].midi[0].rounds.end == 3840, "a bar, four times")
+            spec.assert_true(has_touch(g, "Clip loop") && shows(g, "Length"), "seen over its ruler")
+            st.snap = 2                                      // quarters
+            _x, _y, w, _h = touch_box(g, "Clip loop")
+            drag_to(g, "End of clip loop", 0.0 - w / 2.0, 0.0)
+            spec.assert_eq_long(p.tracks[1].midi[0].rounds.end, 1920, "half of it")
+            drag_to(g, "Clip loop", w / 4.0, 0.0)
+            r = p.tracks[1].midi[0].rounds
+            spec.assert_true(r.start == 960 && r.end == 2880, "a beat on")
+            drag_to(g, "Loop Length", 16.0, 0.0)
+            spec.assert_eq_long(p.tracks[1].midi[0].rounds.end, 2880 + 1920, "two beats longer")
+            drag_to(g, "Loop Position", 0.0 - 80.0, 0.0)
+            spec.assert_eq_long(p.tracks[1].midi[0].rounds.start, 0, "as far back as it goes")
+            press(g, "Clip loops")
+            spec.assert_true(p.tracks[1].midi[0].length == 3840 && shows(g, "Plays once"), "once, to the loop's end")
+            press(g, "Clip loops")
+            spec.assert_eq_long(p.tracks[1].midi[0].length, 3840 * 4, "and as long as it was")
+        }
+    }
     spec.describe(fw, "a clip's patterns") {
         spec.it("are made, listed and played in place of its notes, and the notes had back") callback {
             st = fresh()

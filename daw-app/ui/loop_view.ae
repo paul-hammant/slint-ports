@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// loop_view.ae: a clip's loop in its editor: the bar over the ruler that is dragged, and the
+// switch and the numbers at the foot.
+
+exports ( loop_bar, loop_foot, toggle_loop )
+
+import core.command (SetRounds)
+import core.going_round
+import core.going_round (Going)
+import core.model
+import core.taper
+import scenekit.paint
+import scenekit.scene
+import scenekit.scene (element, tint, wash, text_at, touch_area, dragged, hovering)
+import std.math
+import ui.studio
+import ui.studio (Studio)
+import ui.tokens
+import ui.widgets (switch_)
+
+const HIGH: float = 4.5
+const END: float = 7.0
+
+_sets(st: *Studio, c: SetRounds) { studio.run(st, c) }
+toggle_loop(st: *Studio, clip: long) {
+    g, there = going_round.going(st.doc.project, clip)
+    if !there { return }
+    studio.end_gesture(st)
+    _sets(st, going_round.toggled(g))
+    studio.end_gesture(st)
+}
+
+// Over the ruler, at `y`; `scale` units to a tick.
+loop_bar(_ctx: ptr, st: *Studio, clip: long, y: float, scale: float, hex: int) {
+    g, there = going_round.going(st.doc.project, clip)
+    if !there || !g.rounds.on { return }
+    x = g.rounds.start * scale
+    long end = g.rounds.end
+    if !g.midi && end > g.content { end = g.content }
+    w = (end - g.rounds.start) * scale
+    ink = hex
+    if hovering(_ctx, "Clip loop") { ink = paint.mix(0xffffff, hex, 0.2) }
+    wash(_ctx, x, y, w, HIGH, 3.0, ink, 0.85)
+    element(_ctx, x, y - 1.0, w, HIGH + 3.0) { touch_area("Clip loop") { dragged() callback |phase: int, px: float, _y: float| { _drag(st, g, scale, phase, px, 0) } } }
+    if w < END * 3.0 { return }
+    element(_ctx, x, y - 1.0, END, HIGH + 3.0) { touch_area("Start of clip loop") { dragged() callback |phase: int, px: float, _y: float| { _drag(st, g, scale, phase, px, -1) } } }
+    element(_ctx, x + w - END, y - 1.0, END, HIGH + 3.0) { touch_area("End of clip loop") { dragged() callback |phase: int, px: float, _y: float| { _drag(st, g, scale, phase, px, 1) } } }
+}
+
+// `side` is which end is had, 0 for all of it; `g` is the loop as it was then.
+_drag(st: *Studio, g: Going, scale: float, phase: int, px: float, side: int) {
+    if phase == scene.DRAG_START { st.grab_x = px  st.loop_scale = scale  studio.end_gesture(st)  return }
+    long by = ((px - st.grab_x) / scale) as long
+    long a = g.rounds.start
+    long b = g.rounds.end
+    if side <= 0 { a = studio.snap_to(st, a + by) }
+    if side > 0 { b = studio.snap_to(st, b + by) }
+    if side == 0 { b = a + g.rounds.end - g.rounds.start }
+    c = going_round.ranged(g, a, b, side == 0)
+    if phase == scene.DRAG_END { st.loop_scale = 0.0 }
+    _sets(st, c)
+    if phase == scene.DRAG_END { studio.end_gesture(st) }
+}
+
+// "Loop", its switch, and while it is on where it is and how long, in beats, to be dragged.
+loop_foot(_ctx: ptr, st: *Studio, clip: long, x: float, hex: int) {
+    g, there = going_round.going(st.doc.project, clip)
+    if !there { return }
+    text_at(_ctx, x, 11.0, "Loop", 10.0, paint.BOLD, tokens.BRIGHT)
+    switch_(_ctx, x + 32.0, 5.5, g.rounds.on, hex, "Clip loops") callback { toggle_loop(st, clip) }
+    if !g.rounds.on { text_at(_ctx, x, 27.0, "Plays once", 9.75, paint.REGULAR, 0x6c6e74)  return }
+    long beat = model.ticks_per_beat(st.doc.project)
+    _number(_ctx, st, g, x, "Position", _beats(g.rounds.start, beat), 40.0, hex, beat, true)
+    _number(_ctx, st, g, x + 72.0, "Length", _beats(g.rounds.end - g.rounds.start, beat), 34.0, hex, beat, false)
+}
+_beats(t: long, beat: long) -> string { if t % beat == 0 { return "${t / beat}" } return taper.fixed(t * 1.0 / beat, 2) }
+
+_number(_ctx: ptr, st: *Studio, g: Going, x: float, name: string, value: string, gap: float, hex: int, beat: long, moves: bool) {
+    text_at(_ctx, x, 27.0, name, 9.75, paint.REGULAR, 0x8a8b90)
+    text_at(_ctx, x + gap, 27.0, value, 10.0, paint.BOLD, hex)
+    element(_ctx, x, 18.0, 68.0, 18.0) {
+        touch_area("Loop ${name}") {
+            dragged() callback |phase: int, px: float, py: float| {
+                if phase == scene.DRAG_START { st.grab_x = px - py  studio.end_gesture(st)  return }
+                long by = math.floor((px - py - st.grab_x) / 8.0 + 0.5) as long * beat
+                r = g.rounds
+                if moves { _sets(st, going_round.ranged(g, r.start + by, r.end + by, true)) } else { _sets(st, going_round.ranged(g, r.start, r.end + by, false)) }
+                if phase == scene.DRAG_END { studio.end_gesture(st) }
+            }
+        }
+    }
+}

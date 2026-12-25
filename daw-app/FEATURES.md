@@ -8,6 +8,9 @@ And how, where it is not plain from the window. Back to [the README](README.md).
   duplicated, cut, copied, pasted and silenced, several at once if you like (Shift-click them, or
   draw a box over an empty part of the lanes; Alt-drag copies); markers, named, coloured, reordered and copied, which take
   the clips and automation under them along when that is set; loop, snapping, zoom.
+- Clips that go round, of notes or of sound: drag the top of a clip's end to fill as much as
+  you like, or set the loop in its editor, over its ruler or at its foot. A new clip of notes
+  does from the start. One that goes round and is warped is not split, nor is it in the original.
 - The Marquee tool, beside the pencil: drag a stretch of time across tracks, clips and all, and
   cut, copy, duplicate, split, loop or delete just that. `Ctrl+L` loops what is selected.
 - Consolidate (`Ctrl+J`) makes clips one, notes as notes and sound as a new file; Bounce
@@ -129,7 +132,7 @@ And how, where it is not plain from the window. Back to [the README](README.md).
 
 ## Not ported
 
-- Timeline: clips looped; Smart Fill's description of a part, which is the
+- Timeline: Smart Fill's description of a part, which is the
   assistant's to write.
 - Clips of notes: scales, and the drums' step sequencer and grooves; notes painted.
 - Playing the computer's own keys as a keyboard, for which see [`GAPS.md`](../GAPS.md); MIDI on other than Linux.

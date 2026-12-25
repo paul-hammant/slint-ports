@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// going_round.ae: the edits of a clip's loop, for a clip of notes or of sound alike.
+
+exports ( Going, going, toggled, extended, ranged )
+
+import core.command (SetRounds)
+import core.model
+import core.model (Project, Rounds)
+
+const LEAST: long = 240              // a loop that is set here is at least a sixteenth
+
+// How a clip goes round, or would; what it plays once, which a loop of sound cannot go
+// past; and how long it is now.
+struct Going { clip: long  midi: bool  rounds: Rounds  content: long  length: long }
+going(p: *Project, clip: long) -> (Going, bool) {
+    i, j = model.find_clip(p, clip)
+    if i >= 0 {
+        c = p.tracks[i].clips[j]
+        return Going { clip: clip, midi: false, rounds: c.rounds, content: model.content_length(p, c), length: model.clip_length(p, c) }, true
+    }
+    i, j = model.find_midi(p, clip)
+    if i < 0 { return Going { clip: 0 }, false }
+    m = p.tracks[i].midi[j]
+    return Going { clip: clip, midi: true, rounds: m.rounds, content: m.length, length: m.length }, true
+}
+
+// On: as it was set before, where that still fits, or else the whole of the clip.
+_on(g: Going) -> Rounds {
+    r = g.rounds
+    long end = r.end
+    if !g.midi && end > g.content { end = g.content }
+    if !r.there || end - r.start <= LEAST {
+        w = model.goes_round(g.content)
+        if !g.midi { w.length = g.content }
+        return w
+    }
+    long length = r.length
+    if g.midi { length = 0 } else if length <= 0 { length = g.content }
+    return Rounds { there: true, on: true, start: r.start, end: end, length: length }
+}
+
+// Off, a clip plays once: of notes, to the end of the loop, and it is known how long it was.
+toggled(g: Going) -> SetRounds {
+    r = g.rounds
+    if r.on {
+        r.on = false
+        if !g.midi { return SetRounds { clip: g.clip, rounds: r, length: 0 } }
+        r.length = 0
+        if g.length > r.end { r.length = g.length }
+        return SetRounds { clip: g.clip, rounds: r, length: r.end }
+    }
+    long length = g.length
+    if g.midi && r.length > length { length = r.length }
+    return SetRounds { clip: g.clip, rounds: _on(g), length: length }
+}
+
+// As long as that, going round to fill it.
+extended(g: Going, length: long) -> SetRounds {
+    r = g.rounds
+    if !r.on { r = _on(g) }
+    long to = length
+    if to < LEAST { to = LEAST }
+    if !g.midi { r.length = to }
+    return SetRounds { clip: g.clip, rounds: r, length: to }
+}
+
+// Round those of its ticks. `whole` moves it as it is, up to the ends of what there is.
+ranged(g: Going, start: long, end: long, whole: bool) -> SetRounds {
+    r = g.rounds
+    long a = start
+    long b = end
+    if a < 0 { if whole { b = b - a }  a = 0 }
+    if !g.midi && b > g.content { if whole { a = a - (b - g.content)  if a < 0 { a = 0 } }  b = g.content }
+    if b - a < LEAST { if start != r.start && !whole { a = b - LEAST } else { b = a + LEAST } }
+    if a < 0 { a = 0  b = LEAST }
+    r.start = a
+    r.end = b
+    return SetRounds { clip: g.clip, rounds: r, length: g.length }
+}

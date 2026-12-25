@@ -15,8 +15,10 @@ import core.model
 import core.model (MidiClip, Note)
 import core.notes
 import core.taper
+import std.math
 import ui.clip_sound (clip_sound)
 import ui.icons
+import ui.loop_view (loop_bar, loop_foot)
 import ui.shape_rack (shape_shown, shape_tools, curve_layer)
 import ui.studio
 import ui.studio (Studio)
@@ -56,8 +58,12 @@ piano_roll(_ctx: ptr, st: *Studio) {
     if shape_shown(st, m) { shape_tools(_ctx, st, m, 270.0, hex) }
     tint(_ctx, 0.0, 26.5, w, 0.5, tokens.SEPARATOR, 1.0)
     grid_h = h - GRID_Y - FOOT_H - VEL_H
-    scale = (w - GRID_X) / m.length
-    _bars(_ctx, st, m, w, scale)
+    long shown = _shown(st, m)
+    scale = (w - GRID_X) / shown
+    // While its loop is dragged the view holds still.
+    if st.loop_scale > 0.0 { scale = st.loop_scale }
+    _bars(_ctx, st, shown, scale)
+    element(_ctx, GRID_X, 27.0, w - GRID_X, 14.0) { loop_bar(st, m.id, 0.5, scale, hex) }
     clipped(_ctx, 0.0, GRID_Y, w, grid_h) callback |box: ptr| {
         _grid(box, st, m, scale, grid_h, hex)
         if shape_shown(st, m) { within(box) { element(GRID_X, 0.0, w - GRID_X, grid_h) { curve_layer(st, m, scale * model.PPQ, w - GRID_X, grid_h) } } }
@@ -68,13 +74,26 @@ piano_roll(_ctx: ptr, st: *Studio) {
     element(_ctx, 0.0, h - FOOT_H, w, FOOT_H) { _foot(st, m, hex) }
 }
 
-_bars(_ctx: ptr, st: *Studio, m: MidiClip, w: float, scale: float) {
+// As much of it as is edited: one that goes round, to the end of its notes and its loop and a
+// bar more if it is as long as that.
+_shown(st: *Studio, m: MidiClip) -> long {
+    if !m.rounds.on { return m.length }
+    long bar = model.ticks_per_bar(st.doc.project)
+    long end = m.rounds.end
+    for n in m.notes { if n.start < m.length && n.start + 1 > end { end = n.start + 1 } }
+    end = (end + bar - 1) / bar * bar
+    if end < m.length { end = end + bar }
+    if end > m.length && m.rounds.end <= m.length { end = m.length }
+    return end
+}
+
+_bars(_ctx: ptr, st: *Studio, shown: long, scale: float) {
     p = st.doc.project
     long bar = model.ticks_per_bar(p)
     long t = 0
-    while t < m.length {
+    while t < shown {
         x = GRID_X + t * scale
-        text_at(_ctx, x + 4.0, 34.0, "${t / bar + 1}", 7.75, paint.BOLD, 0xbdbdbd)
+        text_at(_ctx, x + 4.0, 37.0, "${t / bar + 1}", 7.75, paint.BOLD, 0xbdbdbd)
         t = t + bar
     }
 }
@@ -110,8 +129,9 @@ _grid(_ctx: ptr, st: *Studio, m: MidiClip, scale: float, h: float, hex: int) {
             if pitch % 12 == 0 { text_at(_ctx, 34.0, y + ROW / 2.0, "C${pitch / 12 - 1}", 7.0, paint.BOLD, 0x505157 | tokens.KEEP) }
         }
     }
+    long shown = _shown(st, m)
     long t = 0
-    while t < m.length {
+    while t < shown {
         a = 0.05
         if t % beat == 0 { a = 0.12 }
         if t % bar == 0 { a = 0.3 }
@@ -146,7 +166,14 @@ _grid(_ctx: ptr, st: *Studio, m: MidiClip, scale: float, h: float, hex: int) {
         }
     }
     for n in m.notes { if n.start < m.length { _note(_ctx, st, m, n, scale, top, step, hex) } }
-    x = GRID_X + (studio.playhead(st) - m.start) * scale
+    if m.rounds.on {
+        // What is outside the loop is not heard again, and after it not at all.
+        tint(_ctx, GRID_X, 0.0, m.rounds.start * scale, h, 0x000000, 0.12)
+        tint(_ctx, GRID_X + m.rounds.end * scale, 0.0, math.max_float(0.0, w - GRID_X - m.rounds.end * scale), h, 0x000000, 0.35)
+    }
+    at = (studio.playhead(st) - m.start) * 1.0
+    if at < m.length { at = model.tick_in_round(m.rounds, at, m.length) }
+    x = GRID_X + at * scale
     if x >= GRID_X && x < w { tint(_ctx, x, 0.0, 1.0, h, tokens.WHITE, 0.7) }
 }
 
@@ -244,6 +271,7 @@ _foot(_ctx: ptr, st: *Studio, m: MidiClip, hex: int) {
     _pair(_ctx, 86.0, "End", taper.bar_text(m.start + m.length, beat, p.sig_num), 24.0, hex)
     text_at(_ctx, 173.5, 11.0, "Notes", 10.0, paint.BOLD, tokens.BRIGHT)
     _pair(_ctx, 173.5, "Count", "${m.notes.len}", 32.0, hex)
+    loop_foot(_ctx, st, m.id, 592.0, hex)
     text_at(_ctx, 260.0, 11.0, "Quantize", 10.0, paint.BOLD, tokens.BRIGHT)
     _pair(_ctx, 260.0, "Grid", studio.snap_text(st), 25.0, hex)
     _pair(_ctx, 330.0, "Amount", "${(st.quantize * 100.0 + 0.5) as int}%", 43.0, hex)
