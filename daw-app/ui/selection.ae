@@ -6,7 +6,7 @@
 // copied, pasted, copied beside itself, deleted. And each edit of a marker, which takes the
 // clips under it along when the settings say that it does.
 
-exports ( cut, copy, paste, paste_at, duplicate, remove, silence, shift_track, take_clips, carry_clips, drop_clips, marked, choose_marker, edit_marker, new_marker, copy_marker, cut_marker, paste_marker, duplicate_marker, remove_marker, clear_markers, name_marker, color_marker )
+exports ( cut, copy, paste, paste_at, duplicate, remove, split, loop, silence, shift_track, take_clips, carry_clips, drop_clips, marked, choose_marker, edit_marker, new_marker, copy_marker, cut_marker, paste_marker, duplicate_marker, remove_marker, clear_markers, name_marker, color_marker )
 
 import core.command
 import core.clips
@@ -18,6 +18,7 @@ import core.model
 import core.model (TrackKind, Section)
 import std.string
 import ui.studio
+import ui.tools
 import ui.studio (Studio)
 
 // ── Whichever it is ────────────────────────────────────────────────────────
@@ -28,8 +29,9 @@ marked(st: *Studio) -> long {
     return st.marks.chosen
 }
 
-copy(st: *Studio) { id = marked(st)  if id > 0 { copy_marker(st, id) } else { _copy_clips(st) } }
+copy(st: *Studio) { if tools.has_range(st) { tools.copy_range(st)  return }  id = marked(st)  if id > 0 { copy_marker(st, id) } else { _copy_clips(st) } }
 cut(st: *Studio) {
+    if tools.has_range(st) { tools.cut_range(st)  return }
     id = marked(st)
     if id > 0 { cut_marker(st, id) } else if _copy_clips(st) { studio.delete_selected(st) }
 }
@@ -38,17 +40,39 @@ paste(st: *Studio) {
     id = marked(st)
     if id > 0 && st.marks.content != null { paste_marker(st, id) } else {
         long beat = (studio.playhead(st) + model.PPQ / 2) / model.PPQ * model.PPQ
-        paste_at(st, st.track, beat)
+        if st.held_from >= 0 { _lay(st, st.held, beat - st.held_from, "Paste") } else { paste_at(st, st.track, beat) }
     }
 }
 duplicate(st: *Studio) {
+    if tools.has_range(st) { tools.duplicate_range(st)  return }
     id = marked(st)
     if id > 0 { duplicate_marker(st, id)  return }
     if st.clip == 0 { studio.duplicate_track(st, st.track)  return }
     those = _chosen(st)
     _lay(st, those, clips.span(st.doc.project, those), "Duplicate")
 }
-remove(st: *Studio) { id = marked(st)  if id > 0 { remove_marker(st, id) } else { studio.delete_selected(st) } }
+remove(st: *Studio) { if tools.has_range(st) { tools.delete_range(st)  return }  id = marked(st)  if id > 0 { remove_marker(st, id) } else { studio.delete_selected(st) } }
+
+// In two at the playhead; or what is marked, at its edges.
+split(st: *Studio) { if tools.has_range(st) { tools.split_range(st) } else { studio.split_at_playhead(st) } }
+
+// The loop round it; or on or off, when nothing is.
+loop(st: *Studio) {
+    p = st.doc.project
+    id = marked(st)
+    if tools.has_range(st) { tools.loop_range(st)  return }
+    if id > 0 {
+        i = model.find_section(p, id)
+        long at = model.section_start(p, i)
+        studio.loop_over(st, at, at + p.sections[i].length)
+        return
+    }
+    those = _chosen(st)
+    if those.len == 0 { studio.toggle_loop(st)  return }
+    long first = clips.start_of(those[0])
+    for a in those { if clips.start_of(a) < first { first = clips.start_of(a) } }
+    studio.loop_over(st, first, first + clips.span(p, those))
+}
 
 // ── Clips ──────────────────────────────────────────────────────────────────
 
@@ -58,6 +82,7 @@ _copy_clips(st: *Studio) -> bool {
     those = _chosen(st)
     if those.len == 0 { return false }
     st.held = those
+    st.held_from = -1
     return true
 }
 

@@ -19,6 +19,7 @@ import ui.selection
 import ui.session
 import ui.smart_fill (close_smart)
 import ui.studio
+import ui.tools
 import ui.studio (Studio)
 import ui.warping
 
@@ -62,7 +63,7 @@ pressed(st: *Studio, key: string, mods: int, mac: bool) -> bool {
         return true
     }
     if chord == "escape" { return _escape(st) }
-    i = keymap.action_for(st.keys, chord, st.track > 0, st.clip > 0 || selection.marked(st) > 0, st.asking.typing)
+    i = keymap.action_for(st.keys, chord, st.track > 0, st.clip > 0 || selection.marked(st) > 0 || tools.has_range(st), st.asking.typing)
     if i < 0 { return false }
     // The song waits while the settings are over it.
     if st.panel.shown && keymap.id_of(i) != "app.settings" { return false }
@@ -75,6 +76,7 @@ _escape(st: *Studio) -> bool {
     if menu.is_shown(st.menu) { studio.close_menu(st)  return true }
     if st.panel.shown { studio.open_settings(st, -1)  return true }
     if close_smart(st) { return true }
+    if tools.clear_range(st) { studio.changed(st)  return true }
     if st.opened != 0 { studio.open_device(st, 0)  return true }
     return false
 }
@@ -93,11 +95,11 @@ act(st: *Studio, i: int) {
     if id == "transport.play_pause" { session.stop_play(st) }
     if id == "transport.stop_return" { if desk.is_playing(st.desk) { session.stop_play(st) }  studio.rewind(st) }
     if id == "transport.record" { session.toggle_record(st) }
-    if id == "transport.loop_toggle" { studio.toggle_loop(st) }
+    if id == "transport.loop_toggle" { selection.loop(st) }
     if id == "transport.tap_tempo" { studio.tap_tempo(st) }
     if id == "edit.undo" { studio.undo(st) }
     if id == "edit.redo" { studio.redo(st) }
-    if id == "clip.split_at_marker" { studio.split_at_playhead(st) }
+    if id == "clip.split_at_marker" { selection.split(st) }
     if id == "clip.reverse" { t, k = model.find_clip(st.doc.project, st.clip)  if t >= 0 { warping.toggle_reverse(st, st.doc.project.tracks[t].clips[k]) } }
     if id == "clip.duplicate" || id == "track.duplicate" { selection.duplicate(st) }
     if id == "clip.insert_midi" { studio.add_midi_clip(st, st.track, studio.snap_to(st, studio.playhead(st))) }
@@ -105,7 +107,9 @@ act(st: *Studio, i: int) {
     if id == "clip.cut" { selection.cut(st) }
     if id == "edit.copy" { selection.copy(st) }
     if id == "edit.paste" { selection.paste(st) }
-    if id == "tool.scissors" { st.tool = 1 - st.tool  studio.changed(st) }
+    if id == "tool.scissors" { tools.toggle_scissors(st) }
+    if id == "tool.select_selector" { tools.set_tool(st, studio.SELECTOR) }
+    if id == "tool.select_marquee" { tools.set_tool(st, studio.MARQUEE) }
     if id == "track.group" { studio.group_selected(st) }
     if id == "track.ungroup" { studio.ungroup_selected(st) }
     if id == "track.add_instrument" { studio.add_instrument_track(st) }

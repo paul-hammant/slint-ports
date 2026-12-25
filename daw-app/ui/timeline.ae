@@ -42,6 +42,7 @@ import ui.smart_fill (mark_drag, marked_range, fill_box, toggle_smart)
 import ui.studio
 import ui.studio (Studio)
 import ui.tokens
+import ui.tools (tool_icon, tool_menu, range_layer)
 import ui.wave_view
 import ui.widgets
 import ui.widgets (panel, icon_button, pill, knob, track_button, volume_slider, zoom_slider)
@@ -97,12 +98,13 @@ _header_row(_ctx: ptr, st: *Studio, w: float) {
         st.auto.draw = !st.auto.draw
         studio.changed(st)
     }
-    cut = st.tool == 1
-    icon_button(_ctx, right, 3.5, 20.0, icons.SCISSORS, 12.0, 1.2, 0x8e8f93, cut, "Scissors") callback {
-        st.tool = 1 - st.tool
-        studio.changed(st)
+    element(_ctx, right, 4.0, 30.0, 20.0) {
+        path_icon(tool_icon(st.tool), 2.0, 4.0, 12.0, 1.2, 0xe5e5e8)
+        path_icon(icons.CHEVRON_DOWN, 17.0, 5.0, 10.0, 1.3, 0x8e8f93)
+        mx, my = menu.window_xy(0.0, 22.0)
+        touch_area("Edit tool") { clicked() callback { tool_menu(st, mx, my) } }
     }
-    path_icon(_ctx, icons.V_RESIZE, right + 30.0, 7.0, 13.0, 1.1, 0x727377)
+    path_icon(_ctx, icons.V_RESIZE, right + 32.0, 7.0, 13.0, 1.1, 0x727377)
     zoom_slider(_ctx, right + 48.0, 4.5, 68.0, (st.row_h - 17.0) / 133.0, "Track height") callback |v: float| { studio.set_vzoom(st, v) }
     path_icon(_ctx, icons.H_RESIZE, right + 124.0, 7.0, 13.0, 1.1, 0x727377)
     zoom_slider(_ctx, right + 142.0, 4.5, 68.0, _cube_root(st.px_per_tick / 0.25), "Timeline zoom") callback |v: float| { studio.set_hzoom(st, v) }
@@ -199,6 +201,7 @@ _lanes(_ctx: ptr, st: *Studio) {
             }
             _ghosts(st)
             _box(st)
+            range_layer(st, w, st.lanes_h) callback |dx: float, dy: float| { _wheel(st, dx, dy) }
             marked_range(st)
             if st.auto.shown { lanes.track_rows(st, w) }
         }
@@ -468,7 +471,7 @@ _drag_clip(st: *Studio, id: long, track: long, start: long, phase: int, px: floa
         st.grab_track = track
         st.grab_y = py
         st.grabbed = false
-        if st.tool == 1 { studio.split_at(st, id, studio.snap_to(st, start + (px / st.px_per_tick) as long))  return }
+        if st.tool == studio.SCISSORS { studio.split_at(st, id, studio.snap_to(st, start + (px / st.px_per_tick) as long))  return }
         if (mods & 1) != 0 { studio.toggle_clip(st, id)  return }
         studio.focus_clip(st, id)
         selection.take_clips(st)
@@ -777,7 +780,7 @@ _clip_menu(st: *Studio, id: long, disabled: bool, x: float, y: float) {
         if i == 6 { selection.cut(st) }
         if i == 7 { selection.copy(st) }
         if i == 8 { selection.paste(st) }
-        if i == 0 { studio.split_at_playhead(st) }
+        if i == 0 { selection.split(st) }
         if i == 1 { selection.duplicate(st) }
         if i == 2 { selection.silence(st) }
         if i == 3 { studio.delete_selected(st) }

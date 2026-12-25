@@ -8,6 +8,8 @@ And how, where it is not plain from the window. Back to [the README](README.md).
   duplicated, cut, copied, pasted and silenced, several at once if you like (Shift-click them, or
   draw a box over an empty part of the lanes; Alt-drag copies); markers, named, coloured, reordered and copied, which take
   the clips and automation under them along when that is set; loop, snapping, zoom.
+- The Marquee tool, beside the pencil: drag a stretch of time across tracks, clips and all, and
+  cut, copy, duplicate, split, loop or delete just that. `Ctrl+L` loops what is selected.
 - Smart Fill: while it is on, drag over a gap in a track to fill it with chords, a bass, a
   lead or an arp in the feel of a genre, in the song's key and note for note as the original
   has them (`core/library.ae`); or to record into it, round and round if you like.
@@ -116,7 +118,7 @@ And how, where it is not plain from the window. Back to [the README](README.md).
 
 ## Not ported
 
-- Timeline: the marquee tool; clips looped, joined, or bounced to sound, and tracks bounced; Smart Fill's description of a part, which is the
+- Timeline: clips looped, joined, or bounced to sound, and tracks bounced; Smart Fill's description of a part, which is the
   assistant's to write.
 - Clips of notes: the Patterns, Shape and Scale tabs, and the drums' step sequencer; notes
   painted; a new key taking the notes with it.

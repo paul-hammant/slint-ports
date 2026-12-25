@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// tools.ae: what the pointer does on the timeline: it selects, it marks a stretch of time
+// across tracks (the Marquee tool), or it cuts. And what the keys do with what is marked.
+
+exports (
+    TOOLS, set_tool, toggle_scissors, tool_icon, tool_menu, range_layer, has_range, clear_range,
+    copy_range, cut_range, delete_range, duplicate_range, split_range, loop_range
+)
+
+import core.command (Command)
+import core.model
+import core.ranges
+import core.ranges (Range)
+import scenekit.menu
+import scenekit.menu (MenuItem)
+import scenekit.scene
+import scenekit.scene (element, wash, bordered, touch_area, dragged, right_clicked, scrolled)
+import ui.icons
+import ui.studio
+import ui.studio (Studio)
+import ui.tokens
+
+const TOOLS[] = ["Selector", "Marquee tool", "Scissors"]
+
+tool_icon(tool: int) -> string {
+    if tool == studio.MARQUEE { return icons.PLUS }
+    if tool == studio.SCISSORS { return icons.SCISSORS }
+    return icons.CURSOR
+}
+
+// The mark goes with its tool.
+set_tool(st: *Studio, tool: int) {
+    if tool != st.tool { st.tool_before = st.tool }
+    st.tool = tool
+    if tool != studio.MARQUEE { clear_range(st) }
+    studio.changed(st)
+}
+// And back to the one before.
+toggle_scissors(st: *Studio) {
+    if st.tool != studio.SCISSORS { set_tool(st, studio.SCISSORS)  return }
+    before = st.tool_before
+    if before == studio.SCISSORS { before = studio.SELECTOR }
+    set_tool(st, before)
+}
+
+tool_menu(st: *Studio, x: float, y: float) {
+    MenuItem[] m = []
+    for (i = 0; i < TOOLS.len; i++) { keys = ""  if i == studio.SCISSORS { keys = "T" }  m.push(menu.item(i, TOOLS[i], keys, i == st.tool)) }
+    studio.open_menu(st, m, x, y) callback |i: int| { set_tool(st, i) }
+}
+
+// ── The mark ───────────────────────────────────────────────────────────────
+
+has_range(st: *Studio) -> bool { return !ranges.is_empty(st.range) }
+// Whether there was one.
+clear_range(st: *Studio) -> bool {
+    was = has_range(st)
+    long[] none_ = []
+    st.range = Range { start: 0, end: 0, tracks: none_ }
+    return was
+}
+
+// Over the lanes while the tool is in hand: it takes every press, on a clip or not. `wheel`
+// is |dx, dy|.
+range_layer(_ctx: ptr, st: *Studio, w: float, h: float, wheel: @keep fn) {
+    r = st.range
+    if has_range(st) {
+        first = model.track_index(st.doc.project, r.tracks[0])
+        last = model.track_index(st.doc.project, r.tracks[r.tracks.len - 1])
+        if first >= 0 && last >= 0 {
+            x = studio.tick_to_x(st, r.start)
+            wide = (r.end - r.start) * st.px_per_tick
+            y = studio.row_top(st, first) - st.scroll_y
+            tall = studio.row_top(st, last) - st.scroll_y + st.row_h - 0.5 - y
+            wash(_ctx, x, y, wide, tall, 0.5, tokens.WHITE, 0.16)
+            bordered(_ctx, x, y, wide, tall, 0.5, 0.7, tokens.WHITE, 0.7)
+        }
+    }
+    if st.tool != studio.MARQUEE { return }
+    element(_ctx, 0.0, 0.0, w, h) {
+        mx, my = menu.window_xy(0.0, 0.0)
+        touch_area("Marquee") {
+            dragged() callback |phase: int, px: float, py: float| { _mark(st, phase, px, py) }
+            right_clicked() callback |x: float, y: float| { if has_range(st) { _range_menu(st, mx + x, my + y) } }
+            scrolled() callback |dx: float, dy: float| { call(wheel, dx, dy) }
+        }
+    }
+}
+
+_mark(st: *Studio, phase: int, px: float, py: float) {
+    p = st.doc.project
+    if p.tracks.len == 0 { return }
+    long at = studio.snap_to(st, studio.x_to_tick(st, px))
+    if at < 0 { at = 0 }
+    row = studio.row_at(st, py)
+    if row < 0 { row = p.tracks.len - 1  if py < 0.0 { row = 0 } }
+    if phase == scene.DRAG_START {
+        studio.select_track(st, p.tracks[row].id)
+        clear_range(st)
+        st.range_from = at
+        st.range_row = row
+        studio.seek(st, at)
+        return
+    }
+    long lo = st.range_from
+    long hi = at
+    if hi < lo { lo = at  hi = st.range_from }
+    a = st.range_row
+    b = row
+    if b < a { a = row  b = st.range_row }
+    long[] ids = []
+    for (i = a; i <= b && i < p.tracks.len; i++) { if studio.row_shown(st, i) { ids.push(p.tracks[i].id) } }
+    st.range = Range { start: lo, end: hi, tracks: ids }
+    if phase == scene.DRAG_END && hi > lo { studio.seek(st, lo) }
+    studio.changed(st)
+}
+
+_range_menu(st: *Studio, x: float, y: float) {
+    MenuItem[] m = []
+    m.push(menu.item(0, "Cut", "Ctrl+X", false))
+    m.push(menu.item(1, "Copy", "Ctrl+C", false))
+    m.push(menu.item(2, "Duplicate", "Ctrl+D", false))
+    m.push(menu.item(3, "Split at its edges", "Ctrl+E", false))
+    m.push(menu.item(4, "Loop", "Ctrl+L", false))
+    m.push(menu.rule())
+    m.push(menu.item(5, "Delete", "Del", false))
+    studio.open_menu(st, m, x, y) callback |i: int| {
+        if i == 0 { cut_range(st) }
+        if i == 1 { copy_range(st) }
+        if i == 2 { duplicate_range(st) }
+        if i == 3 { split_range(st) }
+        if i == 4 { loop_range(st) }
+        if i == 5 { delete_range(st) }
+    }
+}
+
+// ── With what is marked ────────────────────────────────────────────────────
+
+// To be pasted with its start at the playhead, each clip on its own track.
+copy_range(st: *Studio) -> bool {
+    those = ranges.copied(st.doc.project, st.range)
+    if those.len == 0 { return false }
+    st.held = those
+    st.held_from = st.range.start
+    return true
+}
+_do(st: *Studio, c: Command, some: bool) -> bool { return some && studio.run(st, c) }
+cut_range(st: *Studio) { if copy_range(st) { c, some = ranges.deleted(st.doc.project, st.range, "Cut Range")  _do(st, c, some) } }
+delete_range(st: *Studio) { c, some = ranges.deleted(st.doc.project, st.range, "Delete Range")  _do(st, c, some) }
+split_range(st: *Studio) { c, some = ranges.split(st.doc.project, st.range)  _do(st, c, some) }
+// The mark goes on to the copy, so that it can be done again.
+duplicate_range(st: *Studio) {
+    c, some = ranges.duplicated(st.doc.project, st.range)
+    if !_do(st, c, some) { return }
+    r = st.range
+    st.range = Range { start: r.end, end: r.end + r.end - r.start, tracks: r.tracks }
+    studio.changed(st)
+}
+loop_range(st: *Studio) { studio.loop_over(st, st.range.start, st.range.end) }

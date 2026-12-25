@@ -1,6 +1,6 @@
 // The components, built with no window over a real document. The world outside
 // is a mock Host: each test says what it answers and checks what it was asked.
-import core.command (SetTrackPan, AddClip, Flag)
+import core.command (SetTrackPan, AddClip, ResizeMidiClip, Flag)
 import core.demo
 import core.curves
 import core.curves (Dot)
@@ -51,6 +51,7 @@ import ui.keys (load_keys, pressed, act, record_key, clear_key, reset_keys, pick
 import ui.panel (settings_panel)
 import ui.selection
 import ui.studio
+import ui.tools
 import ui.studio (Studio, Host, Heard, Reeled)
 import ui.timeline (timeline)
 
@@ -446,9 +447,80 @@ main() {
             studio.set_hzoom(st, 0.3)
             studio.add_midi_clip(st, 2, 0)
             st.snap = 2
-            press(t, "Scissors")
+            m = show_menu(st)
+            press(t, "Edit tool")
+            press(m, "Menu Scissors")
             press(t, "Clip MIDI ${st.clip}")
             spec.assert_eq(st.doc.project.tracks[1].midi.len, 2, "two clips")
+        }
+        spec.it("marks a stretch of time across tracks, for the keys to deal with") callback {
+            st = fresh()
+            t = show_timeline(st)
+            m = show_menu(st)
+            p = st.doc.project
+            studio.add_track(st, TrackKind.Instrument)
+            third = p.tracks[2].id
+            for (i = 0; i < 4; i++) { studio.add_midi_clip(st, 2, 3840 * i)  studio.add_midi_clip(st, third, 3840 * i) }
+            press(t, "Edit tool")
+            press(m, "Menu Marquee tool")
+            _x, y, _w, _h = touch_box(t, "Lane 2")
+            left, top, _w2, _h2 = touch_box(t, "Marquee")
+            bar = 3840 * st.px_per_tick
+            pointer_down(t, left + bar + 1.0, y + 5.0)
+            pointer_move(t, left + bar * 3.0 + 1.0, y + st.row_h + 5.0)
+            pointer_up(t, left + bar * 3.0 + 1.0, y + st.row_h + 5.0)
+            spec.assert_true(tools.has_range(st) && st.range.start == 3840 && st.range.end == 3840 * 3 && st.range.tracks.len == 2, "over the clips")
+            pressed(st, "l", 2, false)
+            spec.assert_true(p.loop_on && p.loop_start == 3840 && p.loop_end == 3840 * 3, "looped")
+            pressed(st, "d", 2, false)
+            spec.assert_true(p.tracks[1].midi.len == 6 && p.tracks[2].midi.len == 6 && st.range.start == 3840 * 3, "laid again, and marked there")
+            pressed(st, "Delete", 0, false)
+            spec.assert_eq(p.tracks[1].midi.len, 3, "deleted: the copies, and what they were on")
+            studio.undo(st)
+            pressed(st, "x", 2, false)
+            spec.assert_str_eq(document.undo_label(st.doc), "Cut Range", "cut")
+            pressed(st, "Escape", 0, false)
+            spec.assert_false(tools.has_range(st), "Escape takes the mark away")
+            studio.seek(st, 3840 * 20)
+            pressed(st, "v", 2, false)
+            ms = p.tracks[1].midi
+            spec.assert_true(ms.len == 6 && ms[5].start >= 3840 * 20 && studio.chosen_clips(st).len == 6, "and pasted at the playhead, each on its track")
+            pressed(st, "t", 0, false)
+            spec.assert_true(st.tool == studio.SCISSORS, "T is for the scissors")
+            pressed(st, "t", 0, false)
+            spec.assert_true(st.tool == studio.MARQUEE, "and back")
+        }
+        spec.it("cuts clips at the edges of what is marked, by its menu") callback {
+            st = fresh()
+            t = show_timeline(st)
+            m = show_menu(st)
+            studio.add_midi_clip(st, 2, 0)
+            studio.run(st, ResizeMidiClip { clip: st.clip, start: 0, length: 3840 * 4 })
+            tools.set_tool(st, studio.MARQUEE)
+            _x, y, _w, _h = touch_box(t, "Lane 2")
+            left, _t, _w2, _h2 = touch_box(t, "Marquee")
+            bar = 3840 * st.px_per_tick
+            pointer_down(t, left + bar * 3.0 + 1.0, y + 5.0)
+            pointer_move(t, left + bar + 1.0, y + 5.0)
+            pointer_up(t, left + bar + 1.0, y + 5.0)
+            press_right(t, "Marquee")
+            press(m, "Menu Split at its edges")
+            spec.assert_eq(st.doc.project.tracks[1].midi.len, 3, "in three")
+            tools.set_tool(st, studio.SELECTOR)
+            spec.assert_false(tools.has_range(st) || has_touch(t, "Marquee"), "the mark goes with its tool")
+        }
+        spec.it("loops clips, or a marker, when they are chosen") callback {
+            st = fresh()
+            p = st.doc.project
+            studio.add_midi_clip(st, 2, 3840 * 2)
+            pressed(st, "l", 2, false)
+            spec.assert_true(p.loop_on && p.loop_start == 3840 * 2 && p.loop_end == 3840 * 3, "a clip")
+            selection.new_marker(st, -1)
+            pressed(st, "l", 2, false)
+            spec.assert_true(p.loop_start == 0 && p.loop_end == 3840 * 8, "a marker")
+            studio.select_track(st, 1)
+            pressed(st, "l", 2, false)
+            spec.assert_false(p.loop_on, "or off, with neither")
         }
         spec.it("pulls a clip's fades by the squares it shows when chosen") callback {
             st = fresh()

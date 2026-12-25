@@ -9,11 +9,11 @@
 // Everything outside the window (files, dialogs, the clock) is behind Host.
 
 exports (
-    Kept, Studio, Host, Heard, Reeled, new_studio, watch, changed, moved,
+    Kept, Studio, SELECTOR, MARQUEE, SCISSORS, Host, Heard, Reeled, new_studio, watch, changed, moved,
     run, undo, redo, end_gesture, say,
     select_track, select_clip, chosen_clips, is_chosen, choose_clips, toggle_clip, focus_clip, clear_clips, duplicate_track, selected_track, set_gain, set_flag, toggle_flag, add_track, add_instrument_track, delete_selected,
     split_at, split_at_playhead, add_midi_clip, set_send_level, add_return, group_selected, ungroup_selected, set_output, move_track, row_shown, is_folded, toggle_fold, add_device,
-    set_param, set_param_norm, set_params, link, unlink, set_link, link_new, said_by, load_preset, step_preset, listen_to, may_listen, page_of, turn_page, band_of, turn_band, laid_out, Laid, layer_of, turn_layer, read_file, make_halves, transients_found, tempo_found, hunt_on, modifiers, Pull, Pulling, view_of, open_settings, open_device, move_window, measured, toggle_play, rewind, seek, playhead, tap_tempo, tempo_drag, toggle_loop,
+    set_param, set_param_norm, set_params, link, unlink, set_link, link_new, said_by, load_preset, step_preset, listen_to, may_listen, page_of, turn_page, band_of, turn_band, laid_out, Laid, layer_of, turn_layer, read_file, make_halves, transients_found, tempo_found, hunt_on, modifiers, Pull, Pulling, view_of, open_settings, open_device, move_window, measured, toggle_play, rewind, seek, playhead, tap_tempo, tempo_drag, toggle_loop, loop_over,
     open_menu, close_menu, ask, answer, cancel_ask, rename_track, edit_tempo,
     new_song, open_song, open_from, open_last, keep_prefs, open_live, save_song, save_as, import_audio, import_at, export_mix, export_stems, export_live, wav_of, mp3_of, export_midi, adopt, title,
     track_now, master_now, bpm_now,  is_automated, put_lane, automate, power_lane, toggle_arm_lanes, toggle_lanes, keep_writing, master_h, open_extras, EXTRA_H,
@@ -65,6 +65,7 @@ import ui.auto (Auto, Doing)
 import ui.tokens
 import engine.desk (Desk)
 import core.prefs
+import core.ranges (Range)
 import core.presets
 import core.prefs (Prefs)
 import core.smf
@@ -227,7 +228,11 @@ struct Studio {
     snap: int
     lanes_w: float
     lanes_h: float
-    tool: int            // 0 select, 1 scissors
+    tool: int            // SELECTOR, MARQUEE or SCISSORS: see tools.ae
+    tool_before: int
+    range: Range         // what the marquee tool has marked, and where that began
+    range_from: long
+    range_row: int
     // The piano roll's view
     roll_scroll: float
     drawn: Note          // the note being drawn
@@ -270,6 +275,8 @@ struct Studio {
     fill: *Fill
     many: *Many
     held: Item[]         // clips that were cut or copied
+    held_from: long      // the tick that goes to the playhead when they are all pasted where
+                         // they were, as a range is; -1 for the first of them, on any track
     panel: *Panel
     keys: *Keymap        // see keys.ae
     prefs: *Prefs
@@ -290,6 +297,9 @@ struct Studio {
 }
 
 // The original opens at its tallest, 74.8; this shows the demo's five tracks.
+const SELECTOR: int = 0
+const MARQUEE: int = 1
+const SCISSORS: int = 2
 const START_ROW: float = 58.0
 const SNAP_COUNT: int = 6
 const SNAPS[] = [3840, 1920, 960, 480, 240, 0]
@@ -980,6 +990,14 @@ toggle_loop(st: *Studio) {
     run(st, SetLoop { on: !p.loop_on, start: p.loop_start, end: p.loop_end })
 }
 
+// That stretch, round and round.
+loop_over(st: *Studio, start: long, end: long) {
+    p = st.doc.project
+    if end <= start || p.loop_on && p.loop_start == start && p.loop_end == end { return }
+    end_gesture(st)
+    run(st, SetLoop { on: true, start: start, end: end })
+}
+
 // Two taps or more set the tempo to their average; a pause starts again.
 tap_tempo(st: *Studio) {
     long t = now(st)
@@ -1198,6 +1216,8 @@ adopt(st: *Studio, p: @keep *Project, folder: string) {
     st.fill.open = false
     Item[] nothing_held = []
     st.held = nothing_held
+    long[] no_tracks = []
+    st.range = Range { start: 0, end: 0, tracks: no_tracks }
     clear_clips(st)
     st.track = 0
     st.paused = false
