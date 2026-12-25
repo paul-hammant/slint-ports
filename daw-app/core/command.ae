@@ -7,7 +7,7 @@
 // project. One that is refused has changed nothing.
 
 exports (
-    Command, AddTrack, RemoveTrack, RenameTrack, MoveTrack, SetTrackColor,
+    Command, AddTrack, RemoveTrack, ReplaceTrack, RenameTrack, MoveTrack, SetTrackColor,
     SetTrackGain, SetTrackPan, SetTrackTrim, SetTrackWidth, SetTrackMono, SetTrackFlag, SetTrackInput, SetTrackOutput,
     SetMasterGain, SetMasterMute, AddSection, RemoveSection, SetSection, MoveSection, AddAsset, RemoveAsset,
     AddClip, RemoveClip, MoveClip, TrimClip, SetClipEnabled, SetClipGain, SetClipTake, SetClipFades, SetClipWarp,
@@ -37,6 +37,7 @@ enum Flag { Mute, Solo, Arm, Monitor }
 
 struct AddTrack { index: int  track: Track }            // index -1: at the end of its kind
 struct RemoveTrack { track: long }
+struct ReplaceTrack { track: Track }                    // by the one of the same id
 struct RenameTrack { track: long  name: string }
 struct MoveTrack { track: long  index: int }
 struct SetTrackColor { track: long  color: int }
@@ -101,7 +102,7 @@ struct ClearSend { track: long  target: long }
 struct SetLane { track: long  target: Target  there: bool  lane: Lane  index: int  written: bool }
 struct Batch { label: string  commands: Command[] }
 
-type Command = AddTrack | RemoveTrack | RenameTrack | MoveTrack | SetTrackColor
+type Command = AddTrack | RemoveTrack | ReplaceTrack | RenameTrack | MoveTrack | SetTrackColor
     | SetTrackGain | SetTrackPan | SetTrackTrim | SetTrackWidth | SetTrackMono | SetTrackFlag | SetTrackInput | SetTrackOutput | SetMasterGain | SetMasterMute
     | AddSection | RemoveSection | SetSection | MoveSection | AddAsset | RemoveAsset
     | AddClip | RemoveClip | MoveClip | TrimClip | SetClipEnabled | SetClipGain | SetClipTake | SetClipFades | SetClipWarp
@@ -115,6 +116,7 @@ label(c: Command) -> string {
     return match c {
         AddTrack -> "Add Track"
         RemoveTrack -> "Delete Track"
+        ReplaceTrack -> "Replace Track"
         RenameTrack -> "Rename Track"
         MoveTrack -> "Move Track"
         SetTrackColor -> "Track Color Change"
@@ -242,6 +244,7 @@ apply(p: *Project, c: Command) -> Command! {
     match c {
         AddTrack -> { return _add_track(p, c) }
         RemoveTrack -> { return _remove_track(p, c) }
+        ReplaceTrack -> { return _replace_track(p, c) }
         RenameTrack -> { return _rename_track(p, c) }
         MoveTrack -> { return _move_track(p, c) }
         SetTrackColor -> { return _set_track_color(p, c) }
@@ -314,6 +317,16 @@ _add_track(p: *Project, c: AddTrack) -> Command! {
     _insert_track(p, at, t)
     _saw(p, t.id)
     return _done(RemoveTrack { track: t.id })
+}
+
+_replace_track(p: *Project, c: ReplaceTrack) -> Command! {
+    i = model.track_index(p, c.track.id)
+    if i < 0 { return _refused("no track ${c.track.id}") }
+    was = p.tracks[i]
+    // What plays into a bus would have nowhere to go.
+    if model.is_bus(was) || model.is_bus(c.track) { return _refused("only a track with clips is replaced") }
+    p.tracks[i] = c.track
+    return _done(ReplaceTrack { track: was })
 }
 
 _remove_track(p: *Project, c: RemoveTrack) -> Command! {

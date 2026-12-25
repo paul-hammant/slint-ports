@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// prints.ae: clips made into one of sound: which go together, the song to play for them, and
+// what the result becomes. Three sounds can be taken of them.
+
+exports (
+    Span, group, span_of, track_span, MATERIAL, BEFORE_STRIP, AS_HEARD, to_play, rings_on,
+    merged_name, merged_notes, bounce_track, bounced_in_place
+)
+
+import core.clips
+import core.clips (Item)
+import core.model
+import core.model (Project, Track, TrackKind, Clip, MidiClip, Device, Send, Lane, Note, What)
+import core.stems
+import std.string
+
+const MATERIAL: int = 0          // what is in the clips, as nothing on their track has touched it
+const BEFORE_STRIP: int = 1      // after its devices, for a track that has the same fader and pan
+const AS_HEARD: int = 2          // with those as well
+
+// Clips of a track, in the order they start in, and from where to where they are.
+struct Span { track: long  midi: bool  clips: Item[]  start: long  end: long }
+
+_heard(a: Item) -> bool { if a.midi { return !a.notes.disabled } return !a.sound.disabled }
+
+_sorted(those: Item[]) -> Item[] {
+    Item[] out = []
+    for a in those {
+        k = out.len
+        out.push(a)
+        while k > 0 { if clips.start_of(out[k - 1]) <= clips.start_of(a) { break }  out[k] = out[k - 1]  k = k - 1 }
+        out[k] = a
+    }
+    return out
+}
+// Of those that are on the first one's track; false for none.
+span_of(p: *Project, those: Item[]) -> (Span, bool) {
+    Item[] own = []
+    for a in those { if _heard(a) { if own.len == 0 { own.push(a) } else if own[0].track == a.track { own.push(a) } } }
+    if own.len == 0 { return Span { track: 0 }, false }
+    track = own[0].track
+    midi = own[0].midi
+    ordered = _sorted(own)
+    long lo = clips.start_of(ordered[0])
+    long hi = 0
+    for a in ordered { if clips.end_of(p, a) > hi { hi = clips.end_of(p, a) } }
+    return Span { track: track, midi: midi, clips: ordered, start: lo, end: hi }, hi > lo
+}
+
+_all_of(p: *Project, track: long) -> Item[] {
+    long[] ids = []
+    i = model.track_index(p, track)
+    if i >= 0 {
+        for c in p.tracks[i].clips { ids.push(c.id) }
+        for m in p.tracks[i].midi { ids.push(m.id) }
+    }
+    return clips.items(p, ids)
+}
+track_span(p: *Project, track: long) -> (Span, bool) { return span_of(p, _all_of(p, track)) }
+
+// Those, and every other on their track that overlaps them, or one that does, so that none
+// is left under the one they become. One that only touches is not joined.
+group(p: *Project, those: Item[]) -> (Span, bool) {
+    s, some = span_of(p, those)
+    if !some { return s, false }
+    all = _all_of(p, s.track)
+    more = true
+    while more {
+        more = false
+        for a in all {
+            had = !_heard(a)
+            for b in s.clips { if clips.id_of(a) == clips.id_of(b) { had = true } }
+            if had || clips.start_of(a) >= s.end || clips.end_of(p, a) <= s.start { continue }
+            Item[] with = []
+            for b in s.clips { with.push(b) }
+            with.push(a)
+            s, _ok = span_of(p, with)
+            more = true
+            break
+        }
+    }
+    return s, true
+}
+
+// The song with those clips alone, to be rendered over their span.
+to_play(p: *Project, s: Span, how: int) -> *Project {
+    i = model.track_index(p, s.track)
+    q = stems.alone(p, i)
+    Clip[] sounds = []
+    MidiClip[] parts = []
+    for a in s.clips { if a.midi { parts.push(a.notes) } else { sounds.push(a.sound) } }
+    q.tracks[i].clips = sounds
+    q.tracks[i].midi = parts
+    q.tracks[i].arm = false
+    q.tracks[i].monitor = false
+    if how == AS_HEARD { return q }
+    Lane[] none_ = []
+    Lane[] kept = []
+    for l in q.tracks[i].lanes { if how == BEFORE_STRIP && !_of_strip(l) { kept.push(l) } }
+    q.tracks[i].lanes = kept
+    if how == MATERIAL { Device[] no_devices = []  q.tracks[i].devices = no_devices }
+    q.tracks[i].gain = 1.0
+    q.tracks[i].pan = 0.0
+    q.tracks[i].trim = 0.0
+    q.tracks[i].width = 1.0
+    q.tracks[i].mono = false
+    q.master_gain = 1.0
+    q.master_mute = false
+    q.master_lanes = none_
+    return q
+}
+_of_strip(l: Lane) -> bool {
+    w = l.target.what
+    return w == What.Volume || w == What.Pan || w == What.Mute || w == What.Trim || w == What.Width || w == What.Mono
+}
+
+// Whether there is sound after the last of them ends.
+rings_on(p: *Project, s: Span, how: int) -> bool {
+    i = model.track_index(p, s.track)
+    if how == MATERIAL || i < 0 { return false }
+    if p.tracks[i].kind == TrackKind.Instrument { return true }
+    for d in p.tracks[i].devices { if d.enabled { return true } }
+    return false
+}
+
+// ── What becomes of it ─────────────────────────────────────────────────────
+
+merged_name(s: Span) -> string {
+    name = s.clips[0].sound.name
+    if s.midi { name = s.clips[0].notes.name }
+    if string.trim(name) == "" { return "Merged clip" }
+    return "${string.trim(name)} merged"
+}
+
+// The notes of them all in one clip, each cut at the end of its own.
+merged_notes(s: Span, id: long) -> MidiClip {
+    Note[] ns = []
+    for a in s.clips {
+        for n in a.notes.notes {
+            if n.start < 0 || n.start >= a.notes.length { continue }
+            q = n
+            if q.start + q.length > a.notes.length { q.length = a.notes.length - q.start }
+            q.start = n.start + a.notes.start - s.start
+            k = ns.len
+            ns.push(q)
+            while k > 0 { if ns[k - 1].start < q.start || ns[k - 1].start == q.start && ns[k - 1].pitch <= q.pitch { break }  ns[k] = ns[k - 1]  k = k - 1 }
+            ns[k] = q
+        }
+    }
+    for (i = 0; i < ns.len; i++) { ns[i].id = i + 1 }
+    return MidiClip { id: id, name: merged_name(s), start: s.start, length: s.end - s.start, notes: ns }
+}
+
+// A track of sound for a clip taken BEFORE_STRIP: with the strip of the one it was on, and
+// playing into the same.
+bounce_track(t: Track, id: long, c: Clip) -> Track {
+    b = model.new_track(id, TrackKind.Audio, "${string.trim(t.name)} (Bounce)", t.color)
+    b.gain = t.gain
+    b.pan = t.pan
+    b.trim = t.trim
+    b.width = t.width
+    b.mono = t.mono
+    b.output = t.output
+    for l in t.lanes { if _of_strip(l) { b.lanes.push(model.copy_lane(l)) } }
+    for s in t.sends { b.sends.push(s) }
+    b.clips.push(c)
+    return b
+}
+
+// The track itself, become one of sound with that clip alone, and its devices off: what they
+// do is in it.
+bounced_in_place(t: Track, c: Clip) -> Track {
+    b = bounce_track(t, t.id, c)
+    b.name = t.name
+    b.mute = t.mute
+    b.solo = t.solo
+    for l in t.lanes { if !_of_strip(l) && l.target.what != What.Synth { b.lanes.push(model.copy_lane(l)) } }
+    for d in t.devices { e = model.copy_device(d)  e.enabled = false  b.devices.push(e) }
+    if t.kind == TrackKind.Audio { b.input = t.input  b.input_stereo = t.input_stereo  b.arm = t.arm  b.monitor = t.monitor }
+    return b
+}

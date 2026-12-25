@@ -1,0 +1,137 @@
+// Clips made into one: which go together, what is played for them, and what they become.
+import core.clips
+import core.command
+import core.command (Command, ReplaceTrack, AddDevice, SetDeviceParam)
+import core.devices
+import core.model
+import core.model (Project, Track, TrackKind, Clip, MidiClip, Note, Asset, Send)
+import core.persist
+import core.prints
+import core.prints (Span)
+import engine.render
+import soundkit.wav (Sound)
+import std.math
+import std.spec
+
+const BEAT: long = 960
+const BUS: long = 4
+
+part(id: long, beat: long, beats: long) -> MidiClip {
+    Note[] ns = []
+    ns.push(Note { id: 1, pitch: 60 + id as int - 20, start: 0, length: BEAT * 8, velocity: 100 })
+    return MidiClip { id: id, name: "P${id}", start: beat * BEAT, length: beats * BEAT, notes: ns }
+}
+// Notes: 20 at 0-4, 21 at 3-6, 22 at 5-8, 23 at 8-12, and 24 at 6-7, silent. Sound of a second,
+// two beats, from beat 2 (30) and from beat 3 (31).
+song() -> *Project {
+    p = model.new_project()
+    p.tracks.push(model.new_track(1, TrackKind.Instrument, "Keys", 0))
+    p.tracks.push(model.new_track(2, TrackKind.Audio, "Voice", 1))
+    p.tracks.push(model.new_track(BUS, TrackKind.Return, "Echo", 2))
+    p.tracks[0].midi.push(part(21, 3, 3))
+    p.tracks[0].midi.push(part(20, 0, 4))
+    p.tracks[0].midi.push(part(22, 5, 3))
+    p.tracks[0].midi.push(part(23, 8, 4))
+    p.tracks[0].midi.push(part(24, 6, 1))
+    p.tracks[0].midi[4].disabled = true
+    p.assets.push(Asset { id: 9, path: "/a.wav", relative: "", rate: 48000.0, channels: 1, frames: 48000 })
+    long[] once = []
+    for (i = 0; i < 2; i++) { p.tracks[1].clips.push(Clip { id: 30 + i, asset: 9, name: "A", start: BEAT * (2 + i), source_offset: 0, source_length: 48000, gain: 0.5, takes: once }) }
+    p.tracks[1].gain = 0.25
+    p.tracks[1].pan = -1.0
+    p.tracks[1].sends.push(Send { target: BUS, level: 1.0 })
+    p.master_gain = 0.5
+    p.next_id = 50
+    return p
+}
+of(p: *Project, id: long) -> Span {
+    long[] ids = []
+    ids.push(id)
+    s, _ok = prints.group(p, clips.items(p, ids))
+    return s
+}
+
+// The sound of a steady one, over a span.
+heard(p: *Project, s: Span, how: int) -> (float[], float[]) {
+    r = render.new_renderer(48000)
+    xs = make([]float, 48000)
+    for (i = 0; i < 48000; i++) { xs[i] = 0.5 }
+    render.load_sound(r, 9, Sound { rate: 48000, channels: 1, frames: 48000, samples: xs })
+    l, b = render.render_song(r, prints.to_play(p, s, how), s.start, s.end)
+    return l, b
+}
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "clips that are joined") {
+        spec.it("are all that overlap, one by way of another, and not one that only touches") callback {
+            s = of(song(), 20)
+            spec.assert_true(s.clips.len == 3 && s.start == 0 && s.end == BEAT * 8, "three of them")
+            spec.assert_true(clips.id_of(s.clips[0]) == 20 && clips.id_of(s.clips[2]) == 22, "in order")
+        }
+        spec.it("are those that were chosen, with what is between them") callback {
+            p = song()
+            long[] ids = []
+            ids.push(23)
+            ids.push(20)
+            s, some = prints.group(p, clips.items(p, ids))
+            spec.assert_true(some && s.clips.len == 4 && s.end == BEAT * 12, "all four")
+        }
+        spec.it("are none when they are silent") callback {
+            p = song()
+            long[] ids = []
+            ids.push(24)
+            _s, some = prints.group(p, clips.items(p, ids))
+            spec.assert_false(some, "none")
+        }
+        spec.it("have their notes cut at the ends of their own, in order") callback {
+            m = prints.merged_notes(of(song(), 21), 50)
+            spec.assert_true(m.notes.len == 3 && m.length == BEAT * 8 && m.name == "P20 merged", "one clip")
+            spec.assert_true(m.notes[1].start == BEAT * 3 && m.notes[1].length == BEAT * 3 && m.notes[1].pitch == 61 && m.notes[2].id == 3, "from the third beat to the sixth")
+        }
+        spec.it("sound as they are, whatever their track does") callback {
+            p = song()
+            was = persist.to_json(p)
+            l, b = heard(p, of(p, 30), prints.MATERIAL)
+            spec.assert_eq(l.len, 72000, "three beats")
+            spec.assert_near(l[12000], 0.25, 0.001)
+            spec.assert_near(l[36000], 0.5, 0.001)
+            spec.assert_near(b[36000], 0.5, 0.001)
+            spec.assert_str_eq(persist.to_json(p), was, "and the song is as it was")
+        }
+    }
+    spec.describe(fw, "a bounce") {
+        spec.it("is after the devices and before the fader") callback {
+            p = song()
+            _a, _bad = command.apply(p, AddDevice { track: 2, index: 0, device: devices.new_device(60, devices.find("utility")) })
+            _b, err = command.apply(p, SetDeviceParam { device: 60, param: "gain", value: -6.0206 })
+            spec.assert_str_eq(err, "", "on")
+            l, _r = heard(p, of(p, 30), prints.BEFORE_STRIP)
+            spec.assert_near(l[36000], 0.25, 0.002)
+            h, r = heard(p, of(p, 30), prints.AS_HEARD)
+            spec.assert_near(h[36000], 0.25 * 0.25 * 1.41421 * 0.5, 0.002)
+            spec.assert_near(r[36000], 0.0, 0.001)
+            spec.assert_true(prints.rings_on(p, of(p, 30), prints.BEFORE_STRIP) && !prints.rings_on(p, of(p, 30), prints.MATERIAL), "and may ring on")
+        }
+        spec.it("goes on a track with the strip of the one it was on") callback {
+            p = song()
+            c = Clip { id: 51, asset: 50, name: "A", start: 0, source_offset: 0, source_length: 10, gain: 1.0 }
+            t = prints.bounce_track(p.tracks[1], 52, c)
+            spec.assert_true(t.name == "Voice (Bounce)" && t.gain == 0.25 && t.pan == -1.0 && t.sends.len == 1 && t.clips.len == 1, "the same strip")
+        }
+        spec.it("in place takes the track's own, and comes back whole") callback {
+            p = song()
+            was = persist.to_json(p)
+            s, some = prints.track_span(p, 1)
+            spec.assert_true(some && s.clips.len == 4 && s.end == BEAT * 12, "all but the silent one")
+            c = Clip { id: 51, asset: 9, name: "Keys", start: 0, source_offset: 0, source_length: 10, gain: 1.0 }
+            back, err = command.apply(p, ReplaceTrack { track: prints.bounced_in_place(p.tracks[0], c) })
+            spec.assert_str_eq(err, "", "done")
+            spec.assert_true(p.tracks[0].kind == TrackKind.Audio && p.tracks[0].id == 1 && p.tracks[0].midi.len == 0 && p.tracks[0].clips.len == 1, "sound now")
+            _b, bad = command.apply(p, back)
+            spec.assert_str_eq(bad, "", "undone")
+            spec.assert_str_eq(persist.to_json(p), was, "as it was")
+        }
+    }
+    return spec.run_summary(fw)
+}
