@@ -6,9 +6,10 @@
 // A place is found by what is there to be pressed, wherever that has gone to: nothing here
 // knows how the window is laid out.
 
-exports ( pointers, seat, ring, Ring )
+exports ( pointers, any, seat, ring, Ring )
 
 import core.actions
+import core.tour
 import scenekit.menu
 import scenekit.paint
 import scenekit.scene
@@ -119,15 +120,21 @@ pointers(_ctx: ptr, st: *Studio) {
     high = height_of(_ctx)
     // From this surface's corner, which a menu bar may be over.
     left, top = menu.surface_xy(scene.surface_of(_ctx))
-    for m in st.helper.marks {
-        x, y, w, h, there = seat(st, m.place)
-        if !there { continue }
-        o = ring(x - left, y - top, w, h, wide, high)
-        bordered(_ctx, o.x - 3.4, o.y - 3.4, o.w + 6.8, o.h + 6.8, o.r + 3.4, 3.4, LIME, 0.14)
-        wash(_ctx, o.x, o.y, o.w, o.h, o.r, LIME, 0.05)
-        bordered(_ctx, o.x, o.y, o.w, o.h, o.r, 1.3, LIME, 0.9)
-        if m.note != "" { _note(_ctx, actions.spot_name(m.place), m.note, o, wide, high) }
-    }
+    t = st.helper.tour
+    if t.showing && st.helper.shown { s = tour.step_now(t)  _one(_ctx, st, s.place, s.title, s.body, tokens.ACCENT, wide, high, left, top) }
+    for m in st.helper.marks { _one(_ctx, st, m.place, actions.spot_name(m.place), m.note, LIME, wide, high, left, top) }
+}
+// Whether there is anything to be pointed at.
+any(st: *Studio) -> bool { return st.helper.marks.len > 0 || st.helper.tour.showing && st.helper.shown }
+
+_one(_ctx: ptr, st: *Studio, place: string, title: string, note: string, hex: int, wide: float, high: float, left: float, top: float) {
+    x, y, w, h, there = seat(st, place)
+    if !there { return }
+    o = ring(x - left, y - top, w, h, wide, high)
+    bordered(_ctx, o.x - 3.4, o.y - 3.4, o.w + 6.8, o.h + 6.8, o.r + 3.4, 3.4, hex, 0.14)
+    wash(_ctx, o.x, o.y, o.w, o.h, o.r, hex, 0.05)
+    bordered(_ctx, o.x, o.y, o.w, o.h, o.r, 1.3, hex, 0.9)
+    if note != "" { _note(_ctx, title, note, o, wide, high) }
 }
 
 // Under its ring, or over it where there is no room.

@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// test_tour.ae: the first steps, there and back.
+
+import core.actions
+import core.tour
+import std.spec
+import std.string
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "the tour") {
+        spec.it("goes there and back, and is over after its last step") callback {
+            t = tour.back(tour.new_tour())
+            spec.assert_str_eq(tour.count_text(t), "1 of 4", "nothing is before the first")
+            t = tour.go_on(t)
+            spec.assert_true(t.showing && t.step == 0, "the first is shown")
+            for (i = 2; i <= 4; i++) { t = tour.onward(t)  spec.assert_str_eq(tour.count_text(t), "${i} of 4", "on") }
+            spec.assert_str_eq(tour.count_text(tour.back(t)), "3 of 4", "back")
+            t = tour.onward(t)
+            spec.assert_true(t.over && !t.showing, "over")
+            t = tour.restart(t)
+            spec.assert_true(!t.over && t.showing && t.step == 0, "until it is asked for again")
+        }
+        spec.it("points only at places there are") callback {
+            for s in tour.STEPS {
+                there = false
+                for one in actions.PLACES { if string.equals(one, s.place) == 1 { there = true } }
+                spec.assert_true(there, s.place)
+            }
+        }
+    }
+    return spec.run_summary(fw)
+}

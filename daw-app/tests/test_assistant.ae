@@ -116,6 +116,12 @@ main() {
             v.asked = ""
             assistant.ask(st, "two")
             spec.assert_str_eq(v.asked, "k3y /v1/messages\n", "it is known")
+            v.status = 404
+            v.text = "{\"error\":{\"message\":\"no such model\"}}"
+            assistant.ask(st, "three")
+            v.asked = ""
+            assistant.ask(st, "four")
+            spec.assert_contains(v.asked, "/v1/models?limit=100", "till it is there no more")
         }
         spec.it("asks for the model that it was told to use") callback {
             st = fresh()
@@ -233,7 +239,7 @@ main() {
             v = far_of(st)
             assistant.begin(st, "", "")
             s = show_panel(st)
-            spec.assert_true(shows(s, "Use your Anthropic API key") && !assistant.ask(st, "one"), "nothing without")
+            spec.assert_true(shows(s, "Use your Anthropic API key") && !has_touch(s, "Send") && !assistant.ask(st, "one"), "nothing without")
             spec.assert_true(!assistant.save_key(st, "not a key"), "not that")
             spec.assert_contains(st.status, "spaces", "and why")
             spec.assert_true(assistant.save_key(st, "s3cret\n"), "that")
@@ -379,6 +385,31 @@ main() {
             assistant.look(st)
             refresh(s)
             spec.assert_true(!shows(s, "Tempo (BPM)"), "gone")
+        }
+        spec.it("is where the first steps are, till they are over") callback {
+            w = world()
+            st = studio_with(model.default_project(), w)
+            // Nor is a key wanted for them.
+            faces(st)
+            s = show_panel(st)
+            over = headless(1430, 800) callback |root: ptr| { pointers.pointers(root, st) }
+            studio.watch(st, || { refresh(over) }, false)
+            st.helper.shown = true
+            st.browser = false
+            spec.assert_true(shows(s, "1 of 4") && !pointers.any(st), "offered")
+            press(s, "Continue")
+            spec.assert_true(st.browser && shows(over, "Find a sound"), "with what it is about")
+            press(s, "Next")
+            spec.assert_true(shows(over, "Put it on the timeline") && string.contains(w.kept, "tour=1") == 1, "and the next, which is kept")
+            press(s, "Back")
+            for (i = 0; i < 3; i++) { press(s, "Next") }
+            spec.assert_true(shows(s, "4 of 4") && press(s, "Done"), "to the last")
+            spec.assert_true(!shows(s, "4 of 4") && !pointers.any(st) && string.contains(w.kept, "tour=-1") == 1, "over")
+            press(s, "Start the tour")
+            press(s, "Fold the tour")
+            spec.assert_true(!has_touch(s, "Next") && has_touch(s, "Unfold the tour"), "again, and small")
+            press(s, "Close the tour")
+            spec.assert_true(st.helper.tour.over, "and not now")
         }
         spec.it("is ringed with room, as a circle where it is small, and within the window") callback {
             a = pointers.ring(700.0, 42.0, 57.0, 20.0, 1440.0, 820.0)

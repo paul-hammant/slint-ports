@@ -8,6 +8,7 @@
 exports ( assistant_panel, PANEL_W, ask_place, key_place )
 
 import core.model
+import core.tour
 import core.turn
 import scenekit.paint
 import scenekit.scene
@@ -106,8 +107,9 @@ _rows(_ctx: ptr, st: *Studio, w: float) -> (Row[], float) {
     return out, y
 }
 
-_lines(_ctx: ptr, x: float, y: float, lines: string[], ink: int) {
-    for (i = 0; i < lines.len; i++) { text_at(_ctx, x, y + i * LINE + LINE / 2.0, lines[i], SIZE, paint.REGULAR, ink) }
+_lines(_ctx: ptr, x: float, y: float, lines: string[], ink: int) { _lines_of(_ctx, x, y, lines, SIZE, ink) }
+_lines_of(_ctx: ptr, x: float, y: float, lines: string[], size: float, ink: int) {
+    for (i = 0; i < lines.len; i++) { text_at(_ctx, x, y + i * LINE + LINE / 2.0, lines[i], size, paint.REGULAR, ink) }
 }
 
 _row(_ctx: ptr, st: *Studio, r: Row, y: float, w: float) {
@@ -170,11 +172,61 @@ assistant_panel(_ctx: ptr, st: *Studio) {
         card = _card_h(st)
         room = high - TOP - card - 2.0 * GAP
         if !assistant.able(st) { _no_key(st, w) }
-        else if h.said.len == 0 {
-            _lines(10.2, TOP + 17.0, scene.lines_of(_ctx, "Hi there. What would you like to make?", SIZE, w - 20.4), tokens.WHITE)
-            if h.saved { text_button(10.2, TOP + 54.0, 80.0, 14.0, "Remove API key", 8.5, false, "Remove API key") callback { assistant.remove_key(st) } }
-        } else { _talk(st, w, room) }
-        _ask_card(st, w, high - GAP - card, card)
+        else if h.said.len == 0 { _empty(st, w) } else { _talk(st, w, room) }
+        if assistant.able(st) { _ask_card(st, w, high - GAP - card, card) }
+    }
+}
+
+// Nothing said yet: the first steps, till they are over, and a word.
+_empty(_ctx: ptr, st: *Studio, w: float) {
+    h = st.helper
+    y = TOP
+    if !h.tour.over { y = y + 13.6 + _tour(_ctx, st, TOP + 13.6, w - 2.0 * GAP) }
+    text_at(_ctx, 10.2, y + 24.0, "Hi there. What would you like to make?", SIZE, paint.REGULAR, tokens.WHITE)
+    y = y + 40.8
+    if h.tour.over { _tour_again(_ctx, st, y)  y = y + 17.0 }
+    if h.saved { text_button(_ctx, 10.2, y, 80.0, 14.0, "Remove API key", 8.5, false, "Remove API key") callback { assistant.remove_key(st) } }
+}
+_tour_again(_ctx: ptr, st: *Studio, y: float) {
+    text_button(_ctx, 10.2, y, 80.0, 14.0, "Getting started", 8.5, false, "Start the tour") callback { assistant.tour_to(st, tour.restart(st.helper.tour)) }
+}
+// How high it is.
+_tour(_ctx: ptr, st: *Studio, y: float, w: float) -> float {
+    t = st.helper.tour
+    high = 93.5
+    if t.folded { high = 34.0 }
+    rectangle(_ctx, GAP, y, w, high, 8.5, CARD) {
+        text_at(10.2, 13.6, "Getting started", SIZE, paint.BOLD, tokens.WHITE)
+        element(w - 96.0, 0.0, 46.0, 27.2) { text_in(tour.count_text(t), 8.5, paint.BOLD, paint.RIGHT, GREY) }
+        arrow = icons.CHEVRON_UP
+        words = "Fold the tour"
+        if t.folded { arrow = icons.CHEVRON_DOWN  words = "Unfold the tour" }
+        icon_button(w - 44.0, 5.1, 17.0, arrow, 8.5, 1.4, 0x8a8b91, false, words) callback { u = t  u.folded = !t.folded  assistant.tour_to(st, u) }
+        icon_button(w - 24.0, 5.1, 17.0, icons.CLOSE, 10.2, 1.3, 0x8a8b91, false, "Close the tour") callback { assistant.tour_to(st, tour.finish(t)) }
+        wash(10.2, 25.5, w - 20.4, 2.5, 1.2, tokens.WHITE, 0.08)
+        wash(10.2, 25.5, (w - 20.4) * (t.step + 1) / tour.STEPS.len, 2.5, 1.2, tokens.ACCENT, 1.0)
+        if !t.folded {
+            s = tour.step_now(t)
+            text_elided(10.2, 45.0, w - 20.4, s.title, SIZE, paint.REGULAR, 0xa6a8ad)
+            if !t.showing { _wide_button(10.2, w - 20.4, "Continue", tokens.ACCENT) callback { assistant.tour_to(st, tour.go_on(t)) } }
+            else {
+                half = (w - 27.2) / 2.0
+                last = "Next"
+                if t.step + 1 == tour.STEPS.len { last = "Done" }
+                if t.step > 0 { _wide_button(10.2, half, "Back", DISC) callback { assistant.tour_to(st, tour.back(t)) } }
+                _wide_button(17.0 + half, half, last, tokens.ACCENT) callback { assistant.tour_to(st, tour.onward(t)) }
+            }
+        }
+    }
+    return high
+}
+_wide_button(_ctx: ptr, x: float, w: float, text: string, fill: int, press: @keep fn) {
+    element(_ctx, x, 59.5, w, 23.8) {
+        shade = fill
+        if hovering(text) { shade = paint.mix(0xffffff, fill, 0.12) }
+        wash(0.0, 0.0, w, 23.8, 5.1, shade, 1.0)
+        text_in(text, 9.35, paint.BOLD, paint.CENTER, tokens.ON_ACCENT)
+        touch_area(text) { clicked() callback { call(press) } }
     }
 }
 
@@ -202,9 +254,11 @@ _talk(_ctx: ptr, st: *Studio, w: float, room: float) {
 _no_key(_ctx: ptr, st: *Studio, w: float) {
     rectangle(_ctx, GAP, TOP + 10.2, w - 2.0 * GAP, 116.0, 8.5, CARD) {
         text_at(10.2, 17.0, "Use your Anthropic API key", SIZE, paint.BOLD, tokens.WHITE)
-        _lines(10.2, 27.2, scene.lines_of(_ctx, "It is kept in your system keychain and sent only to Anthropic.", 9.35, w - 34.0), GREY)
+        _lines_of(10.2, 26.2, scene.lines_of(_ctx, "It is kept in your system keychain and sent only to Anthropic.", 9.35, w - 34.0), 9.35, GREY)
         text_at(10.2, 98.0, "Create one at platform.claude.com.", 8.5, paint.REGULAR, 0xa6a8ad)
     }
+    // The first steps need none.
+    if st.helper.tour.over { _tour_again(_ctx, st, TOP + 133.0) } else { _tour(_ctx, st, TOP + 133.0, w - 2.0 * GAP) }
 }
 
 _ask_card(_ctx: ptr, st: *Studio, w: float, y: float, card: float) {
@@ -220,7 +274,6 @@ _ask_card(_ctx: ptr, st: *Studio, w: float, y: float, card: float) {
             top = NOTICE_H
         }
         _chip(st, top + 6.8, wide)
-        if !assistant.able(st) { text_at(10.2, top + CHIP_H + 18.0, "Add your API key to use the assistant", SIZE, paint.REGULAR, GREY) }
         _mode(st, 6.8, card - 27.2)
         _send(st, wide - 27.2, card - 27.2)
     }
@@ -267,7 +320,7 @@ _way(_ctx: ptr, st: *Studio, x: float, y: float, name: string, face: string, poi
 
 _send(_ctx: ptr, st: *Studio, x: float, y: float) {
     h = st.helper
-    ready = assistant.able(st) && h.draft != "" && h.busy == 0
+    ready = h.draft != "" && h.busy == 0
     element(_ctx, x, y, 20.4, 20.4) {
         fill = DISC
         if ready { fill = tokens.ACCENT }

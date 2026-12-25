@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// tour.ae: what somebody new is shown first: four steps, each about a place in the window. The
+// step is kept from one time to the next, and once it is over it is not offered again.
+
+exports ( Step, STEPS, Tour, new_tour, step_now, count_text, go_on, onward, back, finish, restart )
+
+struct Step { title: string  body: string  place: string }
+const STEPS[] = [
+    Step { title: "Find a sound", body: "Open Files in the browser to see the sounds in a folder.", place: "browser.files" },
+    Step { title: "Put it on the timeline", body: "Double-click a sound there: it goes on a track at the playhead, and can be dragged from then on.", place: "timeline.ruler" },
+    Step { title: "Add an instrument and draw notes", body: "Add an instrument track here, then double-click its lane to draw notes.", place: "timeline.add_track" },
+    Step { title: "Play and export", body: "Press Space to play. Export your song with File › Export mix.", place: "transport.play" }
+]
+
+// `showing` while its step is pointed at.
+struct Tour { step: int  over: bool  showing: bool  folded: bool }
+new_tour() -> Tour { return Tour { step: 0, over: false, showing: false, folded: false } }
+
+step_now(t: Tour) -> Step { return STEPS[t.step] }
+count_text(t: Tour) -> string { return "${t.step + 1} of ${STEPS.len}" }
+
+go_on(t: Tour) -> Tour { u = t  u.showing = true  u.folded = false  return u }
+onward(t: Tour) -> Tour {
+    if t.step + 1 >= STEPS.len { return finish(t) }
+    u = go_on(t)
+    u.step = t.step + 1
+    return u
+}
+back(t: Tour) -> Tour { u = t  if u.step > 0 { u.step = u.step - 1 }  return u }
+finish(_t: Tour) -> Tour { u = new_tour()  u.over = true  return u }
+restart(_t: Tour) -> Tour { return go_on(new_tour()) }

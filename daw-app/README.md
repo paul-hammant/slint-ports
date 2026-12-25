@@ -33,6 +33,9 @@ being drawn.*
 ![An equaliser's large window, with its meters](screenshots/window.png)
 *An effect's large window, with all its controls and its meters.*
 
+![The assistant's panel, with the third of its first steps ringed](screenshots/assistant.png)
+*The assistant, before it has a key, showing somebody new around.*
+
 ![The settings, at the keys](screenshots/settings.png)
 *The settings, asking for a key.*
 

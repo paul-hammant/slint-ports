@@ -8,7 +8,7 @@
 
 exports (
     begin, toggle, set_point, new_chat, fold, leave_out, dismiss_notice, toggle_tall, save_key, remove_key, able,
-    ask, ask_about, ask_device, look, context, Context, mark
+    ask, ask_about, ask_device, look, context, Context, mark, tour_to
 )
 
 import core.actions
@@ -17,6 +17,8 @@ import core.clips
 import core.model
 import core.model (Project, TrackKind)
 import core.prints
+import core.tour
+import core.tour (Tour)
 import core.turn
 import core.turn (Asked, Exchange, Mind)
 import engine.listening
@@ -30,6 +32,7 @@ import ui.studio
 import ui.studio (Studio, Helper, Said, Mark, Line, Came, ASKED, ANSWERED, FAILED, WAITING)
 
 const SHOWN_MS: long = 6000          // that a place is pointed at: time to read a sentence or two
+const GONE: int = 404
 const TICK_MS: long = 120            // between pictures of its waiting
 
 // ── The panel ──────────────────────────────────────────────────────────────
@@ -69,6 +72,7 @@ struct Read { key: string }
 // asked for a password, and is waited for apart.
 begin(st: *Studio, key: string, named: string) {
     h = st.helper
+    h.tour = _tour_from(st.prefs.toured)
     h.named = string.trim(named)
     h.key = string.trim(key)
     if h.key != "" { return }
@@ -193,6 +197,7 @@ _to_hear(st: *Studio) -> Listen {
 }
 _heard(l: Listen) -> string {
     left, right = render.render_song(l.player, l.song, l.start, l.end)
+    heap.free(l.song)
     return "Device listened to ${l.what}. ${listening.words(listening.measure(left, right, l.player.rate * 1.0))}"
 }
 
@@ -287,7 +292,8 @@ _finish(st: *Studio, n: int, point: bool, r: *Answer) {
     if h.busy != n { heap.free(r)  return }
     h.busy = 0
     long ms = studio.now(st) - h.since
-    if r.mind.model != "" { h.mind = r.mind  h.known = true }
+    // One that is there no more is looked for anew the next time.
+    if r.mind.model != "" { h.mind = r.mind  h.known = r.came.status != GONE }
     why = r.why
     if why == "" {
         list, bad = turn.answer_in(r.came.status, r.came.text)
@@ -349,4 +355,23 @@ look(st: *Studio) {
         if left.len != h.marks.len { h.marks = left  studio.changed(st) }
     }
     if h.busy > 0 && h.shown && now - h.drawn >= TICK_MS { h.drawn = now  if h.faces.helper != null { scene.refresh(h.faces.helper) } }
+}
+
+// ── The first steps ────────────────────────────────────────────────────────
+
+_tour_from(step: int) -> Tour {
+    t = tour.new_tour()
+    if step < 0 { return tour.finish(t) }
+    t.step = step
+    return t
+}
+// It is so now; and that is kept.
+tour_to(st: *Studio, t: Tour) {
+    st.helper.tour = t
+    next = t.step
+    if t.over { next = -1 }
+    if st.prefs.toured != next { st.prefs.toured = next  studio.keep_prefs(st) }
+    // The first is about the browser.
+    if t.showing && t.step == 0 { st.browser = true }
+    studio.changed(st)
 }

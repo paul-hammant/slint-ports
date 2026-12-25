@@ -18,8 +18,19 @@ And how, where it is not plain from the window. Back to [the README](README.md).
   Let AI apps control Device is on: Copy setup gives what to paste into one. It has the
   original's six tools and all of the edits it documents, checked together and done as one step
   to undo. Each app is asked about once; only programs of this user on this computer get in; and
-  it is off till it is switched on. What an app points at is said at the foot of the window, not
-  lit up in it as the original does.
+  it is off till it is switched on. What an app points at is ringed in the window.
+- The assistant (`Ctrl+Shift+A`, or the star in the header): asked in words, it edits the song,
+  all of an answer checked first and done as one step to undo; or in Point mode it never edits,
+  and rings what to use with a note by it. It is told the song and what is selected, and, with
+  Settings › General › Let the assistant listen to audio, how that measures: loudness, bands, key
+  and tempo, worked out here. `Ctrl+K` asks about a clip, and a device's menu about that. It
+  needs an Anthropic API key, kept in the system's keychain (by `secret-tool` on Linux and
+  `security` on macOS) and nowhere else, or given in `ANTHROPIC_API_KEY`; what is asked, with
+  the song's notes and names and none of its sound, goes to Anthropic and is charged to that
+  key. The newest Opus the key can use answers, or the model named in `DSTUDIO_ASSISTANT_MODEL`;
+  one that Anthropic picks stands in where that declines. The tests have a server of their own:
+  this has not been tried with the real one yet, nor on macOS.
+- Getting started, in the assistant's panel: four steps for somebody new, each ringed.
 - Musical typing: K, or the piano in the header, and the computer's keys play the open clip's
   instrument, once its notes were last pressed. If another window is gone to while one is held,
   a press in this one's timeline lets go of it.
@@ -41,7 +52,8 @@ And how, where it is not plain from the window. Back to [the README](README.md).
   while one is rendered, where the original goes on.
 - Smart Fill: while it is on, drag over a gap in a track to fill it with chords, a bass, a
   lead or an arp in the feel of a genre, in the song's key and note for note as the original
-  has them (`core/library.ae`); or to record into it, round and round if you like.
+  has them (`core/library.ae`); to have the assistant write what you describe; or to record
+  into it, round and round if you like.
 - A clip's patterns, at the left of its notes: six at a time of chords, basses, leads or arps,
   from the original's own library, played in place of what the clip has until its Original is
   asked for again.
@@ -155,11 +167,9 @@ And how, where it is not plain from the window. Back to [the README](README.md).
 
 ## Not ported
 
-- Timeline: Smart Fill's description of a part, which is the
-  assistant's to write.
 - MIDI on other than Linux.
 - AU, VST3 and CLAP plugins.
-- The assistant: its own panel, with a model behind it.
+- Talking to the assistant, and dragging its panel wider.
 - The settings' pages for plugins, downloads and privacy.
 
 ## Sound and time

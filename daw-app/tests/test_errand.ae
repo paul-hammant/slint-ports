@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// test_errand.ae: a question of the assistant's really on a thread of its own, with the sound
+// to be listened to, while the song is edited on this one. run-tests.sh does it again with
+// ThreadSanitizer.
+
+import core.command (SetTempo)
+import std.spec
+import std.string
+import std.worker
+import tests.stage (fresh)
+import ui.assistant
+import ui.studio
+import ui.studio (Studio, Line, Came)
+
+struct Heard { body: string }
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "a question that is out") {
+        spec.it("minds nothing that is done meanwhile, and is answered to the song as it is then") callback {
+            st = fresh()
+            v = heap.new(Heard)
+            st.helper.line = Line {
+                apart: |work: @keep fn, done: @keep fn| { return worker.run(work, done) },
+                ask: |_key: string, _path: string, body: string| {
+                    if body == "" { return Came { status: 200, text: "{\"data\":[{\"id\":\"an-opus\",\"created_at\":\"2030\"}]}", why: "" } }
+                    v.body = "${body}"
+                    sleep(30)
+                    return Came { status: 200, text: "{\"stop_reason\":\"tool_use\",\"content\":[{\"type\":\"tool_use\",\"name\":\"daw_turn\",\"input\":{\"actions\":[{\"type\":\"set_track_volume_db\",\"track\":1,\"db\":-6}]}}]}", why: "" }
+                }
+            }
+            assistant.begin(st, "k3y", "")
+            st.prefs.listens = true
+            studio.add_midi_clip(st, st.doc.project.tracks[1].id, 0)
+            for (turn_ = 0; turn_ < 3; turn_++) {
+                spec.assert_true(assistant.ask(st, "softer"), "out")
+                bpm = 100
+                for (i = 0; i < 400 && st.helper.busy > 0; i++) {
+                    bpm = bpm + 1
+                    studio.run(st, SetTempo { bpm: bpm * 1.0, at: 0 })
+                    _n = worker.drain(0)
+                    sleep(5)
+                }
+                spec.assert_eq(st.helper.busy, 0, "back")
+                spec.assert_true(st.doc.project.bpm > 100.0 && st.doc.project.tracks[0].gain < 0.51, "both are done")
+            }
+            spec.assert_contains(v.body, "Device listened to the selected clip", "with what was heard")
+        }
+    }
+    return spec.run_summary(fw)
+}
