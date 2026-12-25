@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// effect_edit.ae: edits of several of a track's devices at once: copies of them, a chain of
+// them, and the devices of a chain set free. Each is one step.
+
+exports ( duplicate, group, unpack, heads_of )
+
+import core.command (Command, AddDevice, MoveDevice, RemoveDevice, SetDeviceChain, SetDeviceParams, Batch)
+import core.devices
+import core.links
+import core.model
+import core.model (Project, Track, Device)
+
+_in(those: long[], id: long) -> int { for (i = 0; i < those.len; i++) { if those[i] == id { return i } } return -1 }
+
+// Which of a track's devices those are, a chain's own with its head.
+_places(ds: Device[], picked: long[]) -> int[] {
+    int[] out = []
+    for (i = 0; i < ds.len; i++) {
+        h = links.head_of(ds, i)
+        ok = _in(picked, ds[i].id) >= 0
+        if h >= 0 && !ok { ok = _in(picked, ds[h].id) >= 0 }
+        if ok && !devices.is_instrument(devices.find(ds[i].kind)) { out.push(i) }
+    }
+    return out
+}
+
+// Copies of them right after the last, which point to each other where they did: after its
+// chain, unless all of them are of that chain. And the copies' ids.
+duplicate(p: *Project, t: Track, picked: long[]) -> (Command, long[]) {
+    ds = t.devices
+    at = _places(ds, picked)
+    long[] old = []
+    long[] fresh = []
+    Command[] parts = []
+    for i in at { fresh.push(p.next_id + old.len)  old.push(ds[i].id) }
+    if at.len == 0 { return Batch { label: "Duplicate Effects", commands: parts }, fresh }
+    last = at[at.len - 1]
+    host = links.head_of(ds, last)
+    inside = host >= 0
+    for i in at { if _in(old, ds[i].chain) < 0 && links.head_of(ds, i) != host { inside = false } }
+    to = last + 1
+    if host >= 0 && !inside { to = links.chain_end(ds, host) }
+    for (k = 0; k < at.len; k++) {
+        d = model.copy_device(ds[at[k]])
+        d.id = fresh[k]
+        was = _in(old, d.chain)
+        if d.chain == 0 { was = -1 }
+        if was >= 0 { d.chain = fresh[was] } else if !inside { d.chain = 0 }
+        for (l = 0; l < d.links.len; l++) { j = _in(old, d.links[l].target)  if j >= 0 { d.links[l].target = fresh[j] } }
+        parts.push(AddDevice { track: t.id, index: to + k, device: d })
+    }
+    return Batch { label: "Duplicate Effects", commands: parts }, fresh
+}
+
+// A new chain of them, where the first was. "" or why not: those in a chain, or that move
+// others, do not go in one.
+group(p: *Project, t: Track, picked: long[]) -> (Command, string) {
+    ds = t.devices
+    Command[] parts = []
+    int[] at = []
+    ok = true
+    for (i = 0; i < ds.len; i++) {
+        if _in(picked, ds[i].id) < 0 { continue }
+        at.push(i)
+        if ds[i].chain != 0 || links.is_source(ds[i]) || devices.is_instrument(devices.find(ds[i].kind)) { ok = false }
+    }
+    if at.len == 0 || !ok { return Batch { label: "Create Chain", commands: parts }, "Only effects outside a chain go in a new chain" }
+    head = devices.new_device(p.next_id, devices.find("device-rack"))
+    parts.push(AddDevice { track: t.id, index: at[0], device: head })
+    for (k = 0; k < at.len; k++) { parts.push(MoveDevice { device: ds[at[k]].id, index: at[0] + 1 + k }) }
+    for i in at { parts.push(SetDeviceChain { device: ds[i].id, chain: head.id }) }
+    return Batch { label: "Create Chain", commands: parts }, ""
+}
+
+// The chains those are, or are in.
+heads_of(ds: Device[], picked: long[]) -> long[] {
+    long[] out = []
+    for (i = 0; i < ds.len; i++) {
+        if _in(picked, ds[i].id) < 0 { continue }
+        h = links.head_of(ds, i)
+        if links.is_head(ds[i]) { h = i }
+        if h >= 0 { if _in(out, ds[h].id) < 0 { out.push(ds[h].id) } }
+    }
+    return out
+}
+
+// Their heads go, and their devices stay where the macros have them; and which those are.
+unpack(ds: Device[], heads: long[]) -> (Command, long[]) {
+    now = links.settled(ds)
+    Command[] parts = []
+    long[] free = []
+    for (h = 0; h < ds.len; h++) {
+        if _in(heads, ds[h].id) < 0 { continue }
+        for (k = links.chain_end(ds, h) - 1; k > h; k--) {
+            parts.push(SetDeviceChain { device: ds[k].id, chain: 0 })
+            parts.push(SetDeviceParams { device: ds[k].id, params: now[k].params, preset: ds[k].preset })
+            free.push(ds[k].id)
+        }
+        parts.push(RemoveDevice { device: ds[h].id })
+    }
+    return Batch { label: "Unpack Chain", commands: parts }, free
+}

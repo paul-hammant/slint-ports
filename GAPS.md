@@ -1,15 +1,8 @@
 # Gaps met in Aether and aether-ui
 
-Any that is met goes in this file, and comes out of it when it is fixed. In aether-ui at
-`6ab7fbe`, which needs no change here, there is one, and in Aether at 0.1029.0, with [the
-changes made to it here](vendor/README.md), there are two:
-
-## A key that is let go is not told to a window
-
-`ui.window_on_key` says what is pressed, anywhere in the window. For a key let go there is only
-`ui.canvas_on_key_release`, which a canvas has while it has the focus. To play notes on the
-computer's keys, as the DAW's original does, each has to stop when its key comes up, wherever
-the focus is by then. Not in aether-ui at `51eb1a2` either.
+Any that is met goes in this file, and comes out of it when it is fixed. There are none in
+aether-ui at `6ab7fbe`, which needs no change here, and two in Aether at 0.1029.0, with [the
+changes made to it here](vendor/README.md):
 
 ## A loop's variable takes the type of another of that name
 

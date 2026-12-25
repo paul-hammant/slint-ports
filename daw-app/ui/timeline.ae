@@ -22,6 +22,7 @@ import core.command (SetTrackGain, SetTrackPan, SetTrackColor, TrimClip, ResizeM
 import core.going_round
 import core.groups
 import core.model
+import core.warp
 import core.model (Project, Track, TrackKind, Clip, MidiClip, Rounds, What)
 import core.taper
 import engine.desk
@@ -48,6 +49,7 @@ import ui.studio (Studio)
 import ui.tokens
 import ui.tools (tool_icon, tool_menu, range_layer)
 import ui.wave_view
+import ui.warping
 import ui.widgets
 import ui.widgets (panel, icon_button, pill, knob, track_button, volume_slider, zoom_slider)
 
@@ -597,8 +599,17 @@ _audio_edges(_ctx: ptr, st: *Studio, x: float, y: float, w: float, c: Clip) {
     }
     _corner(_ctx, st, x + w, y, c.id)
     _edge(_ctx, x + w - EDGE, y + CORNER, st.row_h - CORNER, "End of clip ${c.id}") callback |phase: int, dx: float| {
+        if phase == scene.DRAG_START { st.stretching = (studio.modifiers(st) & 1) != 0 && !c.rounds.on && warp.may_stretch(c.warp) }
         if c.rounds.on { _extend(st, c.id, c.start, phase, dx)  return }
         long len = model.clip_length(st.doc.project, c)
+        if st.stretching {
+            // With shift it is as long as that by being slower or faster.
+            if phase == scene.DRAG_START { studio.end_gesture(st)  return }
+            long to = warp.stretched_length(studio.snap_to(st, c.start + len + (dx / st.px_per_tick) as long) - c.start, len)
+            if to != len || phase == scene.DRAG_MOVE { warping.set_warp(st, c, warp.stretched(c.warp, model.bpm_at(st.doc.project, c.start), len, to), "Stretch Clip") }
+            if phase == scene.DRAG_END { studio.end_gesture(st) }
+            return
+        }
         long by = studio.snap_to(st, c.start + len + (dx / st.px_per_tick) as long) - c.start - len
         _trim(st, c, 0, by, phase)
     }
@@ -1002,6 +1013,7 @@ _track_menu(st: *Studio, id: long, x: float, y: float) {
     items.push(menu.item(0, "Rename…", "", false))
     items.push(menu.item(1, "Next colour", "", false))
     items.push(menu.item(2, "Duplicate track", "Ctrl+D", false))
+    items.push(menu.item(16, "Duplicate with its clips", "Ctrl+Shift+D", false))
     k = model.track_index(st.doc.project, id)
     if !model.is_bus(st.doc.project.tracks[k]) { items.push(menu.item(4, "Group track", "Ctrl+G", false))  items.push(menu.item(6, "Bounce in place", "", false)) }
     if groups.is_group_of(st.doc.project, id) { items.push(menu.item(5, "Ungroup", "Shift+Ctrl+G", false)) }
@@ -1012,7 +1024,8 @@ _track_menu(st: *Studio, id: long, x: float, y: float) {
         if k < 0 { return }
         if i == 0 { studio.rename_track(st, id) }
         if i == 1 { studio.run(st, SetTrackColor { track: id, color: (st.doc.project.tracks[k].color + 1) % model.PALETTE_LEN }) }
-        if i == 2 { studio.duplicate_track(st, st.track) }
+        if i == 2 { studio.duplicate_track(st, st.track, false) }
+        if i == 16 { studio.duplicate_track(st, st.track, true) }
         if i == 3 { studio.delete_selected(st) }
         if i == 4 { studio.group_selected(st) }
         if i == 5 { studio.ungroup_selected(st) }

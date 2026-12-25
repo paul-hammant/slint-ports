@@ -53,6 +53,7 @@ import ui.panel (settings_panel)
 import ui.selection
 import ui.studio
 import ui.tools
+import ui.typing
 import ui.studio (Studio, Host, Heard, Reeled)
 import ui.timeline (timeline)
 
@@ -326,6 +327,7 @@ fill_drag(t: *Surface, lane: string, from: float, to: float) {
     pointer_up(t, x + to, y + 12.0)
 }
 
+midi_in(p: *Project, track: int) -> int { return p.tracks[track].midi.len }
 // On each beat, one higher than the last.
 four() -> Note[] {
     Note[] ns = []
@@ -1754,6 +1756,58 @@ main() {
             ns = p.tracks[1].midi[0].notes
             spec.assert_true(ns[2].velocity > 120 && ns[3].velocity == ns[2].velocity && ns[0].velocity == 100, "where it went")
         }
+        spec.it("leaves the arrows to the mixer while that is open; the panel goes away, and rows fill the lanes") callback {
+            st = studio_with(demo.demo_song(), world())
+            show_timeline(st)
+            p = st.doc.project
+            studio.select_track(st, p.tracks[0].id)
+            was = st.track
+            pressed(st, "Right", 0, false)
+            spec.assert_eq_long(st.track, was, "nothing of the timeline's")
+            st.mixer = true
+            pressed(st, "Right", 0, false)
+            spec.assert_eq_long(st.track, p.tracks[1].id, "the next strip")
+            pressed(st, "p", 0, false)
+            spec.assert_true(st.collapsed, "away")
+            pressed(st, "p", 0, false)
+            pressed(st, "h", 0, false)
+            near(studio.tracks_height(st), st.lanes_h, 4.0, "all of the height")
+            n = p.tracks.len
+            long own = p.tracks[0].id
+            had = midi_in(p, 0)
+            studio.select_track(st, own)
+            pressed(st, "d", 2, false)
+            spec.assert_eq(midi_in(p, 1), 0, "one like it, empty")
+            studio.select_track(st, own)
+            pressed(st, "d", 3, false)
+            spec.assert_true(p.tracks.len == n + 2 && midi_in(p, 1) == had, "and one with its clips")
+        }
+        spec.it("is played on the computer's own keys, once that is switched on and it was pressed") callback {
+            st = fresh()
+            b = show_bottom(st)
+            h = show_header(st)
+            studio.add_midi_clip(st, 2, 0)
+            press(h, "Musical typing")
+            spec.assert_true(st.typing.on, "on")
+            pressed(st, "h", 0, false)
+            spec.assert_eq(st.typing.held.len, 0, "a shortcut still, for the timeline")
+            press(b, "Note grid")
+            pressed(st, "a", 0, false)
+            pressed(st, "a", 0, false)
+            pressed(st, "semicolon", 0, false)
+            spec.assert_true(st.typing.held.len == 2 && st.typing.held[0].pitch == 48 && st.typing.held[1].pitch == 64, "C and an E over the next, once each")
+            pressed(st, "x", 0, false)
+            typing.released(st, "a")
+            pressed(st, "a", 0, false)
+            spec.assert_true(st.typing.held.len == 2 && st.typing.held[1].pitch == 60, "an octave up")
+            pressed(st, "v", 0, false)
+            near(st.typing.loud, 0.7787, 0.001, "louder")
+            studio.select_track(st, 1)
+            typing.look(st)
+            spec.assert_eq(st.typing.held.len, 0, "nothing is held once something else is pressed")
+            pressed(st, "k", 0, false)
+            spec.assert_false(st.typing.on, "off")
+        }
         spec.it("sounds a note that is pressed, and its keys, for as long as they are held or a little more") callback {
             w = world()
             st = studio_with(model.default_project(), w)
@@ -2153,6 +2207,26 @@ main() {
             press(m, "Menu Goes round")
             spec.assert_eq_long(model.clip_length(p, p.tracks[0].clips[0]), 1920 * 2, "and as before")
         }
+        spec.it("is as long as its end is dragged with shift by being slower, or faster") callback {
+            w = world()
+            st = studio_with(model.default_project(), w)
+            t = show_timeline(st)
+            p = st.doc.project
+            studio.import_at(st, "/a/Beat.wav", 1, 0)          // a second: two beats
+            id = p.tracks[0].clips[0].id
+            studio.set_hzoom(st, 0.4)
+            st.snap = 2
+            w.mods = 1
+            drag_to(t, "End of clip ${id}", 1920 * st.px_per_tick, 0.0)
+            c = p.tracks[0].clips[0]
+            spec.assert_true(model.clip_length(p, c) == 3840 && c.warp.on && c.warp.speed == 0.5, "twice as long, at half the speed")
+            spec.assert_str_eq(document.undo_label(st.doc), "Stretch Clip", "said")
+            drag_to(t, "End of clip ${id}", 0.0 - 2880 * st.px_per_tick, 0.0)
+            spec.assert_eq_long(model.clip_length(p, p.tracks[0].clips[0]), 960, "and shorter")
+            studio.undo(st)
+            studio.undo(st)
+            spec.assert_false(p.tracks[0].clips[0].warp.on, "as it was")
+        }
         spec.it("is there in a new clip of notes, and set in its editor") callback {
             st = fresh()
             t = show_timeline(st)
@@ -2178,6 +2252,35 @@ main() {
             spec.assert_true(p.tracks[1].midi[0].length == 3840 && shows(g, "Plays once"), "once, to the loop's end")
             press(g, "Clip loops")
             spec.assert_eq_long(p.tracks[1].midi[0].length, 3840 * 4, "and as long as it was")
+        }
+    }
+    spec.describe(fw, "several effects") {
+        spec.it("are picked by their headers, and copied, chained and unpacked by the keys") callback {
+            w = world()
+            st = studio_with(model.default_project(), w)
+            b = show_bottom(st)
+            p = st.doc.project
+            studio.select_track(st, 1)
+            studio.add_device(st, devices.find("reverb"))
+            studio.add_device(st, devices.find("delay"))
+            a_ = p.tracks[0].devices[0].name
+            b_ = p.tracks[0].devices[1].name
+            st.tab = 1
+            studio.changed(st)
+            press(b, "Select ${a_}")
+            w.mods = 1
+            press(b, "Select ${b_}")
+            w.mods = 0
+            spec.assert_eq(st.effects.len, 2, "both")
+            pressed(st, "g", 2, false)
+            ds = p.tracks[0].devices
+            spec.assert_true(ds.len == 3 && ds[1].chain == ds[0].id && ds[2].chain == ds[0].id && st.effects[0] == ds[0].id, "a chain, which is picked")
+            pressed(st, "d", 2, false)
+            spec.assert_true(p.tracks[0].devices.len == 6 && p.tracks.len == 2, "and its copy, not the track's")
+            pressed(st, "g", 3, false)
+            spec.assert_true(p.tracks[0].devices.len == 5 && st.effects.len == 2, "that unpacked")
+            pressed(st, "Escape", 0, false)
+            spec.assert_eq(st.effects.len, 0, "none")
         }
     }
     spec.describe(fw, "a clip's scale") {

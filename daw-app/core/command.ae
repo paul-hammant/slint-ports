@@ -1367,7 +1367,7 @@ _part_of(p: *Project, k: Clip, id: long, start: long, from: long, to: long) -> C
 }
 
 // The track again right below itself, clips and devices with ids of their own.
-duplicate_track(p: *Project, track: long) -> Command! {
+duplicate_track(p: *Project, track: long, with_clips: bool) -> Command! {
     i = model.track_index(p, track)
     if i < 0 { return _refused("no track ${track}") }
     t = p.tracks[i]
@@ -1381,8 +1381,10 @@ duplicate_track(p: *Project, track: long) -> Command! {
     d.width = t.width
     d.mono = t.mono
     d.synth = t.synth
-    for c in t.clips { k = c  k.id = next  next = next + 1  d.clips.push(k) }
-    for m in t.midi { k = m  k.id = next  next = next + 1  d.midi.push(k) }
+    if with_clips {
+        for c in t.clips { k = c  k.id = next  next = next + 1  d.clips.push(k) }
+        for m in t.midi { q = model.copy_midi(m)  q.id = next  next = next + 1  d.midi.push(q) }
+    }
     for l in t.lanes { d.lanes.push(model.copy_lane(l)) }
     first = next
     for v in t.devices {

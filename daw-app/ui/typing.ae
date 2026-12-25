@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// typing.ae: the computer's keys played as a piano's, while that is switched on and the piano
+// roll is what was last pressed: the row from A is the white keys from C, and the row over it
+// the black ones; Z and X are an octave down and up, C and V softer and louder.
+
+exports ( toggle, typed, released, look, release_all, is_held, offset_of )
+
+import core.keymap
+import core.model
+import engine.desk
+import std.math
+import std.string
+import ui.studio
+import ui.studio (Studio, Pressed)
+
+// In order from C.
+const KEYS: string = "awsedftgyhujkolp;'"
+const STEP: float = 0.07874015748031496      // of loudness: 10 of 127
+const LEAST: float = 0.05
+const TOP_OCTAVE: int = 8
+
+// Semitones over the octave's C, or -1.
+offset_of(chord: string) -> int { if string.length(chord) != 1 { return -1 } return string.index_of(KEYS, chord) }
+
+toggle(st: *Studio) {
+    st.typing.on = !st.typing.on
+    if !st.typing.on { release_all(st) }
+    studio.changed(st)
+}
+
+// The open clip's track, if its notes are what was last pressed; else 0.
+_track(st: *Studio) -> long {
+    if st.collapsed || st.mixer || st.tab != 0 || !st.roll.used { return 0 }
+    i, _j = model.find_midi(st.doc.project, st.clip)
+    if i < 0 { return 0 }
+    return st.doc.project.tracks[i].id
+}
+
+// A key pressed, by its chord: whether it was for this, so that it is no shortcut. One that is
+// held is pressed again and again by the computer, and sounds once.
+typed(st: *Studio, chord: string) -> bool {
+    v = st.typing
+    k = offset_of(chord)
+    other = chord == "z" || chord == "x" || chord == "c" || chord == "v"
+    if !v.on || k < 0 && !other { return false }
+    long track = _track(st)
+    if track == 0 { return false }
+    if chord == "z" { v.octave = math.max_int(0, v.octave - 1) }
+    if chord == "x" { v.octave = math.min_int(TOP_OCTAVE, v.octave + 1) }
+    if chord == "c" { v.loud = math.max_float(LEAST, v.loud - STEP) }
+    if chord == "v" { v.loud = math.min_float(1.0, v.loud + STEP) }
+    if k >= 0 {
+        for h in v.held { if h.key == chord { return true } }
+        pitch = (v.octave + 1) * 12 + k
+        if pitch > 127 { return true }
+        desk.press(st.desk, track, pitch, math.max_int(1, math.floor(v.loud * 127.0 + 0.5) as int))
+        v.held.push(Pressed { key: chord, track: track, pitch: pitch })
+    }
+    studio.changed(st)
+    return true
+}
+
+// A key let go, by the toolkit's name for it.
+released(st: *Studio, key: string) {
+    chord = keymap.chord_of(key, 0, false)
+    v = st.typing
+    Pressed[] left = []
+    for h in v.held { if h.key == chord { desk.press(st.desk, h.track, h.pitch, 0) } else { left.push(h) } }
+    if left.len == v.held.len { return }
+    v.held = left
+    studio.changed(st)
+}
+
+release_all(st: *Studio) {
+    v = st.typing
+    if v.held.len == 0 { return }
+    for h in v.held { desk.press(st.desk, h.track, h.pitch, 0) }
+    Pressed[] none_ = []
+    v.held = none_
+    studio.changed(st)
+}
+// Every now and then: nothing is held once something else has been pressed, which would not
+// hear a key come up.
+look(st: *Studio) { if st.typing.held.len > 0 && _track(st) == 0 { release_all(st) } }
+
+is_held(st: *Studio, pitch: int) -> bool { for h in st.typing.held { if h.pitch == pitch { return true } } return false }

@@ -7,7 +7,7 @@
 
 exports (
     Marker, Warp, Transient, MODES, AUTO, DRUMS, MELODY, VOCAL, REPITCH, SPEEDS, MIN_BPM, MAX_BPM, MOST_TRANSPOSE,
-    bpm_of, speed_of, is_plain, is_untimed, beat_at, source_at, varispeed, fault, transients, near_to, add_transient, remove_transient, move_transient,
+    bpm_of, speed_of, is_plain, is_untimed, beat_at, source_at, varispeed, stretched, may_stretch, stretched_length, fault, transients, near_to, add_transient, remove_transient, move_transient,
     set_marker, has_marker, slide_marker, remove_marker, anchored, between_neighbours, estimate_bpm, semitones_text, speed_text
 )
 
@@ -89,6 +89,27 @@ source_at(w: Warp, beat: float, rate: float) -> float {
 }
 
 // How fast one plays that is not warped.
+// As fast as makes what lasted `from` ticks last `to`, which `stretched_length` allows. One
+// that is off is switched on, at the tempo it is heard at; not one whose markers are off.
+stretched(w: Warp, bpm: float, from: long, to: long) -> Warp {
+    s = w
+    if !w.on {
+        s.bpm = math.max_float(MIN_BPM, math.min_float(MAX_BPM, bpm / varispeed(w)))
+        s.speed = 1.0
+        s.on = true
+    }
+    s.speed = math.max_float(MIN_SPEED, math.min_float(MAX_SPEED, speed_of(s) * from / to))
+    return s
+}
+may_stretch(w: Warp) -> bool { return w.on || w.markers.len == 0 }
+stretched_length(want: long, from: long) -> long {
+    hi = from / MIN_SPEED
+    least = 240.0
+    if from < 240 { least = from * 1.0 }
+    lo = math.min_float(hi, math.max_float(from / MAX_SPEED, least))
+    return math.floor(math.max_float(lo, math.min_float(hi, want * 1.0)) + 0.5) as long
+}
+
 varispeed(w: Warp) -> float { if w.on || w.transpose == 0 { return 1.0 } return math.pow(2.0, w.transpose / 12.0) }
 
 fault(w: Warp, frames: long) -> string {

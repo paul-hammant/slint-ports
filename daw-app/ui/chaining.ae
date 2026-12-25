@@ -6,13 +6,14 @@
 // moves them about, maps knobs to macros, and keeps chains to be used again.
 
 exports (
-    Kept, add_made, add_kept, add_member, shift, remove, wrap, unpack, map_to, unmap, set_range, rename, rename_macro, save_as_name, forget, kept_chains,
+    is_picked, pick, unpick, duplicate_picked, group_picked, unpack_picked, Kept, add_made, add_kept, add_member, shift, remove, wrap, unpack, map_to, unmap, set_range, rename, rename_macro, save_as_name, forget, kept_chains,
     is_kept, load_over
 )
 
 import core.chains
 import core.command (Command, AddDevice, RemoveDevice, MoveDevice, SetDeviceParam, SetDeviceParams, SetDeviceLinks, SetDeviceChain, SetDeviceNames, Batch)
 import core.devices
+import core.effect_edit
 import core.links
 import core.model
 import core.model (Device, Link, Track)
@@ -70,29 +71,59 @@ remove(st: *Studio, device: long) {
 }
 
 // The head goes, and its devices stay where its macros have them.
-unpack(st: *Studio, head: long) {
-    ti, h, ok = _find(st, head)
-    if !ok { return }
-    ds = st.doc.project.tracks[ti].devices
-    now = links.settled(ds)
-    Command[] parts = []
-    for (k = links.chain_end(ds, h) - 1; k > h; k--) {
-        parts.push(SetDeviceChain { device: ds[k].id, chain: 0 })
-        parts.push(SetDeviceParams { device: ds[k].id, params: now[k].params, preset: ds[k].preset })
-    }
-    parts.push(RemoveDevice { device: head })
-    studio.run(st, Batch { label: "Unpack Chain", commands: parts })
+unpack(st: *Studio, head: long) { _unpack(st, head, _one(head)) }
+_unpack(st: *Studio, device: long, heads: long[]) {
+    ti, _j, ok = _find(st, device)
+    if !ok || heads.len == 0 { return }
+    c, free = effect_edit.unpack(st.doc.project.tracks[ti].devices, heads)
+    if studio.run(st, c) { st.effects = free }
 }
 
 // A chain of its own about a device that is in none.
-wrap(st: *Studio, device: long) {
-    ti, j, ok = _find(st, device)
+wrap(st: *Studio, device: long) { _group(st, device, _one(device)) }
+_group(st: *Studio, device: long, those: long[]) {
+    ti, _j, ok = _find(st, device)
     if !ok { return }
-    head = devices.new_device(st.doc.project.next_id, devices.find("device-rack"))
-    Command[] parts = []
-    parts.push(AddDevice { track: st.doc.project.tracks[ti].id, index: j, device: head })
-    parts.push(SetDeviceChain { device: device, chain: head.id })
-    studio.run(st, Batch { label: "Put in a Chain", commands: parts })
+    long head = st.doc.project.next_id
+    c, why = effect_edit.group(st.doc.project, st.doc.project.tracks[ti], those)
+    if why != "" { studio.say(st, why)  studio.changed(st)  return }
+    if studio.run(st, c) { st.effects = _one(head) }
+}
+_one(id: long) -> long[] { long[] out = []  out.push(id)  return out }
+
+// ── Several of them ────────────────────────────────────────────────────────
+
+is_picked(st: *Studio, device: long) -> bool { for k in st.effects { if k == device { return true } } return false }
+// It alone; or with shift or control, with the others or no longer. No clip is, then.
+pick(st: *Studio, device: long) {
+    more = (studio.modifiers(st) & 11) != 0
+    if !more && is_picked(st, device) { return }
+    long[] out = []
+    if more { for k in st.effects { if k != device { out.push(k) } } }
+    if !is_picked(st, device) { out.push(device) }
+    studio.clear_clips(st)
+    st.effects = out
+    studio.changed(st)
+}
+unpick(st: *Studio) -> bool {
+    if st.effects.len == 0 { return false }
+    long[] none_ = []
+    st.effects = none_
+    studio.changed(st)
+    return true
+}
+duplicate_picked(st: *Studio) {
+    if st.effects.len == 0 { return }
+    ti, _j, ok = _find(st, st.effects[0])
+    if !ok { return }
+    c, ids = effect_edit.duplicate(st.doc.project, st.doc.project.tracks[ti], st.effects)
+    if studio.run(st, c) { st.effects = ids  studio.changed(st) }
+}
+group_picked(st: *Studio) { if st.effects.len > 0 { _group(st, st.effects[0], st.effects)  studio.changed(st) } }
+unpack_picked(st: *Studio) {
+    if st.effects.len == 0 { return }
+    ti, _j, ok = _find(st, st.effects[0])
+    if ok { _unpack(st, st.effects[0], effect_edit.heads_of(st.doc.project.tracks[ti].devices, st.effects))  studio.changed(st) }
 }
 
 add_member(st: *Studio, head: long, def: int) {

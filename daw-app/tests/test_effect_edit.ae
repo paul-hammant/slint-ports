@@ -1,0 +1,83 @@
+// Several effects of a track, edited at once.
+import core.command
+import core.command (Command, SetDeviceLinks)
+import core.devices
+import core.document
+import core.document (Document)
+import core.effect_edit
+import core.links
+import core.model
+import core.model (Project, TrackKind, Track, Link)
+import std.spec
+
+// A track of an LFO, a reverb, a delay and a chain of two.
+song() -> *Project {
+    p = model.new_project()
+    t = model.new_track(1, TrackKind.Audio, "A", 0)
+    long id = 10
+    for kind in ["lfo", "reverb", "delay", "device-rack", "phaser", "chorus"] {
+        d = devices.new_device(id, devices.find(kind))
+        if id >= 14 { d.chain = 13 }
+        t.devices.push(d)
+        id = id + 1
+    }
+    p.tracks.push(t)
+    p.next_id = 50
+    return p
+}
+said(t: Track) -> string { out = ""  for d in t.devices { out = "${out}${d.id}/${d.chain} " }  return out }
+
+does(p: *Project, c: Command) { _b, why = command.apply(p, c)  spec.assert_str_eq(why, "", "may be") }
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "several effects") {
+        spec.it("are copied after the last of them, and an LFO's copy moves the copy") callback {
+            d = document.new_document(song())
+            Link[] ls = []
+            ls.push(Link { target: 11, param: devices.param_at(devices.find("reverb"), 0).id, lo: 0.0, hi: 0.5 })
+            spec.assert_str_eq(document.execute(d, SetDeviceLinks { device: 10, links: ls }, 0), "", "linked")
+            c, ids = effect_edit.duplicate(d.project, d.project.tracks[0], [10, 11])
+            spec.assert_str_eq(document.execute(d, c, 0), "", "may be")
+            spec.assert_str_eq(said(d.project.tracks[0]), "10/0 11/0 50/0 51/0 12/0 13/0 14/13 15/13 ", "in their order")
+            spec.assert_true(ids.len == 2 && d.project.tracks[0].devices[2].links[0].target == 51, "its own")
+            document.undo(d)
+            spec.assert_eq(d.project.tracks[0].devices.len, 6, "one step")
+        }
+        spec.it("are copied with their chain, in it, or after it") callback {
+            p = song()
+            c, _i = effect_edit.duplicate(p, p.tracks[0], [13])
+            does(p, c)
+            spec.assert_str_eq(said(p.tracks[0]), "10/0 11/0 12/0 13/0 14/13 15/13 50/0 51/50 52/50 ", "the whole of it")
+            p = song()
+            c, _i = effect_edit.duplicate(p, p.tracks[0], [14])
+            does(p, c)
+            spec.assert_str_eq(said(p.tracks[0]), "10/0 11/0 12/0 13/0 14/13 50/13 15/13 ", "one of it, in it")
+            p = song()
+            c, _i = effect_edit.duplicate(p, p.tracks[0], [12, 14])
+            does(p, c)
+            spec.assert_str_eq(said(p.tracks[0]), "10/0 11/0 12/0 13/0 14/13 15/13 50/0 51/0 ", "and one that is not, after it")
+        }
+        spec.it("go in a chain where the first was, but for what is in one, or moves others") callback {
+            p = song()
+            c, why = effect_edit.group(p, p.tracks[0], [11, 12])
+            spec.assert_str_eq(why, "", "may be")
+            does(p, c)
+            spec.assert_str_eq(said(p.tracks[0]), "10/0 50/0 11/50 12/50 13/0 14/13 15/13 ", "both")
+            _c, why = effect_edit.group(p, p.tracks[0], [10])
+            spec.assert_contains(why, "outside a chain", "an LFO")
+            _c, why = effect_edit.group(p, p.tracks[0], [14])
+            spec.assert_contains(why, "outside a chain", "one of another")
+        }
+        spec.it("are set free of their chain") callback {
+            p = song()
+            heads = effect_edit.heads_of(p.tracks[0].devices, [15, 12])
+            spec.assert_true(heads.len == 1 && heads[0] == 13, "that one's")
+            c, free = effect_edit.unpack(p.tracks[0].devices, heads)
+            does(p, c)
+            spec.assert_str_eq(said(p.tracks[0]), "10/0 11/0 12/0 14/0 15/0 ", "where they were")
+            spec.assert_eq(free.len, 2, "both")
+        }
+    }
+    return spec.run_summary(fw)
+}

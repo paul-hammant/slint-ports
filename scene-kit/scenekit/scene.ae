@@ -21,7 +21,7 @@
 
 exports (
     Surface, El, Touch,
-    surface, refresh, set_zoom, set_light, surface_widget, surface_of, headless,
+    surface, refresh, set_zoom, set_light, surface_widget, surface_of, key_let_go, headless,
     within, element, column, stacked, gap, used_by, rectangle, bordered, faded, clipped,
     text_at, text_in, text_elided, path_icon, path_icon_in, image_at, modifiers_of, circle, arc_at, line_at, tint, wash,
     touch_area, clicked, double_clicked, right_clicked, dragged, scrolled, moved_over,
@@ -97,6 +97,7 @@ struct Surface {
     at_x: float          // where the pointer last was: a wheel turn does not say
     at_y: float
     busy: int            // a handler is running
+    takes_keys: bool
     stale: int           // refresh was asked for while it ran
     mods: int            // the modifier keys, where there is no window to ask
 }
@@ -137,7 +138,7 @@ surface(_ctx: ptr, w: int, h: int, build: @keep fn) -> *Surface {
             _build(s)           // inside the draw: what it records is what is drawn
         }
     }
-    ui.canvas_on_click(c) callback |x: float, y: float| { pointer_down(s, x, y) }
+    ui.canvas_on_click(c) callback |x: float, y: float| { if s.takes_keys { ui.focus(ui.canvas_widget(c)) }  pointer_down(s, x, y) }
     ui.canvas_on_move(c) callback |x: float, y: float| { pointer_move(s, x, y) }
     ui.canvas_on_release(c) callback |x: float, y: float| { pointer_up(s, x, y) }
     ui.canvas_on_double_click(c) callback |x: float, y: float| {
@@ -156,6 +157,13 @@ headless(w: int, h: int, build: @keep fn) -> *Surface {
     s = _new_surface(0, w * 1.0, h * 1.0, build)
     _build(s)
     return s
+}
+
+// key_let_go(s) callback |key: string| { … }: a key come up while the surface has the keyboard,
+// which it takes when it is pressed.
+key_let_go(s: @keep *Surface, cb: @keep fn) {
+    s.takes_keys = true
+    ui.canvas_on_key_release(s.canvas) callback |key: string| { call(cb, key) }
 }
 
 surface_widget(s: *Surface) -> Widget { return ui.canvas_widget(s.canvas) }

@@ -13,12 +13,16 @@ And how, where it is not plain from the window. Back to [the README](README.md).
   pulled, or painted across. Notes and keys sound when they are pressed. It zooms in time and
   pitch, has the clip's ends to drag, and Smart Quantize puts notes on the grid they were
   played to, as the original does.
+- Musical typing: K, or the piano in the header, and the computer's keys play the open clip's
+  instrument, once its notes were last pressed. If another window is gone to while one is held,
+  a press in this one's timeline lets go of it.
 - A clip's scale, its own or the song's, of seventeen kinds: its rows are lit, or shown alone.
 - The step sequencer: a clip on a Drum Rack is played by steps, a row for each pad, and any
   other clip of notes can be, a row for each pitch. Steps are painted, and pulled for how hard,
   how late, how often and how long; rows are muted and soloed; there are nine rates, swing, and
   up to 64 steps over pages that follow the song. Its notes can be edited too, and the steps
   follow them; the grooves that Create makes for the drums are the original's, note for note.
+- A clip of sound is stretched by dragging its end with shift: slower or faster, at its pitch.
 - Clips that go round, of notes or of sound: drag the top of a clip's end to fill as much as
   you like, or set the loop in its editor, over its ruler or at its foot. A new clip of notes
   does from the start. One that goes round and is warped is not split, nor is it in the original.
@@ -99,7 +103,8 @@ And how, where it is not plain from the window. Back to [the README](README.md).
 - Chains: devices under one switch, with eight macros. The original's 85 are under Chains in
   the browser. Press a device's name to put it in a new one, or a chain's to add to it,
   save it, load another in its place or unpack it; the arrows on a card take a device in and
-  out. Right-click a knob in a chain to map it to a macro, whose card shows what it moves
+  out. Pick several effects by their headers, with shift for more, to copy them, put them in a
+  chain or unpack theirs by keys. Right-click a knob in a chain to map it to a macro, whose card shows what it moves
   and between where; double-click a macro's name to change it.
 - LFO: right-click a knob to have an LFO move it, by as much as its card says; an arc about
   the knob shows how far. One LFO moves any number of knobs on its track, and a knob takes
@@ -145,7 +150,8 @@ And how, where it is not plain from the window. Back to [the README](README.md).
 
 - Timeline: Smart Fill's description of a part, which is the
   assistant's to write.
-- Playing the computer's own keys as a keyboard, for which see [`GAPS.md`](../GAPS.md); MIDI on other than Linux.
+- The window's own zoom.
+- MIDI on other than Linux.
 - AU, VST3 and CLAP plugins.
 - The assistant, and MCP.
 - The settings' pages for plugins, downloads and privacy.
