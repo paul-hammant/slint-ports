@@ -608,6 +608,122 @@ main() {
             selection.paste(st)
             spec.assert_eq(st.doc.project.tracks[1].midi.len, 0, "not into another song")
         }
+        spec.it("selects several clips with Shift, drags them all, and one alone by a press") callback {
+            w = world()
+            st = studio_with(model.default_project(), w)
+            t = show_timeline(st)
+            p = st.doc.project
+            studio.add_midi_clip(st, 2, 0)
+            studio.add_midi_clip(st, 2, 3840 * 2)
+            a = p.tracks[1].midi[0].id
+            b = p.tracks[1].midi[1].id
+            one = "Clip ${p.tracks[1].midi[0].name} ${a}"
+            two = "Clip ${p.tracks[1].midi[1].name} ${b}"
+            press(t, one)
+            w.mods = 1
+            press(t, two)
+            w.mods = 0
+            spec.assert_true(studio.chosen_clips(st).len == 2 && st.clip == b, "both, and the second is open")
+            drag_to(t, one, 3840 * st.px_per_tick, 0.0)
+            ms = p.tracks[1].midi
+            spec.assert_true(ms[0].start == 3840 && ms[1].start == 3840 * 3, "both a bar on")
+            spec.assert_str_eq(document.undo_label(st.doc), "Move 2 Clips", "in one step")
+            spec.assert_true(st.clip == a && studio.chosen_clips(st).len == 2, "still both")
+            pressed(st, "d", 2, false)
+            spec.assert_true(p.tracks[1].midi.len == 4 && p.tracks[1].midi[2].start == 3840 * 4 && p.tracks[1].midi[3].start == 3840 * 6, "copies after them")
+            pressed(st, "0", 0, false)
+            spec.assert_true(p.tracks[1].midi[2].disabled && p.tracks[1].midi[3].disabled && !p.tracks[1].midi[0].disabled, "the copies silenced")
+            pressed(st, "x", 2, false)
+            spec.assert_true(p.tracks[1].midi.len == 2 && st.clip == 0, "cut")
+            studio.seek(st, 3840 * 10)
+            pressed(st, "v", 2, false)
+            spec.assert_true(p.tracks[1].midi.len == 4 && studio.chosen_clips(st).len == 2, "pasted")
+            press(t, one)
+            spec.assert_true(st.clip == a && studio.chosen_clips(st).len == 1, "one alone")
+            press(t, two)
+            w.mods = 1
+            press(t, two)
+            spec.assert_eq_long(st.clip, 0, "and none")
+        }
+        spec.it("selects one of several that is pressed alone, when it is not dragged") callback {
+            st = studio_with(demo.demo_song(), world())
+            t = show_timeline(st)
+            ms = st.doc.project.tracks[1].midi
+            long[] two = []
+            two.push(ms[0].id)
+            two.push(ms[1].id)
+            studio.choose_clips(st, two)
+            press(t, "Clip ${ms[1].name} ${ms[1].id}")
+            spec.assert_true(studio.chosen_clips(st).len == 1 && st.clip == ms[1].id, "alone")
+        }
+        spec.it("selects what a box touches, beside what was with Shift") callback {
+            w = world()
+            st = studio_with(model.default_project(), w)
+            t = show_timeline(st)
+            for (i = 0; i < 3; i++) { studio.add_midi_clip(st, 2, 3840 * 4 * i) }
+            studio.select_track(st, 2)
+            x, y, _w, _h = touch_box(t, "Lane 2")
+            bar = 3840 * st.px_per_tick
+            pointer_down(t, x + bar * 10.0, y + 5.0)
+            pointer_move(t, x + bar * 4.5, y + 20.0)
+            spec.assert_true(st.many.boxed && studio.chosen_clips(st).len == 2, "two, while it is drawn")
+            pointer_up(t, x + bar * 4.5, y + 20.0)
+            spec.assert_true(!st.many.boxed && studio.chosen_clips(st).len == 2, "and after")
+            w.mods = 1
+            pointer_down(t, x + bar * 2.0, y + 5.0)
+            pointer_move(t, x + bar * 0.5, y + 20.0)
+            pointer_up(t, x + bar * 0.5, y + 20.0)
+            w.mods = 0
+            spec.assert_eq(studio.chosen_clips(st).len, 3, "one more")
+            pointer_down(t, x + bar * 2.0, y + 5.0)
+            pointer_move(t, x + bar * 2.5, y - st.row_h + 5.0)
+            pointer_up(t, x + bar * 2.5, y - st.row_h + 5.0)
+            spec.assert_eq(studio.chosen_clips(st).len, 0, "over nothing, none")
+            press(t, "Lane 1")
+            spec.assert_eq_long(st.track, 1, "a press alone is for the track")
+        }
+        spec.it("copies clips with Alt, which are seen before they are let go of") callback {
+            w = world()
+            st = studio_with(model.default_project(), w)
+            t = show_timeline(st)
+            p = st.doc.project
+            studio.add_midi_clip(st, 2, 0)
+            name = "Clip ${p.tracks[1].midi[0].name} ${p.tracks[1].midi[0].id}"
+            x, y, _w, _h = touch_box(t, name)
+            bar = 3840 * st.px_per_tick
+            w.mods = 4
+            pointer_down(t, x + 8.0, y + 10.0)
+            pointer_move(t, x + 8.0 + bar * 3.0, y + 10.0)
+            spec.assert_true(st.many.ghosts.len == 1 && p.tracks[1].midi.len == 1, "seen")
+            pointer_up(t, x + 8.0 + bar * 3.0, y + 10.0)
+            spec.assert_true(p.tracks[1].midi.len == 2 && p.tracks[1].midi[1].start == 3840 * 3 && st.many.ghosts.len == 0, "there")
+            spec.assert_eq_long(p.tracks[1].midi[0].start, 0, "and the first where it was")
+            pointer_down(t, x + 8.0, y + 10.0)
+            pointer_move(t, x + 8.0 + bar * 3.0, y + 10.0)
+            pointer_up(t, x + 8.0, y + 10.0)
+            spec.assert_eq(p.tracks[1].midi.len, 2, "none on top of itself")
+        }
+        spec.it("has a menu for several, and takes them to the next track") callback {
+            st = fresh()
+            t = show_timeline(st)
+            m = show_menu(st)
+            p = st.doc.project
+            studio.add_track(st, TrackKind.Instrument)
+            studio.add_midi_clip(st, 2, 0)
+            studio.add_midi_clip(st, 2, 3840 * 2)
+            c = p.tracks[1].midi[0]
+            long[] two = []
+            for q in p.tracks[1].midi { two.push(q.id) }
+            studio.choose_clips(st, two)
+            press_right(t, "Clip ${c.name} ${c.id}")
+            spec.assert_false(has_touch(m, "Menu Split at the playhead"), "not for several")
+            press(m, "Menu To the track below")
+            spec.assert_true(p.tracks[1].midi.len == 0 && p.tracks[2].midi.len == 2 && st.track == p.tracks[2].id, "both")
+            pressed(st, "Delete", 0, false)
+            spec.assert_eq(p.tracks[2].midi.len, 0, "deleted")
+            studio.undo(st)
+            spec.assert_eq(p.tracks[2].midi.len, 2, "in one step")
+        }
         spec.it("hides the returns, and zooms the song to fit") callback {
             st = studio_with(demo.demo_song(), world())
             t = show_timeline(st)

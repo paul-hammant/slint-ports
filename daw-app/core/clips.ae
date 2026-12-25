@@ -5,7 +5,7 @@
 // clips.ae: several clips at once, of sound and of notes: moved, copied, deleted, silenced.
 // Each edit is one step of undo, whatever their number.
 
-exports ( Item, items, id_of, start_of, end_of, span, offset, on_tracks, next_track, moved, laid, removed, silenced )
+exports ( Item, items, id_of, start_of, end_of, span, offset, shifted, in_place, next_track, moved, laid, removed, silenced )
 
 import core.command (Command, AddClip, AddMidiClip, RemoveClip, RemoveMidiClip, MoveClip, MoveMidiClip, SetClipEnabled, Batch)
 import core.model
@@ -68,27 +68,40 @@ next_track(p: *Project, those: Item[], way: int) -> int {
     return 0
 }
 
-// The same on other tracks, by an offset that fits.
-on_tracks(p: *Project, those: Item[], by: int) -> Item[] {
+// The same, `dt` later and `by` tracks down, as far as `offset` says that they fit.
+shifted(p: *Project, those: Item[], dt: long, by: int) -> Item[] {
     Item[] out = []
     for a in those {
         b = a
+        if b.midi { b.notes.start = b.notes.start + dt } else { b.sound.start = b.sound.start + dt }
         i = model.track_index(p, a.track)
         if i >= 0 && i + by >= 0 && i + by < p.tracks.len { b.track = p.tracks[i + by].id }
         out.push(b)
     }
     return out
 }
+// Whether each is where it is in the song.
+in_place(p: *Project, those: Item[]) -> bool {
+    for a in those {
+        long[] one = []
+        one.push(id_of(a))
+        now = items(p, one)
+        if now.len == 0 { return false }
+        if now[0].track != a.track || start_of(now[0]) != start_of(a) { return false }
+    }
+    return true
+}
 
 // ── The edits ──────────────────────────────────────────────────────────────
 
 _named(verb: string, n: int) -> string { if n == 1 { return "${verb} Clip" } return "${verb} ${n} Clips" }
 
-moved(p: *Project, those: Item[], dt: long, by: int) -> Command {
+// To where each of these says that it is.
+moved(those: Item[]) -> Command {
     Command[] all = []
-    for a in on_tracks(p, those, by) {
-        if a.midi { all.push(MoveMidiClip { clip: a.notes.id, track: a.track, start: a.notes.start + dt }) }
-        else { all.push(MoveClip { clip: a.sound.id, track: a.track, start: a.sound.start + dt }) }
+    for a in those {
+        if a.midi { all.push(MoveMidiClip { clip: a.notes.id, track: a.track, start: a.notes.start }) }
+        else { all.push(MoveClip { clip: a.sound.id, track: a.track, start: a.sound.start }) }
     }
     return Batch { label: _named("Move", all.len), commands: all }
 }

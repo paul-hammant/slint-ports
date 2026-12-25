@@ -9,10 +9,10 @@
 // Everything outside the window (files, dialogs, the clock) is behind Host.
 
 exports (
-    Kept, Studio, Clipboard, Host, Heard, Reeled, new_studio, watch, changed, moved,
+    Kept, Studio, Host, Heard, Reeled, new_studio, watch, changed, moved,
     run, undo, redo, end_gesture, say,
-    select_track, select_clip, selected_track, set_gain, set_flag, toggle_flag, add_track, add_instrument_track, delete_selected,
-    place_clip, split_at, split_at_playhead, duplicate_selected, add_midi_clip, set_send_level, add_return, group_selected, ungroup_selected, set_output, move_track, row_shown, is_folded, toggle_fold, add_device,
+    select_track, select_clip, chosen_clips, is_chosen, choose_clips, toggle_clip, focus_clip, clear_clips, duplicate_track, selected_track, set_gain, set_flag, toggle_flag, add_track, add_instrument_track, delete_selected,
+    split_at, split_at_playhead, add_midi_clip, set_send_level, add_return, group_selected, ungroup_selected, set_output, move_track, row_shown, is_folded, toggle_fold, add_device,
     set_param, set_param_norm, set_params, link, unlink, set_link, link_new, said_by, load_preset, step_preset, listen_to, may_listen, page_of, turn_page, band_of, turn_band, laid_out, Laid, layer_of, turn_layer, read_file, make_halves, transients_found, tempo_found, hunt_on, modifiers, Pull, Pulling, view_of, open_settings, open_device, move_window, measured, toggle_play, rewind, seek, playhead, tap_tempo, tempo_drag, toggle_loop,
     open_menu, close_menu, ask, answer, cancel_ask, rename_track, edit_tempo,
     new_song, open_song, open_from, open_last, keep_prefs, open_live, save_song, save_as, import_audio, import_at, export_mix, export_stems, export_live, wav_of, mp3_of, export_midi, adopt, title,
@@ -22,6 +22,8 @@ exports (
 )
 
 import core.automation
+import core.clips
+import core.clips (Item)
 import core.command
 import core.command (Command, AddTrack, RemoveTrack, RenameTrack, SetTrackGain, SetTrackPan, SetTrackFlag, SetMasterGain,
     AddAsset, AddClip, AddMidiClip, SetMidiNotes, ResizeMidiClip, SetTempo, SetTempoMap, SetLoop, AddDevice, RemoveDevice, SetDeviceParam, SetDeviceParams, SetDeviceKey, SetDeviceLinks, SetSend, Batch, Flag, SetLane, SetTrackTrim, SetTrackWidth, SetTrackMono, SetDeviceEnabled, SetSynth)
@@ -173,7 +175,21 @@ struct Fill {
     genre: int
     looping: bool
 }
-enum Clipboard { Nothing, Sound, Notes }
+// Clips beside the one that is open: those `others` that are selected with it, those that a
+// drag took hold of, and where they would be copied to; and a box that is drawn to select
+// them, with those it adds to.
+struct Many {
+    others: long[]
+    taken: Item[]
+    ghosts: Item[]
+    copies: bool
+    boxed: bool
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+    base: long[]
+}
 struct Studio {
     doc: *Document
     desk: *Desk          // the engine, on its own thread: it has a copy of the song
@@ -252,10 +268,8 @@ struct Studio {
     // Recording: see session.ae
     marks: *Marks
     fill: *Fill
-    clipboard: Clipboard // and what is on it, with the track it was on
-    sound_held: Clip
-    notes_held: MidiClip
-    held_from: long
+    many: *Many
+    held: Item[]         // clips that were cut or copied
     panel: *Panel
     keys: *Keymap        // see keys.ae
     prefs: *Prefs
@@ -309,6 +323,7 @@ new_studio(p: @keep *Project, d: @keep *Desk, host: @keep Host) -> *Studio {
     st.prefs = prefs.new_prefs()
     st.marks = heap.new(Marks)
     st.fill = heap.new(Fill)
+    st.many = heap.new(Many)
     st.panel = heap.new(Panel)
     st.panel.typed = ""
     st.panel.sought = ""
@@ -549,9 +564,9 @@ redo(st: *Studio) {
 _forget_gone(st: *Studio) {
     auto.clear_selection(st.auto)
     p = st.doc.project
-    i, _j = model.find_clip(p, st.clip)
-    m, _n = model.find_midi(p, st.clip)
-    if i < 0 && m < 0 { st.clip = 0 }
+    long[] there = []
+    for a in clips.items(p, chosen_clips(st)) { there.push(clips.id_of(a)) }
+    _choose(st, there)
     if model.track_index(p, st.track) < 0 {
         st.track = 0
         if p.tracks.len > 0 { st.track = p.tracks[0].id }
@@ -560,20 +575,59 @@ _forget_gone(st: *Studio) {
 
 // ── Selection ──────────────────────────────────────────────────────────────
 
-select_track(st: *Studio, id: long) { st.marks.chosen = 0  st.track = id  st.clip = 0  changed(st) }
+select_track(st: *Studio, id: long) { st.marks.chosen = 0  st.track = id  clear_clips(st)  changed(st) }
 
-select_clip(st: *Studio, id: long) {
-    p = st.doc.project
-    i, _j = model.find_clip(p, id)
-    if i < 0 { m, _n = model.find_midi(p, id)  i = m }
-    if i >= 0 { st.track = p.tracks[i].id }
-    if st.clip != id { st.note = 0 }
-    if st.clip != id { _show_notes(st, id) }
-    st.clip = id
+clear_clips(st: *Studio) { long[] none_ = []  st.clip = 0  st.many.others = none_ }
+
+// All that are selected, the one that is open first.
+chosen_clips(st: *Studio) -> long[] {
+    long[] out = []
+    if st.clip > 0 { out.push(st.clip) }
+    for id in st.many.others { out.push(id) }
+    return out
+}
+is_chosen(st: *Studio, id: long) -> bool {
+    if st.clip == id { return true }
+    for x in st.many.others { if x == id { return true } }
+    return false
+}
+_choose(st: *Studio, ids: long[]) {
+    clear_clips(st)
+    for (i = 0; i < ids.len; i++) { if i == 0 { st.clip = ids[0] } else { st.many.others.push(ids[i]) } }
+}
+
+// That one alone.
+select_clip(st: *Studio, id: long) { long[] one = []  one.push(id)  choose_clips(st, one) }
+
+// Just these: the first is the one that is opened.
+choose_clips(st: *Studio, ids: long[]) {
+    was = st.clip
+    _choose(st, ids)
     st.marks.chosen = 0
-    st.mixer = false
+    if st.clip > 0 {
+        those = clips.items(st.doc.project, ids)
+        if those.len > 0 { st.track = those[0].track }
+        if st.clip != was { st.note = 0  _show_notes(st, st.clip) }
+        st.mixer = false
+    }
     changed(st)
 }
+
+_and_others(st: *Studio, first: long) -> long[] {
+    long[] out = []
+    if first > 0 { out.push(first) }
+    for x in chosen_clips(st) { if x != first { out.push(x) } }
+    return out
+}
+// Shift and a press: one more, or one less.
+toggle_clip(st: *Studio, id: long) {
+    if !is_chosen(st, id) { choose_clips(st, _and_others(st, id))  return }
+    long[] rest = []
+    for x in chosen_clips(st) { if x != id { rest.push(x) } }
+    choose_clips(st, rest)
+}
+// Opened, with the others kept when it is one of them.
+focus_clip(st: *Studio, id: long) { if is_chosen(st, id) { choose_clips(st, _and_others(st, id)) } else { select_clip(st, id) } }
 
 // Scroll the piano roll to where the clip's notes are.
 _show_notes(st: *Studio, id: long) {
@@ -678,55 +732,24 @@ rename_track(st: *Studio, track: long) {
     }
 }
 
-// The selected points, or clip, or with none the selected track.
+// The selected points, or clips, or with none the selected track.
 delete_selected(st: *Studio) {
     if _delete_points(st) { return }
     if st.clip > 0 {
-        id = st.clip
-        st.clip = 0
-        run(st, command.delete_clip(st.doc.project, id))
+        those = clips.items(st.doc.project, chosen_clips(st))
+        clear_clips(st)
+        run(st, clips.removed(those))
         return
     }
     if st.track > 0 { id = st.track  if run(st, RemoveTrack { track: id }) { _forget_gone(st)  changed(st) } }
 }
 
-duplicate_selected(st: *Studio) {
+duplicate_track(st: *Studio, track: long) {
     p = st.doc.project
     id = p.next_id
-    i, j = model.find_clip(p, st.clip)
-    if i >= 0 {
-        c = p.tracks[i].clips[j]
-        c.start = c.start + model.clip_length(p, c)
-        c.id = id
-        if run(st, AddClip { track: p.tracks[i].id, clip: c }) { select_clip(st, id) }
-        return
-    }
-    i, j = model.find_midi(p, st.clip)
-    if i >= 0 {
-        m = model.copy_midi(p.tracks[i].midi[j])
-        m.start = m.start + m.length
-        m.id = id
-        if run(st, AddMidiClip { track: p.tracks[i].id, clip: m }) { select_clip(st, id) }
-        return
-    }
-    c2, err = command.duplicate_track(p, st.track)
+    c, err = command.duplicate_track(p, track)
     if err != "" { say(st, err)  changed(st)  return }
-    if run(st, c2) { select_track(st, id) }
-}
-
-// A clip to a place, unless it is there: a drag that comes to nothing is not a
-// step of undo.
-place_clip(st: *Studio, id: long, track: long, start: long) {
-    p = st.doc.project
-    i, j = model.find_clip(p, id)
-    long at = 0
-    if i >= 0 { at = p.tracks[i].clips[j].start } else {
-        i, j = model.find_midi(p, id)
-        if i < 0 { return }
-        at = p.tracks[i].midi[j].start
-    }
-    if at == start && p.tracks[i].id == track { return }
-    run(st, command.move_clip(p, id, track, start))
+    if run(st, c) { select_track(st, id) }
 }
 
 split_at_playhead(st: *Studio) { split_at(st, st.clip, playhead(st)) }
@@ -1173,8 +1196,9 @@ adopt(st: *Studio, p: @keep *Project, folder: string) {
     st.folder = folder
     st.marks = heap.new(Marks)
     st.fill.open = false
-    st.clipboard = Clipboard.Nothing
-    st.clip = 0
+    Item[] nothing_held = []
+    st.held = nothing_held
+    clear_clips(st)
     st.track = 0
     st.paused = false
     st.scroll_x = 0.0

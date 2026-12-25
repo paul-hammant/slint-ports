@@ -2,21 +2,23 @@
 // SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
 // Ported to Aether from github.com/devicedaw/device at 2988be7.
 //
-// selection.ae: what is done to whatever is selected, a marker or a clip or a track: cut,
+// selection.ae: what is done to whatever is selected, a marker or clips or a track: cut,
 // copied, pasted, copied beside itself, deleted. And each edit of a marker, which takes the
 // clips under it along when the settings say that it does.
 
-exports ( cut, copy, paste, paste_at, duplicate, remove, marked, choose_marker, edit_marker, new_marker, copy_marker, cut_marker, paste_marker, duplicate_marker, remove_marker, clear_markers, name_marker, color_marker )
+exports ( cut, copy, paste, paste_at, duplicate, remove, silence, shift_track, take_clips, carry_clips, drop_clips, marked, choose_marker, edit_marker, new_marker, copy_marker, cut_marker, paste_marker, duplicate_marker, remove_marker, clear_markers, name_marker, color_marker )
 
 import core.command
-import core.command (Command, AddClip, AddMidiClip, AddSection, RemoveSection, SetSection, Batch)
+import core.clips
+import core.clips (Item)
+import core.command (Command, AddSection, RemoveSection, SetSection, Batch)
 import core.markers
 import core.markers (Content)
 import core.model
-import core.model (Track, TrackKind, Section)
+import core.model (TrackKind, Section)
 import std.string
 import ui.studio
-import ui.studio (Studio, Clipboard)
+import ui.studio (Studio)
 
 // ── Whichever it is ────────────────────────────────────────────────────────
 
@@ -26,12 +28,12 @@ marked(st: *Studio) -> long {
     return st.marks.chosen
 }
 
-copy(st: *Studio) { id = marked(st)  if id > 0 { copy_marker(st, id) } else { _copy_clip(st) } }
+copy(st: *Studio) { id = marked(st)  if id > 0 { copy_marker(st, id) } else { _copy_clips(st) } }
 cut(st: *Studio) {
     id = marked(st)
-    if id > 0 { cut_marker(st, id) } else if _copy_clip(st) { studio.delete_selected(st) }
+    if id > 0 { cut_marker(st, id) } else if _copy_clips(st) { studio.delete_selected(st) }
 }
-// A marker after the one that is chosen; or a clip.
+// A marker after the one that is chosen; or clips.
 paste(st: *Studio) {
     id = marked(st)
     if id > 0 && st.marks.content != null { paste_marker(st, id) } else {
@@ -39,54 +41,89 @@ paste(st: *Studio) {
         paste_at(st, st.track, beat)
     }
 }
-duplicate(st: *Studio) { id = marked(st)  if id > 0 { duplicate_marker(st, id) } else { studio.duplicate_selected(st) } }
+duplicate(st: *Studio) {
+    id = marked(st)
+    if id > 0 { duplicate_marker(st, id)  return }
+    if st.clip == 0 { studio.duplicate_track(st, st.track)  return }
+    those = _chosen(st)
+    _lay(st, those, clips.span(st.doc.project, those), "Duplicate")
+}
 remove(st: *Studio) { id = marked(st)  if id > 0 { remove_marker(st, id) } else { studio.delete_selected(st) } }
 
-// ── A clip ─────────────────────────────────────────────────────────────────
+// ── Clips ──────────────────────────────────────────────────────────────────
 
-_copy_clip(st: *Studio) -> bool {
-    p = st.doc.project
-    i, j = model.find_clip(p, st.clip)
-    if i >= 0 { st.sound_held = p.tracks[i].clips[j]  st.clipboard = Clipboard.Sound } else {
-        i, j = model.find_midi(p, st.clip)
-        if i < 0 { return false }
-        st.notes_held = model.copy_midi(p.tracks[i].midi[j])
-        st.clipboard = Clipboard.Notes
-    }
-    st.held_from = p.tracks[i].id
+_chosen(st: *Studio) -> Item[] { return clips.items(st.doc.project, studio.chosen_clips(st)) }
+
+_copy_clips(st: *Studio) -> bool {
+    those = _chosen(st)
+    if those.len == 0 { return false }
+    st.held = those
     return true
 }
 
-// On that track if it takes such a clip, or else on the one that it came from.
+// The first at a tick on that track, if it takes such a clip, or else on the one that it came
+// from; the others on their own, as far from it as they were.
 paste_at(st: *Studio, on: long, at: long) {
-    if st.clipboard == Clipboard.Nothing { return }
+    if st.held.len == 0 { return }
     p = st.doc.project
-    kind = TrackKind.Instrument
-    if st.clipboard == Clipboard.Sound { kind = TrackKind.Audio }
-    to = model.track_index(p, on)
-    if to >= 0 { if p.tracks[to].kind != kind { to = -1 } }
-    if to < 0 { to = model.track_index(p, st.held_from) }
-    if to < 0 { studio.say(st, "There is no track to paste that on")  studio.changed(st)  return }
-    id = p.next_id
-    track = p.tracks[to].id
-    done = false
-    if kind == TrackKind.Audio {
-        c = st.sound_held
-        c.id = id
-        c.start = at
-        done = studio.run(st, AddClip { track: track, clip: c })
-    } else {
-        m = model.copy_midi(st.notes_held)
-        m.id = id
-        m.start = at
-        done = studio.run(st, AddMidiClip { track: track, clip: m })
-    }
-    if done { studio.select_clip(st, id) }
+    kind = TrackKind.Audio
+    if st.held[0].midi { kind = TrackKind.Instrument }
+    Item[] those = []
+    for a in st.held { those.push(a) }
+    i = model.track_index(p, on)
+    if i >= 0 { if p.tracks[i].kind == kind { those[0].track = on } }
+    if model.track_index(p, those[0].track) < 0 { studio.say(st, "There is no track to paste that on")  studio.changed(st)  return }
+    _lay(st, those, at - clips.start_of(those[0]), "Paste")
+}
+
+_lay(st: *Studio, those: Item[], later: long, verb: string) {
+    c, ids = clips.laid(st.doc.project, those, later, verb)
+    if ids.len > 0 && studio.run(st, c) { studio.choose_clips(st, ids) }
+}
+
+// Silent, or heard again.
+silence(st: *Studio) { if st.clip > 0 { studio.run(st, clips.silenced(_chosen(st))) } }
+
+// To the nearest tracks above (-1) or below (1) that take them.
+shift_track(st: *Studio, way: int) {
+    those = _chosen(st)
+    p = st.doc.project
+    by = clips.next_track(p, those, way)
+    if by == 0 || !studio.run(st, clips.moved(clips.shifted(p, those, 0, by))) { return }
+    studio.choose_clips(st, studio.chosen_clips(st))
+}
+
+// A drag of all that are selected, by the one that was pressed: `take_clips` first.
+take_clips(st: *Studio) {
+    Item[] none_ = []
+    st.many.taken = _chosen(st)
+    st.many.ghosts = none_
+}
+// To `dt` ticks and `by` tracks from where they were. With `copies` they stay where they are,
+// and it is seen where the copies are to be.
+carry_clips(st: *Studio, dt: long, by: int, copies: bool) {
+    p = st.doc.project
+    t, k = clips.offset(p, st.many.taken, dt, by)
+    Item[] none_ = []
+    st.many.ghosts = none_
+    goal = clips.shifted(p, st.many.taken, t, k)
+    if copies { st.many.ghosts = goal  studio.changed(st)  return }
+    // A drag that comes to nothing is not a step of undo.
+    if clips.in_place(p, goal) { return }
+    if studio.run(st, clips.moved(goal)) { studio.choose_clips(st, studio.chosen_clips(st)) }
+}
+drop_clips(st: *Studio) {
+    studio.end_gesture(st)
+    those = st.many.ghosts
+    Item[] none_ = []
+    st.many.ghosts = none_
+    if those.len > 0 && !clips.in_place(st.doc.project, those) { _lay(st, those, 0, "Duplicate") }
+    studio.changed(st)
 }
 
 // ── A marker ───────────────────────────────────────────────────────────────
 
-choose_marker(st: *Studio, id: long) { st.clip = 0  st.marks.chosen = id  studio.changed(st) }
+choose_marker(st: *Studio, id: long) { studio.clear_clips(st)  st.marks.chosen = id  studio.changed(st) }
 
 edit_marker(st: *Studio, c: Command) -> bool { return _filled(st, c, 0, heap.new(Content)) }
 

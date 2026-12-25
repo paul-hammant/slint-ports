@@ -5,7 +5,8 @@ And how, where it is not plain from the window. Back to [the README](README.md).
 ## Ported
 
 - Timeline: audio, instrument and return tracks; clips moved, trimmed, faded, split,
-  duplicated, cut, copied and pasted; markers, named, coloured, reordered and copied, which take
+  duplicated, cut, copied, pasted and silenced, several at once if you like (Shift-click them, or
+  draw a box over an empty part of the lanes; Alt-drag copies); markers, named, coloured, reordered and copied, which take
   the clips and automation under them along when that is set; loop, snapping, zoom.
 - Smart Fill: while it is on, drag over a gap in a track to fill it with chords, a bass, a
   lead or an arp in the feel of a genre, in the song's key and note for note as the original
@@ -115,8 +116,7 @@ And how, where it is not plain from the window. Back to [the README](README.md).
 
 ## Not ported
 
-- Timeline: more than one clip selected at a time, and the marquee tool; clips looped, joined,
-  or bounced to sound, and tracks bounced; Smart Fill's description of a part, which is the
+- Timeline: the marquee tool; clips looped, joined, or bounced to sound, and tracks bounced; Smart Fill's description of a part, which is the
   assistant's to write.
 - Clips of notes: the Patterns, Shape and Scale tabs, and the drums' step sequencer; notes
   painted; a new key taking the notes with it.
