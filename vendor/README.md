@@ -19,6 +19,8 @@ back to the last "unchanged" shows what differs from upstream and can be sent ba
 - **aether, `compiler/codegen/codegen_stmt.c`**: a struct a call returns, passed where a
   sum, an optional or a tuple holds it, is released once and not twice
   (`test_variant_argument_owned_once.ae`).
+- **aether, `compiler/codegen/codegen_expr.c`**: so is one that a field of the literal takes,
+  `apply(p, Add { d: mk() })` (`test_variant_field_owned_once.ae`).
 - **aether, `compiler/analysis/typechecker.c`**: W1009, for a push into a struct
   parameter's slice that nothing sees (`test_lost_push_warns.sh`).
 - **aether, `compiler/codegen/codegen_expr.c`**: a variable that a closure writes is the
