@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// smart_quantize.ae: notes put on the grid they were played to, which is found from them, and
+// without the small sounds that a transcription leaves: quiet blips, and the ghosts of overtones.
+
+exports ( grid_text, Settled, smart_quantize )
+
+import core.model (Note)
+import std.math
+
+const PPQ: float = 960.0
+const TURN: float = 6.283185307179586
+// In beats, in the order they are tried. The first that nearly all of them are on is it.
+const STEPS[] = [0.5, 0.25, 0.16666666666666666, 0.125]
+const GRIDS[] = ["1/8", "1/16", "1/16T", "1/32"]
+const CAUGHT: float = 0.85
+const NEAR: float = 0.03                 // seconds from the grid that are on it
+const FEW: int = 3                       // of fewer no grid can be told: a sixteenth
+// They may all be as late or as early, if they agree on it, by no more than this.
+const AGREED: float = 0.75
+const LATE: float = 0.09                 // seconds
+const LATE_BEATS: float = 0.126
+
+grid_text(i: int) -> string { return GRIDS[i] }
+
+// The notes, and which of GRIDS they are on.
+struct Settled { notes: Note[]  grid: int }
+
+_vel(n: Note) -> float { return n.velocity / 127.0 }
+_beats(t: long) -> float { return t / PPQ }
+// Half is away from nothing.
+_round(x: float) -> float { if x < 0.0 { return 0.0 - math.floor(0.5 - x) } return math.floor(x + 0.5) }
+
+// How far from the grid they all are, in beats; 0 when they do not agree.
+_phase(ns: Note[], grid: float, bpm: float) -> float {
+    if ns.len == 0 { return 0.0 }
+    x = 0.0
+    y = 0.0
+    for n in ns {
+        t = _beats(n.start)
+        a = (t - math.floor(t / grid) * grid) / grid * TURN
+        x = x + math.cos(a)
+        y = y + math.sin(a)
+    }
+    if math.sqrt(x * x + y * y) / ns.len < AGREED { return 0.0 }
+    turn = math.atan2(y, x)
+    if turn < 0.0 { turn = turn + TURN }
+    p = turn / TURN * grid
+    if p > grid / 2.0 { p = p - grid }
+    if math.abs_float(p) / (bpm / 60.0) > LATE || math.abs_float(p) > LATE_BEATS { return 0.0 }
+    return p
+}
+
+_chosen(ns: Note[], bpm: float) -> (int, float) {
+    if ns.len < FEW || bpm <= 0.0 { return 1, 0.0 }
+    best = -1
+    most = 0.0
+    off = 0.0
+    for (i = 0; i < STEPS.len; i++) {
+        grid = STEPS[i]
+        reach = math.min_float(bpm / 60.0 * NEAR, grid / 3.0)
+        p = _phase(ns, grid, bpm)
+        on = 0
+        for n in ns { t = _beats(n.start) - p  if math.abs_float(t - _round(t / grid) * grid) <= reach { on = on + 1 } }
+        share = on * 1.0 / ns.len
+        if share >= CAUGHT { return i, p }
+        if best < 0 || share >= most { best = i  most = share  off = p }
+    }
+    return best, off
+}
+
+// Without blips, quieter than most and shorter than half a sixteenth; and without what is an
+// octave, or that and a fifth, over a note that begins with it and is twice as loud.
+_cleaned(ns: Note[]) -> Note[] {
+    Note[] kept = []
+    for n in ns { if !(_vel(n) < 0.12 && _beats(n.length) < 0.125) { kept.push(n) } }
+    Note[] out = []
+    for e in kept {
+        ghost = false
+        for t in kept {
+            over = e.pitch - t.pitch
+            if (over == 12 || over == 19) && math.abs_float(_beats(t.start) - _beats(e.start)) <= 0.125 && _vel(e) < _vel(t) * 0.5 { ghost = true }
+        }
+        if !ghost { out.push(e) }
+    }
+    return out
+}
+
+// By start and then pitch, or with `rows` by pitch and then start.
+_sorted(ns: Note[], rows: bool) -> Note[] {
+    Note[] out = []
+    for n in ns {
+        k = out.len
+        q = n
+        out.push(q)
+        while k > 0 {
+            p = out[k - 1]
+            before = p.start < n.start || p.start == n.start && p.pitch <= n.pitch
+            if rows { before = p.pitch < n.pitch || p.pitch == n.pitch && p.start <= n.start }
+            if before { break }
+            out[k] = p
+            k = k - 1
+        }
+        out[k] = n
+    }
+    return out
+}
+
+// Where most are on even steps of the finest grid, one that is alone on an odd step goes to the
+// one before; of three or more in a row it is a run, and stays.
+_settled(ns: Note[], step: long) -> Note[] {
+    by_start = _sorted(ns, false)
+    long[] at = []
+    for n in by_start { if at.len == 0 || at[at.len - 1] != n.start { at.push(n.start) } }
+    even = 0
+    for t in at { if t / step % 2 == 0 { even = even + 1 } }
+    if at.len == 0 || even * 1.0 / at.len < 0.5 { return ns }
+    long[] alone = []
+    from = 0
+    for (i = 1; i <= at.len; i++) {
+        ends = i == at.len
+        if !ends { ends = at[i] - at[i - 1] > step }
+        if ends { if i - from < 3 { for (k = from; k < i; k++) { alone.push(at[k]) } }  from = i }
+    }
+    Note[] out = []
+    for n in ns {
+        q = n
+        if n.start / step % 2 != 0 { for t in alone { if t == n.start { q.start = n.start - step } } }
+        if q.start < 0 { q.start = 0 }
+        out.push(q)
+    }
+    return out
+}
+
+// `bpm` is the song's where they are. What is kept has the id it had.
+smart_quantize(ns: Note[], bpm: float) -> Settled {
+    if ns.len == 0 { return Settled { notes: ns, grid: 1 } }
+    from = _cleaned(ns)
+    if from.len == 0 { from = ns }
+    g, p = _chosen(from, bpm)
+    long step = _round(STEPS[g] * PPQ) as long
+    long off = _round(p * PPQ) as long
+    Note[] snapped = []
+    for n in from {
+        q = n
+        q.start = _round((n.start - off) * 1.0 / step) as long * step
+        if q.start < 0 { q.start = 0 }
+        q.length = _round(n.length * 1.0 / step) as long * step
+        if q.length < step { q.length = step }
+        snapped.push(q)
+    }
+    if g == 3 { snapped = _settled(snapped, step) }
+    // One of a pitch at a time: the loudest, and of those the longest.
+    Note[] out = []
+    for n in _sorted(snapped, true) {
+        if out.len > 0 {
+            last = out[out.len - 1]
+            if last.pitch == n.pitch && last.start == n.start {
+                if n.velocity > last.velocity || n.velocity == last.velocity && n.length > last.length { out[out.len - 1] = n }
+                continue
+            }
+        }
+        out.push(n)
+    }
+    for (i = 0; i + 1 < out.len; i++) {
+        long room = out[i + 1].start - out[i].start
+        if out[i + 1].pitch == out[i].pitch && out[i].length > room { out[i].length = room }
+    }
+    return Settled { notes: _sorted(out, false), grid: g }
+}

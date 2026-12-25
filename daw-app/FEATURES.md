@@ -10,7 +10,9 @@ And how, where it is not plain from the window. Back to [the README](README.md).
   the clips and automation under them along when that is set; loop, snapping, zoom.
 - The piano roll picks several notes, with a box or shift; they are moved, copied with alt, made
   longer, louder, glued and deleted together, by pointer or keys. A pen draws; velocities are
-  pulled, or painted across.
+  pulled, or painted across. Notes and keys sound when they are pressed. It zooms in time and
+  pitch, has the clip's ends to drag, and Smart Quantize puts notes on the grid they were
+  played to, as the original does.
 - A clip's scale, its own or the song's, of seventeen kinds: its rows are lit, or shown alone.
 - The step sequencer: a clip on a Drum Rack is played by steps, a row for each pad, and any
   other clip of notes can be, a row for each pitch. Steps are painted, and pulled for how hard,
@@ -143,7 +145,6 @@ And how, where it is not plain from the window. Back to [the README](README.md).
 
 - Timeline: Smart Fill's description of a part, which is the
   assistant's to write.
-- The piano roll: its own zoom, across and up; Smart Quantize; its left edge and end dragged.
 - Playing the computer's own keys as a keyboard, for which see [`GAPS.md`](../GAPS.md); MIDI on other than Linux.
 - AU, VST3 and CLAP plugins.
 - The assistant, and MCP.

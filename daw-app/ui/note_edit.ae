@@ -7,16 +7,20 @@
 // picked, or all of them when none is.
 
 exports (
-    Rows, rows_at, row_of, pitch_at, VEL_H, vel_y, step, tool, shift, louder, glue, pick_all, remove, toggle_pen,
+    TALLEST, Rows, rows_at, row_of, pitch_at, VEL_H, vel_y, step, tool, shift, louder, glue, pick_all, remove, toggle_pen,
+    Seen, seen, zoom_across, zoom_up, wheel, press_key, hush, let_go, pull_end, seek_at,
     press_grid, draw_at, pull_grid, press_note, pull_note, stretch_note, press_velocity, pull_velocity, take_out
 )
 
+import core.clips
 import core.command (SetMidiNotes, ResizeMidiClip, SetRounds, SetGrid, Batch, Command)
 import core.model
 import core.model (MidiClip, Note)
 import core.notes
 import core.scale
+import core.smart_quantize
 import core.steps
+import engine.desk
 import scenekit.scene
 import std.math
 import ui.studio
@@ -43,6 +47,59 @@ rows_at(st: *Studio, m: MidiClip, fit: int) -> Rows {
 }
 row_of(r: Rows, pitch: int) -> int { for (i = 0; i < r.pitches.len; i++) { if r.pitches[i] <= pitch { return i } } return r.pitches.len - 1 }
 pitch_at(r: Rows, row: int) -> int { return r.pitches[math.max_int(0, math.min_int(r.pitches.len - 1, row))] }
+
+// How much of the clip is seen: units to a tick, the first tick, and how high its rows are;
+// and how far those may be zoomed. `shown` ticks are all of it, in `w` by `h`.
+struct Seen { zoom: float  start: float  row_h: float  fit: float  low: float }
+const NEAREST: float = 0.8525        // a tick to a dot, at 100%
+const ROW: float = 10.0
+const TALLEST: float = 27.3
+seen(st: *Studio, m: MidiClip, shown: long, w: float, h: float) -> Seen {
+    v = st.roll
+    s = Seen { zoom: w / shown, start: 0.0, row_h: ROW, fit: w / shown, low: h / 128.0 }
+    if m.scale.lit && m.scale.fold { n = scale.rows(st.doc.project, m)  s.low = math.max_float(13.6, h / n.len) } else { s.low = math.max_float(2.6, s.low) }
+    if v.tall > 0.0 { s.row_h = math.max_float(s.low, math.min_float(TALLEST, v.tall)) }
+    if v.across > 0.0 && s.fit < NEAREST { s.zoom = s.fit * math.pow(NEAREST / s.fit, v.across) }
+    // While an end or the loop is dragged the view holds still.
+    if st.loop_scale > 0.0 { s.zoom = st.loop_scale  s.start = v.left  return s }
+    v.left = math.max_float(0.0, math.min_float(shown - w / s.zoom, v.left))
+    s.start = v.left
+    return s
+}
+// From all of the clip, 0, to the nearest, 1; the left edge stays.
+zoom_across(st: *Studio, z: float) { st.roll.across = math.max_float(0.0, math.min_float(1.0, z))  studio.changed(st) }
+// The row in the middle stays. `h` is the grid's height.
+zoom_up(st: *Studio, s: Seen, h: float, to: float) {
+    tall = math.max_float(s.low, math.min_float(TALLEST, to))
+    was = ROW              // as they are now: `s` may be from the beginning of a drag
+    if st.roll.tall > 0.0 { was = math.max_float(s.low, math.min_float(TALLEST, st.roll.tall)) }
+    st.roll_scroll = math.max_float(0.0, st.roll_scroll + (h / was - h / tall) / 2.0)
+    st.roll.tall = tall
+    studio.changed(st)
+}
+// Over the grid, `tick` being under the pointer: with control nearer or further in time, with
+// alt in pitch, or in time with shift too; by itself, along and up and down.
+wheel(st: *Studio, s: Seen, h: float, tick: float, dx: float, dy: float) {
+    v = st.roll
+    mods = studio.modifiers(st)
+    if (mods & 2) != 0 || (mods & 5) == 5 {
+        if s.fit >= NEAREST { return }
+        by = 1.15
+        if dy > 0.0 { by = 1.0 / 1.15 }
+        to = math.max_float(s.fit, math.min_float(NEAREST, s.zoom * by))
+        v.across = math.log(to / s.fit) / math.log(NEAREST / s.fit)
+        v.left = tick - (tick - s.start) * s.zoom / to
+        studio.changed(st)
+        return
+    }
+    if (mods & 4) != 0 { zoom_up(st, s, h, s.row_h * (1.0 - dy * 0.1))  return }
+    if (mods & 1) != 0 { v.left = v.left + dy * 40.0 / s.zoom } else {
+        v.left = v.left + dx * 40.0 / s.zoom
+        rows = h / s.row_h
+        st.roll_scroll = math.max_float(0.0, math.min_float(127.0 - rows, st.roll_scroll - dy * 30.0 / s.row_h))
+    }
+    studio.changed(st)
+}
 
 vel_y(velocity: int) -> float { return VEL_LOW - (VEL_LOW - VEL_TOP) * velocity / 127.0 }
 
@@ -81,14 +138,64 @@ _once(st: *Studio, clip: long, ns: Note[]) -> bool {
     return did
 }
 
+// ── What is heard of them ──────────────────────────────────────────────────
+
+const KEY_LOUD: int = 102
+const KEY_MS: long = 250
+const MOST_MS: long = 1000
+
+// One at a time, on the clip's track. It sounds till it is let go, and for `ms` at least.
+_sound(st: *Studio, clip: long, pitch: int, velocity: int, ms: long) {
+    v = st.roll
+    i, _j = model.find_midi(st.doc.project, clip)
+    if i < 0 { return }
+    v.quiet_at = 0
+    if v.heard == pitch + 1 { return }
+    _silence(st)
+    v.heard = pitch + 1
+    v.heard_on = st.doc.project.tracks[i].id
+    v.till = studio.now(st) + ms
+    desk.press(st.desk, v.heard_on, pitch, velocity)
+}
+_silence(st: *Studio) {
+    v = st.roll
+    if v.heard > 0 { desk.press(st.desk, v.heard_on, v.heard - 1, 0) }
+    v.heard = 0
+    v.quiet_at = 0
+}
+hush(st: *Studio) { if st.roll.heard == 0 { return }  if studio.now(st) >= st.roll.till { _silence(st) } else { st.roll.quiet_at = st.roll.till } }
+// Every now and then: whether one that was let go has sounded long enough.
+let_go(st: *Studio) { if st.roll.quiet_at > 0 && studio.now(st) >= st.roll.quiet_at { _silence(st) } }
+_sound_note(st: *Studio, clip: long, n: Note, pitch: int) {
+    ms = (model.ticks_to_seconds(st.doc.project, n.length) * 1000.0) as long
+    if ms > MOST_MS { ms = MOST_MS }
+    if ms < 50 { ms = 50 }
+    _sound(st, clip, pitch, n.velocity, ms)
+}
+press_key(st: *Studio, clip: long, pitch: int) { st.roll.used = true  _sound(st, clip, pitch, KEY_LOUD, KEY_MS) }
+
 // ── The toolbar and the keys ───────────────────────────────────────────────
 
+_lost(before: Note[], now: Note[]) -> int[] {
+    kept = notes.ids_of(now)
+    int[] out = []
+    for n in before { if !notes.is_in(kept, n.id) { out.push(n.id) } }
+    return out
+}
 tool(st: *Studio, what: string) {
     m, there = _open(st)
     if !there || m.notes.len == 0 { return }
     ids = _picked(st, m)
     those = notes.among(m.notes, ids)
     if what == "Quantize" { _once(st, m.id, notes.replaced(m.notes, notes.quantize(those, step(st), st.quantize))) }
+    if what == "Smart Quantize" {
+        done = smart_quantize.smart_quantize(those, model.bpm_at(st.doc.project, m.start))
+        ns = notes.replaced(notes.without(m.notes, _lost(those, done.notes)), done.notes)
+        if _once(st, m.id, ns) { studio.say(st, "Smart Quantize: ${smart_quantize.grid_text(done.grid)} grid") } else { studio.say(st, "Already smart quantized, nothing changed") }
+        if st.roll.picked.len > 0 { _pick(st, notes.ids_of(notes.among(ns, st.roll.picked))) }
+        studio.changed(st)
+        return
+    }
     if what == "Humanize" { _once(st, m.id, notes.replaced(m.notes, notes.humanize(those, 0.5, st.doc.marks, m.length))) }
     if what == "Reverse" { _once(st, m.id, notes.replaced(m.notes, notes.reverse(those))) }
     if what == "Legato" { _once(st, m.id, notes.replaced(m.notes, notes.legato(those, m.length))) }
@@ -172,6 +279,7 @@ _draw(st: *Studio, m: MidiClip, r: Rows, zoom: float, row_h: float) {
     v.drawn = Note { id: notes.next_id(m.notes), pitch: pitch_at(r, r.first + (v.y0 / row_h) as int), start: start, length: step(st), velocity: 100 }
     v.drag = studio.DRAWING
     _pick(st, _one(v.drawn.id))
+    _sound_note(st, m.id, v.drawn, v.drawn.pitch)
     _sets(st, m.id, _with(m.notes, v.drawn))
 }
 _with(ns: Note[], n: Note) -> Note[] { Note[] one = []  one.push(n)  return notes.replaced(ns, one) }
@@ -180,6 +288,7 @@ draw_at(st: *Studio, m: MidiClip, r: Rows, zoom: float, row_h: float) {
     if st.roll.pen { return }
     _draw(st, m, r, zoom, row_h)
     st.roll.drag = studio.NO_DRAG
+    hush(st)
     studio.end_gesture(st)
 }
 pull_grid(st: *Studio, m: MidiClip, r: Rows, zoom: float, row_h: float, x: float, y: float, last: bool) {
@@ -206,7 +315,7 @@ pull_grid(st: *Studio, m: MidiClip, r: Rows, zoom: float, row_h: float, x: float
         }
         _pick(st, ids)
     }
-    if last { v.drag = studio.NO_DRAG  studio.end_gesture(st)  studio.changed(st) }
+    if last { hush(st)  v.drag = studio.NO_DRAG  studio.end_gesture(st)  studio.changed(st) }
 }
 
 // ── On a note ──────────────────────────────────────────────────────────────
@@ -224,8 +333,9 @@ _take(st: *Studio, id: int) {
 }
 // It is picked, and with shift the others stay so, or it is no longer. With alt what is
 // dragged is a copy.
-press_note(st: *Studio, id: int, x: float) {
-    _take(st, id)
+press_note(st: *Studio, clip: long, n: Note, x: float) {
+    _take(st, n.id)
+    if st.roll.drag == studio.TAKEN { _sound_note(st, clip, n, n.pitch) }
     st.roll.copies = (studio.modifiers(st) & 4) != 0
     st.grab_x = x
 }
@@ -244,7 +354,9 @@ pull_note(st: *Studio, m: MidiClip, n: Note, zoom: float, x: float, pitches: int
             v.picked = v.before
             _sets(st, m.id, notes.moved(m.notes, v.before, by, pitches))
         }
+        if n.pitch + pitches >= 0 && n.pitch + pitches <= 127 { _sound_note(st, m.id, n, n.pitch + pitches) }
     }
+    if last { hush(st) }
     if last { v.drag = studio.NO_DRAG  studio.end_gesture(st) }
 }
 stretch_note(st: *Studio, m: MidiClip, n: Note, zoom: float, x: float, phase: int) {
@@ -257,6 +369,27 @@ stretch_note(st: *Studio, m: MidiClip, n: Note, zoom: float, x: float, phase: in
     }
     if phase == scene.DRAG_END { st.roll.drag = studio.NO_DRAG  studio.end_gesture(st) }
 }
+
+// ── The clip's ends ────────────────────────────────────────────────────────
+
+// `m` as it was; to `x`, which is where it was pressed moved on.
+pull_end(st: *Studio, m: MidiClip, zoom: float, x: float, phase: int, first: bool) {
+    if phase == scene.DRAG_START { st.grab_x = x  st.loop_scale = zoom  studio.end_gesture(st)  return }
+    long by = ((x - st.grab_x) / zoom) as long
+    if phase == scene.DRAG_END { st.loop_scale = 0.0 }
+    if first {
+        long to = _nearest(st, m.start + by)
+        if to > m.start + m.length - step(st) { to = m.start + m.length - step(st) }
+        if to < 0 { to = 0 }
+        if to != m.start || phase == scene.DRAG_MOVE { studio.run(st, clips.trimmed_left(m, to)) }
+    } else {
+        long to = _nearest(st, m.length + by)
+        if to < step(st) { to = step(st) }
+        studio.run(st, ResizeMidiClip { clip: m.id, start: m.start, length: to })
+    }
+    if phase == scene.DRAG_END { studio.end_gesture(st)  studio.changed(st) }
+}
+seek_at(st: *Studio, m: MidiClip, tick: float) { long at = m.start + math.max_float(0.0, tick) as long  studio.seek(st, at) }
 
 // ── In the velocity lane ───────────────────────────────────────────────────
 

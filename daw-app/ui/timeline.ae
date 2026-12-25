@@ -627,6 +627,14 @@ _trim(st: *Studio, c: Clip, head: long, tail: long, phase: int) {
 
 _midi_edges(_ctx: ptr, st: *Studio, x: float, y: float, w: float, m: MidiClip) {
     if w < EDGE * 3.0 { return }
+    _edge(_ctx, x, y, st.row_h, "Start of clip ${m.id}") callback |phase: int, dx: float| {
+        if phase == scene.DRAG_START { studio.end_gesture(st)  return }
+        long to = studio.snap_to(st, m.start + (dx / st.px_per_tick) as long)
+        if to > m.start + m.length - 240 { to = m.start + m.length - 240 }
+        if to < 0 { to = 0 }
+        if to != m.start || phase == scene.DRAG_MOVE { studio.run(st, clips.trimmed_left(m, to)) }
+        if phase == scene.DRAG_END { studio.end_gesture(st) }
+    }
     if m.grid.steps == 0 { _corner(_ctx, st, x + w, y, m.id) }
     _edge(_ctx, x + w - EDGE, y + CORNER, st.row_h - CORNER, "End of clip ${m.id}") callback |phase: int, dx: float| {
         if phase == scene.DRAG_START { return }

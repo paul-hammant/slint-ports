@@ -1,0 +1,55 @@
+// Notes put on the grid that they were played to.
+import core.model (Note)
+import core.smart_quantize
+import std.fs
+import std.spec
+import std.string
+
+line(text: string, at: int) -> (string, int) {
+    end = at
+    while end < string.length(text) { if string.char_at(text, end) == 10 { break }  end = end + 1 }
+    return string.substring(text, at, end), end + 1
+}
+values(l: string) -> long[] {
+    long[] out = []
+    long v = 0
+    for (i = 0; i <= string.length(l); i++) {
+        c = 32
+        if i < string.length(l) { c = string.char_at(l, i) }
+        if c == 32 { out.push(v)  v = 0 } else { v = v * 10 + c - 48 }
+    }
+    return out
+}
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "smart quantize") {
+        spec.it("does as the original does, in 60 cases of its own answers") callback {
+            text, err = fs.read("tests/fixtures/smart.txt")
+            spec.assert_str_eq(err, "", "there")
+            at = 0
+            wrong = 0
+            for (k = 0; k < 60; k++) {
+                l, at = line(text, at)
+                want, at = line(text, at)
+                v = values(l)
+                Note[] ns = []
+                for (i = 1; i + 3 < v.len; i = i + 4) { ns.push(Note { id: i, pitch: v[i] as int, start: v[i + 1], length: v[i + 2], velocity: v[i + 3] as int }) }
+                s = smart_quantize.smart_quantize(ns, v[0] / 1.0)
+                got = "${s.grid}"
+                for n in s.notes { got = "${got} ${n.id} ${n.pitch} ${n.start} ${n.length} ${n.velocity}" }
+                if got != want { wrong = wrong + 1 }
+            }
+            spec.assert_eq(wrong, 0, "all of them")
+        }
+        spec.it("allows for all of them being late, and leaves out a ghost") callback {
+            Note[] ns = []
+            for (i = 0; i < 6; i++) { ns.push(Note { id: i + 1, pitch: 48, start: 480 * i + 40, length: 200, velocity: 100 }) }
+            ns.push(Note { id: 9, pitch: 60, start: 42, length: 200, velocity: 30 })
+            s = smart_quantize.smart_quantize(ns, 120.0)
+            spec.assert_str_eq(smart_quantize.grid_text(s.grid), "1/8", "eighths")
+            spec.assert_true(s.notes.len == 6 && s.notes[1].start == 480 && s.notes[1].length == 480, "on them")
+        }
+    }
+    return spec.run_summary(fw)
+}

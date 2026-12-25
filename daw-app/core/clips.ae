@@ -5,11 +5,11 @@
 // clips.ae: several clips at once, of sound and of notes: moved, copied, deleted, silenced.
 // Each edit is one step of undo, whatever their number.
 
-exports ( Item, items, id_of, start_of, end_of, span, offset, shifted, in_place, next_track, moved, laid, removed, silenced )
+exports ( trimmed_left, Item, items, id_of, start_of, end_of, span, offset, shifted, in_place, next_track, moved, laid, removed, silenced )
 
-import core.command (Command, AddClip, AddMidiClip, RemoveClip, RemoveMidiClip, MoveClip, MoveMidiClip, SetClipEnabled, Batch)
+import core.command (Command, AddClip, AddMidiClip, RemoveClip, RemoveMidiClip, MoveClip, MoveMidiClip, SetClipEnabled, ResizeMidiClip, SetMidiNotes, SetRounds, Batch)
 import core.model
-import core.model (Project, Clip, MidiClip, TrackKind)
+import core.model (Project, Clip, MidiClip, Note, TrackKind)
 
 // A clip as it was when it was taken, and the track it was on.
 struct Item { track: long  midi: bool  sound: Clip  notes: MidiClip }
@@ -129,6 +129,38 @@ laid(p: *Project, those: Item[], dt: long, verb: string) -> (Command, long[]) {
         ids.push(id)
     }
     return Batch { label: _named(verb, all.len), commands: all }, ids
+}
+
+// A clip of notes that begins at `start` instead, and ends where it did: its notes stay where
+// they are heard, but for what is before that, which is cut, and its loop stays round them.
+trimmed_left(m: MidiClip, start: long) -> Command {
+    long by = start - m.start
+    long length = m.length - by
+    Note[] ns = []
+    for n in m.notes {
+        long a = n.start - by
+        long end = a + n.length
+        if end <= 0 { continue }
+        if a < 0 { a = 0 }
+        q = n
+        q.start = a
+        q.length = end - a
+        ns.push(q)
+    }
+    Command[] parts = []
+    parts.push(ResizeMidiClip { clip: m.id, start: start, length: length })
+    parts.push(SetMidiNotes { clip: m.id, notes: ns })
+    if m.rounds.there {
+        r = m.rounds
+        r.length = 0
+        r.start = m.rounds.start - by
+        if r.start < 0 { r.start = 0 }
+        r.end = m.rounds.end - by
+        // Cut to nothing, or nearly, it goes round the whole.
+        if r.end - r.start <= 240 { r = model.goes_round(length)  r.on = m.rounds.on }
+        parts.push(SetRounds { clip: m.id, rounds: r, length: length })
+    }
+    return Batch { label: "Resize Clip", commands: parts }
 }
 
 removed(those: Item[]) -> Command {

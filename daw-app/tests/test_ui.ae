@@ -47,6 +47,7 @@ import ui.session
 import ui.chaining
 import ui.routing
 import ui.sampling
+import ui.note_edit
 import ui.keys (load_keys, pressed, act, record_key, clear_key, reset_keys, pick_preset)
 import ui.panel (settings_panel)
 import ui.selection
@@ -1752,6 +1753,76 @@ main() {
             pointer_up(b, x + beat * 3.5, y + 5.0)
             ns = p.tracks[1].midi[0].notes
             spec.assert_true(ns[2].velocity > 120 && ns[3].velocity == ns[2].velocity && ns[0].velocity == 100, "where it went")
+        }
+        spec.it("sounds a note that is pressed, and its keys, for as long as they are held or a little more") callback {
+            w = world()
+            st = studio_with(model.default_project(), w)
+            b = show_bottom(st)
+            studio.add_midi_clip(st, 2, 0)
+            st.roll_scroll = 55.0
+            studio.set_notes(st, st.clip, four())
+            press(b, "Note 1")
+            spec.assert_eq(st.roll.heard, 61, "still, though it was let go")
+            note_edit.let_go(st)
+            spec.assert_eq(st.roll.heard, 61, "for its length")
+            w.clock = w.clock + 1100
+            note_edit.let_go(st)
+            spec.assert_eq(st.roll.heard, 0, "and no longer")
+            x, y, _w, _h = touch_box(b, "Keys")
+            pointer_down(b, x + 5.0, y + 5.0)
+            was = st.roll.heard
+            pointer_move(b, x + 5.0, y + 15.0)
+            spec.assert_true(was > 0 && st.roll.heard == was - 1, "a key, and the next")
+            w.clock = w.clock + 300
+            pointer_up(b, x + 5.0, y + 15.0)
+            spec.assert_eq(st.roll.heard, 0, "till it is let go")
+        }
+        spec.it("is zoomed along and up, and scrolled in time") callback {
+            w = world()
+            st = studio_with(model.default_project(), w)
+            b = show_bottom(st)
+            studio.add_midi_clip(st, 2, 0)
+            st.roll_scroll = 55.0
+            studio.set_notes(st, st.clip, four())
+            _x, _y, w1, h1 = touch_box(b, "Note 2")
+            drag_to(b, "Note zoom", 10.0, 0.0)
+            _x, _y, w2, _h = touch_box(b, "Note 2")
+            spec.assert_true(st.roll.across > 0.5 && w2 > w1 * 1.2, "wider")
+            wheel(b, "Note grid", 3.0, 0.0)
+            spec.assert_true(st.roll.left > 0.0, "along")
+            w.mods = 2
+            for (i = 0; i < 30; i++) { wheel(b, "Note grid", 0.0, 1.0) }
+            w.mods = 0
+            spec.assert_true(st.roll.across < 0.0001 && st.roll.left < 0.0001, "all of it again")
+            drag_to(b, "Note height", 10.0, 0.0)
+            _x, _y, _w, h3 = touch_box(b, "Note 2")
+            spec.assert_true(h3 > h1 * 1.3, "higher, and still there")
+        }
+        spec.it("has the clip's ends, and puts notes on the grid they were played to") callback {
+            st = fresh()
+            b = show_bottom(st)
+            t = show_timeline(st)
+            p = st.doc.project
+            studio.add_midi_clip(st, 2, 0)
+            st.snap = 2
+            ns = four()
+            for (i = 0; i < 4; i++) { ns[i].start = ns[i].start + 13 }
+            studio.set_notes(st, st.clip, ns)
+            press(b, "Smart Quantize")
+            spec.assert_eq_long(p.tracks[1].midi[0].notes[2].start, 1920, "on it")
+            _x, _y, w_, _h = touch_box(b, "Note grid")
+            beat = w_ / 4.0
+            drag_to(b, "Start of the clip's notes", beat * 1.1, 0.0)
+            m = p.tracks[1].midi[0]
+            spec.assert_true(m.start == 960 && m.length == 2880 && m.notes.len == 3 && m.notes[0].start == 0 && m.rounds.end == 2880, "a beat less, heard where they were")
+            studio.undo(st)
+            m = p.tracks[1].midi[0]
+            spec.assert_true(m.start == 0 && m.notes.len == 4 && m.rounds.end == 3840, "in one step")
+            drag_to(b, "End of the clip's notes", 0.0 - beat, 0.0)
+            spec.assert_eq_long(p.tracks[1].midi[0].length, 2880, "a beat less at the end")
+            studio.set_hzoom(st, 0.4)
+            drag_to(t, "Start of clip ${st.clip}", 960 * st.px_per_tick, 0.0)
+            spec.assert_true(p.tracks[1].midi[0].start == 960 && p.tracks[1].midi[0].length == 1920, "as on the timeline")
         }
         spec.it("runs the tools as one undo each") callback {
             st = studio_with(demo.demo_song(), world())
