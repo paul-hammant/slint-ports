@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// ranges.ae: what is done to a stretch of time on some tracks: the clips at its edges are cut
+// there, and what is within it deleted, copied or laid again after it, as one step of undo.
+// Each is worked out on a copy of the song, so that the ids of the cut-off parts are known.
+
+exports ( Range, is_empty, copied, deleted, split, duplicated )
+
+import core.clips
+import core.clips (Item)
+import core.command
+import core.command (Command, Batch)
+import core.model
+import core.model (Project)
+
+struct Range { start: long  end: long  tracks: long[] }
+
+is_empty(r: Range) -> bool { return r.end <= r.start || r.tracks.len == 0 }
+
+_has(r: Range, track: long) -> bool { for t in r.tracks { if t == track { return true } } return false }
+
+// Those that begin before a tick and end after it.
+_crossing(p: *Project, r: Range, at: long) -> long[] {
+    long[] out = []
+    for t in p.tracks {
+        if !_has(r, t.id) { continue }
+        for c in t.clips { if c.start < at && c.start + model.clip_length(p, c) > at { out.push(c.id) } }
+        for m in t.midi { if m.start < at && m.start + m.length > at { out.push(m.id) } }
+    }
+    return out
+}
+
+// Cuts at both edges, and the song after them. One that cannot be cut stays whole, and is
+// not in the range.
+_cut(p: *Project, r: Range) -> (Command[], *Project) {
+    q = model.copy_project(p)
+    Command[] out = []
+    for (edge = 0; edge < 2; edge++) {
+        long at = r.start
+        if edge == 1 { at = r.end }
+        for id in _crossing(q, r, at) {
+            c, err = command.split_clip(q, id, at)
+            if err != "" { continue }
+            _back, no = command.apply(q, c)
+            if no == "" { out.push(c) }
+        }
+    }
+    return out, q
+}
+
+_inside(p: *Project, r: Range) -> Item[] {
+    long[] ids = []
+    for t in p.tracks {
+        if !_has(r, t.id) { continue }
+        for c in t.clips { if c.start >= r.start && c.start + model.clip_length(p, c) <= r.end { ids.push(c.id) } }
+        for m in t.midi { if m.start >= r.start && m.start + m.length <= r.end { ids.push(m.id) } }
+    }
+    return clips.items(p, ids)
+}
+
+copied(p: *Project, r: Range) -> Item[] {
+    Item[] none_ = []
+    if is_empty(r) { return none_ }
+    _cuts, q = _cut(p, r)
+    return _inside(q, r)
+}
+
+// Each of these is false when there is nothing to do.
+deleted(p: *Project, r: Range, label: string) -> (Command, bool) {
+    cuts, q = _cut(p, r)
+    those = _inside(q, r)
+    if is_empty(r) || those.len == 0 { return Batch { label: label }, false }
+    cuts.push(clips.removed(those))
+    return Batch { label: label, commands: cuts }, true
+}
+
+split(p: *Project, r: Range) -> (Command, bool) {
+    cuts, _q = _cut(p, r)
+    some = cuts.len > 0 && !is_empty(r)
+    return Batch { label: "Split at Range", commands: cuts }, some
+}
+
+// Again, right after it.
+duplicated(p: *Project, r: Range) -> (Command, bool) {
+    cuts, q = _cut(p, r)
+    those = _inside(q, r)
+    if is_empty(r) || those.len == 0 { return Batch { label: "" }, false }
+    c, _ids = clips.laid(q, those, r.end - r.start, "Duplicate")
+    cuts.push(c)
+    return Batch { label: "Duplicate Range", commands: cuts }, true
+}

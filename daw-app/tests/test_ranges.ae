@@ -1,0 +1,101 @@
+// A stretch of time on some tracks: cut at its edges, and what is within it dealt with.
+import core.clips
+import core.document
+import core.document (Document)
+import core.model
+import core.model (Project, TrackKind, Clip, MidiClip, Note, Asset)
+import core.persist
+import core.ranges
+import core.ranges (Range)
+import std.spec
+
+const BEAT: long = 960
+
+// Notes of 8 beats from beat 0 (20) and 4 from beat 12 (21) on track 1; four seconds of sound,
+// 8 beats, from beat 4 on track 2 (30); and a clip on track 3 that no range here is on.
+song() -> *Project {
+    p = model.new_project()
+    p.tracks.push(model.new_track(1, TrackKind.Instrument, "Keys", 0))
+    p.tracks.push(model.new_track(2, TrackKind.Audio, "Audio", 1))
+    p.tracks.push(model.new_track(3, TrackKind.Instrument, "Other", 2))
+    Note[] ns = []
+    ns.push(Note { id: 1, pitch: 60, start: 0, length: BEAT * 8, velocity: 100 })
+    Note[] none_ = []
+    p.tracks[0].midi.push(MidiClip { id: 20, name: "A", start: 0, length: BEAT * 8, notes: ns })
+    p.tracks[0].midi.push(MidiClip { id: 21, name: "B", start: BEAT * 12, length: BEAT * 4, notes: none_ })
+    p.tracks[2].midi.push(MidiClip { id: 22, name: "C", start: 0, length: BEAT * 16, notes: none_ })
+    p.assets.push(Asset { id: 9, path: "/a.wav", relative: "", rate: 48000.0, channels: 1, frames: 192000 })
+    long[] once = []
+    p.tracks[1].clips.push(Clip { id: 30, asset: 9, name: "S", start: BEAT * 4, source_offset: 0, source_length: 192000, gain: 1.0, takes: once })
+    p.next_id = 50
+    return p
+}
+range(from: long, to: long) -> Range {
+    long[] ids = []
+    ids.push(1)
+    ids.push(2)
+    return Range { start: from * BEAT, end: to * BEAT, tracks: ids }
+}
+// Each clip as start-end, in beats, by track.
+where_(p: *Project) -> string {
+    out = ""
+    for t in p.tracks {
+        out = "${out}|"
+        for c in t.clips { long a = c.start / BEAT  long b = (c.start + model.clip_length(p, c)) / BEAT  out = "${out} ${a}-${b}" }
+        for m in t.midi { long a = m.start / BEAT  long b = (m.start + m.length) / BEAT  out = "${out} ${a}-${b}" }
+    }
+    return out
+}
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "a range") {
+        spec.it("is copied without a change to the song, cut to its edges") callback {
+            p = song()
+            was = persist.to_json(p)
+            those = ranges.copied(p, range(2, 6))
+            spec.assert_true(those.len == 2 && clips.start_of(those[0]) == BEAT * 2 && clips.end_of(p, those[0]) == BEAT * 6, "notes from the second beat to the sixth")
+            spec.assert_true(clips.start_of(those[1]) == BEAT * 4 && clips.end_of(p, those[1]) == BEAT * 6, "sound from where it begins")
+            spec.assert_eq_long(those[0].notes.notes[0].length, BEAT * 4, "a note through it, cut as well")
+            spec.assert_str_eq(persist.to_json(p), was, "and nothing touched")
+        }
+        spec.it("is deleted, on its own tracks, and comes back in one step") callback {
+            d = document.new_document(song())
+            was = where_(d.project)
+            c, some = ranges.deleted(d.project, range(2, 6), "Delete Range")
+            spec.assert_true(some, "there is something")
+            spec.assert_str_eq(document.execute(d, c, 0), "", "done")
+            spec.assert_str_eq(where_(d.project), "| 0-2 12-16 6-8| 6-12| 0-16", "a hole in two of them")
+            spec.assert_str_eq(document.undo_label(d), "Delete Range", "by name")
+            document.undo(d)
+            spec.assert_str_eq(where_(d.project), was, "whole again")
+            spec.assert_eq_long(d.project.tracks[0].midi[0].notes[0].length, BEAT * 8, "with its note")
+            document.redo(d)
+            spec.assert_str_eq(where_(d.project), "| 0-2 12-16 6-8| 6-12| 0-16", "and once more the same")
+        }
+        spec.it("is laid again after itself") callback {
+            d = document.new_document(song())
+            c, some = ranges.duplicated(d.project, range(0, 8))
+            spec.assert_true(some, "there is something")
+            spec.assert_str_eq(document.execute(d, c, 0), "", "done")
+            spec.assert_str_eq(where_(d.project), "| 0-8 12-16 8-16| 4-8 8-12 12-16| 0-16", "eight beats on")
+        }
+        spec.it("cuts what crosses its edges, and only that") callback {
+            d = document.new_document(song())
+            c, some = ranges.split(d.project, range(4, 14))
+            spec.assert_true(some, "there is something")
+            spec.assert_str_eq(document.execute(d, c, 0), "", "done")
+            spec.assert_str_eq(where_(d.project), "| 0-4 12-14 4-8 14-16| 4-12| 0-16", "at beats 4 and 14")
+            _c, again = ranges.split(d.project, range(4, 14))
+            spec.assert_false(again, "nothing more to cut")
+        }
+        spec.it("does nothing where there is nothing") callback {
+            p = song()
+            _c, some = ranges.deleted(p, range(20, 24), "x")
+            _d, more = ranges.duplicated(p, range(6, 6))
+            spec.assert_false(some || more, "neither past the end nor of no length")
+            spec.assert_eq(ranges.copied(p, range(8, 4)).len, 0, "nor backwards")
+        }
+    }
+    return spec.run_summary(fw)
+}
