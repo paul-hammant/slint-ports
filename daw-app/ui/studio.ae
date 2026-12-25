@@ -9,7 +9,7 @@
 // Everything outside the window (files, dialogs, the clock) is behind Host.
 
 exports (
-    Kept, Studio, Line, Came, Vault, SELECTOR, MARQUEE, SCISSORS, Host, Heard, Reeled, new_studio, watch, changed, moved,
+    Kept, Studio, Line, Came, Vault, Helper, Said, Mark, Faces, ASKED, ANSWERED, FAILED, WAITING, SELECTOR, MARQUEE, SCISSORS, Host, Heard, Reeled, new_studio, watch, changed, moved,
     run, undo, redo, end_gesture, say,
     select_track, select_clip, chosen_clips, is_chosen, choose_clips, toggle_clip, focus_clip, clear_clips, show_notes, duplicate_track, selected_track, set_gain, set_flag, toggle_flag, add_track, add_instrument_track, delete_selected,
     split_at, split_at_playhead, add_midi_clip, has_rack, Stepping, Roll, Wire, Caller, Apps, Typing, Pressed, NO_DRAG, DRAWING, MARKING, TAKEN, PAINTING, set_send_level, add_return, group_selected, ungroup_selected, set_output, move_track, row_shown, is_folded, toggle_fold, add_device,
@@ -47,6 +47,7 @@ import core.keymap (Keymap)
 import core.meters
 import core.meters (Meters)
 import core.model
+import core.turn (Mind)
 import core.node
 import core.model (Project, TrackKind, Clip, MidiClip, Note, Asset, Device, Link, Param, Lane, Target, Point, What, Section)
 import core.markers
@@ -158,6 +159,43 @@ struct Vault {
     read: fn             // || -> string, "" for none
     keep: fn             // |key| -> string, "" or why not
     forget: fn           // || -> string, the same
+}
+
+// The assistant: see assistant.ae. What was said, by whom: `kind` one of these four.
+const ASKED: int = 0
+const ANSWERED: int = 1
+const FAILED: int = 2
+const WAITING: int = 3
+// `steps` are what it did, shown while it is `open`, after `ms`; `point` when it was only to show how.
+struct Said { kind: int  text: string  steps: string[]  ms: long  open: bool  point: bool }
+// A place in the window that is pointed at, and till when.
+struct Mark { place: string  note: string  till: long }
+// The window's parts, for a place in one to be found.
+struct Faces { header: *Surface  browser: *Surface  lanes: *Surface  low: *Surface  helper: *Surface }
+struct Helper {
+    line: Line
+    vault: Vault
+    key: string          // "" for none: nothing can be asked. It is in no file, message or song.
+    saved: bool          // it is in the keychain, and may be taken out
+    named: string        // the model that is to answer, "" for the newest that fits
+    mind: Mind           // and which that is, once it is known
+    known: bool
+    shown: bool
+    point: bool
+    said: Said[]
+    notice: bool
+    busy: int            // which request is out, 0 for none
+    count: int
+    since: long
+    drawn: long
+    apart: bool          // the selection was taken out of what it is told: this one
+    apart_track: long
+    apart_clip: long
+    draft: string
+    wants_focus: int     // counts how often its field was to have the keys
+    past: float          // how far up what was said is scrolled
+    marks: Mark[]
+    faces: *Faces
 }
 
 struct Heard { input: Input  error: string }
@@ -345,6 +383,7 @@ struct Studio {
     roll: *Roll
     typing: *Typing
     apps: *Apps
+    helper: *Helper
     shaping: *Shaping
     stepping: *Stepping
     effects_y: float
@@ -422,6 +461,24 @@ const SNAP_NAMES[] = ["Bar", "1/2", "1/4", "1/8", "1/16", "Off"]
 // `past` are what is typed over the list of them, and how far it is scrolled.
 struct Panel { shown: bool  page: int  typed: string  asks_key: bool  asked: int  sought: string  past: float }
 
+// With no way out until it is given one.
+_new_helper() -> *Helper {
+    h = heap.new(Helper)
+    h.line = Line { apart: |_w: fn, _d: fn| { return false }, ask: |_k: string, _p: string, _b: string| { return Came { status: 0, text: "", why: "" } } }
+    h.vault = Vault { read: || { return "" }, keep: |_k: string| { return "" }, forget: || { return "" } }
+    h.key = ""
+    h.named = ""
+    h.mind = Mind { model: "" }
+    h.draft = ""
+    h.notice = true
+    Said[] nothing = []
+    h.said = nothing
+    Mark[] nowhere = []
+    h.marks = nowhere
+    h.faces = heap.new(Faces)
+    return h
+}
+
 new_studio(p: @keep *Project, d: @keep *Desk, host: @keep Host) -> *Studio {
     st = heap.new(Studio)
     st.doc = document.new_document(p)
@@ -459,6 +516,7 @@ new_studio(p: @keep *Project, d: @keep *Desk, host: @keep Host) -> *Studio {
     st.apps.posted = ""
     st.apps.asking = ""
     st.apps.last = ""
+    st.helper = _new_helper()
     st.typing.octave = 3
     st.typing.loud = 0.7
     Pressed[] no_keys = []

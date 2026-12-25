@@ -33,10 +33,13 @@ import ui
 import ui (window, zstack, vstack, hstack, text, btn, textfield, spacer, weight, width, height, margin, bg_color, text_color,
     corner_radius, font_size, font_bold, enable_test_server)
 import ui.ai_apps
+import ui.assistant
+import ui.assistant_panel (assistant_panel, PANEL_W, ask_place, key_place)
 import ui.bottom (bottom_panel)
 import ui.browser (browser)
 import ui.device_window (device_window, window_size, WINDOW_W)
 import ui.door
+import ui.far
 import ui.header (header)
 import ui.host
 import ui.printing
@@ -47,6 +50,7 @@ import core.settings
 import ui.keys (load_keys, pressed, is_mac)
 import ui.panel_keys (FIND_X, FIND_Y, FIND_W)
 import ui.panel (settings_panel, PANEL_X, PANEL_Y, SIDE_W)
+import ui.pointers (pointers)
 import ui.studio
 import ui.studio (Studio)
 import ui.timeline (timeline)
@@ -56,6 +60,9 @@ import ui.typing
 const RATE: int = 48000
 const PUMP_MS: int = 8
 const REDRAW: int = 4
+const SETTLE_MS: int = 50
+
+_env(name: string) -> string { v = os_getenv(name)  if v == null { return "" } return v }
 
 main() {
     // As an AI app starts it: no window, only what it passes on.
@@ -70,8 +77,14 @@ main() {
     engine = desk.new_desk(player.new_player(mix, out, keyboard.midi_keyboards("Device DAW port"), host.tape_recorder(RATE)), song, guard)
     st = studio.new_studio(song, engine, world)
     st.apps.wire = door.wire(host.apps_file())
+    base = "https://api.anthropic.com"
+    told = os_getenv("ANTHROPIC_BASE_URL")
+    if told != null { if told != "" { base = told } }
+    st.helper.line = far.line(base)
+    st.helper.vault = far.vault()
     session.begin(st)
     load_keys(st)
+    assistant.begin(st, _env("ANTHROPIC_API_KEY"), _env("DSTUDIO_ASSISTANT_MODEL"))
     home = os_getenv("HOME")
     st.files_dir = "/"
     if home != null { st.files_dir = home }
@@ -97,23 +110,36 @@ main() {
                 _sized(st, |z: float| { ui.style_height(surface_widget(top), _px(tokens.HEADER_H, z)) })
                 ui.fill_width(surface_widget(top))
                 _live(st, top, true)
+                st.helper.faces.header = top
                 hstack(tokens.GUTTER) {
                     weight(1)
-                    side = zstack() { width(_px(tokens.BROWSER_W, FULL))  _browser(st) }
-                    _sized(st, |z: float| { ui.set_width(side, _px(tokens.BROWSER_W, z)) })
-                    studio.watch(st, || { ui.set_hidden(side, _is(!st.browser)) }, false)
-                    lanes = surface(900, 300) callback |root: ptr| { timeline(root, st) }
-                    ui.style_weight(surface_widget(lanes), 1)
-                    st.lanes_surface = lanes
-                    _live(st, lanes, true)
+                    vstack(tokens.GUTTER) {
+                        weight(1)
+                        hstack(tokens.GUTTER) {
+                            weight(1)
+                            side = zstack() { width(_px(tokens.BROWSER_W, FULL))  _browser(st) }
+                            _sized(st, |z: float| { ui.set_width(side, _px(tokens.BROWSER_W, z)) })
+                            studio.watch(st, || { ui.set_hidden(side, _is(!st.browser)) }, false)
+                            lanes = surface(900, 300) callback |root: ptr| { timeline(root, st) }
+                            ui.style_weight(surface_widget(lanes), 1)
+                            st.lanes_surface = lanes
+                            st.helper.faces.lanes = lanes
+                            _live(st, lanes, true)
+                            beside = zstack() { width(_px(PANEL_W as int, FULL))  _assistant(st, false) }
+                            _where(st, beside, false)
+                        }
+                        low = surface(1200, _px(tokens.BOTTOM_H, FULL)) callback |root: ptr| { bottom_panel(root, st) }
+                        _sized(st, |z: float| { ui.style_height(surface_widget(low), _px(tokens.BOTTOM_H, z)) })
+                        ui.fill_width(surface_widget(low))
+                        _live(st, low, true)
+                        st.helper.faces.low = low
+                        foot = surface_widget(low)
+                        scene.key_let_go(low, |key: string| { typing.released(st, key) })
+                        studio.watch(st, || { ui.set_hidden(foot, _is(st.collapsed)) }, false)
+                    }
+                    tall = zstack() { width(_px(PANEL_W as int, FULL))  _assistant(st, true) }
+                    _where(st, tall, true)
                 }
-                low = surface(1200, _px(tokens.BOTTOM_H, FULL)) callback |root: ptr| { bottom_panel(root, st) }
-                _sized(st, |z: float| { ui.style_height(surface_widget(low), _px(tokens.BOTTOM_H, z)) })
-                ui.fill_width(surface_widget(low))
-                _live(st, low, true)
-                foot = surface_widget(low)
-                scene.key_let_go(low, |key: string| { typing.released(st, key) })
-                studio.watch(st, || { ui.set_hidden(foot, _is(st.collapsed)) }, false)
                 status = text(st.status)
                 _native(st, 0x9999a1, |r: float, g: float, b: float| { ui.style_text_color(status, r, g, b) })
                 ui.style_font_size(status, 8.5)
@@ -121,6 +147,7 @@ main() {
             }
             _device(st)
             _settings(st)
+            _pointed(st)
             over = surface(1200, 700) callback |root: ptr| { menu_layer(root, st.menu, _skin(), || { studio.changed(st) }) }
             _live(st, over, false)
             shown = surface_widget(over)
@@ -140,6 +167,7 @@ main() {
             note_edit.let_go(st)
             typing.look(st)
             ai_apps.pump(st)
+            assistant.look(st)
             beat = beat + 1
             going = desk.is_playing(st.desk)
             if going && beat % REDRAW == 0 {
@@ -262,6 +290,7 @@ _settings(_ctx: ptr, st: *Studio) {
 _browser(_ctx: ptr, st: *Studio) {
     list = surface(_ctx, _px(tokens.BROWSER_W, FULL), 300) callback |root: ptr| { browser(root, st, || { return host.sound_files(st.files_dir) }) }
     _live(st, list, false)
+    st.helper.faces.browser = list
     find = textfield(_ctx, "Search") callback |s: string| { st.search = s  studio.changed(st) }
     _native(st, tokens.FIELD, |r: float, g: float, b: float| { ui.style_bg_color(find, r, g, b, 1.0) })
     _native(st, tokens.TEXT, |r: float, g: float, b: float| { ui.style_text_color(find, r, g, b) })
@@ -273,6 +302,76 @@ _browser(_ctx: ptr, st: *Studio) {
         ui.zstack_place(find, _px(8, z), _px(31, z))
     })
     question.watch_typing(st.asking, find)
+}
+
+// The assistant, beside the timeline or, when it is `tall`, beside that and what is under it;
+// with native fields over their places in it, for a question and for a key.
+_assistant(_ctx: ptr, st: *Studio, tall: bool) {
+    s = surface(_ctx, _px(PANEL_W as int, FULL), 300) callback |root: ptr| { assistant_panel(root, st) }
+    _live(st, s, false)
+    more = ui.textarea(_ctx, "") callback |typed: string| { if st.helper.draft != typed { st.helper.draft = typed  studio.changed(st) } }
+    ui.textarea_on_key(more) callback |key: string, mods: int| {
+        if key != "Return" && key != "KP_Enter" || (mods & 1) != 0 { return 0 }
+        if assistant.ask(st, st.helper.draft) { st.helper.draft = ""  studio.changed(st) }
+        return 1
+    }
+    secret = ui.securefield(_ctx, "sk-ant-…") callback |_typed: string| { return }
+    ui.on_submit(secret) callback |typed: string| { if assistant.save_key(st, typed) { ui.set_text(secret, "") } }
+    for field in [more, secret] {
+        _native(st, 0x212227, |r: float, g: float, b: float| { ui.style_bg_color(field, r, g, b, 1.0) })
+        _native(st, tokens.TEXT, |r: float, g: float, b: float| { ui.style_text_color(field, r, g, b) })
+        _sized(st, |z: float| { ui.style_font_size(field, 9.4 * z / FULL) })
+        question.watch_typing(st.asking, field)
+    }
+    here = false
+    focused = 0
+    at_z = 0.0
+    at_h = 0.0
+    put_ = || {
+        h = st.helper
+        if !h.shown || st.prefs.tall != tall { here = false  return }
+        h.faces.helper = s
+        may = assistant.able(st)
+        ui.set_hidden(more, _is(!may))
+        ui.set_hidden(secret, _is(may))
+        if !here || ui.textarea_get_text(more) != h.draft { ui.textarea_set_text(more, h.draft) }
+        seen = here
+        here = true
+        z = _scale(st)
+        if z != at_z || s.h != at_h {
+            at_z = z
+            at_h = s.h
+            x, y, w, high = ask_place(st, s.h)
+            _over(more, z, x, y, w, high)
+            x, y, w, high = key_place()
+            _over(secret, z, x, y, w, high)
+        }
+        if seen && h.wants_focus != focused { focused = h.wants_focus  if may { ui.focus(more) } else { ui.focus(secret) } }
+    }
+    // Not at once when something changes: the panel is laid out first, and a field that is not
+    // to be seen yet takes no keys.
+    ui.timer(SETTLE_MS) callback { call(put_) }
+}
+_where(st: *Studio, side: Widget, tall: bool) {
+    _sized(st, |z: float| { ui.set_width(side, _px(PANEL_W as int, z)) })
+    put_ = || { ui.set_hidden(side, _is(!st.helper.shown || st.prefs.tall != tall)) }
+    call(put_)
+    studio.watch(st, || { call(put_) }, false)
+}
+_over(field: Widget, z: float, x: float, y: float, w: float, h: float) {
+    ui.set_width(field, _px(w as int, z))
+    ui.set_height(field, _px(h as int, z))
+    ui.zstack_place(field, _px(x as int, z), _px(y as int, z))
+}
+
+// What is pointed at, over everything, for as long as something is; presses go through it.
+_pointed(_ctx: ptr, st: *Studio) {
+    s = surface(_ctx, 1200, 700) callback |root: ptr| { pointers(root, st) }
+    _live(st, s, false)
+    pane = surface_widget(s)
+    ui.click_through(pane, 1)
+    ui.set_hidden(pane, 1)
+    studio.watch(st, || { ui.set_hidden(pane, _is(st.helper.marks.len == 0)) }, false)
 }
 
 _skin() -> Skin {
@@ -328,6 +427,7 @@ _menus(st: *Studio) {
     ui.menu_item(create, "MIDI clip", || { studio.add_midi_clip(st, st.track, studio.snap_to(st, studio.playhead(st))) })
     ui.menu_bar_add(bar, create)
     view = ui.menu("View")
+    ui.menu_item(view, "Assistant", || { assistant.toggle(st) })
     ui.menu_item(view, "Zoom in", || { studio.zoom_window(st, st.prefs.zoom + 5) })
     ui.menu_item(view, "Zoom out", || { studio.zoom_window(st, st.prefs.zoom - 5) })
     ui.menu_item(view, "Reset zoom", || { studio.zoom_window(st, 100) })

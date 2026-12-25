@@ -1,0 +1,392 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// test_assistant.ae: the assistant, its panel and what it points at, with a mock way out and a
+// mock keychain: what each is asked, and what is done of what they answer.
+
+import core.actions
+import core.actions (Spot)
+import core.document
+import core.library
+import core.model
+import core.persist
+import core.turn
+import scenekit.scene
+import scenekit.scene (Surface, headless, press, shows, has_touch, wheel, refresh)
+import std.json
+import std.spec
+import std.string
+import tests.stage (World, world, fresh, studio_with, show_header, show_timeline, show_bottom, pass_, key_track, show_settings)
+import ui.assistant
+import ui.assistant_panel (assistant_panel)
+import ui.browser (browser, FileRow)
+import ui.keys (pressed)
+import ui.pointers
+import ui.session
+import ui.studio
+import ui.studio (Studio, Line, Vault, Came)
+
+const MODELS: string = "{\"data\":[{\"id\":\"an-opus\",\"created_at\":\"2030-01-01T00:00:00Z\"}]}"
+
+// What the way out was asked, a line each, and the last body; what it is to answer; and what
+// is to be done on the window's thread, kept while it `holds`.
+struct Far { asked: string  body: string  status: int  text: string  why: string  keychain: string  refuses: string  holds: bool  done: fn  got: ptr  waits: bool }
+hold(v: *Far, done: @keep fn, got: @keep ptr) { v.done = done  v.got = got  v.waits = true }
+far_of(st: @keep *Studio) -> *Far {
+    v = heap.new(Far)
+    v.asked = ""
+    v.body = ""
+    v.status = 200
+    v.text = ""
+    v.why = ""
+    v.keychain = ""
+    v.refuses = ""
+    st.helper.line = Line {
+        apart: |work: @keep fn, done: @keep fn| {
+            ptr got = call(work)
+            if v.holds { hold(v, done, got) } else { call(done, got) }
+            return true
+        },
+        ask: |key: string, path: string, body: string| {
+            v.asked = "${v.asked}${key} ${path}\n"
+            if body == "" { return Came { status: 200, text: MODELS, why: v.why } }
+            v.body = "${body}"
+            return Came { status: v.status, text: v.text, why: v.why }
+        }
+    }
+    st.helper.vault = Vault {
+        read: || { return v.keychain },
+        keep: |key: string| { if v.refuses == "" { v.keychain = "${key}" }  return v.refuses },
+        forget: || { if v.refuses == "" { v.keychain = "" }  return v.refuses }
+    }
+    return v
+}
+come(v: *Far) { f = v.done  if v.waits { v.waits = false  call(f, v.got) } }
+with_key(st: *Studio) -> *Far { v = far_of(st)  assistant.begin(st, "k3y", "")  return v }
+says(v: *Far, actions_: string) { v.text = "{\"stop_reason\":\"tool_use\",\"content\":[{\"type\":\"tool_use\",\"name\":\"daw_turn\",\"input\":{\"actions\":${actions_}}}]}" }
+tempo(bpm: int) -> string { return "{\"type\":\"edit\",\"command\":{\"op\":\"set_tempo\",\"bpm\":${bpm}}}" }
+explain(text: string) -> string { return "{\"type\":\"explain\",\"text\":\"${text}\"}" }
+last(st: *Studio) -> studio.Said { all = st.helper.said  return all[all.len - 1] }
+// The last thing that it was told.
+told(v: *Far) -> string {
+    o, err = json.parse(v.body)
+    spec.assert_str_eq(err, "", "it is JSON")
+    all = persist.field(o, "messages")
+    return persist.text_of(persist.item(all, json.array_size(all) - 1), "content")
+}
+
+show_panel(st: @keep *Studio) -> *Surface {
+    s = headless(252, 420) callback |root: ptr| { assistant_panel(root, st) }
+    studio.watch(st, || { refresh(s) }, false)
+    return s
+}
+// All of the window that may be pointed at.
+faces(st: @keep *Studio) {
+    f = st.helper.faces
+    f.header = show_header(st)
+    f.lanes = show_timeline(st)
+    f.low = show_bottom(st)
+    b = headless(222, 420) callback |root: ptr| { browser(root, st, || { FileRow[] none_ = []  return none_ }) }
+    f.browser = b
+}
+is_there(st: *Studio, place: string) -> bool { _x, _y, _w, _h, there = pointers.seat(st, place)  return there }
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "the assistant") {
+        spec.it("does what it is asked, as one step to undo, and says so") callback {
+            st = fresh()
+            v = with_key(st)
+            says(v, "[${tempo(90)},{\"type\":\"set_track_volume_db\",\"track\":1,\"db\":-6},${explain("Slower and softer.")}]")
+            spec.assert_true(assistant.ask(st, " slower "), "sent")
+            spec.assert_true(st.doc.project.bpm == 90.0, "done")
+            spec.assert_str_eq(last(st).text, "Slower and softer.", "and told")
+            spec.assert_eq(last(st).steps.len, 2, "with what was done")
+            spec.assert_str_eq(document.undo_label(st.doc), "Assistant Edit", "one step")
+            studio.undo(st)
+            spec.assert_true(st.doc.project.bpm == 120.0 && document.undo_label(st.doc) == "", "and none")
+        }
+        spec.it("asks once which model there is, and from then on only that") callback {
+            st = fresh()
+            v = with_key(st)
+            says(v, "[]")
+            assistant.ask(st, "one")
+            spec.assert_str_eq(v.asked, "k3y /v1/models?limit=100\nk3y /v1/messages\n", "which, and then it")
+            spec.assert_contains(v.body, "\"model\":\"an-opus\"", "that one")
+            spec.assert_str_eq(last(st).text, "No changes were needed.", "it did nothing")
+            v.asked = ""
+            assistant.ask(st, "two")
+            spec.assert_str_eq(v.asked, "k3y /v1/messages\n", "it is known")
+        }
+        spec.it("asks for the model that it was told to use") callback {
+            st = fresh()
+            v = far_of(st)
+            assistant.begin(st, "k3y", "mine")
+            says(v, "[]")
+            assistant.ask(st, "one")
+            spec.assert_contains(v.asked, "k3y /v1/models/mine\n", "by name")
+        }
+        spec.it("tells it the song, what is selected, and what was said before") callback {
+            st = fresh()
+            v = with_key(st)
+            says(v, "[${tempo(90)},${explain("Slower.")}]")
+            assistant.ask(st, "one")
+            assistant.ask(st, "two")
+            now = told(v)
+            spec.assert_contains(now, "\"tempo_bpm\":90", "the song as it is")
+            spec.assert_contains(now, "Current selection: track 1 \"", "the track")
+            spec.assert_contains(now, "Request: two", "what is asked")
+            spec.assert_contains(v.body, "{\"role\":\"user\",\"content\":\"one\"},{\"role\":\"assistant\",\"content\":\"Slower.\\nChanged tempo to 90 BPM.\"}", "and before that")
+        }
+        spec.it("does none of it when any cannot be done, or something is wrong on the way") callback {
+            st = fresh()
+            v = with_key(st)
+            says(v, "[${tempo(90)},${tempo(5000)}]")
+            assistant.ask(st, "one")
+            spec.assert_true(last(st).kind == studio.FAILED && st.doc.project.bpm == 120.0, "neither")
+            spec.assert_contains(last(st).text, "Nothing was changed: action 1 is invalid", "and why")
+            v.status = 529
+            v.text = "{\"error\":{\"message\":\"Overloaded\"}}"
+            assistant.ask(st, "two")
+            spec.assert_str_eq(last(st).text, "API error (HTTP 529): Overloaded", "as it says")
+            v.why = "connection refused"
+            assistant.ask(st, "three")
+            spec.assert_str_eq(last(st).text, "Network error: connection refused", "nor on the way")
+            spec.assert_eq(st.helper.busy, 0, "and may be asked again")
+        }
+        spec.it("never edits in Point mode, and shows where instead") callback {
+            st = fresh()
+            v = with_key(st)
+            faces(st)
+            assistant.set_point(st, true)
+            says(v, "[{\"type\":\"highlight\",\"target\":\"transport.bpm\",\"note\":\"Double-click it.\"},${explain("It is up there.")}]")
+            assistant.ask(st, "how?")
+            spec.assert_contains(v.body, "MODE: TEACH", "told so")
+            spec.assert_str_eq("${last(st).text} ${last(st).steps[0]}", "It is up there. Tempo (BPM): Double-click it.", "said")
+            spec.assert_true(st.helper.marks.len == 1 && st.helper.said[0].point, "and shown")
+            says(v, "[${tempo(90)}]")
+            assistant.ask(st, "do it")
+            spec.assert_true(st.doc.project.bpm == 120.0, "not done")
+            spec.assert_str_eq(last(st).text, "Nothing was changed: Point mode cannot modify the project (action 0).", "though it tried")
+        }
+        spec.it("is asked one thing at a time, and a new chat drops what is out") callback {
+            st = fresh()
+            v = with_key(st)
+            v.holds = true
+            says(v, "[${tempo(90)}]")
+            spec.assert_true(assistant.ask(st, "one"), "out")
+            spec.assert_true(last(st).kind == studio.WAITING, "waited for")
+            spec.assert_true(!assistant.ask(st, "two"), "not another")
+            assistant.new_chat(st)
+            come(v)
+            spec.assert_true(st.doc.project.bpm == 120.0 && st.helper.said.len == 0, "dropped")
+            assistant.ask(st, "three")
+            come(v)
+            spec.assert_true(st.doc.project.bpm == 90.0 && st.helper.said.len == 2, "the next is not")
+        }
+        spec.it("waits with an edit while a take is being recorded") callback {
+            w = world()
+            st = studio_with(model.default_project(), w)
+            v = with_key(st)
+            session.arm(st, key_track(st))
+            pass_(st, w, 50)
+            session.toggle_record(st)
+            says(v, "[${tempo(90)}]")
+            assistant.ask(st, "one")
+            spec.assert_true(session.is_recording(st) && st.doc.project.bpm == 120.0, "not now")
+            spec.assert_contains(last(st).text, "Device is recording", "and why")
+        }
+        spec.it("is told what the selection sounds like where that is wanted, and only then") callback {
+            st = fresh()
+            v = with_key(st)
+            says(v, "[]")
+            studio.add_midi_clip(st, st.doc.project.tracks[1].id, 0)
+            assistant.ask(st, "one")
+            spec.assert_true(string.contains(told(v), "Device listened") == 0, "not unless")
+            st.prefs.listens = true
+            assistant.ask(st, "two")
+            spec.assert_contains(told(v), "Device listened to the selected clip \"", "it is said what")
+            spec.assert_contains(told(v), "s analysed. It is silent.", "and how it sounds")
+            studio.select_track(st, st.doc.project.tracks[1].id)
+            assistant.ask(st, "three")
+            spec.assert_contains(told(v), "\" from the start of the song. ", "the track")
+            assistant.leave_out(st)
+            assistant.ask(st, "four")
+            spec.assert_contains(told(v), "Device listened to the whole mix", "or all of it")
+        }
+    }
+    spec.describe(fw, "its key") {
+        spec.it("comes from the keychain, unless it was started with one") callback {
+            st = fresh()
+            v = far_of(st)
+            v.keychain = "kept"
+            assistant.begin(st, "", "")
+            spec.assert_true(st.helper.key == "kept" && st.helper.saved, "the kept one")
+            st = fresh()
+            v = far_of(st)
+            v.keychain = "kept"
+            assistant.begin(st, " given ", "")
+            spec.assert_true(st.helper.key == "given" && !st.helper.saved, "the given one, which is not there to be removed")
+        }
+        spec.it("is asked for where there is none, kept in the keychain alone, and removed") callback {
+            w = world()
+            st = studio_with(model.default_project(), w)
+            v = far_of(st)
+            assistant.begin(st, "", "")
+            s = show_panel(st)
+            spec.assert_true(shows(s, "Use your Anthropic API key") && !assistant.ask(st, "one"), "nothing without")
+            spec.assert_true(!assistant.save_key(st, "not a key"), "not that")
+            spec.assert_contains(st.status, "spaces", "and why")
+            spec.assert_true(assistant.save_key(st, "s3cret\n"), "that")
+            spec.assert_str_eq(v.keychain, "s3cret", "kept")
+            studio.keep_prefs(st)
+            spec.assert_true(string.contains(w.kept, "s3cret") == 0 && string.contains(st.status, "s3cret") == 0, "and nowhere else")
+            spec.assert_true(shows(s, "Hi there. What would you like to make?"), "it may be asked")
+            press(s, "Remove API key")
+            spec.assert_true(v.keychain == "" && !assistant.able(st), "gone")
+        }
+        spec.it("is not used when the keychain will not have it") callback {
+            st = fresh()
+            v = far_of(st)
+            v.refuses = "locked"
+            spec.assert_true(!assistant.save_key(st, "s3cret") && !assistant.able(st), "not")
+            spec.assert_str_eq(st.status, "Couldn't save the API key: locked", "and why")
+        }
+    }
+    spec.describe(fw, "its panel") {
+        spec.it("opens by its button and its key, with the cursor in it") callback {
+            st = fresh()
+            h = show_header(st)
+            press(h, "Assistant")
+            spec.assert_true(st.helper.shown && st.helper.wants_focus == 1, "by the button")
+            pressed(st, "a", 3, false)
+            spec.assert_true(!st.helper.shown, "and shut by the key")
+        }
+        spec.it("shows what was said, and what was done when that is asked for") callback {
+            st = fresh()
+            v = with_key(st)
+            s = show_panel(st)
+            says(v, "[${tempo(90)},${explain("Slower.")}]")
+            st.helper.draft = "one"
+            press(s, "Send")
+            spec.assert_true(st.helper.draft == "" && shows(s, "one") && shows(s, "Slower."), "both")
+            spec.assert_true(!shows(s, "Changed tempo to 90 BPM."), "in short")
+            press(s, "Steps of answer 1")
+            spec.assert_true(shows(s, "Changed tempo to 90 BPM."), "in full")
+            says(v, "[${tempo(80)}]")
+            assistant.ask(st, "two")
+            spec.assert_true(shows(s, "Changed tempo to 80 BPM."), "and with nothing said, what was done")
+            press(s, "New chat")
+            spec.assert_true(!shows(s, "Slower."), "and all gone")
+        }
+        spec.it("stays at the end of what was said, and scrolls back") callback {
+            st = fresh()
+            v = with_key(st)
+            s = show_panel(st)
+            for (i = 0; i < 12; i++) { says(v, "[${explain("answer ${i}")}]")  assistant.ask(st, "ask ${i}") }
+            spec.assert_true(shows(s, "answer 11") && !shows(s, "ask 0"), "the last")
+            wheel(s, "Conversation", 0.0, -9999.0)
+            spec.assert_true(shows(s, "ask 0") && !shows(s, "answer 11"), "the first")
+            wheel(s, "Conversation", 0.0, 9999.0)
+            spec.assert_true(shows(s, "answer 11"), "and back")
+        }
+        spec.it("says what is selected, which can be left out until something else is") callback {
+            st = fresh()
+            v = with_key(st)
+            s = show_panel(st)
+            says(v, "[]")
+            spec.assert_true(shows(s, st.doc.project.tracks[0].name) && shows(s, "Track"), "the track")
+            press(s, "Leave the selection out")
+            spec.assert_true(shows(s, "Nothing selected"), "not told")
+            assistant.ask(st, "one")
+            spec.assert_contains(told(v), "Current selection: nothing selected", "indeed")
+            studio.add_midi_clip(st, st.doc.project.tracks[1].id, 0)
+            spec.assert_true(shows(s, "Clip") && !shows(s, "Nothing selected"), "the clip")
+        }
+        spec.it("changes its mode, and its height, and puts its notice away") callback {
+            w = world()
+            st = studio_with(model.default_project(), w)
+            _v = with_key(st)
+            s = show_panel(st)
+            press(s, "Point mode")
+            spec.assert_true(st.helper.point, "to show")
+            press(s, "Assist mode")
+            spec.assert_true(!st.helper.point, "to do")
+            press(s, "Full height")
+            spec.assert_true(st.prefs.tall && has_touch(s, "Timeline height"), "high")
+            spec.assert_contains(w.kept, "assistant=tall", "and kept")
+            press(s, "Close AI notice")
+            spec.assert_true(!shows(s, "The assistant is AI and may make mistakes."), "away")
+        }
+        spec.it("is given the part that is described to Smart Fill") callback {
+            st = fresh()
+            v = with_key(st)
+            says(v, "[]")
+            t = show_timeline(st)
+            press(t, "Smart Fill")
+            bar = 3840 * st.px_per_tick
+            x, y, _w, _h = scene.touch_box(t, "Lane 2")
+            scene.pointer_down(t, x + bar * 2.0 + 1.0, y + 12.0)
+            scene.pointer_move(t, x + bar * 4.0 + 1.0, y + 12.0)
+            scene.pointer_up(t, x + bar * 4.0 + 1.0, y + 12.0)
+            st.fill.part = library.BASS + 1
+            st.fill.genre = 11
+            press(t, "Describe the part")
+            studio.answer(st, "busy, with octaves")
+            spec.assert_true(st.helper.shown && !has_touch(t, "Create the part"), "it is asked")
+            spec.assert_contains(told(v), "Request: Smart Fill: write a bass part in a House style on the track \"", "for that")
+            spec.assert_contains(told(v), "as one new MIDI clip from tick 7680 to tick 15360 (bar 3.00 to bar 5.00), its notes inside that range: busy, with octaves", "there")
+        }
+        spec.it("begins a question about a device from its menu") callback {
+            st = fresh()
+            assistant.ask_device(st, "Reverb")
+            spec.assert_true(st.helper.shown && st.helper.draft == "About Reverb: ", "to be finished")
+        }
+        spec.it("opens about a clip from its menu and its key") callback {
+            st = fresh()
+            studio.add_midi_clip(st, st.doc.project.tracks[1].id, 0)
+            assistant.leave_out(st)
+            pressed(st, "k", 2, false)
+            spec.assert_true(st.helper.shown && assistant.context(st).scope == "Clip", "about it")
+        }
+    }
+    spec.describe(fw, "what it points at") {
+        spec.it("is found wherever it is, for every place there is") callback {
+            st = fresh()
+            st.tab = 1
+            faces(st)
+            lost = ""
+            for place in actions.PLACES { if !is_there(st, place) { lost = "${lost} ${place}" } }
+            spec.assert_str_eq(lost, " timeline.master_toggle", "all but what this has not")
+            id = st.doc.project.tracks[0].id
+            for part in ["header", "mute", "solo", "arm", "pan", "volume", "lane"] { spec.assert_true(is_there(st, "track:${id}:${part}"), part) }
+            spec.assert_true(!is_there(st, "track:999:mute") && !is_there(st, "track:1"), "none of what is not")
+            session.stop_play(st)
+            spec.assert_true(is_there(st, "transport.play"), "a button by its other name")
+            st.browser = false
+            spec.assert_true(!is_there(st, "browser.files"), "nor in what is put away")
+        }
+        spec.it("has a ring and a note, for a while") callback {
+            w = world()
+            st = studio_with(model.default_project(), w)
+            faces(st)
+            s = headless(1430, 800) callback |root: ptr| { pointers.pointers(root, st) }
+            Spot[] spots = []
+            spots.push(Spot { place: "transport.bpm", note: "Double-click it." })
+            assistant.mark(st, spots)
+            refresh(s)
+            spec.assert_true(shows(s, "Tempo (BPM)") && shows(s, "Double-click it."), "a note")
+            w.clock = w.clock + 10000
+            assistant.look(st)
+            refresh(s)
+            spec.assert_true(!shows(s, "Tempo (BPM)"), "gone")
+        }
+        spec.it("is ringed with room, as a circle where it is small, and within the window") callback {
+            a = pointers.ring(700.0, 42.0, 57.0, 20.0, 1440.0, 820.0)
+            spec.assert_true(a.x == 694.9 && a.w - 67.2 < 0.001 && a.r - 11.9 < 0.001, "wide")
+            b = pointers.ring(100.0, 100.0, 22.0, 22.0, 1440.0, 820.0)
+            spec.assert_true(b.w == 30.5 && b.r == 15.25 && b.x == 95.75, "a circle")
+            spec.assert_true(pointers.ring(0.0, 0.0, 100.0, 20.0, 1440.0, 820.0).x == 1.7, "not over the edge")
+        }
+    }
+    return spec.run_summary(fw)
+}

@@ -31,6 +31,9 @@ What else was changed here before, Aether has taken in: capture and `set_period`
 the mutex of `std.sync`, `contrib.midi`, `seek` in `contrib.avcodec`, and three fixes to the
 compiler.
 
-Nothing of aether-ui is changed: it has taken in what was changed here before.
+- **aether-ui, `backend/aether_ui_gtk4.c`**: a textarea may be lower than the 80 it opens at,
+  where a height is asked for; and `focus` of one goes to its text, where it went nowhere.
+
+What else was changed in aether-ui here before, it has taken in.
 
 ae3d is not vendored: neither app draws in 3D.

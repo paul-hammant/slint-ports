@@ -13,11 +13,14 @@ import core.library
 import core.library (Pattern)
 import core.model
 import core.model (Track, TrackKind, MidiClip, Composer, MadeSet)
+import core.taper
 import scenekit.menu
 import scenekit.menu (MenuItem)
 import scenekit.paint
 import scenekit.scene
 import scenekit.scene (element, rectangle, bordered, text_at, text_in, path_icon, wash, touch_area, clicked, right_clicked, hovering, height_of)
+import std.string
+import ui.assistant
 import ui.icons
 import ui.session
 import ui.studio
@@ -146,6 +149,7 @@ _create_row(_ctx: ptr, st: *Studio) {
         for (i = 0; i < library.GENRES.len; i++) { m.push(menu.item(i, library.GENRES[i], "", st.fill.genre == i)) }
         studio.open_menu(st, m, x, y) callback |i: int| { st.fill.genre = i  studio.changed(st) }
     }
+    _press(_ctx, WIDE - 134.5, "Describe…", "Describe the part", 0x34353b, tokens.TEXT) callback { describe_part(st) }
     _press(_ctx, WIDE - 69.5, "Create", "Create the part", tokens.ACCENT, tokens.ON_ACCENT) callback { create_part(st) }
 }
 
@@ -198,6 +202,29 @@ create_part(st: *Studio) {
         close_smart(st)
         studio.select_clip(st, id)
     }
+}
+
+// One that is told in words, and is the assistant's to write.
+describe_part(st: *Studio) {
+    studio.ask(st, "Describe the part", "") callback |words: string| {
+        if string.trim(words) != "" && _ask(st, string.trim(words)) { close_smart(st) }
+    }
+}
+_ask(st: *Studio, words: string) -> bool {
+    f = st.fill
+    p = st.doc.project
+    i = model.track_index(p, f.track)
+    if i < 0 { return false }
+    kind = "part"
+    if f.part > 0 { kind = "${string.to_lower(library.PARTS[f.part - 1])} part" }
+    genre = ""
+    if f.genre > 0 { genre = " in a ${library.GENRES[f.genre]} style" }
+    long bar = model.ticks_per_bar(p)
+    from = taper.fixed(f.start * 1.0 / bar + 1.0, 2)
+    to = taper.fixed(f.end * 1.0 / bar + 1.0, 2)
+    assistant.set_point(st, false)
+    st.helper.shown = true
+    return assistant.ask(st, "Smart Fill: write a ${kind}${genre} on the track \"${p.tracks[i].name}\" as one new MIDI clip from tick ${f.start} to tick ${f.end} (bar ${from} to bar ${to}), its notes inside that range: ${words}")
 }
 
 // From where it is marked; round and round it, with Loop.

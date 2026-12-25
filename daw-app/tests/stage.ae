@@ -1,0 +1,196 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// stage.ae: for the tests of the window: a studio over a real document, with a pretend world
+// around it, and its parts with no window.
+
+exports ( World, MS, world, heard_by, player_with, mic_of, mock, studio_with, pass_, press_key, sound_track, key_track, notes_in, takes_in, fresh, show_timeline, show_bottom, show_window, the_device, show_settings, show_header, show_menu )
+
+import core.model
+import core.model (Project, What)
+import engine.desk
+import engine.player
+import engine.player (Player)
+import engine.recorder
+import soundkit.keyboard
+import soundkit.keyboard (Keyboards, Port, Press)
+import soundkit.microphone (Input, Device)
+import soundkit.speaker (Output)
+import engine.render
+import soundkit.wav (Sound)
+import scenekit.menu (menu_layer, Skin)
+import scenekit.scene (Surface, headless, refresh)
+import ui.bottom (bottom_panel)
+import ui.device_window (device_window)
+import ui.header (header)
+import ui.session
+import ui.panel (settings_panel)
+import ui.studio
+import ui.studio (Studio, Host, Heard, Reeled)
+import ui.timeline (timeline)
+
+// What the mock was asked for, a word each; and what it is to answer.
+struct World { asked: string  folder: string  file: string  save_to: string  text: string  frames: int  clock: long  mods: int  refuse: string
+    // For recording: the time, what the card was pushed and since when, what is
+    // played, what is plugged in, and what went on tape.
+    ns: long  pushed: long  began: long  presses: Press[]  given: int  ports: Port[]  heard: string  deaf: bool  read: long
+    tapes: int  no_tape: string  kept: string
+    from: string         // where a folder was last looked for
+    chain: string        // the one chain that is kept
+}
+
+world() -> *World {
+    w = heap.new(World)
+    w.asked = ""
+    w.frames = 48000
+    w.heard = ""
+    w.no_tape = ""
+    w.kept = ""
+    w.chain = ""
+    w.from = ""
+    w.refuse = ""
+    w.ns = 1000 * MS
+    return w
+}
+
+const MS: long = 1000000
+
+heard_by(w: *World, ns: long) -> long {
+    if w.pushed == 0 { return 0 }
+    long n = (ns - w.began) * 48 / MS
+    if n > w.pushed { n = w.pushed }
+    return n
+}
+// The card and the keyboards; a tape is only counted.
+player_with(w: *World, mix: *Renderer) -> *Player {
+    out = Output {
+        push: |_l: float[], _r: float[], n: int| { if w.pushed == 0 { w.began = w.ns }  w.pushed = w.pushed + n  return n },
+        queued: || { return (w.pushed - heard_by(w, w.ns)) as int },
+        flush: || { return },
+        heard_at: |ns: long| { return heard_by(w, ns) }
+    }
+    keys = Keyboards {
+        scan: || { return w.ports },
+        listen: |i: int, on: bool| { word = "off"  if on { word = "on" }  w.heard = "${w.heard}${w.ports[i].id}:${word} "  return "" },
+        take: || { if w.given >= w.presses.len { return keyboard.no_press() }  w.given = w.given + 1  return w.presses[w.given - 1] }
+    }
+    return player.new_player(mix, out, keys, recorder.new_recorder(|_t: ptr, _xs: float[], _n: int| { return }, |_t: ptr| { w.tapes = w.tapes + 1  return "" }))
+}
+// A steady half on the first of two channels.
+mic_of(w: *World) -> Input {
+    w.read = w.ns * 48 / MS
+    long opened = w.ns
+    return Input {
+        channels: 2,
+        read: |into: float[], n: int| {
+            k = 0
+            while k < n && w.read < w.ns * 48 / MS { into[k * 2] = 0.5  w.read = w.read + 1  k = k + 1 }
+            return k
+        },
+        taken_at: |ns: long| { return (ns - opened) * 48 / MS },
+        lost: || { long z = 0  return z },
+        close: || { w.asked = "${w.asked}mic-off " }
+    }
+}
+
+mock(w: @keep *World) -> Host {
+    return Host {
+        now: || { return w.clock },
+        choose_folder: |_t: string, from: string| { w.from = from  w.asked = "${w.asked}folder "  return w.folder },
+        choose_file: |_t: string, _from: string| { w.asked = "${w.asked}file "  return w.file },
+        choose_save: |_t: string, name: string| { w.asked = "${w.asked}save-as:${name} "  return w.save_to },
+        read_sound: |from: string| {
+            w.asked = "${w.asked}read:${from} "
+            return Sound { rate: 48000, channels: 1, frames: w.frames, samples: make([]float, w.frames) }
+        },
+        write_sound: |to: string, l: float[], _r: float[], _n: int, rate: int, bits: int| {
+            w.asked = "${w.asked}write:${to}:${l.len}:${rate}:${bits} "
+            return w.refuse
+        },
+        write_mp3: |to: string, l: float[], _r: float[], _n: int, rate: int, kbps: int| {
+            w.asked = "${w.asked}mp3:${to}:${l.len}:${rate}:${kbps} "
+            return w.refuse
+        },
+        read_packed: |from: string| { w.asked = "${w.asked}unpack:${from} "  return w.text },
+        write_packed: |to: string, text: string| { w.asked = "${w.asked}packed:${to} "  w.text = text  return w.refuse },
+        write_text: |to: string, _t: string| { w.asked = "${w.asked}text:${to} "  return w.refuse },
+        make_folder: |dir: string| { w.asked = "${w.asked}make:${dir} "  return "" },
+        drop_folder: |dir: string| { w.asked = "${w.asked}drop:${dir} " },
+        modifiers: || { return w.mods },
+        write_bytes: |to: string, data: int[]| { w.asked = "${w.asked}bytes:${to}:${data.len} "  return w.refuse },
+        new_folder: |under: string, name: string| { w.asked = "${w.asked}new:${under}/${name} "  return "${under}/${name}" },
+        load: |dir: string| { w.asked = "${w.asked}load:${dir} "  return w.text },
+        save: |_p: ptr, dir: string| { w.asked = "${w.asked}save:${dir} "  return w.refuse },
+        clock: || { return w.ns },
+        inputs: || { Device[] out = []  if !w.deaf { out.push(Device { id: "usb", name: "USB Mic" }) }  return out },
+        microphone: |id: string| {
+            w.asked = "${w.asked}mic:${id} "
+            why = ""
+            if w.deaf { why = "that input is not there" }
+            return Heard { input: mic_of(w), error: why }
+        },
+        tape: |folder: string, name: string, channels: int| { w.asked = "${w.asked}tape:${folder}:${name}:${channels} "  return Reeled { tape: null, path: "${name}.wav", error: w.no_tape } },
+        sound_file: |folder: string, name: string| { return "${folder}/${name}.wav" },
+        prefs: || { return w.kept },
+        keep_prefs: |text: string| { w.kept = text },
+        chains: || { string[] out = []  if w.chain != "" { out.push(w.chain) }  return out },
+        keep_chain: |file: string, text: string| { w.asked = "${w.asked}chain:${file} "  w.chain = text  return w.refuse },
+        drop_chain: |file: string| { w.asked = "${w.asked}drop:${file} "  w.chain = "" }
+    }
+}
+
+studio_with(p: @keep *Project, w: @keep *World) -> *Studio {
+    mix = render.new_renderer(48000)
+    st = studio.new_studio(p, desk.new_desk(player_with(w, mix), p, desk.open_guard()), mock(w))
+    session.begin(st)
+    return st
+}
+
+// `ms` go by, looked at every ten.
+pass_(st: *Studio, w: *World, ms: int) { for (i = 0; i < ms / 10; i++) { desk.turn(st.desk, w.ns)  session.pump(st)  w.ns = w.ns + 10 * MS } }
+press_key(w: *World, pitch: int, velocity: int) { w.presses.push(Press { any: true, msg: 0x90 | (pitch << 8) | (velocity << 16), ns: w.ns }) }
+sound_track(st: *Studio) -> long { return st.doc.project.tracks[0].id }
+key_track(st: *Studio) -> long { return st.doc.project.tracks[1].id }
+notes_in(st: *Studio) -> int { k = st.doc.project.tracks[1].midi  return k.len }
+takes_in(st: *Studio) -> int { k = st.doc.project.tracks[0].clips  return k.len }
+fresh() -> *Studio { return studio_with(model.default_project(), world()) }
+
+show_timeline(st: @keep *Studio) -> *Surface {
+    s = headless(1200, 420) callback |root: ptr| { timeline(root, st) }
+    studio.watch(st, || { refresh(s) }, false)
+    st.lanes_surface = s
+    return s
+}
+
+show_bottom(st: @keep *Studio) -> *Surface {
+    s = headless(1430, 306) callback |root: ptr| { bottom_panel(root, st) }
+    studio.watch(st, || { refresh(s) }, false)
+    return s
+}
+
+show_window(st: @keep *Studio) -> *Surface {
+    s = headless(816, 640) callback |root: ptr| { device_window(root, st) }
+    studio.watch(st, || { refresh(s) }, false)
+    return s
+}
+// The last of the first track's.
+the_device(st: *Studio) -> model.Device { ds = st.doc.project.tracks[0].devices  return ds[ds.len - 1] }
+
+// The settings, open at a page.
+show_settings(st: @keep *Studio, page: int) -> *Surface {
+    studio.open_settings(st, page)
+    s = headless(1430, 800) callback |root: ptr| { settings_panel(root, st) }
+    studio.watch(st, || { refresh(s) }, false)
+    return s
+}
+
+show_header(st: @keep *Studio) -> *Surface {
+    s = headless(1430, 68) callback |root: ptr| { header(root, st) }
+    studio.watch(st, || { refresh(s) }, false)
+    return s
+}
+
+show_menu(st: @keep *Studio) -> *Surface {
+    s = headless(1430, 800) callback |root: ptr| { menu_layer(root, st.menu, Skin { ground: 0, line: 0, ink: 0, dim: 0, hot: 0, hot_ink: 0, width: 178.0, size: 10.0, row: 19.5 }, || { studio.changed(st) }) }
+    studio.watch(st, || { refresh(s) }, false)
+    return s
+}

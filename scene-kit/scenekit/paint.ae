@@ -10,7 +10,7 @@
 
 exports (
     rgb, alpha8, darker, mix, hex_text, hex_of, letter,
-    fill_rect, rounded, rounded_line, line, disc, ring, arc_line, label, label_in, label_fit, text_width,
+    fill_rect, rounded, rounded_line, line, disc, ring, arc_line, label, label_in, label_fit, text_width, wrapped,
     svg_read, svg_draw, svg_free, LEFT, CENTER, RIGHT, BOLD, REGULAR
 )
 
@@ -187,6 +187,43 @@ label_in(c: int, s: string, x: float, w: float, mid_y: float, size: float, weigh
 
 // How wide a line of text is.
 text_width(s: string, size: float) -> float { return vg.text_width(size, s) }
+
+// A text as the lines it takes in `w`: broken at spaces, or anywhere in a word that is wider.
+wrapped(s: string, size: float, w: float) -> string[] {
+    string[] out = []
+    from = 0
+    n = string.length(s)
+    while from <= n {
+        stop = string.index_of_from(s, "\n", from)
+        if stop < 0 { stop = n }
+        rest = string.substring(s, from, stop)
+        from = stop + 1
+        while text_width(rest, size) > w {
+            at = _fits(rest, size, w)
+            if at <= 0 || at >= string.length(rest) { break }
+            out.push(string.substring(rest, 0, at))
+            rest = string.trim(string.substring(rest, at, string.length(rest)))
+        }
+        out.push(rest)
+    }
+    return out
+}
+// How many bytes of it: up to the last space that they fit before, or as far as they go.
+_fits(s: string, size: float, w: float) -> int {
+    n = string.length(s)
+    at = 0
+    space = 0
+    for (i = 1; i < n; i++) {
+        c = string.char_at(s, i) & 255
+        // Not within a letter of several.
+        if (c & 192) == 128 { continue }
+        if text_width(string.substring(s, 0, i), size) > w { break }
+        at = i
+        if c == 32 { space = i }
+    }
+    if space > 0 { return space }
+    return at
+}
 
 // What fits in `w`, ending in "…" when that is not all.
 label_fit(c: int, s: string, x: float, w: float, mid_y: float, size: float, weight: int, hex: int, a: float) {

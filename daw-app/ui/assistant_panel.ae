@@ -1,0 +1,281 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// assistant_panel.ae: the assistant's panel, at the right: what was said, and under it the card
+// where more is asked. The two fields to type in are the toolkit's own, over their places.
+
+exports ( assistant_panel, PANEL_W, ask_place, key_place )
+
+import core.model
+import core.turn
+import scenekit.paint
+import scenekit.scene
+import scenekit.scene (element, clipped, rectangle, bordered, text_at, text_in, text_elided, path_icon, tint, wash, circle, touch_area, clicked, scrolled, width_of, height_of, hovering)
+import ui.assistant
+import ui.assistant (Context)
+import ui.icons
+import ui.studio
+import ui.studio (Studio, Said, ASKED, ANSWERED, FAILED, WAITING)
+import ui.tokens
+import ui.widgets (panel, icon_button, text_button)
+
+const PANEL_W: float = 252.0
+const TOP: float = 27.2
+const LINE: float = 15.3
+const SIZE: float = 10.2
+const GAP: float = 6.8
+const CARD: int = 0x212227
+const DISC: int = 0x292a2f
+const GREY: int = 0x81838a
+const LIME: int = 0xd9fe65
+const ON_LIME: int = 0x1c2601
+const ALARM: int = 0xe57666
+const DONE: int = 0x77db89
+const POINTER: string = "M3.2 2.6L13.2 7.1L8.9 8.5L7.4 12.9Z"
+const NOTICE_H: float = 28.0
+const CHIP_H: float = 27.2
+const TYPED_H: float = 58.0          // three lines, and what is around them
+const FOOT_H: float = 27.2
+
+_card_h(st: *Studio) -> float { h = CHIP_H + TYPED_H + FOOT_H  if st.helper.notice { h = h + NOTICE_H }  return h }
+
+// Where the fields go in a panel so high: x, y, w and h.
+ask_place(st: *Studio, high: float) -> (float, float, float, float) {
+    return GAP + 7.0, high - GAP - FOOT_H - TYPED_H + 4.0, PANEL_W - 2.0 * GAP - 14.0, TYPED_H - 8.0
+}
+key_place() -> (float, float, float, float) { return 2.0 * GAP + 3.0, TOP + 68.0, PANEL_W - 4.0 * GAP - 60.0, 22.0 }
+
+// ── What was said, laid out ────────────────────────────────────────────────
+
+const BUBBLE: int = 0
+const TAG: int = 1
+const WORKED: int = 2
+const STEP: int = 3
+const WORDS: int = 4
+const WRONG: int = 5
+const LIVE: int = 6
+struct Row { kind: int  entry: int  y: float  h: float  lines: string[] }
+
+// From the top down, and how high all of it is.
+_rows(_ctx: ptr, st: *Studio, w: float) -> (Row[], float) {
+    Row[] out = []
+    y = 13.6
+    all = st.helper.said
+    for (i = 0; i < all.len; i++) {
+        e = all[i]
+        string[] none_ = []
+        if e.kind == ASKED {
+            if i > 0 { y = y + 8.5 }
+            lines = scene.lines_of(_ctx, e.text, SIZE, w * 0.85 - 20.4)
+            h = lines.len * LINE + 13.6
+            out.push(Row { kind: BUBBLE, entry: i, y: y, h: h, lines: lines })
+            y = y + h + GAP
+            if e.point { out.push(Row { kind: TAG, entry: i, y: y - 3.0, h: 11.9, lines: none_ })  y = y + 11.9 }
+        }
+        if e.kind == ANSWERED {
+            if e.steps.len > 0 {
+                out.push(Row { kind: WORKED, entry: i, y: y, h: LINE, lines: none_ })
+                y = y + LINE + 1.7
+                // With nothing said, what it did is shown for that.
+                if e.open || e.text == "" {
+                    for s in e.steps {
+                        those = scene.lines_of(_ctx, s, SIZE, w - 28.9)
+                        h = those.len * LINE + 5.1
+                        out.push(Row { kind: STEP, entry: i, y: y, h: h, lines: those })
+                        y = y + h
+                    }
+                }
+                y = y + GAP - 1.7
+            }
+            if e.text != "" {
+                words = scene.lines_of(_ctx, e.text, SIZE, w - 6.8)
+                h = words.len * LINE
+                out.push(Row { kind: WORDS, entry: i, y: y, h: h, lines: words })
+                y = y + h + GAP
+            }
+        }
+        if e.kind == FAILED {
+            wrong = scene.lines_of(_ctx, e.text, SIZE, w - 6.8)
+            h = wrong.len * LINE
+            out.push(Row { kind: WRONG, entry: i, y: y, h: h, lines: wrong })
+            y = y + h + GAP
+        }
+        if e.kind == WAITING { out.push(Row { kind: LIVE, entry: i, y: y, h: 23.8, lines: none_ })  y = y + 23.8 + GAP }
+    }
+    return out, y
+}
+
+_lines(_ctx: ptr, x: float, y: float, lines: string[], ink: int) {
+    for (i = 0; i < lines.len; i++) { text_at(_ctx, x, y + i * LINE + LINE / 2.0, lines[i], SIZE, paint.REGULAR, ink) }
+}
+
+_row(_ctx: ptr, st: *Studio, r: Row, y: float, w: float) {
+    e = st.helper.said[r.entry]
+    if r.kind == BUBBLE {
+        wide = 0.0
+        for s in r.lines { n = scene.wide_of(_ctx, s, SIZE)  if n > wide { wide = n } }
+        wide = wide + 20.4
+        rectangle(_ctx, w - wide, y, wide, r.h, 13.6, CARD) { _lines(10.2, 6.8, r.lines, tokens.WHITE) }
+    }
+    if r.kind == TAG {
+        path_icon(_ctx, POINTER, w - 36.0, y + 1.7, 8.5, 0.0, LIME)
+        text_at(_ctx, w - 25.0, y + 6.0, "Point", 8.5, paint.BOLD, 0x63656d)
+    }
+    if r.kind == WORKED {
+        i = r.entry
+        text = turn.worked_text(e.ms, e.steps.len)
+        name = "Steps of answer ${i}"
+        element(_ctx, 0.0, y, scene.wide_of(_ctx, text, SIZE) + 26.0, LINE) {
+            ink = 0x7a7b7f
+            if hovering(name) { ink = 0xbcbcbf }
+            arrow = icons.CHEVRON_DOWN
+            if e.open { arrow = icons.CHEVRON_UP }
+            path_icon(arrow, 3.4, 3.4, 8.5, 1.4, ink)
+            text_at(16.2, LINE / 2.0, text, SIZE, paint.REGULAR, ink)
+            touch_area(name) { clicked() callback { assistant.fold(st, i) } }
+        }
+    }
+    if r.kind == STEP {
+        circle(_ctx, 7.6, y + 10.2, 2.5, DONE)
+        _lines(_ctx, 18.7, y + 2.5, r.lines, 0xa9a9ac)
+    }
+    if r.kind == WORDS { _lines(_ctx, 3.4, y, r.lines, tokens.WHITE) }
+    if r.kind == WRONG { _lines(_ctx, 3.4, y, r.lines, ALARM) }
+    if r.kind == LIVE {
+        // It comes and goes while it works.
+        long beat = studio.now(st) - st.helper.since
+        far = (beat % 1200) / 600.0 - 1.0
+        if far < 0.0 { far = -far }
+        ink = paint.mix(0xb8b8bb, 0x56575b, far)
+        path_icon(_ctx, icons.SPARKLE, 0.9, y + 6.0, 11.9, 1.2, ink)
+        text_at(_ctx, 16.2, y + 11.9, "${e.text}…", SIZE, paint.REGULAR, ink)
+    }
+}
+
+// ── The panel ──────────────────────────────────────────────────────────────
+
+assistant_panel(_ctx: ptr, st: *Studio) {
+    w = width_of(_ctx)
+    high = height_of(_ctx)
+    h = st.helper
+    panel(_ctx, 0.0, 0.0, w, high) {
+        path_icon(icons.ASSISTANT, 8.5, 8.5, 10.2, 0.0, tokens.WHITE)
+        text_at(22.1, TOP / 2.0, "Assistant", SIZE, paint.BOLD, tokens.WHITE)
+        icon_button(w - 52.7, 3.4, 20.4, icons.PLUS_CIRCLE, 14.8, 1.1, 0x63656d, false, "New chat") callback { assistant.new_chat(st) }
+        words = "Full height"
+        if st.prefs.tall { words = "Timeline height" }
+        icon_button(w - 28.9, 3.4, 20.4, icons.PANEL_RIGHT, 13.6, 1.1, 0x63656d, false, words) callback { assistant.toggle_tall(st) }
+        tint(0.0, TOP - 0.5, w, 0.5, 0x2c2d30, 1.0)
+        card = _card_h(st)
+        room = high - TOP - card - 2.0 * GAP
+        if !assistant.able(st) { _no_key(st, w) }
+        else if h.said.len == 0 {
+            _lines(10.2, TOP + 17.0, scene.lines_of(_ctx, "Hi there. What would you like to make?", SIZE, w - 20.4), tokens.WHITE)
+            if h.saved { text_button(10.2, TOP + 54.0, 80.0, 14.0, "Remove API key", 8.5, false, "Remove API key") callback { assistant.remove_key(st) } }
+        } else { _talk(st, w, room) }
+        _ask_card(st, w, high - GAP - card, card)
+    }
+}
+
+_talk(_ctx: ptr, st: *Studio, w: float, room: float) {
+    h = st.helper
+    inner = w - 2.0 * GAP
+    rows, all = _rows(_ctx, st, inner)
+    over = all - room
+    if over < 0.0 { over = 0.0 }
+    if h.past > over { h.past = over }
+    from = over - h.past
+    element(_ctx, GAP, TOP, inner, room) {
+        touch_area("Conversation") { scrolled() callback |_dx: float, dy: float| {
+            h.past = h.past - dy
+            if h.past < 0.0 { h.past = 0.0 }
+            if h.past > over { h.past = over }
+            studio.changed(st)
+        } }
+    }
+    clipped(_ctx, GAP, TOP, inner, room) callback |box: ptr| {
+        for r in rows { if r.y + r.h > from && r.y < from + room { _row(box, st, r, r.y - from, inner) } }
+    }
+}
+
+_no_key(_ctx: ptr, st: *Studio, w: float) {
+    rectangle(_ctx, GAP, TOP + 10.2, w - 2.0 * GAP, 116.0, 8.5, CARD) {
+        text_at(10.2, 17.0, "Use your Anthropic API key", SIZE, paint.BOLD, tokens.WHITE)
+        _lines(10.2, 27.2, scene.lines_of(_ctx, "It is kept in your system keychain and sent only to Anthropic.", 9.35, w - 34.0), GREY)
+        text_at(10.2, 98.0, "Create one at platform.claude.com.", 8.5, paint.REGULAR, 0xa6a8ad)
+    }
+}
+
+_ask_card(_ctx: ptr, st: *Studio, w: float, y: float, card: float) {
+    h = st.helper
+    wide = w - 2.0 * GAP
+    rectangle(_ctx, GAP, y, wide, card, 8.5, CARD) {
+        bordered(0.0, 0.0, wide, card, 8.5, 0.5, tokens.WHITE, 0.07)
+        top = 0.0
+        if h.notice {
+            text_elided(8.5, 13.6, wide - 37.0, "The assistant is AI and may make mistakes.", 9.35, paint.REGULAR, GREY)
+            icon_button(wide - 25.5, 5.1, 17.0, icons.CLOSE, 10.2, 1.3, 0x8a8b91, false, "Close AI notice") callback { assistant.dismiss_notice(st) }
+            tint(0.0, 27.2, wide, 0.8, tokens.WHITE, 0.08)
+            top = NOTICE_H
+        }
+        _chip(st, top + 6.8, wide)
+        if !assistant.able(st) { text_at(10.2, top + CHIP_H + 18.0, "Add your API key to use the assistant", SIZE, paint.REGULAR, GREY) }
+        _mode(st, 6.8, card - 27.2)
+        _send(st, wide - 27.2, card - 27.2)
+    }
+}
+
+// What is selected, which it is told of; pressed, it is not.
+_chip(_ctx: ptr, st: *Studio, y: float, wide: float) {
+    c = assistant.context(st)
+    if !c.there {
+        w = scene.wide_of(_ctx, "Nothing selected", 8.5) + 15.6
+        bordered(_ctx, 6.8, y, w, 20.4, 10.2, 0.85, tokens.WHITE, 0.12)
+        text_at(_ctx, 13.6, y + 10.2, "Nothing selected", 8.5, paint.BOLD, 0xa6a8ad)
+        return
+    }
+    hex = model.track_color(c.color)
+    w = scene.wide_of(_ctx, c.name, 8.5) + 29.0
+    if w > wide - 70.0 { w = wide - 70.0 }
+    element(_ctx, 6.8, y, w, 20.4) {
+        bordered(0.0, 0.0, w, 20.4, 10.2, 0.85, hex, 0.4)
+        face = icons.WAVE
+        if c.keys { face = icons.KEYS }
+        if hovering("Leave the selection out") { path_icon(icons.CLOSE, 6.8, 5.1, 10.2, 1.3, tokens.WHITE) } else { path_icon(face, 5.1, 3.4, 13.6, 1.0, hex) }
+        text_elided(18.7, 10.2, w - 25.0, c.name, 8.5, paint.BOLD, tokens.WHITE)
+        touch_area("Leave the selection out") { clicked() callback { assistant.leave_out(st) } }
+    }
+    element(_ctx, wide - 70.0, y, 60.0, 20.4) { text_in(c.scope, 9.35, paint.BOLD, paint.RIGHT, GREY) }
+}
+
+_mode(_ctx: ptr, st: *Studio, x: float, y: float) {
+    wash(_ctx, x, y, 112.2, 20.4, 10.2, DISC, 1.0)
+    _way(_ctx, st, x + 1.7, y + 1.7, "Assist", icons.ASSISTANT, false, tokens.ACCENT, tokens.ON_ACCENT)
+    _way(_ctx, st, x + 56.9, y + 1.7, "Point", POINTER, true, LIME, ON_LIME)
+}
+_way(_ctx: ptr, st: *Studio, x: float, y: float, name: string, face: string, point: bool, fill: int, on: int) {
+    element(_ctx, x, y, 53.6, 17.0) {
+        ink = 0xa6a8ad
+        if hovering("${name} mode") { ink = 0xececed }
+        if st.helper.point == point { wash(0.0, 0.0, 53.6, 17.0, 8.5, fill, 1.0)  ink = on }
+        path_icon(face, 7.0, 3.4, 10.2, 0.0, ink)
+        text_at(20.0, 8.5, name, 8.5, paint.BOLD, ink)
+        touch_area("${name} mode") { clicked() callback { assistant.set_point(st, point) } }
+    }
+}
+
+_send(_ctx: ptr, st: *Studio, x: float, y: float) {
+    h = st.helper
+    ready = assistant.able(st) && h.draft != "" && h.busy == 0
+    element(_ctx, x, y, 20.4, 20.4) {
+        fill = DISC
+        if ready { fill = tokens.ACCENT }
+        if h.busy > 0 { wash(6.0, 6.0, 8.5, 8.5, 0.9, tokens.WHITE, 1.0) }
+        else {
+            circle(10.2, 10.2, 10.2, fill)
+            path_icon(icons.ARROW_UP, 4.25, 4.25, 11.9, 1.3, tokens.WHITE)
+        }
+        touch_area("Send") { clicked() callback { if assistant.ask(st, h.draft) { h.draft = ""  studio.changed(st) } } }
+    }
+}

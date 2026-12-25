@@ -1,8 +1,8 @@
 # Gaps met in Aether and aether-ui
 
-Any that is met goes in this file, and comes out of it when it is fixed. There are none in
-aether-ui at `6ab7fbe`, which needs no change here, and two in Aether at 0.1029.0, with [the
-changes made to it here](vendor/README.md):
+Any that is met goes in this file, and comes out of it when it is fixed. There are two in
+Aether at 0.1029.0 and two in aether-ui at `6ab7fbe`; what of them is already mended here is
+with [the changes made to each](vendor/README.md):
 
 ## A loop's variable takes the type of another of that name
 
@@ -57,3 +57,13 @@ strings is not affected.
 
 Until it is fixed, let the module that has the table do the looking up. `run-tests.sh` looks for
 such a comparison in the C made of each app.
+
+## A textarea cannot be lower than 80 on GTK
+
+`set_height(area, 55)` leaves it 80 high, over what is under it: the scroll view around it is
+made with a least height that nothing takes back. Mended here.
+
+## `focus` of a textarea does nothing on GTK
+
+It asks the scroll view around the text, which takes no focus, and the keys go on to whatever
+had them. Mended here.

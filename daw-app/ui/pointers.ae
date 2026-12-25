@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// pointers.ae: what the assistant points at in the window: a ring around each, and a note by it.
+// A place is found by what is there to be pressed, wherever that has gone to: nothing here
+// knows how the window is laid out.
+
+exports ( pointers, seat, ring, Ring )
+
+import core.actions
+import scenekit.menu
+import scenekit.paint
+import scenekit.scene
+import scenekit.scene (Surface, element, rectangle, bordered, text_at, wash, width_of, height_of)
+import std.math
+import std.string
+import ui
+import ui.studio
+import ui.studio (Studio, Faces)
+import ui.tokens
+
+const LIME: int = 0xd9fe65
+const NOTE_W: float = 214.0
+const PAD: float = 11.9
+const LINE: float = 14.5
+
+// A place, and the name of what is pressed there; two where that has two.
+const HEADER[] = [
+    "header.sounds_toggle", "Browser", "transport.rewind", "Rewind to the start", "transport.play", "Play", "transport.play", "Stop",
+    "transport.record", "Record", "transport.record", "Stop recording", "transport.loop", "Loop", "transport.automation_arm", "Automation arm",
+    "transport.bar", "Bar", "transport.time", "Time", "transport.bpm", "Tempo", "transport.tap", "Tap tempo", "transport.key", "Key",
+    "transport.time_signature", "Time signature", "transport.metronome", "Metronome", "header.master_volume", "Master volume",
+    "header.assistant_toggle", "Assistant", "header.mixer_toggle", "Mixer", "header.editor_toggle", "Switch between clip and devices",
+    "header.musical_typing", "Musical typing", "header.settings", "Settings"
+]
+const BROWSER[] = ["browser.search", "Search", "browser.library", "Browse devices", "browser.devices", "Browse devices", "browser.files", "Browse files"]
+const LANES[] = [
+    "timeline.returns", "Show return tracks", "timeline.overview", "Minimap", "timeline.smart_fill", "Smart Fill",
+    "timeline.automation_toggle", "Show automation lanes", "timeline.automation_toggle", "Hide automation lanes", "timeline.draw_mode", "Draw automation",
+    "timeline.tool", "Edit tool", "timeline.vertical_zoom", "Track height", "timeline.horizontal_zoom", "Timeline zoom", "timeline.snap", "Snap",
+    "timeline.add_track", "Add track", "timeline.ruler", "Ruler"
+]
+const LOW[] = [
+    "inspector.input", "Audio input", "inspector.output", "Track output", "inspector.trim", "Trim", "inspector.width", "Width", "inspector.pan", "Pan",
+    "inspector.mono", "Mono", "inspector.fader", "Volume of selected track", "devices.add_device", "Add device"
+]
+const PARTS[] = ["header", "Track", "mute", "Mute track", "solo", "Solo track", "arm", "Arm track", "pan", "Pan of track", "volume", "Volume of track", "lane", "Lane"]
+
+// Where that is in the window, in units, with whether it is there to be seen.
+_box(s: *Surface, label: string) -> (float, float, float, float, bool) {
+    if s == null { return 0.0, 0.0, 0.0, 0.0, false }
+    x, y, w, h = scene.touch_box(s, label)
+    if w <= 0.0 || h <= 0.0 { return 0.0, 0.0, 0.0, 0.0, false }
+    if s.canvas > 0 {
+        // One that is put away has the boxes that it had.
+        ox, oy, ow, _oh = ui.widget_rect(scene.surface_widget(s))
+        if ow <= 0 { return 0.0, 0.0, 0.0, 0.0, false }
+        x = x + ox
+        y = y + oy
+    }
+    return x / s.z, y / s.z, w / s.z, h / s.z, true
+}
+_among(s: *Surface, names: string[], place: string) -> (float, float, float, float, bool) {
+    for (i = 0; i < names.len; i = i + 2) {
+        if string.equals(names[i], place) == 0 { continue }
+        x, y, w, h, there = _box(s, names[i + 1])
+        if there { return x, y, w, h, true }
+    }
+    return 0.0, 0.0, 0.0, 0.0, false
+}
+seat(st: *Studio, place: string) -> (float, float, float, float, bool) {
+    f = st.helper.faces
+    if string.starts_with(place, "track:") == 1 {
+        rest = string.substring(place, 6, string.length(place))
+        cut = string.index_of(rest, ":")
+        if cut < 0 { return 0.0, 0.0, 0.0, 0.0, false }
+        part = string.substring(rest, cut + 1, string.length(rest))
+        for (i = 0; i < PARTS.len; i = i + 2) { if string.equals(PARTS[i], part) == 1 { return _box(f.lanes, "${PARTS[i + 1]} ${string.substring(rest, 0, cut)}") } }
+        return 0.0, 0.0, 0.0, 0.0, false
+    }
+    if string.starts_with(place, "browser.") == 1 && !st.browser { return 0.0, 0.0, 0.0, 0.0, false }
+    x, y, w, h, there = _among(f.header, HEADER, place)
+    if !there { x, y, w, h, there = _among(f.browser, BROWSER, place) }
+    if !there { x, y, w, h, there = _among(f.lanes, LANES, place) }
+    if !there && !st.collapsed { x, y, w, h, there = _among(f.low, LOW, place) }
+    return x, y, w, h, there
+}
+
+// Around it with a little room, a circle where it is small and near to square, and all of it
+// in a window so big.
+struct Ring { x: float  y: float  w: float  h: float  r: float }
+ring(x: float, y: float, w: float, h: float, wide: float, high: float) -> Ring {
+    big = math.max_float(w, h)
+    small = math.min_float(w, h)
+    pad = 5.1
+    if big <= 34.0 { pad = 4.25 }
+    rx = x - pad
+    ry = y - pad
+    rw = w + 2.0 * pad
+    rh = h + 2.0 * pad
+    r = 6.8 + pad
+    if big <= 47.6 && big <= small * 1.25 {
+        rw = big + 2.0 * pad
+        rh = rw
+        rx = x + w / 2.0 - rw / 2.0
+        ry = y + h / 2.0 - rh / 2.0
+        r = rw / 2.0
+    }
+    left = math.max_float(rx, 1.7)
+    top = math.max_float(ry, 1.7)
+    cw = math.max_float(math.min_float(rx + rw, wide - 1.7) - left, 0.0)
+    ch = math.max_float(math.min_float(ry + rh, high - 1.7) - top, 0.0)
+    return Ring { x: left, y: top, w: cw, h: ch, r: math.min_float(r, math.min_float(cw, ch) / 2.0) }
+}
+
+pointers(_ctx: ptr, st: *Studio) {
+    wide = width_of(_ctx)
+    high = height_of(_ctx)
+    // From this surface's corner, which a menu bar may be over.
+    left, top = menu.surface_xy(scene.surface_of(_ctx))
+    for m in st.helper.marks {
+        x, y, w, h, there = seat(st, m.place)
+        if !there { continue }
+        o = ring(x - left, y - top, w, h, wide, high)
+        bordered(_ctx, o.x - 3.4, o.y - 3.4, o.w + 6.8, o.h + 6.8, o.r + 3.4, 3.4, LIME, 0.14)
+        wash(_ctx, o.x, o.y, o.w, o.h, o.r, LIME, 0.05)
+        bordered(_ctx, o.x, o.y, o.w, o.h, o.r, 1.3, LIME, 0.9)
+        if m.note != "" { _note(_ctx, actions.spot_name(m.place), m.note, o, wide, high) }
+    }
+}
+
+// Under its ring, or over it where there is no room.
+_note(_ctx: ptr, title: string, text: string, o: Ring, wide: float, high: float) {
+    lines = scene.lines_of(_ctx, text, 10.2, NOTE_W)
+    w = scene.wide_of(_ctx, title, 11.9) * 1.1
+    for s in lines { w = math.max_float(w, scene.wide_of(_ctx, s, 10.2)) }
+    w = math.min_float(w, NOTE_W) + 2.0 * PAD
+    h = 20.4 + 17.0 + lines.len * LINE
+    x = math.max_float(6.8, math.min_float(o.x, wide - w - 6.8))
+    y = o.y + o.h + 6.8
+    if y + h > high - 6.8 { y = o.y - 6.8 - h }
+    wash(_ctx, x + 1.0, y + 4.0, w, h, 10.2, 0x000000, 0.4)
+    rectangle(_ctx, x, y, w, h, 10.2, 0xf4f5f6 | tokens.KEEP) {
+        text_at(PAD, 17.0, title, 11.9, paint.BOLD, 0x16171a | tokens.KEEP)
+        for (i = 0; i < lines.len; i++) { text_at(PAD, 27.2 + i * LINE + LINE / 2.0, lines[i], 10.2, paint.REGULAR, 0x4a4e57 | tokens.KEEP) }
+    }
+}

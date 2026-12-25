@@ -1,0 +1,352 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// assistant.ae: what the assistant is asked and what is done of its answer. One question at a
+// time goes out, on a thread of its own; what comes back is checked whole before any of it is
+// done, and is one step to undo. In Point mode nothing is ever done, only shown.
+
+exports (
+    begin, toggle, set_point, new_chat, fold, leave_out, dismiss_notice, toggle_tall, save_key, remove_key, able,
+    ask, ask_about, ask_device, look, context, Context, mark
+)
+
+import core.actions
+import core.actions (Planned, Spot)
+import core.clips
+import core.model
+import core.model (Project, TrackKind)
+import core.prints
+import core.turn
+import core.turn (Asked, Exchange, Mind)
+import engine.listening
+import engine.render
+import engine.render (Renderer)
+import scenekit.scene
+import std.json
+import std.string
+import ui.session
+import ui.studio
+import ui.studio (Studio, Helper, Said, Mark, Line, Came, ASKED, ANSWERED, FAILED, WAITING)
+
+const SHOWN_MS: long = 6000          // that a place is pointed at: time to read a sentence or two
+const TICK_MS: long = 120            // between pictures of its waiting
+
+// ── The panel ──────────────────────────────────────────────────────────────
+
+toggle(st: *Studio) {
+    h = st.helper
+    h.shown = !h.shown
+    if h.shown { h.wants_focus = h.wants_focus + 1 }
+    studio.changed(st)
+}
+set_point(st: *Studio, on: bool) { st.helper.point = on  studio.changed(st) }
+dismiss_notice(st: *Studio) { st.helper.notice = false  studio.changed(st) }
+toggle_tall(st: *Studio) { st.prefs.tall = !st.prefs.tall  studio.keep_prefs(st)  studio.changed(st) }
+// What is out is not called back; what comes of it is dropped.
+new_chat(st: *Studio) {
+    h = st.helper
+    Said[] nothing = []
+    Mark[] nowhere = []
+    h.said = nothing
+    h.marks = nowhere
+    h.busy = 0
+    h.past = 0.0
+    studio.changed(st)
+}
+fold(st: *Studio, i: int) {
+    h = st.helper
+    if i < 0 || i >= h.said.len { return }
+    h.said[i].open = !h.said[i].open
+    studio.changed(st)
+}
+
+// ── The key ────────────────────────────────────────────────────────────────
+
+struct Read { key: string }
+
+// With the key that this was started with, or else the keychain's, which may have the person
+// asked for a password, and is waited for apart.
+begin(st: *Studio, key: string, named: string) {
+    h = st.helper
+    h.named = string.trim(named)
+    h.key = string.trim(key)
+    if h.key != "" { return }
+    f = h.line.apart
+    g = h.vault.read
+    bool _goes = call(f, || {
+        r = heap.new(Read)
+        string k = call(g)
+        r.key = k
+        return r as ptr
+    }, |p: ptr| {
+        r = p as *Read
+        if r.key != "" && h.key == "" { h.key = r.key  h.saved = true  studio.changed(st) }
+        heap.free(r)
+    })
+}
+able(st: *Studio) -> bool { return st.helper.key != "" }
+
+save_key(st: *Studio, typed: string) -> bool {
+    h = st.helper
+    key = string.trim(typed)
+    why = turn.bad_key(key)
+    if why != "" { studio.say(st, "Can't use that API key: ${why}")  studio.changed(st)  return false }
+    f = h.vault.keep
+    string bad = call(f, key)
+    if bad != "" { studio.say(st, "Couldn't save the API key: ${bad}")  studio.changed(st)  return false }
+    h.key = key
+    h.saved = true
+    h.known = false
+    h.wants_focus = h.wants_focus + 1
+    studio.say(st, "API key saved in your keychain")
+    studio.changed(st)
+    return true
+}
+remove_key(st: *Studio) {
+    h = st.helper
+    f = h.vault.forget
+    string bad = call(f)
+    if bad != "" { studio.say(st, "Couldn't remove the API key: ${bad}")  studio.changed(st)  return }
+    h.key = ""
+    h.saved = false
+    h.known = false
+    studio.say(st, "API key removed")
+    studio.changed(st)
+}
+
+// ── What it is told of the selection ───────────────────────────────────────
+
+struct Context { there: bool  name: string  scope: string  color: int  keys: bool  words: string }
+
+leave_out(st: *Studio) {
+    h = st.helper
+    h.apart = true
+    h.apart_track = st.track
+    h.apart_clip = st.clip
+    studio.changed(st)
+}
+_is_apart(st: *Studio) -> bool { h = st.helper  return h.apart && h.apart_track == st.track && h.apart_clip == st.clip }
+
+context(st: *Studio) -> Context {
+    p = st.doc.project
+    none_ = Context { there: false, name: "", scope: "", color: 0, keys: false, words: "" }
+    if _is_apart(st) { return none_ }
+    i, j = model.find_clip(p, st.clip)
+    kind = "clip"
+    name = ""
+    if i >= 0 { name = p.tracks[i].clips[j].name }
+    else {
+        i, j = model.find_midi(p, st.clip)
+        if i >= 0 { kind = "MIDI clip"  name = p.tracks[i].midi[j].name }
+    }
+    if i >= 0 {
+        t = p.tracks[i]
+        return Context { there: true, name: name, scope: "Clip", color: t.color, keys: t.kind == TrackKind.Instrument, words: "${kind} \"${name}\" (id ${st.clip}) on track ${i + 1} \"${t.name}\" (id ${t.id})" }
+    }
+    i = model.track_index(p, st.track)
+    if i < 0 { return none_ }
+    t = p.tracks[i]
+    return Context { there: true, name: t.name, scope: "Track", color: t.color, keys: t.kind == TrackKind.Instrument, words: "track ${i + 1} \"${t.name}\" (id ${t.id})" }
+}
+
+// ── What it is told of the sound ───────────────────────────────────────────
+
+// A song of its own to play from `start` to `end`, 0 long for none; and what that is.
+struct Listen { player: *Renderer  song: *Project  start: long  end: long  what: string }
+
+// The selected clip, or the selected track, or all of it; over the loop, if that is on.
+_to_hear(st: *Studio) -> Listen {
+    p = st.doc.project
+    long start = 0
+    long end = model.project_end(p)
+    where_ = "from the start of the song"
+    if p.loop_on && p.loop_end > p.loop_start { start = p.loop_start  end = p.loop_end  where_ = "over the loop region" }
+    c = context(st)
+    out = Listen { player: null, song: null, start: 0, end: 0, what: "" }
+    if c.scope == "Clip" {
+        long[] one = []
+        one.push(st.clip)
+        s, some = prints.span_of(p, clips.items(p, one))
+        if !some { return out }
+        out.song = prints.to_play(p, s, prints.AS_HEARD)
+        start = s.start
+        end = s.end
+        out.what = "the selected clip \"${c.name}\""
+    } else if c.scope == "Track" {
+        s, some = prints.track_span(p, st.track)
+        if !some { return out }
+        out.song = prints.to_play(p, s, prints.AS_HEARD)
+        out.what = "the selected track \"${c.name}\" ${where_}"
+    } else {
+        out.song = model.copy_project(p)
+        out.what = "the whole mix ${where_}"
+    }
+    if c.there { out.song.master_gain = 1.0  out.song.master_mute = false }
+    long most = model.seconds_to_ticks(p, model.ticks_to_seconds(p, start) + listening.MOST_SECONDS)
+    if end > most { end = most }
+    if end <= start { return out }
+    out.start = start
+    out.end = end
+    out.player = studio.renderer(st)
+    return out
+}
+_heard(l: Listen) -> string {
+    left, right = render.render_song(l.player, l.song, l.start, l.end)
+    return "Device listened to ${l.what}. ${listening.words(listening.measure(left, right, l.player.rate * 1.0))}"
+}
+
+// ── Asking ─────────────────────────────────────────────────────────────────
+
+// What a thread brings back.
+struct Answer { came: Came  mind: Mind  why: string }
+
+// Who asks, for a thread that may look at nothing else.
+struct Errand { key: string  named: string  mind: Mind  known: bool  listens: bool  listen: Listen  asked: Asked }
+
+_run(e: *Errand, way: fn) -> *Answer {
+    out = heap.new(Answer)
+    out.why = ""
+    out.mind = e.mind
+    if e.listens { e.asked.heard = _heard(e.listen) }
+    if !e.known {
+        path = "${turn.MODELS}?limit=100"
+        if e.named != "" { path = "${turn.MODELS}/${e.named}" }
+        Came c = call(way, e.key, path, "")
+        if c.why != "" { out.why = "Network error: ${c.why}"  return out }
+        m, why = turn.mind_in(c.status, c.text)
+        if why != "" { out.why = why  return out }
+        out.mind = m
+    }
+    Came d = call(way, e.key, turn.MESSAGES, turn.body(out.mind, e.asked))
+    if d.why != "" { out.why = "Network error: ${d.why}" }
+    out.came = d
+    return out
+}
+
+// What was asked and answered so far, for it to be told again.
+_before(h: *Helper) -> Exchange[] {
+    Exchange[] out = []
+    for (i = 0; i + 1 < h.said.len; i++) {
+        a = h.said[i]
+        b = h.said[i + 1]
+        if a.kind != ASKED || b.kind != ANSWERED { continue }
+        all = b.text
+        for s in b.steps { all = "${all}\n${s}" }
+        out.push(Exchange { asked: a.text, answered: string.trim(all) })
+    }
+    return out
+}
+
+_push(h: *Helper, kind: int, text: string, steps: string[], ms: long, point: bool) {
+    Said[] left = []
+    for s in h.said { if s.kind != WAITING { left.push(s) } }
+    left.push(Said { kind: kind, text: text, steps: steps, ms: ms, open: false, point: point })
+    h.said = left
+    h.past = 0.0
+}
+_plain(h: *Helper, kind: int, text: string, ms: long, point: bool) { string[] none_ = []  _push(h, kind, text, none_, ms, point) }
+
+// Whether it was sent: not with nothing to ask, no key, or while another is out.
+ask(st: *Studio, text: string) -> bool {
+    h = st.helper
+    prompt = string.trim(text)
+    if prompt == "" || h.busy > 0 { return false }
+    if !able(st) { studio.say(st, "Add your Anthropic API key to use the assistant")  studio.changed(st)  return false }
+    e = heap.new(Errand)
+    e.key = h.key
+    e.named = h.named
+    e.mind = h.mind
+    e.known = h.known
+    if st.prefs.listens { e.listen = _to_hear(st)  e.listens = e.listen.end > e.listen.start }
+    state = json.encode(actions.state_of(st.doc.project)) or ""
+    e.asked = Asked { point: h.point, prompt: prompt, state: state, selection: context(st).words, heard: "", before: _before(h) }
+    point = h.point
+    _plain(h, ASKED, prompt, 0, point)
+    what = "Reasoning"
+    if e.listens { what = "Listening" }
+    string[] none_ = []
+    h.said.push(Said { kind: WAITING, text: what, steps: none_, ms: 0, open: false, point: false })
+    h.count = h.count + 1
+    n = h.count
+    h.busy = n
+    h.since = studio.now(st)
+    f = h.line.apart
+    way = h.line.ask
+    bool goes = call(f, || { return _run(e, way) as ptr }, |r: ptr| {
+        _finish(st, n, point, r as *Answer)
+        heap.free(e)
+    })
+    if !goes { h.busy = 0  _plain(h, FAILED, "Could not start the request", 0, false) }
+    studio.changed(st)
+    return true
+}
+
+_finish(st: *Studio, n: int, point: bool, r: *Answer) {
+    h = st.helper
+    if h.busy != n { heap.free(r)  return }
+    h.busy = 0
+    long ms = studio.now(st) - h.since
+    if r.mind.model != "" { h.mind = r.mind  h.known = true }
+    why = r.why
+    if why == "" {
+        list, bad = turn.answer_in(r.came.status, r.came.text)
+        why = bad
+        if why == "" { why = _done(st, list, point, ms) }
+    }
+    heap.free(r)
+    if why != "" { _plain(h, FAILED, why, ms, false) }
+    studio.changed(st)
+}
+
+// All of it, as one step, or why none.
+_done(st: *Studio, list: ptr, point: bool, ms: long) -> string {
+    h = st.helper
+    x = actions.plan(st.doc.project, list, "Assistant Edit", point)
+    if x.why != "" { return "Nothing was changed: ${x.why}." }
+    if x.said.len > 0 {
+        if session.is_recording(st) { return "Nothing was changed: Device is recording. Ask again when it stops." }
+        studio.end_gesture(st)
+        ok = studio.run(st, x.step)
+        studio.end_gesture(st)
+        if !ok { return "Nothing was changed: ${st.status}." }
+    }
+    string[] steps = []
+    for s in x.said { steps.push(s) }
+    for at in x.spots {
+        name = actions.spot_name(at.place)
+        if at.note == "" { steps.push("Look at ${name}.") } else { steps.push("${name}: ${at.note}") }
+    }
+    mark(st, x.spots)
+    text = ""
+    for one in x.told { if text != "" { text = "${text}\n\n" }  text = "${text}${one}" }
+    if text == "" && steps.len == 0 { text = "No changes were needed." }
+    _push(h, ANSWERED, text, steps, ms, false)
+    return ""
+}
+
+// ── From elsewhere ─────────────────────────────────────────────────────────
+
+_open(st: *Studio) { h = st.helper  h.shown = true  h.apart = false  h.wants_focus = h.wants_focus + 1  studio.changed(st) }
+// About a clip, with the cursor where it is to be asked.
+ask_about(st: *Studio, clip: long) { if clip <= 0 { return }  if st.clip != clip { studio.select_clip(st, clip) }  _open(st) }
+// About a device on the selected track: the question is begun.
+ask_device(st: *Studio, name: string) { st.helper.draft = "About ${name}: "  _open(st) }
+
+mark(st: *Studio, spots: Spot[]) {
+    Mark[] marks = []
+    till = studio.now(st) + SHOWN_MS
+    for s in spots { marks.push(Mark { place: s.place, note: s.note, till: till }) }
+    st.helper.marks = marks
+}
+// Now and then: what is pointed at is let go, and what waits is seen to.
+look(st: *Studio) {
+    h = st.helper
+    now = studio.now(st)
+    if h.marks.len > 0 {
+        Mark[] left = []
+        for m in h.marks { if m.till > now { left.push(m) } }
+        if left.len != h.marks.len { h.marks = left  studio.changed(st) }
+    }
+    if h.busy > 0 && h.shown && now - h.drawn >= TICK_MS { h.drawn = now  if h.faces.helper != null { scene.refresh(h.faces.helper) } }
+}
