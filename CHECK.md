@@ -11,7 +11,7 @@ the rest of what it wrote is in `build/tests/`.
 | `tests/test_*.ae`, but for `test_ui` | documents, edits, undo and files; the sound of each instrument and effect, measured; pictures, masks and keyframes; decoding | nothing; Concat's `test_media` the `ffmpeg` program |
 | `tests/test_ui.ae` | every pane pressed, dragged and typed into, against a mock of all that is outside the window | no display |
 | `tests/spec_app.ae` | a few journeys through the real window: play, edit, record, export, save | Xvfb; PulseAudio, for recording, or that part is left out |
-| `daw-app/tests/test_desk.ae`, again | that the window and the engine's thread never touch the same thing at once | ThreadSanitizer, or it is skipped |
+| `daw-app/tests/test_desk.ae` and `test_errand.ae`, again | that the window, the engine's thread and the assistant's never touch the same thing at once | ThreadSanitizer, or it is skipped |
 | `addresses.awk` | the C that is made of each app, for a fault of Aether's that a test can miss: see [`GAPS.md`](GAPS.md) | nothing |
 | `./check-docs.sh` | these pages: links, the numbers in the table, and that excerpts are the files' own lines | the network, for the originals' side; `--offline` leaves that out |
 
@@ -27,7 +27,28 @@ different sizes, and has to give the same to the last bit or near it.
 - Real sound cards, microphones and keyboards. The tests have a virtual card whose
   microphone hears its speakers, and a stand-in for ALSA's keyboards.
 - macOS and Windows.
+- The DAW's assistant with the real Anthropic API: see below.
 - Where a port differs on purpose, each app's `FEATURES.md` says so.
+
+## By hand: the DAW's assistant
+
+The tests answer for the API and the keychain themselves. These want a real Anthropic key, and
+what is asked is charged to it:
+
+1. With no `ANTHROPIC_API_KEY` set, open the assistant, paste a key and press Enter. It is
+   asked for no more, nor after a restart. On Linux this needs `secret-tool`. Remove API key
+   has it asked for again.
+2. A wrong key: the answer is an error that says so, and the song is as it was.
+3. Assist: "add a bass track with a simple line under the first four bars". It is there, and one
+   Undo takes all of it away.
+4. Ask for something that follows from that, such as "an octave lower": it knows what is meant.
+5. Point: "how do I change the tempo?" The tempo is ringed, and nothing is changed.
+6. Smart Fill: drag over a gap in an instrument's track, press Describe… and say what is wanted.
+   The new clip keeps to the gap.
+7. Settings › General › Let the assistant listen to audio, then "is this too loud?" of a clip:
+   the answer has its measure in it.
+8. New chat while it is still reasoning: nothing comes of what was asked.
+9. `DSTUDIO_ASSISTANT_MODEL` set to a model's id: that one answers.
 
 ## The vendored Aether
 

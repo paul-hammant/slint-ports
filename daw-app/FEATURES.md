@@ -29,7 +29,8 @@ And how, where it is not plain from the window. Back to [the README](README.md).
   the song's notes and names and none of its sound, goes to Anthropic and is charged to that
   key. The newest Opus the key can use answers, or the model named in `DSTUDIO_ASSISTANT_MODEL`;
   one that Anthropic picks stands in where that declines. The tests have a server of their own:
-  this has not been tried with the real one yet, nor on macOS.
+  this has not been tried with the real one yet, nor on macOS. What to try by hand is in
+  [`CHECK.md`](../CHECK.md).
 - Getting started, in the assistant's panel: four steps for somebody new, each ringed.
 - Musical typing: K, or the piano in the header, and the computer's keys play the open clip's
   instrument, once its notes were last pressed. If another window is gone to while one is held,
