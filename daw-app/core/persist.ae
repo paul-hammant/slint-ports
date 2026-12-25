@@ -15,7 +15,7 @@ import core.library
 import core.model
 import core.shape
 import core.slices
-import core.model (Project, Track, TrackKind, Clip, MidiClip, MadeSet, Composer, Curve, Shape, Shaped, Note, Device, Link, Sample, Slice, Param, Send, Section, Asset, Synth, Lane, Target, Point, What)
+import core.model (Project, Track, TrackKind, Clip, MidiClip, MadeSet, Composer, Rounds, Curve, Shape, Shaped, Note, Device, Link, Sample, Slice, Param, Send, Section, Asset, Synth, Lane, Target, Point, What)
 import core.automation
 import core.devices
 import core.tempo
@@ -165,6 +165,7 @@ _clip(c: Clip) -> ptr {
         json.set(f, "out", json.from_int(c.fade_out))
         json.set(o, "fades", f)
     }
+    if c.rounds.there { json.set(o, "loop", _rounds(c.rounds, "length")) }
     if !warp.is_plain(c.warp) { json.set(o, "warp", _warp(c.warp)) }
     if c.takes.len > 0 {
         ts = json.arr()
@@ -183,8 +184,26 @@ _midi(m: MidiClip) -> ptr {
     json.set(o, "notes", _notes(m.notes))
     if m.disabled { json.set(o, "disabled", _b(true)) }
     c = m.composer
+    if m.rounds.there { json.set(o, "loop", _rounds(m.rounds, "span")) }
     if c.part != 0 || c.genre != 0 || c.made.len > 0 || c.row != 0 || c.shapes.len > 0 { json.set(o, "composer", _composer(c)) }
     return o
+}
+// The last of them is a clip of sound's length, and of notes the span it had.
+_rounds(r: Rounds, last: string) -> ptr {
+    o = json.obj()
+    json.set(o, "on", _b(r.on))
+    json.set(o, "start", json.from_int(r.start))
+    json.set(o, "end", json.from_int(r.end))
+    if r.length > 0 || last == "length" { json.set(o, last, json.from_int(r.length)) }
+    return o
+}
+_read_rounds(o: ptr, last: string) -> Rounds {
+    none_ = Rounds { there: false }
+    if o == null { return none_ }
+    if json.type(o) != json.JSON_OBJECT { return none_ }
+    r = Rounds { there: true, on: _bool(o, "on"), start: _long(o, "start", 0), end: _long(o, "end", 0), length: _long(o, last, 0) }
+    if model.rounds_fault(r) != "" || last == "length" && r.length <= 0 { return none_ }
+    return r
 }
 _notes(ns: Note[]) -> ptr {
     out = json.arr()
@@ -655,13 +674,13 @@ _read_track(o: ptr, ours: bool) -> Track {
         t.clips.push(Clip {
             id: _long(c, "id", 0), asset: _long(c, "asset", 0), name: _str(c, "name"), start: _long(c, "start", 0),
             source_offset: _long(c, "source_offset", 0), source_length: _long(c, "source_length", 0),
-            gain: _num(c, "gain", 1.0), disabled: _bool(c, "disabled"), takes: takes, fade_in: fi, fade_out: fo, warp: _read_warp(_get(c, "warp"), FAR)
+            gain: _num(c, "gain", 1.0), disabled: _bool(c, "disabled"), takes: takes, fade_in: fi, fade_out: fo, warp: _read_warp(_get(c, "warp"), FAR), rounds: _read_rounds(_get(c, "loop"), "length")
         })
     }
     ms = _get(o, "midi_clips")
     for (i = 0; i < _len(ms); i++) {
         m = _at(ms, i)
-        t.midi.push(MidiClip { id: _long(m, "id", 0), name: _str(m, "name"), start: _long(m, "start", 0), length: _long(m, "length", 1), disabled: _bool(m, "disabled"), notes: _read_notes(_get(m, "notes")), composer: _read_composer(_get(m, "composer")) })
+        t.midi.push(MidiClip { id: _long(m, "id", 0), name: _str(m, "name"), start: _long(m, "start", 0), length: _long(m, "length", 1), disabled: _bool(m, "disabled"), notes: _read_notes(_get(m, "notes")), composer: _read_composer(_get(m, "composer")), rounds: _read_rounds(_get(m, "loop"), "span") })
     }
     one, ok = _read_device(_get(o, "instrument_plugin"), ours)
     if ok && devices.is_instrument(devices.find(one.kind)) { t.devices.push(one) }
@@ -820,7 +839,7 @@ _read_composer(o: ptr) -> Composer {
     return c
 }
 
-const KNOWN: string = " id kind name links samples slot slices chain label macro_names color gain pan trim width mono mute solo arm monitor clips midi_clips synth devices sends automation asset start source_offset source_length takes fades warp enabled mode original_bpm speed markers source beat transients_added transients_removed reverse transpose disabled length notes plugin enabled params transport master_gain master_mute tracks assets next_id sections input output state instrument_plugin master_automation composer part genre made set last playing kept shapes base "
+const KNOWN: string = " id kind name links samples slot slices chain label macro_names color gain pan trim width mono mute solo arm monitor clips midi_clips synth devices sends automation asset start source_offset source_length takes fades warp enabled mode original_bpm speed markers source beat transients_added transients_removed reverse transpose disabled length notes plugin enabled params transport master_gain master_mute tracks assets next_id sections input output state instrument_plugin master_automation composer part genre made set last playing kept shapes base loop on end span "
 
 _note(out: string, what: string) -> string {
     if string.contains(out, what) == 1 { return out }

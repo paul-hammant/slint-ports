@@ -11,7 +11,7 @@ exports (
     SetTrackGain, SetTrackPan, SetTrackTrim, SetTrackWidth, SetTrackMono, SetTrackFlag, SetTrackInput, SetTrackOutput,
     SetMasterGain, SetMasterMute, AddSection, RemoveSection, SetSection, MoveSection, AddAsset, RemoveAsset,
     AddClip, RemoveClip, MoveClip, TrimClip, SetClipEnabled, SetClipGain, SetClipTake, SetClipFades, SetClipWarp,
-    AddMidiClip, RemoveMidiClip, MoveMidiClip, ResizeMidiClip, SetMidiNotes, SetComposer,
+    AddMidiClip, RemoveMidiClip, MoveMidiClip, ResizeMidiClip, SetMidiNotes, SetComposer, SetRounds,
     SetTempo, SetTempoMap, SetTimeSignature, SetLoop, SetProjectKey, SetSynth,
     AddDevice, RemoveDevice, MoveDevice, SetDeviceEnabled, SetDeviceParam, SetDeviceParams, SetDeviceKey, SetDeviceLinks, SetDeviceSample, SetDeviceChain, SetDeviceNames, SetSend, ClearSend, SetLane, Batch,
     Flag, apply, label, coalesce_key, split_clip, duplicate_track, delete_clip, move_clip, MIN_CLIP
@@ -27,7 +27,7 @@ import core.warp (Warp)
 import core.slices
 import core.tempo
 import core.tempo (TempoPoint)
-import core.model (Project, Track, TrackKind, Clip, MidiClip, Composer, Note, Device, Link, Sample, Slice, Param, Send, Section, Asset, Synth, Lane, Target)
+import core.model (Project, Track, TrackKind, Clip, MidiClip, Composer, Rounds, Note, Device, Link, Sample, Slice, Param, Send, Section, Asset, Synth, Lane, Target)
 import std.math
 import std.string
 
@@ -72,6 +72,8 @@ struct RemoveMidiClip { clip: long }
 struct MoveMidiClip { clip: long  track: long  start: long }
 struct ResizeMidiClip { clip: long  start: long  length: long }
 struct SetMidiNotes { clip: long  notes: Note[] }
+// How a clip goes round; and `length`, how long one of notes is with that.
+struct SetRounds { clip: long  rounds: Rounds  length: long }
 // What the clip plays, and what it has it from; `label` says which of that changed.
 struct SetComposer { clip: long  composer: Composer  notes: Note[]  label: string }
 struct SetTempo { bpm: float  at: long }                // of the change in effect at a tick, when there are any
@@ -109,7 +111,7 @@ type Command = AddTrack | RemoveTrack | ReplaceTrack | RenameTrack | MoveTrack |
     | SetTrackGain | SetTrackPan | SetTrackTrim | SetTrackWidth | SetTrackMono | SetTrackFlag | SetTrackInput | SetTrackOutput | SetMasterGain | SetMasterMute
     | AddSection | RemoveSection | SetSection | MoveSection | AddAsset | RemoveAsset
     | AddClip | RemoveClip | MoveClip | TrimClip | SetClipEnabled | SetClipGain | SetClipTake | SetClipFades | SetClipWarp
-    | AddMidiClip | RemoveMidiClip | MoveMidiClip | ResizeMidiClip | SetMidiNotes | SetComposer
+    | AddMidiClip | RemoveMidiClip | MoveMidiClip | ResizeMidiClip | SetMidiNotes | SetComposer | SetRounds
     | SetTempo | SetTempoMap | SetTimeSignature | SetLoop | SetProjectKey | SetSynth
     | AddDevice | RemoveDevice | MoveDevice | SetDeviceEnabled | SetDeviceParam | SetDeviceParams | SetDeviceKey | SetDeviceLinks | SetDeviceSample | SetDeviceChain | SetDeviceNames
     | SetSend | ClearSend | SetLane | Batch
@@ -153,6 +155,7 @@ label(c: Command) -> string {
         MoveMidiClip -> "Move Clip"
         ResizeMidiClip -> "Resize Clip"
         SetComposer -> c.label
+        SetRounds -> "Clip Loop"
         SetMidiNotes -> "Edit Notes"
         SetTempo -> "Tempo Change"
         SetTempoMap -> _tempo_label(c.points.len)
@@ -227,6 +230,7 @@ coalesce_key(c: Command) -> string {
         ResizeMidiClip -> "resize:${c.clip}"
         SetSection -> "section:${c.section}"
         SetComposer -> _composer_key(c)
+        SetRounds -> "rounds:${c.clip}"
         Batch -> _batch_key(c)
         _ -> ""
     }
@@ -286,6 +290,7 @@ apply(p: *Project, c: Command) -> Command! {
         ResizeMidiClip -> { return _resize_midi_clip(p, c) }
         SetMidiNotes -> { return _set_midi_notes(p, c) }
         SetComposer -> { return _set_composer(p, c) }
+        SetRounds -> { return _set_rounds(p, c) }
         SetTempo -> { return _set_tempo(p, c) }
         SetTempoMap -> { return _set_tempo_map(p, c) }
         SetTimeSignature -> { return _set_time_signature(p, c) }
@@ -684,6 +689,7 @@ _add_midi_clip(p: *Project, c: AddMidiClip) -> Command! {
     if c.clip.start < 0 || c.clip.length < MIN_CLIP { return _refused("a MIDI clip is at least a sixty-fourth long") }
     if _clip_id_used(p, c.clip.id) { return _refused("there is already a clip ${c.clip.id}") }
     why = _notes_fault(c.clip.notes)
+    if why == "" { why = model.rounds_fault(c.clip.rounds) }
     if why != "" { return _refused(why) }
     p.tracks[i].midi.push(c.clip)
     _saw(p, c.clip.id)
@@ -734,6 +740,25 @@ _set_midi_notes(p: *Project, c: SetMidiNotes) -> Command! {
     was = p.tracks[i].midi[j].notes
     p.tracks[i].midi[j].notes = c.notes
     return _done(SetMidiNotes { clip: c.clip, notes: was })
+}
+
+_set_rounds(p: *Project, c: SetRounds) -> Command! {
+    why = model.rounds_fault(c.rounds)
+    if why != "" { return _refused(why) }
+    i, j = model.find_clip(p, c.clip)
+    if i >= 0 {
+        if c.rounds.on && c.rounds.length <= 0 { return _refused("a clip is as long as it goes round for") }
+        was = p.tracks[i].clips[j].rounds
+        p.tracks[i].clips[j].rounds = c.rounds
+        return _done(SetRounds { clip: c.clip, rounds: was, length: 0 })
+    }
+    i, j = model.find_midi(p, c.clip)
+    if i < 0 { return _refused("no clip ${c.clip}") }
+    if c.length < MIN_CLIP { return _refused("a MIDI clip is at least a sixty-fourth long") }
+    m = p.tracks[i].midi[j]
+    p.tracks[i].midi[j].rounds = c.rounds
+    p.tracks[i].midi[j].length = c.length
+    return _done(SetRounds { clip: c.clip, rounds: m.rounds, length: m.length })
 }
 
 _set_composer(p: *Project, c: SetComposer) -> Command! {
@@ -1129,6 +1154,8 @@ _clip_fault(p: *Project, c: Clip) -> string {
     if c.source_offset < 0 || c.source_length <= 0 { return "a clip plays some of its file" }
     if c.source_offset + c.source_length > p.assets[a].frames { return "the clip runs past the end of its file" }
     why = warp.fault(c.warp, p.assets[a].frames)
+    if why == "" { why = model.rounds_fault(c.rounds) }
+    if why == "" && c.rounds.on && c.rounds.length <= 0 { why = "a clip is as long as it goes round for" }
     if why != "" { return why }
     return _fades_fault(c.fade_in, c.fade_out)
 }
@@ -1165,6 +1192,7 @@ split_clip(p: *Project, clip: long, at: long) -> Command! {
         k = p.tracks[i].clips[j]
         length = model.clip_length(p, k)
         if at <= k.start || at >= k.start + length { return _refused("split inside the clip") }
+        if k.rounds.on { return _split_round(p, i, k, at, length) }
         frames = k.source_length * (at - k.start) / length
         if p.tempo.len > 0 { frames = (k.source_length * model.seconds_between(p, k.start, at) / model.seconds_between(p, k.start, k.start + length)) as long }
         // One that is warped, or plays backwards, where its map has it.
@@ -1192,6 +1220,17 @@ split_clip(p: *Project, clip: long, at: long) -> Command! {
     m = p.tracks[i].midi[j]
     if at <= m.start || at >= m.start + m.length { return _refused("split inside the clip") }
     cut = at - m.start
+    // One that goes round is cut as it is heard: its rounds become notes, and each part goes
+    // round itself.
+    Rounds to_left = m.rounds
+    Rounds to_right = m.rounds
+    if m.rounds.on {
+        ns, _once = model.played_notes(m)
+        for (q = 0; q < ns.len; q++) { ns[q].id = q + 1 }
+        m.notes = ns
+        to_left = model.goes_round(cut)
+        to_right = model.goes_round(m.length - cut)
+    }
     Note[] left = []
     Note[] rest = []
     for n in m.notes {
@@ -1210,9 +1249,61 @@ split_clip(p: *Project, clip: long, at: long) -> Command! {
     }
     parts.push(SetMidiNotes { clip: m.id, notes: left })
     parts.push(ResizeMidiClip { clip: m.id, start: m.start, length: cut })
-    tail = MidiClip { id: p.next_id, name: m.name, start: at, length: m.length - cut, disabled: m.disabled, notes: rest }
+    if m.rounds.on { parts.push(SetRounds { clip: m.id, rounds: to_left, length: cut }) }
+    tail = MidiClip { id: p.next_id, name: m.name, start: at, length: m.length - cut, disabled: m.disabled, notes: rest, rounds: to_right }
     parts.push(AddMidiClip { track: p.tracks[i].id, clip: tail })
     return _done(Batch { label: "Split Clip", commands: parts })
+}
+
+// A clip of sound that goes round, cut as it is heard: the left goes on to the cut. The rest of
+// the time round that the cut is in is a part of its own, when it is within what goes round,
+// and after it is one that goes round from the beginning of that.
+_split_round(p: *Project, track: int, k: Clip, at: long, length: long) -> Command! {
+    if !warp.is_plain(k.warp) { return _refused("turn off the clip's loop, or its warp, to split it") }
+    r = k.rounds
+    long whole = model.content_length(p, k)
+    long end = r.end
+    if whole < end { end = whole }
+    if end <= r.start { return _refused("the loop is past the end of the clip's sound") }
+    long rel = at - k.start
+    long pos = rel
+    if rel >= end { pos = r.start + (rel - end) % (end - r.start) }
+    Command[] parts = []
+    fi, fo = model.clip_fades(p, k)
+    left = r
+    left.length = rel
+    parts.push(SetRounds { clip: k.id, rounds: left, length: 0 })
+    if fi + fo > 0 { parts.push(SetClipFades { clip: k.id, fade_in: fi, fade_out: 0 }) }
+    long id = p.next_id
+    long begin = at
+    long from = pos
+    if pos > r.start {
+        long rest = end - pos
+        if length - rel < rest { rest = length - rel }
+        one = _part_of(p, k, id, at, pos, pos + rest)
+        if one.source_length <= 0 { return _refused("the clip is too short to split there") }
+        if rel + rest >= length { one.fade_out = fo }
+        parts.push(AddClip { track: p.tracks[track].id, clip: one })
+        id = id + 1
+        begin = at + rest
+        from = r.start
+    }
+    if begin < k.start + length {
+        two = _part_of(p, k, id, begin, from, whole)
+        if two.source_length <= 0 { return _refused("the clip is too short to split there") }
+        two.rounds = Rounds { there: true, on: true, start: r.start - from, end: r.end - from, length: k.start + length - begin }
+        two.fade_out = fo
+        parts.push(AddClip { track: p.tracks[track].id, clip: two })
+    }
+    return _done(Batch { label: "Split Clip", commands: parts })
+}
+// What the clip plays between two of its own ticks, by itself.
+_part_of(p: *Project, k: Clip, id: long, start: long, from: long, to: long) -> Clip {
+    long a = math.floor(model.clip_source_at(p, k, from * 1.0) + 0.5) as long
+    long b = math.floor(model.clip_source_at(p, k, to * 1.0) + 0.5) as long
+    long last = k.source_offset + k.source_length
+    if b > last { b = last }
+    return Clip { id: id, asset: k.asset, name: k.name, start: start, source_offset: a, source_length: b - a, gain: k.gain, disabled: k.disabled, takes: k.takes, warp: k.warp }
 }
 
 // The track again right below itself, clips and devices with ids of their own.

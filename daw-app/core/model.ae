@@ -11,7 +11,7 @@ exports (
     PPQ, TrackKind, Send, Param, Device, Link, Sample, Slice, Note, MidiClip, MadeSet, Composer, Curve, Shape, Shaped, copy_shape, Clip, Synth, What, Target, Point, Lane, Track, Section, Asset, Project,
     new_track, new_synth, new_project, default_project, copy_project, alloc_id,
     copy_midi, copy_device, copy_sample, sample_in, called, track_index, find_clip, find_midi, find_device, find_section, asset_of,
-    clip_length, clip_fades, clip_source_at, clip_ticks_at, asset_rate, ticks_to_seconds, seconds_to_ticks, seconds_of, ticks_of, bpm_at, seconds_between, ticks_per_bar, ticks_per_beat, project_end,
+    clip_length, content_length, Rounds, goes_round, rounds_fault, tick_in_round, played_notes, clip_fades, clip_source_at, clip_ticks_at, asset_rate, ticks_to_seconds, seconds_to_ticks, seconds_of, ticks_of, bpm_at, seconds_between, ticks_per_bar, ticks_per_beat, project_end,
     track_color, next_track_color, PALETTE_LEN, MAX_SEND, MAX_TRIM, section_start, param_value, is_bus, MAX_BUSES, feeds, Edge, edges_into, copy_lane
 )
 
@@ -82,7 +82,14 @@ struct MadeSet { part: int  genre: int  set: int  last: int }
 struct Shaped { part: int  shape: Shape }
 struct Composer { part: int  genre: int  made: MadeSet[]  row: int  kept: Note[]  shapes: Shaped[]  unshaped: Note[] }
 
-struct MidiClip { id: long  name: string  start: long  length: long  disabled: bool  notes: Note[]  composer: Composer }
+// What of a clip goes round, in ticks from its start: it plays to `end`, and from `start`
+// to there again until it is over. Kept while it is not `on`; `there` when it was ever set.
+// `length` is how long a clip of sound is while it goes round, and for notes how long one was
+// that went round before, or 0.
+struct Rounds { there: bool  on: bool  start: long  end: long  length: long }
+const LEAST_ROUND: long = 60
+
+struct MidiClip { id: long  name: string  start: long  length: long  disabled: bool  notes: Note[]  composer: Composer  rounds: Rounds }
 
 // An audio clip: where it starts in ticks, and which frames of its file it plays.
 struct Clip {
@@ -99,6 +106,7 @@ struct Clip {
     fade_in: long            // ticks from its start, and back from its end, that it comes
     fade_out: long           // up from silence and goes down to it: see clip_fades
     warp: Warp               // how it follows the song, and how fast and high it plays
+    rounds: Rounds
 }
 
 struct Synth {
@@ -294,7 +302,7 @@ copy_midi(m: MidiClip) -> MidiClip {
     MadeSet[] made = []
     for s in m.composer.made { made.push(s) }
     c = Composer { part: m.composer.part, genre: m.composer.genre, made: made, row: m.composer.row, kept: kept, shapes: _copy_shapes(m.composer.shapes), unshaped: raw }
-    return MidiClip { id: m.id, name: m.name, start: m.start, length: m.length, disabled: m.disabled, notes: notes, composer: c }
+    return MidiClip { id: m.id, name: m.name, start: m.start, length: m.length, disabled: m.disabled, notes: notes, composer: c, rounds: m.rounds }
 }
 
 copy_lane(l: Lane) -> Lane {
@@ -397,6 +405,11 @@ ticks_per_bar(p: *Project) -> long { return ticks_per_beat(p) * p.sig_num }
 // An audio clip plays its file at its own speed, so how many ticks it covers
 // follows the tempo under it.
 clip_length(p: *Project, c: Clip) -> long {
+    if c.rounds.on { return c.rounds.length }
+    return content_length(p, c)
+}
+// And how long what it plays is by itself, once.
+content_length(p: *Project, c: Clip) -> long {
     rate = asset_rate(p, c.asset)
     if c.warp.on { return math.floor(_beats(c, rate) * PPQ + 0.5) as long }
     fast = rate * warp.varispeed(c.warp)
@@ -437,6 +450,62 @@ clip_ticks_at(p: *Project, c: Clip, source: float) -> float {
     by = source - c.source_offset
     if c.warp.reverse { by = c.source_length - by }
     return ticks_of(p, ticks_to_seconds(p, c.start) + by / rate / warp.varispeed(c.warp)) - c.start
+}
+
+// ── Going round ────────────────────────────────────────────────────────────
+
+goes_round(length: long) -> Rounds { return Rounds { there: true, on: true, start: 0, end: length, length: 0 } }
+rounds_fault(r: Rounds) -> string {
+    if !r.there { if r.on { return "a loop of nothing" }  return "" }
+    if r.start < 0 || r.end - r.start < LEAST_ROUND || r.length < 0 { return "a loop is at least a sixty-fourth long, and in its clip" }
+    return ""
+}
+// Where in what it plays a clip is at `t` ticks from its start, going round as far as `whole`.
+tick_in_round(r: Rounds, t: float, whole: long) -> float {
+    long end = r.end
+    if whole < end { end = whole }
+    if !r.on || t < end || end <= r.start { return t }
+    n = (t - end) / (end - r.start)
+    long times = n as long
+    return r.start + (t - end) - times * (end - r.start) * 1.0
+}
+
+const MOST_ROUND_NOTES: int = 200000
+// The notes of a clip as they are heard: those in it, cut at its end, and each time round again,
+// cut at the end of that. `again` is how many of them are the first time.
+played_notes(m: MidiClip) -> (Note[], int) {
+    Note[] out = []
+    r = m.rounds
+    long first = m.length
+    if r.on && r.end < first { first = r.end }
+    for n in m.notes {
+        if n.start < 0 || n.start >= first { continue }
+        q = n
+        if q.start + q.length > first { q.length = first - q.start }
+        out.push(q)
+    }
+    once = out.len
+    if !r.on || r.end - r.start < LEAST_ROUND || r.end >= m.length { return out, once }
+    Note[] again = []
+    for n in m.notes {
+        if n.start < r.start || n.start >= r.end { continue }
+        q = n
+        if q.start + q.length > r.end { q.length = r.end - q.start }
+        q.start = n.start - r.start
+        again.push(q)
+    }
+    if again.len == 0 { return out, once }
+    for (long at = r.end; at < m.length; at = at + r.end - r.start) {
+        for n in again {
+            if at + n.start >= m.length { continue }
+            if out.len >= MOST_ROUND_NOTES { return out, once }
+            q = n
+            q.start = at + n.start
+            if q.start + q.length > m.length { q.length = m.length - q.start }
+            out.push(q)
+        }
+    }
+    return out, once
 }
 
 // Its fades as they are played: within the clip, the fade-out giving way. The clip

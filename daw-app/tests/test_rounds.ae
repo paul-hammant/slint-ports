@@ -1,0 +1,159 @@
+// Clips that go round: what is heard of them, and how they are cut.
+import core.command
+import core.command (Command, SetRounds, SetTempoMap)
+import core.document
+import core.document (Document)
+import core.model
+import core.model (Project, TrackKind, Clip, MidiClip, Note, Asset, Rounds)
+import core.persist
+import core.tempo (TempoPoint)
+import core.warp
+import core.warp (Warp)
+import engine.render
+import soundkit.wav (Sound)
+import std.math
+import std.spec
+
+const BEAT: long = 960
+
+round(start: long, end: long, length: long) -> Rounds { return Rounds { there: true, on: true, start: start * BEAT, end: end * BEAT, length: length * BEAT } }
+// Notes on beats 0 to 3, the last two beats long (20), in a clip of 4 beats; four beats of
+// sound (30), on a file of eight.
+song() -> *Project {
+    p = model.new_project()
+    p.tracks.push(model.new_track(1, TrackKind.Instrument, "Keys", 0))
+    p.tracks.push(model.new_track(2, TrackKind.Audio, "Audio", 1))
+    Note[] ns = []
+    for (i = 0; i < 4; i++) { ns.push(Note { id: i + 1, pitch: 60 + i, start: BEAT * i, length: 480, velocity: 100 }) }
+    ns[3].length = BEAT * 2
+    p.tracks[0].midi.push(MidiClip { id: 20, name: "N", start: 0, length: BEAT * 4, notes: ns })
+    p.assets.push(Asset { id: 9, path: "/a.wav", relative: "", rate: 48000.0, channels: 1, frames: 192000 })
+    long[] once = []
+    p.tracks[1].clips.push(Clip { id: 30, asset: 9, name: "S", start: BEAT, source_offset: 24000, source_length: 96000, gain: 1.0, takes: once })
+    p.next_id = 50
+    return p
+}
+heard(m: MidiClip) -> string { ns, _o = model.played_notes(m)  out = ""  for n in ns { long a = n.start / 480  long b = n.length / 480  out = "${out}${n.pitch}@${a}+${b} " }  return out }
+
+// The sound of it: a file that is nowhere the same.
+sound() -> Sound {
+    xs = make([]float, 192000)
+    for (i = 0; i < 192000; i++) { xs[i] = math.sin(i * 0.013) * 0.3 + math.sin(i * 0.0007) * 0.3 }
+    return Sound { rate: 48000, channels: 1, frames: 192000, samples: xs }
+}
+// The audio track alone.
+played(p: *Project, block: int, to: long) -> float[] {
+    p.tracks[0].mute = true
+    r = render.new_renderer(48000)
+    render.load_sound(r, 9, sound())
+    total = (model.ticks_to_seconds(p, to) * 48000.0) as int
+    out = make([]float, total)
+    b = make([]float, total)
+    at = 0
+    while at < total {
+        n = math.min_int(block, total - at)
+        render.render_block(r, p, at as long, n, out[at..at + n], b[at..at + n])
+        at = at + n
+    }
+    return out
+}
+// The most that two differ by, over some of their frames.
+apart(a: float[], from: int, b: float[], other: int, n: int) -> float {
+    most = 0.0
+    for (i = 0; i < n; i++) { most = math.max_float(most, math.abs_float(a[from + i] - b[other + i])) }
+    return most
+}
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "notes that go round") {
+        spec.it("are heard to the end of the loop, and from its start again until the clip is over") callback {
+            m = song().tracks[0].midi[0]
+            spec.assert_str_eq(heard(m), "60@0+1 61@2+1 62@4+1 63@6+2 ", "once, cut at the end")
+            m.rounds = round(1, 3, 0)
+            m.length = BEAT * 6 + 480
+            spec.assert_str_eq(heard(m), "60@0+1 61@2+1 62@4+1 61@6+1 62@8+1 61@10+1 62@12+1 ", "the second and third again")
+            m.rounds = round(0, 4, 0)
+            m.length = BEAT * 7 + 480
+            spec.assert_str_eq(heard(m), "60@0+1 61@2+1 62@4+1 63@6+2 60@8+1 61@10+1 62@12+1 63@14+1 ", "each cut where it goes round")
+        }
+        spec.it("become notes when the clip is cut, and each part goes round itself") callback {
+            d = document.new_document(song())
+            m = d.project.tracks[0].midi[0]
+            spec.assert_str_eq(document.execute(d, SetRounds { clip: 20, rounds: round(0, 4, 0), length: BEAT * 8 }, 0), "", "on")
+            whole = heard(d.project.tracks[0].midi[0])
+            c, err = command.split_clip(d.project, 20, BEAT * 5)
+            spec.assert_str_eq(err, "", "may be")
+            document.execute(d, c, 0)
+            a = d.project.tracks[0].midi[0]
+            b = d.project.tracks[0].midi[1]
+            spec.assert_true(a.length == BEAT * 5 && a.rounds.end == BEAT * 5 && b.length == BEAT * 3 && b.rounds.on, "two")
+            spec.assert_str_eq(heard(b), "61@0+1 62@2+1 63@4+2 ", "with the rest of the second time")
+            document.undo(d)
+            spec.assert_str_eq(heard(d.project.tracks[0].midi[0]), whole, "and back")
+            document.undo(d)
+            spec.assert_true(!d.project.tracks[0].midi[0].rounds.there && m.length == BEAT * 4, "to before it went round")
+        }
+    }
+    spec.describe(fw, "sound that goes round") {
+        spec.it("is the same again to the last bit, in blocks of any size") callback {
+            p = song()
+            p.tracks[1].clips[0].rounds = round(1, 3, 9)
+            long end = BEAT * 11
+            a = played(p, 256, end)
+            // From the clip's start a beat in: a beat, then two that repeat.
+            spec.assert_true(apart(a, 24000 + 24000 + 100, a, 24000 + 24000 + 48000 + 100, 47000) < 0.000001, "the second time as the first")
+            spec.assert_true(apart(a, 24000 + 24000 + 100, a, 24000 + 24000 + 144000 + 100, 20000) < 0.000001, "and the fourth")
+            spec.assert_true(math.abs_float(a[24000 + 9 * 24000 + 10]) < 0.000001, "until it is over")
+            spec.assert_true(apart(a, 0, played(p, 999, end), 0, a.len) < 0.000001, "whatever the blocks")
+        }
+        spec.it("is so when it is stretched, too") callback {
+            p = song()
+            p.tracks[1].clips[0].warp = Warp { on: true, mode: warp.MELODY, bpm: 100.0, speed: 1.0 }
+            long whole = model.content_length(p, p.tracks[1].clips[0])
+            spec.assert_eq_long(whole, 3200, "three beats and a third")
+            p.tracks[1].clips[0].rounds = round(0, 2, 8)
+            a = played(p, 512, BEAT * 10)
+            spec.assert_true(apart(a, 24000 + 100, a, 24000 + 48000 + 100, 47000) < 0.0001, "each time as the first")
+            spec.assert_true(math.abs_float(a[24000 + 8 * 24000 + 10]) < 0.000001 && math.abs_float(a[24000 + 7 * 24000]) < 0.7, "until it is over")
+        }
+        spec.it("goes round what there is, when the loop is longer") callback {
+            p = song()
+            p.tracks[1].clips[0].rounds = round(0, 6, 12)
+            a = played(p, 512, BEAT * 13)
+            spec.assert_true(apart(a, 24000 + 100, a, 24000 + 96000 + 100, 95000) < 0.000001, "from four beats")
+        }
+        spec.it("sounds the same when it is cut") callback {
+            for (cut = 3; cut < 10; cut = cut + 2) {
+                d = document.new_document(song())
+                document.execute(d, SetRounds { clip: 30, rounds: round(1, 3, 9), length: 0 }, 0)
+                was = played(d.project, 512, BEAT * 11)
+                c, err = command.split_clip(d.project, 30, BEAT * cut + 480)
+                spec.assert_str_eq(err, "", "may be")
+                spec.assert_str_eq(document.execute(d, c, 0), "", "cut")
+                spec.assert_true(d.project.tracks[1].clips.len >= 2, "in parts")
+                spec.assert_true(apart(played(d.project, 512, BEAT * 11), 0, was, 0, was.len) < 0.000001, "at beat ${cut} and a half")
+            }
+        }
+    }
+    spec.describe(fw, "a loop") {
+        spec.it("is in the file as the original has it, and not where there is none") callback {
+            p = song()
+            p.tracks[0].midi[0].rounds = Rounds { there: true, on: false, start: 0, end: BEAT * 2, length: BEAT * 8 }
+            p.tracks[1].clips[0].rounds = round(1, 3, 9)
+            text = persist.to_json(p)
+            spec.assert_contains(text, "\"span\": 7680", "how long it was")
+            q, _e = persist.from_json(text)
+            a = q.tracks[0].midi[0].rounds
+            b = q.tracks[1].clips[0].rounds
+            spec.assert_true(a.there && !a.on && a.end == BEAT * 2 && a.length == BEAT * 8 && b.on && b.start == BEAT && b.length == BEAT * 9, "both")
+            spec.assert_str_eq(persist.left_out(text), "", "nothing lost")
+        }
+        spec.it("is refused when there is nothing to go round") callback {
+            p = song()
+            _b, err = command.apply(p, SetRounds { clip: 30, rounds: Rounds { there: true, on: true, start: 100, end: 120, length: 960 }, length: 0 })
+            spec.assert_contains(err, "at least", "said why")
+        }
+    }
+    return spec.run_summary(fw)
+}

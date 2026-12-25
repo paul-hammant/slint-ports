@@ -304,7 +304,9 @@ _play_midi(p: *Project, r: *Renderer, t: Track, from: long, l: float[], b: float
     for (c = 0; c < clips.len; c++) {
         m = clips[c]
         if !m.disabled && !r.still {
-            notes = m.notes
+            // Far from it there is nothing to work out.
+            if m.rounds.on { if model.ticks_to_seconds(p, m.start) >= t1 || model.ticks_to_seconds(p, m.start + m.length) + s.release <= t0 { continue } }
+            notes, _once = model.played_notes(m)
             for (k = 0; k < notes.len; k++) {
                 o = notes[k]
                 long end = o.start + o.length
@@ -348,7 +350,9 @@ _hits(p: *Project, r: *Renderer, t: Track, from: long, n: int, keeps: int[]) -> 
     if !r.still {
         for m in t.midi {
             if m.disabled { continue }
-            for o in m.notes {
+            if m.rounds.on { if _first_frame(p, r, m.start) >= from + n || _first_frame(p, r, m.start + m.length) < from { continue } }
+            ns, _once = model.played_notes(m)
+            for o in ns {
                 if o.start >= m.length { continue }
                 long end = o.start + o.length
                 if end > m.length { end = m.length }
@@ -482,28 +486,51 @@ _play_warped(p: *Project, r: *Renderer, k: Clip, found: int, from: long, l: floa
     if from + n < start - 1 { return }
     i = _map_of(p, r, k, found)
     ps = r.mapped[i].points
-    a = 0
-    if ps.first > from { a = (ps.first - from) as int }
-    z = n
-    if ps.last < from + n { z = (ps.last - from) as int }
-    if z <= a { return }
-    m = _memory(r, k.id, OF_CLIP, warping.STRETCH_Z, warping.STRETCH_LINE)
-    wl = make([]float, z - a)
-    wr = make([]float, z - a)
-    warping.play_warped(r.kit.sinc, r.loaded[found].sound, k.warp, ps, r.mapped[i].cuts, r.memory[m].z, r.memory[m].dl, r.memory[m].dr, rate, from + a, wl, wr, z - a)
+    // Its length, and where in it a round begins and ends, in frames from its first.
+    long whole = ps.last - ps.first
+    long back = 0
+    long turn = whole
+    if k.rounds.on {
+        whole = _first_frame(p, r, k.start + k.rounds.length) - start
+        back = _first_frame(p, r, k.start + k.rounds.start) - start
+        turn = _first_frame(p, r, k.start + k.rounds.end) - start
+        if turn > ps.last - ps.first { turn = ps.last - ps.first }
+    }
     fi, fo = model.clip_fades(p, k)
     up = 0.0
     down = 0.0
     if fi > 0 { up = model.seconds_between(p, k.start, k.start + fi) * rate }
     if fo > 0 { long end = k.start + model.clip_length(p, k)  down = model.seconds_between(p, end - fo, end) * rate }
-    for (j = 0; j < z - a; j++) {
-        at = (from + a + j - ps.first) * 1.0
-        left = (ps.last - from - a - j) * 1.0
-        level = k.gain
-        if at < up { level = level * at / up }
-        if left < down { level = level * left / down }
-        l[a + j] = l[a + j] + wl[j] * level
-        b[a + j] = b[a + j] + wr[j] * level
+    m = _memory(r, k.id, OF_CLIP, warping.STRETCH_Z, warping.STRETCH_LINE)
+    long at = from - ps.first
+    long stop = at + n
+    if at < 0 { at = 0 }
+    if stop > whole { stop = whole }
+    // From one end of a round to the next: the stretcher begins anew at each.
+    while at < stop {
+        long inside = at
+        long to = turn
+        if at >= turn {
+            if !k.rounds.on || turn <= back { break }
+            inside = back + (at - turn) % (turn - back)
+            to = at + turn - inside
+        }
+        if to > stop { to = stop }
+        count = (to - at) as int
+        a = (at - (from - ps.first)) as int
+        wl = make([]float, count)
+        wr = make([]float, count)
+        warping.play_warped(r.kit.sinc, r.loaded[found].sound, k.warp, ps, r.mapped[i].cuts, r.memory[m].z, r.memory[m].dl, r.memory[m].dr, rate, ps.first + inside, wl, wr, count)
+        for (j = 0; j < count; j++) {
+            here = (at + j) * 1.0
+            left = (whole - at - j) * 1.0
+            level = k.gain
+            if here < up { level = level * here / up }
+            if left < down { level = level * left / down }
+            l[a + j] = l[a + j] + wl[j] * level
+            b[a + j] = b[a + j] + wr[j] * level
+        }
+        at = to
     }
 }
 
@@ -526,15 +553,26 @@ _play_clips(p: *Project, r: *Renderer, ti: int, from: long, l: float[], b: float
             down = 0.0
             if fi > 0 { up = model.seconds_between(p, k.start, k.start + fi) * snd.rate }
             if fo > 0 { long end = k.start + model.clip_length(p, k)  down = model.seconds_between(p, end - fo, end) * snd.rate }
+            whole = k.source_length * 1.0
+            back = 0.0                       // from where it goes round to where, in the file's frames
+            turn = 0.0
+            if k.rounds.on {
+                whole = model.seconds_between(p, k.start, k.start + k.rounds.length) * snd.rate
+                back = math.floor(model.seconds_between(p, k.start, k.start + k.rounds.start) * snd.rate + 0.5)
+                turn = math.min_float(k.source_length * 1.0, math.floor(model.seconds_between(p, k.start, k.start + k.rounds.end) * snd.rate + 0.5))
+            }
             for (i = 0; i < n; i++) {
                 at = ((from + i) / rate - start) * snd.rate
-                if at >= 0.0 && at < k.source_length {
-                    pos = at + k.source_offset
+                if at >= 0.0 && at < whole {
+                    inside = at
+                    if k.rounds.on && turn > back && at >= turn { past = at - turn  inside = back + past - math.floor(past / (turn - back)) * (turn - back) }
+                    if inside >= k.source_length { continue }
+                    pos = inside + k.source_offset
                     f = pos as int
                     w = pos - f
                     level = k.gain
                     if at < up { level = level * at / up }
-                    if at > k.source_length - down { level = level * (k.source_length - at) / down }
+                    if at > whole - down { level = level * (whole - at) / down }
                     if f + 1 < snd.frames {
                         a0 = xs[f * ch]
                         a1 = xs[(f + 1) * ch]
