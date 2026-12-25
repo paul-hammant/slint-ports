@@ -6,28 +6,36 @@
 // made for it, with its own kept until they are asked for again. The patterns are not kept:
 // a set is known by its part, its genre and which it was, and is made again from those.
 
-exports ( Playing, rows, plays_own, created, loaded, original, typed, with_genre, Sounding, sounding, reshaped, fault )
+exports ( Playing, DRUMS, is_drums, rows, plays_own, created, loaded, original, typed, with_genre, Sounding, sounding, reshaped, fault )
 
 import core.library
 import core.library (Pattern)
 import core.model
-import core.model (Project, MidiClip, Composer, MadeSet, Note, Shape, Shaped)
+import core.model (Project, MidiClip, Composer, MadeSet, Grid, Note, Shape, Shaped)
 import core.shape
+import core.steps
 
-// A composer, and the notes it has the clip play.
-struct Playing { composer: Composer  notes: Note[] }
+// A composer, and what it has the clip play.
+// A clip that is played by the steps of a drum rack's pads has sets of its own, of no part.
+struct Playing { composer: Composer  notes: Note[]  grid: Grid }
+
+const DRUMS: int = -1
+is_drums(m: MidiClip) -> bool { return m.grid.steps > 0 && !m.grid.pitches }
+// Of which its patterns are.
+_shown(m: MidiClip) -> int { if is_drums(m) { return DRUMS } return m.composer.part }
 
 plays_own(m: MidiClip) -> bool { return m.composer.row == 0 }
 
 _set_of(c: Composer, part: int) -> int { for (i = 0; i < c.made.len; i++) { if c.made[i].part == part { return i } } return -1 }
 
 _patterns(p: *Project, m: MidiClip, made: MadeSet) -> Pattern[] {
+    if made.part == DRUMS { return library.create_drums(made.genre, made.set) }
     return library.create_set(made.part, made.genre, p.key_root, p.key_minor, made.set, m.length, model.ticks_per_bar(p))
 }
 // Those of the part that is shown; none until some are made.
 rows(p: *Project, m: MidiClip) -> Pattern[] {
     Pattern[] none_ = []
-    i = _set_of(m.composer, m.composer.part)
+    i = _set_of(m.composer, _shown(m))
     if i < 0 { return none_ }
     return _patterns(p, m, m.composer.made[i])
 }
@@ -79,7 +87,7 @@ reshaped(p: *Project, m: MidiClip, s: Shape) -> Playing {
     Note[] raw = []
     if !shape.is_neutral(s, now.part) { for n in now.notes { raw.push(n) } }
     c.unshaped = raw
-    return Playing { composer: c, notes: _shaped(p, m, now.notes, s, now.part) }
+    return Playing { composer: c, notes: _shaped(p, m, now.notes, s, now.part), grid: k.grid }
 }
 
 // ── Its patterns ───────────────────────────────────────────────────────────
@@ -94,51 +102,56 @@ _keeping(p: *Project, m: MidiClip) -> Composer {
     Note[] own = []
     for n in now.notes { own.push(n) }
     c.kept = own
+    c.kept_grid = k.grid
     return c
 }
 
-// These in place of what played, in the shape of whose they are.
-_plays(p: *Project, m: MidiClip, c: Composer, ns: Note[]) -> Playing {
+// These in place of what played, in the shape of whose they are; steps have none.
+_plays(p: *Project, m: MidiClip, c: Composer, ns: Note[], g: Grid) -> Playing {
     part = _source(c)
     s = _shape_of(c, part)
     Note[] raw = []
     d = c
+    if g.steps > 0 { d.unshaped = raw  return Playing { composer: d, notes: ns, grid: g } }
     if !shape.is_neutral(s, part) { for n in ns { raw.push(n) } }
     d.unshaped = raw
-    return Playing { composer: d, notes: _shaped(p, m, ns, s, part) }
+    return Playing { composer: d, notes: _shaped(p, m, ns, s, part), grid: g }
 }
 
 _playing(p: *Project, m: MidiClip, c: Composer, i: int, row: int) -> Playing {
     c.made[i].last = row
     c.row = row + 1
     ps = _patterns(p, m, c.made[i])
-    return _plays(p, m, c, ps[row].notes)
+    return _plays(p, m, c, ps[row].notes, ps[row].grid)
 }
 
 // Another set of the part that is shown, in the genre that is chosen; its first plays.
 created(p: *Project, m: MidiClip) -> Playing {
     c = _keeping(p, m)
-    i = _set_of(c, c.part)
+    part = _shown(m)
+    i = _set_of(c, part)
     set = 0
-    if i >= 0 { set = c.made[i].set + 1 } else { i = c.made.len  c.made.push(MadeSet { part: c.part }) }
-    c.made[i] = MadeSet { part: c.part, genre: c.genre, set: set, last: 0 }
+    if i >= 0 { set = c.made[i].set + 1 } else { i = c.made.len  c.made.push(MadeSet { part: part }) }
+    c.made[i] = MadeSet { part: part, genre: c.genre, set: set, last: 0 }
     return _playing(p, m, c, i, 0)
 }
 
 // One of them in place of what plays. Only of a set that there is.
 loaded(p: *Project, m: MidiClip, row: int) -> Playing {
     c = _keeping(p, m)
-    return _playing(p, m, c, _set_of(c, c.part), row)
+    return _playing(p, m, c, _set_of(c, _shown(m)), row)
 }
 
 // The clip's own again.
 original(p: *Project, m: MidiClip) -> Playing {
     c = _keeping(p, m)
     ns = c.kept
+    g = c.kept_grid
     Note[] none_ = []
     c.kept = none_
+    c.kept_grid = Grid { steps: 0 }
     c.row = 0
-    return _plays(p, m, c, ns)
+    return _plays(p, m, c, ns, g)
 }
 
 // Another part: what was last played of it, or a first set.
@@ -154,7 +167,7 @@ typed(p: *Project, m: MidiClip, part: int) -> Playing {
 with_genre(m: MidiClip, genre: int) -> Playing {
     k = model.copy_midi(m)
     k.composer.genre = genre
-    return Playing { composer: k.composer, notes: k.notes }
+    return Playing { composer: k.composer, notes: k.notes, grid: k.grid }
 }
 
 // Why it cannot be, "" when it can: of one from a file.
@@ -162,10 +175,12 @@ fault(c: Composer) -> string {
     if c.part < 0 || c.part >= library.PARTS.len || c.genre < 0 || c.genre >= library.GENRES.len { return "no such part or genre" }
     if c.row < 0 || c.row > library.SET_SIZE { return "no such pattern" }
     for s in c.made {
-        if s.part < 0 || s.part >= library.PARTS.len || s.genre < 0 || s.genre >= library.GENRES.len { return "no such part or genre" }
+        if s.part < DRUMS || s.part >= library.PARTS.len || s.genre < 0 || s.genre >= library.GENRES.len { return "no such part or genre" }
         if s.last < 0 || s.last >= library.SET_SIZE || s.set < 0 { return "no such pattern" }
     }
     for x in c.shapes { why = shape.fault(x.shape)  if why != "" { return why } }
-    if c.row > 0 && _set_of(c, c.part) < 0 { return "a pattern of no set" }
+    why = steps.fault(c.kept_grid)
+    if why != "" { return why }
+    if c.row > 0 && _set_of(c, c.part) < 0 && _set_of(c, DRUMS) < 0 { return "a pattern of no set" }
     return ""
 }

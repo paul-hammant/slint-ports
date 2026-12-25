@@ -11,7 +11,7 @@ exports (
     SetTrackGain, SetTrackPan, SetTrackTrim, SetTrackWidth, SetTrackMono, SetTrackFlag, SetTrackInput, SetTrackOutput,
     SetMasterGain, SetMasterMute, AddSection, RemoveSection, SetSection, MoveSection, AddAsset, RemoveAsset,
     AddClip, RemoveClip, MoveClip, TrimClip, SetClipEnabled, SetClipGain, SetClipTake, SetClipFades, SetClipWarp,
-    AddMidiClip, RemoveMidiClip, MoveMidiClip, ResizeMidiClip, SetMidiNotes, SetComposer, SetRounds,
+    AddMidiClip, RemoveMidiClip, MoveMidiClip, ResizeMidiClip, SetMidiNotes, SetComposer, SetGrid, SetMidiContent, SetRounds,
     SetTempo, SetTempoMap, SetTimeSignature, SetLoop, SetProjectKey, SetSynth,
     AddDevice, RemoveDevice, MoveDevice, SetDeviceEnabled, SetDeviceParam, SetDeviceParams, SetDeviceKey, SetDeviceLinks, SetDeviceSample, SetDeviceChain, SetDeviceNames, SetSend, ClearSend, SetLane, Batch,
     Flag, apply, label, coalesce_key, split_clip, duplicate_track, delete_clip, move_clip, MIN_CLIP
@@ -25,9 +25,10 @@ import core.model
 import core.warp
 import core.warp (Warp)
 import core.slices
+import core.steps
 import core.tempo
 import core.tempo (TempoPoint)
-import core.model (Project, Track, TrackKind, Clip, MidiClip, Composer, Rounds, Note, Device, Link, Sample, Slice, Param, Send, Section, Asset, Synth, Lane, Target)
+import core.model (Project, Track, TrackKind, Clip, MidiClip, Composer, Rounds, Grid, Note, Device, Link, Sample, Slice, Param, Send, Section, Asset, Synth, Lane, Target)
 import std.math
 import std.string
 
@@ -75,7 +76,11 @@ struct SetMidiNotes { clip: long  notes: Note[] }
 // How a clip goes round; and `length`, how long one of notes is with that.
 struct SetRounds { clip: long  rounds: Rounds  length: long }
 // What the clip plays, and what it has it from; `label` says which of that changed.
-struct SetComposer { clip: long  composer: Composer  notes: Note[]  label: string }
+// The grid that a clip is played by, and with it its notes; of no steps, it is notes alone.
+struct SetGrid { clip: long  grid: Grid }
+// Both as they are, which is how either is undone.
+struct SetMidiContent { clip: long  notes: Note[]  grid: Grid  label: string }
+struct SetComposer { clip: long  composer: Composer  notes: Note[]  grid: Grid  label: string }
 struct SetTempo { bpm: float  at: long }                // of the change in effect at a tick, when there are any
 struct SetTempoMap { points: TempoPoint[]  bpm: float } // the changes; with none, the one tempo, 0 for the one at bar 1
 struct SetTimeSignature { num: int  den: int }
@@ -111,7 +116,7 @@ type Command = AddTrack | RemoveTrack | ReplaceTrack | RenameTrack | MoveTrack |
     | SetTrackGain | SetTrackPan | SetTrackTrim | SetTrackWidth | SetTrackMono | SetTrackFlag | SetTrackInput | SetTrackOutput | SetMasterGain | SetMasterMute
     | AddSection | RemoveSection | SetSection | MoveSection | AddAsset | RemoveAsset
     | AddClip | RemoveClip | MoveClip | TrimClip | SetClipEnabled | SetClipGain | SetClipTake | SetClipFades | SetClipWarp
-    | AddMidiClip | RemoveMidiClip | MoveMidiClip | ResizeMidiClip | SetMidiNotes | SetComposer | SetRounds
+    | AddMidiClip | RemoveMidiClip | MoveMidiClip | ResizeMidiClip | SetMidiNotes | SetComposer | SetGrid | SetMidiContent | SetRounds
     | SetTempo | SetTempoMap | SetTimeSignature | SetLoop | SetProjectKey | SetSynth
     | AddDevice | RemoveDevice | MoveDevice | SetDeviceEnabled | SetDeviceParam | SetDeviceParams | SetDeviceKey | SetDeviceLinks | SetDeviceSample | SetDeviceChain | SetDeviceNames
     | SetSend | ClearSend | SetLane | Batch
@@ -155,6 +160,8 @@ label(c: Command) -> string {
         MoveMidiClip -> "Move Clip"
         ResizeMidiClip -> "Resize Clip"
         SetComposer -> c.label
+        SetGrid -> _grid_label(c)
+        SetMidiContent -> c.label
         SetRounds -> "Clip Loop"
         SetMidiNotes -> "Edit Notes"
         SetTempo -> "Tempo Change"
@@ -230,6 +237,8 @@ coalesce_key(c: Command) -> string {
         ResizeMidiClip -> "resize:${c.clip}"
         SetSection -> "section:${c.section}"
         SetComposer -> _composer_key(c)
+        SetGrid -> _grid_key(c)
+        SetMidiContent -> ""
         SetRounds -> "rounds:${c.clip}"
         Batch -> _batch_key(c)
         _ -> ""
@@ -290,6 +299,8 @@ apply(p: *Project, c: Command) -> Command! {
         ResizeMidiClip -> { return _resize_midi_clip(p, c) }
         SetMidiNotes -> { return _set_midi_notes(p, c) }
         SetComposer -> { return _set_composer(p, c) }
+        SetGrid -> { return _set_grid(p, c) }
+        SetMidiContent -> { return _set_midi_content(p, c) }
         SetRounds -> { return _set_rounds(p, c) }
         SetTempo -> { return _set_tempo(p, c) }
         SetTempoMap -> { return _set_tempo_map(p, c) }
@@ -690,6 +701,7 @@ _add_midi_clip(p: *Project, c: AddMidiClip) -> Command! {
     if _clip_id_used(p, c.clip.id) { return _refused("there is already a clip ${c.clip.id}") }
     why = _notes_fault(c.clip.notes)
     if why == "" { why = model.rounds_fault(c.clip.rounds) }
+    if why == "" { why = steps.fault(c.clip.grid) }
     if why != "" { return _refused(why) }
     p.tracks[i].midi.push(c.clip)
     _saw(p, c.clip.id)
@@ -737,9 +749,37 @@ _set_midi_notes(p: *Project, c: SetMidiNotes) -> Command! {
     if i < 0 { return _refused("no clip ${c.clip}") }
     why = _notes_fault(c.notes)
     if why != "" { return _refused(why) }
-    was = p.tracks[i].midi[j].notes
+    m = p.tracks[i].midi[j]
     p.tracks[i].midi[j].notes = c.notes
-    return _done(SetMidiNotes { clip: c.clip, notes: was })
+    if m.grid.steps == 0 { return _done(SetMidiNotes { clip: c.clip, notes: m.notes }) }
+    // The rows it touched are read back into the grid.
+    p.tracks[i].midi[j].grid = steps.reread(m.grid, m.notes, c.notes)
+    return _done(SetMidiContent { clip: c.clip, notes: m.notes, grid: m.grid, label: "Edit Notes" })
+}
+
+_grid_label(c: SetGrid) -> string { if c.grid.steps == 0 { return "Convert to MIDI Clip" } return "Edit Step Sequencer" }
+_grid_key(c: SetGrid) -> string { if c.grid.steps == 0 { return "" } return "grid:${c.clip}" }
+_set_grid(p: *Project, c: SetGrid) -> Command! {
+    i, j = model.find_midi(p, c.clip)
+    if i < 0 { return _refused("no clip ${c.clip}") }
+    why = steps.fault(c.grid)
+    if why != "" { return _refused(why) }
+    m = p.tracks[i].midi[j]
+    if c.grid.steps == 0 && m.grid.steps == 0 { return _refused("the clip is not played by steps") }
+    if c.grid.steps == 0 { p.tracks[i].midi[j].notes = steps.tiled(m.grid, m.notes, m.length) } else { p.tracks[i].midi[j].notes = steps.baked_into(c.grid, m.notes) }
+    p.tracks[i].midi[j].grid = c.grid
+    return _done(SetMidiContent { clip: c.clip, notes: m.notes, grid: m.grid, label: _grid_label(c) })
+}
+_set_midi_content(p: *Project, c: SetMidiContent) -> Command! {
+    i, j = model.find_midi(p, c.clip)
+    if i < 0 { return _refused("no clip ${c.clip}") }
+    why = _notes_fault(c.notes)
+    if why == "" { why = steps.fault(c.grid) }
+    if why != "" { return _refused(why) }
+    m = p.tracks[i].midi[j]
+    p.tracks[i].midi[j].notes = c.notes
+    p.tracks[i].midi[j].grid = c.grid
+    return _done(SetMidiContent { clip: c.clip, notes: m.notes, grid: m.grid, label: c.label })
 }
 
 _set_rounds(p: *Project, c: SetRounds) -> Command! {
@@ -766,11 +806,13 @@ _set_composer(p: *Project, c: SetComposer) -> Command! {
     if i < 0 { return _refused("no clip ${c.clip}") }
     why = _notes_fault(c.notes)
     if why == "" { why = composer.fault(c.composer) }
+    if why == "" { why = steps.fault(c.grid) }
     if why != "" { return _refused(why) }
     m = p.tracks[i].midi[j]
     p.tracks[i].midi[j].notes = c.notes
     p.tracks[i].midi[j].composer = c.composer
-    return _done(SetComposer { clip: c.clip, composer: m.composer, notes: m.notes, label: c.label })
+    p.tracks[i].midi[j].grid = c.grid
+    return _done(SetComposer { clip: c.clip, composer: m.composer, notes: m.notes, grid: m.grid, label: c.label })
 }
 
 _set_tempo(p: *Project, c: SetTempo) -> Command! {
@@ -1219,6 +1261,7 @@ split_clip(p: *Project, clip: long, at: long) -> Command! {
     if i < 0 { return _refused("no clip ${clip}") }
     m = p.tracks[i].midi[j]
     if at <= m.start || at >= m.start + m.length { return _refused("split inside the clip") }
+    if m.grid.steps > 0 { return _refused("a clip that is played by steps is not split: convert it to notes first") }
     cut = at - m.start
     // One that goes round is cut as it is heard: its rounds become notes, and each part goes
     // round itself.

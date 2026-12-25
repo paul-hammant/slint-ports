@@ -6,10 +6,12 @@
 // key, played in one of the styles of its kind with the feel of a genre, and always the same
 // for the same part, genre, key and set: nothing is looked up, and nothing is random.
 
-exports ( PARTS, CHORDS, BASS, LEAD, ARP, GENRES, SET_SIZE, Pattern, create_set )
+exports ( PARTS, CHORDS, BASS, LEAD, ARP, GENRES, SET_SIZE, Pattern, create_set, create_drums )
 
 import core.model
-import core.model (Note)
+import core.model (Note, Grid)
+import core.steps
+import std.math
 import std.string
 
 const CHORDS: int = 0
@@ -26,7 +28,7 @@ const GENRES[] = [
 ]
 const SET_SIZE: int = 6
 
-struct Pattern { name: string  notes: Note[] }
+struct Pattern { name: string  notes: Note[]  grid: Grid }        // of the drums by steps, too
 
 const PPQ: long = 960
 const S8: long = 480
@@ -87,15 +89,15 @@ struct Player {
 }
 
 // An xorshift of 64 bits without a sign.
-_below(c: *Player, n: int) -> int {
-    long s = c.state
+_below(c: *Player, n: int) -> int { s, v = _drawn(c.state, n)  c.state = s  return v }
+_drawn(state: long, n: int) -> (long, int) {
+    long s = state
     s = s ^ (s << 13)
     s = s ^ ((s >> 7) & 0x01ffffffffffffff)
     s = s ^ (s << 17)
-    c.state = s
     // The remainder of it as a number without a sign: of its upper bits, and then the last.
     long half = (s >> 1) & 0x7fffffffffffffff
-    return ((half % n * 2 + (s & 1)) % n) as int
+    return s, ((half % n * 2 + (s & 1)) % n) as int
 }
 
 // The pitch of a step of the scale, 0 for the tonic about middle C.
@@ -406,7 +408,7 @@ create_set(part: int, genre: int, root: int, minor: bool, set: int, clip: long, 
         c.tonic = tonic
         c.minor = small
         c.feel = f
-        c.state = ((seed + 1) * GOLDEN) | 1
+        c.state = _seeded(seed + 1)
         c.out = nothing
         c.chords = no_chords
         n = string.length(f.uses)
@@ -423,3 +425,73 @@ create_set(part: int, genre: int, root: int, minor: bool, set: int, clip: long, 
     return out
 }
 const GOLDEN: long = -7046029254386353131      // 2^64 over the golden ratio, as it is with a sign
+_seeded(seed: long) -> long { return (seed * GOLDEN) | 1 }
+
+// ── The drums ──────────────────────────────────────────────────────────────
+
+// A bar of sixteenths each, on the first six pads: x for a hit, o for a soft one.
+struct Groove { name: string  pads: string }
+const GROOVES[] = [
+    Groove { name: "Four on the floor", pads: "x---x---x---x-------x-------x-----x---x---x---x-------------x--------------------------o-------o" },
+    Groove { name: "Boom bap", pads: "x------x-x----------x-------x---x-x-x-x-x-x-x-x------------------------------------o------o-----" },
+    Groove { name: "Trap rolls", pads: "x-------x-x-------------x-------x-x-xxx-x-x-x-xx------------------------x-------------o-------o-" },
+    Groove { name: "Two-step break", pads: "x---------x---------x-------x---x-x-x-x-x-x-x-x--------x--------------------------o-------o--o--" },
+    Groove { name: "Afro swing", pads: "x-----x---x-----------x-------x-x-xxx-xxx-xxx-xx--------------------x-------x-----o--o----o--o--" },
+    Groove { name: "Drill slide", pads: "x------x--x-----------x-------x-x-x-x-x-xxx-x-x-----------------------x-------x----o-------o----" },
+    Groove { name: "Half-time float", pads: "x-------------x---------x-------x---x---x---x---------x-------------------------------o-----o---" },
+    Groove { name: "Folk shuffle", pads: "x-------x-----------x-------x---x--x--x-x--x--x---------------------x-------x-----o-------o-----" },
+    Groove { name: "Dembow", pads: "x---x---x---x------x--x----x--x-x-x-x-x-x-x-x-x----------------------------------o-----o-o-----o" },
+    Groove { name: "Warehouse pulse", pads: "x---x---x---x-------o-------o---x-x-x-x-x-x-x-x---x---x---x---x-----x-------x----o--o--o-o--o--o" }
+]
+// Which of them a genre uses, a digit for each; any uses the first eight.
+const GROOVES_OF[] = [
+    "01234567", "403", "671", "526", "361", "032", "032", "634", "710", "032", "126", "093", "170", "167", "164", "031", "612", "840", "761", "903", "256", "349"
+]
+const VARIATIONS[] = ["", ", with ghost notes", ", busier hats", ", kick push"]
+const HIT: int = 120                 // x
+const SOFT: int = 111                // o
+const KICK: int = 36
+const SNARE: int = 37
+const HATS: int = 38
+
+_struck(g: Grid, pad: int, step: int, velocity: int) -> Grid { return steps.with_lane(steps.toggled(g, pad, step), pad, step, steps.VELOCITY, velocity) }
+
+// The six of the drums' `set`th time, a bar of sixteenths.
+create_drums(genre: int, set: int) -> Pattern[] {
+    pool = GROOVES_OF[genre]
+    n = string.length(pool)
+    Pattern[] out = []
+    for (i = 0; i < SET_SIZE; i++) {
+        long s = _seeded(((213 as long) << 32) ^ ((genre as long) << 16) ^ ((set as long) << 4) ^ i)
+        one = GROOVES[string.char_at(pool, (i + set * 2) % n) - 48]
+        way = (2 * (i / math.min_int(n, SET_SIZE)) + set + i) % 4
+        g = steps.new_grid(false)
+        if FEELS[genre].swing > 0.0 { g.swing = 0.3 }
+        for (k = 0; k < 96; k++) {
+            ch = string.char_at(one.pads, k)
+            if ch == HIT { s, v = _drawn(s, 12)  g = _struck(g, KICK + k / 16, k % 16, 104 - v) }
+            if ch == SOFT { s, v = _drawn(s, 10)  g = _struck(g, KICK + k / 16, k % 16, 62 + v) }
+        }
+        if way == 1 { for step in [3, 6, 11, 14] { if steps.find(g, SNARE, step) < 0 { g = _struck(g, SNARE, step, 40) } } }
+        if way == 2 {
+            for (step = 0; step < 16; step++) {
+                if steps.find(g, HATS, step) >= 0 { continue }
+                s, v = _drawn(s, 3)
+                if v > 0 { g = _struck(g, HATS, step, 58) }
+            }
+            for (step = 8; step < 16; step++) { if steps.find(g, HATS, step) >= 0 { g = steps.with_lane(g, HATS, step, steps.REPEAT, 2)  break } }
+        }
+        if way == 3 {
+            for (step = 15; step > 0; step--) {
+                if steps.find(g, KICK, step) < 0 { continue }
+                g = steps.toggled(g, KICK, step)
+                if steps.find(g, KICK, step - 1) < 0 { g = steps.toggled(g, KICK, step - 1) }
+                break
+            }
+            g = _struck(g, KICK, 15, 70)
+        }
+        name = "${one.name}${VARIATIONS[way]}"
+        out.push(Pattern { name: name, notes: steps.baked(g), grid: g })
+    }
+    return out
+}

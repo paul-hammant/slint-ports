@@ -1,0 +1,190 @@
+// Clips that are played by steps: the notes a grid makes, and the grid that notes make.
+import core.command
+import core.command (Command, SetGrid, SetMidiNotes, SetComposer)
+import core.composer
+import core.document
+import core.document (Document)
+import core.key_change
+import core.library
+import core.model
+import core.model (Project, TrackKind, MidiClip, Note, Grid)
+import core.persist
+import core.steps
+import std.fs
+import std.spec
+import std.string
+
+const S: long = 240
+
+song() -> *Project {
+    p = model.new_project()
+    p.tracks.push(model.new_track(1, TrackKind.Instrument, "Drums", 0))
+    Note[] none_ = []
+    p.tracks[0].midi.push(MidiClip { id: 20, name: "Beat", start: 0, length: S * 16, notes: none_, grid: steps.new_grid(false) })
+    p.next_id = 50
+    return p
+}
+said(ns: Note[]) -> string { out = ""  for n in ns { out = "${out}${n.pitch}@${n.start}+${n.length} " }  return out }
+cells(g: Grid) -> string { out = ""  for c in g.cells { out = "${out}${c.key} ${c.step} ${c.velocity} ${c.offset} ${c.repeat} ${c.tie} " }  return string.trim(out) }
+numbers(ns: Note[]) -> string { out = ""  for n in ns { out = "${out}${n.pitch} ${n.start} ${n.length} ${n.velocity} " }  return string.trim(out) }
+clip(d: *Document) -> MidiClip { return d.project.tracks[0].midi[0] }
+
+// The next line of a text, from `at`; and where the one after that begins.
+line(text: string, at: int) -> (string, int) {
+    end = at
+    n = string.length(text)
+    while end < n { if string.char_at(text, end) == 10 { break }  end = end + 1 }
+    return string.substring(text, at, end), end + 1
+}
+values(l: string) -> long[] {
+    long[] out = []
+    long v = 0
+    for (i = 0; i <= string.length(l); i++) {
+        c = 32
+        if i < string.length(l) { c = string.char_at(l, i) }
+        if c == 32 { out.push(v)  v = 0 } else { v = v * 10 + c - 48 }
+    }
+    return out
+}
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "a grid of steps") {
+        spec.it("reads and plays notes as the original does, in 80 cases of its own answers") callback {
+            text, err = fs.read("tests/fixtures/steps.txt")
+            spec.assert_str_eq(err, "", "there")
+            at = 0
+            wrong = 0
+            cases = 0
+            while at < string.length(text) {
+                l, at = line(text, at)
+                want, at = line(text, at)
+                sound, at = line(text, at)
+                v = values(l)
+                Note[] ns = []
+                for (i = 4; i + 3 < v.len; i = i + 4) { ns.push(Note { id: i, pitch: v[i] as int, start: v[i + 1], length: v[i + 2], velocity: v[i + 3] as int }) }
+                g = steps.derived(ns, v[0] as int, v[1] as int, v[2] / 100.0, v[3] == 1)
+                if want == "-" { want = "" }
+                if sound == "-" { sound = "" }
+                if cells(g) != want || numbers(steps.baked_into(g, ns)) != sound || steps.fault(g) != "" { wrong = wrong + 1 }
+                cases = cases + 1
+            }
+            spec.assert_true(cases == 80 && wrong == 0, "${wrong} of ${cases}")
+        }
+        spec.it("has a note for each step, late by its swing, held by its tie, in as many hits as it repeats") callback {
+            g = steps.toggled(steps.new_grid(false), 36, 1)
+            spec.assert_str_eq(said(steps.baked(g)), "36@240+240 ", "one")
+            spec.assert_str_eq(said(steps.baked(steps.with_swing(g, 1.0))), "36@358+240 ", "late by 49 hundredths")
+            spec.assert_str_eq(said(steps.baked(steps.with_lane(g, 36, 1, steps.TIE, 2))), "36@240+720 ", "held for two more")
+            spec.assert_str_eq(said(steps.baked(steps.with_lane(g, 36, 1, steps.REPEAT, 2))), "36@240+101 36@360+101 ", "twice")
+            h = steps.with_lane(steps.toggled(steps.toggled(g, 36, 0), 36, 3), 36, 0, steps.TIE, 99)
+            spec.assert_true(steps.covered(h, 36, 3) && steps.sounding(h, 36).len == 1, "what is under a tie does not sound")
+            spec.assert_eq(steps.value_of(h.cells[0], steps.TIE), 63, "a lane has a most")
+        }
+        spec.it("is doubled as far as 64 steps, cut, and cleared, and leaves the one it was") callback {
+            g = steps.toggled(steps.toggled(steps.new_grid(false), 40, 3), 36, 12)
+            d = steps.doubled(g)
+            spec.assert_str_eq(cells(d), "36 12 100 0 1 0 36 28 100 0 1 0 40 3 100 0 1 0 40 19 100 0 1 0", "twice, in order")
+            spec.assert_true(d.steps == 32 && steps.doubled(steps.doubled(d)).steps == 64, "and no more")
+            spec.assert_str_eq(cells(steps.resized(d, 8)), "40 3 100 0 1 0", "the rest gone")
+            spec.assert_true(steps.cleared(d).cells.len == 0 && g.cells.len == 2 && g.steps == 16, "that one as it was")
+        }
+        spec.it("offers the fewest steps that hold a clip, and its own number for a long one") callback {
+            Note[] none_ = []
+            spec.assert_eq(steps.from_notes(none_, 960, true).steps, 8, "a beat")
+            spec.assert_eq(steps.from_notes(none_, 3840, true).steps, 16, "a bar")
+            spec.assert_eq(steps.from_notes(none_, 960 * 20, true).steps, 80, "twenty beats")
+        }
+        spec.it("says what is wrong with one") callback {
+            g = steps.toggled(steps.new_grid(false), 36, 1)
+            spec.assert_str_eq(steps.fault(g), "", "nothing")
+            g.cells[0].key = 80
+            spec.assert_contains(steps.fault(g), "outside", "no such pad")
+            g.cells[0].key = 36
+            g.cells[0].repeat = 17
+            spec.assert_contains(steps.fault(g), "Repeat", "too often")
+        }
+    }
+    spec.describe(fw, "a clip that is played by steps") {
+        spec.it("has them over and over to its end, without the rows that are silenced") callback {
+            d = document.new_document(song())
+            g = steps.toggled(steps.toggled(steps.new_grid(false), 36, 0), 38, 2)
+            spec.assert_str_eq(document.execute(d, SetGrid { clip: 20, grid: g }, 0), "", "given")
+            m = clip(d)
+            m.length = S * 33
+            ns, once = model.played_notes(m)
+            spec.assert_str_eq(said(ns), "36@0+240 38@480+240 36@3840+240 38@4320+240 36@7680+240 ", "twice and a bit")
+            spec.assert_eq(once, 2, "of which two the first time")
+            m.grid = steps.with_flag(g, 38, false)
+            ns, _o = model.played_notes(m)
+            spec.assert_eq(ns.len, 3, "one silenced")
+            m.grid = steps.with_flag(g, 38, true)
+            ns, _o = model.played_notes(m)
+            spec.assert_true(ns.len == 2 && ns[0].pitch == 38, "one alone")
+        }
+        spec.it("has its grid follow its notes, and both undone at once") callback {
+            d = document.new_document(song())
+            document.execute(d, SetGrid { clip: 20, grid: steps.with_lane(steps.toggled(steps.new_grid(false), 36, 0), 36, 0, steps.VELOCITY, 80) }, 0)
+            ns = model.copy_midi(clip(d)).notes
+            ns.push(Note { id: 9, pitch: 38, start: 250, length: 240, velocity: 90 })
+            document.execute(d, SetMidiNotes { clip: 20, notes: ns }, 0)
+            spec.assert_str_eq(cells(clip(d).grid), "36 0 80 0 1 0 38 1 90 4 1 0", "read back, a little late")
+            document.undo(d)
+            spec.assert_true(clip(d).grid.cells.len == 1 && clip(d).notes.len == 1, "undone")
+            document.undo(d)
+            spec.assert_true(clip(d).grid.cells.len == 0 && clip(d).notes.len == 0, "and to nothing")
+        }
+        spec.it("becomes one of notes, every round of them, and back") callback {
+            p = song()
+            p.tracks[0].midi[0].length = S * 32
+            d = document.new_document(p)
+            document.execute(d, SetGrid { clip: 20, grid: steps.toggled(steps.new_grid(false), 36, 4) }, 0)
+            _c, err = command.split_clip(d.project, 20, S * 8)
+            spec.assert_contains(err, "steps", "not to be split")
+            spec.assert_str_eq(document.execute(d, SetGrid { clip: 20, grid: Grid { steps: 0 } }, 0), "", "to notes")
+            spec.assert_str_eq(document.undo_label(d), "Convert to MIDI Clip", "said")
+            spec.assert_true(clip(d).grid.steps == 0 && clip(d).notes.len == 2 && clip(d).notes[1].id == 2, "both")
+            spec.assert_contains(document.execute(d, SetGrid { clip: 20, grid: Grid { steps: 0 } }, 0), "not played by steps", "only once")
+            document.undo(d)
+            spec.assert_true(clip(d).grid.steps == 16 && clip(d).notes.len == 1, "and back")
+        }
+        spec.it("keeps its pads when the song's key is another") callback {
+            d = document.new_document(song())
+            document.execute(d, SetGrid { clip: 20, grid: steps.toggled(steps.new_grid(false), 36, 4) }, 0)
+            d.project.key_root = 0
+            document.execute(d, key_change.with_notes(d.project, 2, false), 0)
+            spec.assert_eq(clip(d).notes[0].pitch, 36, "a drum is a drum")
+        }
+    }
+    spec.describe(fw, "the drums' patterns") {
+        spec.it("are for every genre the grooves the original makes") callback {
+            // Taken from the original's library: 1,056 patterns, a cell and a note at a time.
+            long h = 0
+            for (genre = 0; genre < library.GENRES.len; genre++) { for (set = 0; set < 8; set++) { for one in library.create_drums(genre, set) {
+                for c in one.grid.cells { for v in [c.key, c.step, c.velocity, c.repeat] { h = (h * 31 + v) % 1000000007 } }
+                for n in one.notes { h = (h * 31 + n.start) % 1000000007  h = (h * 31 + n.length) % 1000000007 }
+            } } }
+            spec.assert_eq_long(h, 114520822, "all of them")
+            spec.assert_str_eq(library.create_drums(0, 0)[1].name, "Boom bap, with ghost notes", "by name")
+        }
+        spec.it("play instead of a clip's own, which it has again, and in the file") callback {
+            d = document.new_document(song())
+            document.execute(d, SetGrid { clip: 20, grid: steps.toggled(steps.new_grid(false), 36, 4) }, 0)
+            x = composer.created(d.project, clip(d))
+            document.execute(d, SetComposer { clip: 20, composer: x.composer, notes: x.notes, grid: x.grid, label: "Create Patterns" }, 0)
+            rows = composer.rows(d.project, clip(d))
+            spec.assert_true(rows.len == 6 && rows[0].name == "Four on the floor" && clip(d).notes.len == rows[0].notes.len, "the first of six")
+            x = composer.loaded(d.project, clip(d), 2)
+            document.execute(d, SetComposer { clip: 20, composer: x.composer, notes: x.notes, grid: x.grid, label: "Load Pattern" }, 0)
+            spec.assert_true(clip(d).composer.row == 3 && cells(clip(d).grid) == cells(rows[2].grid), "the third")
+            text = persist.to_json(d.project)
+            spec.assert_str_eq(persist.left_out(text), "", "nothing lost")
+            q, _e = persist.from_json(text)
+            m = q.tracks[0].midi[0]
+            spec.assert_true(cells(m.grid) == cells(clip(d).grid) && cells(m.composer.kept_grid) == "36 4 100 0 1 0" && m.composer.row == 3, "read back")
+            x = composer.original(q, m)
+            spec.assert_true(cells(x.grid) == "36 4 100 0 1 0" && x.notes.len == 1 && x.composer.kept_grid.steps == 0, "its own")
+        }
+    }
+    return spec.run_summary(fw)
+}

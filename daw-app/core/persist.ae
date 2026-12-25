@@ -15,7 +15,8 @@ import core.library
 import core.model
 import core.shape
 import core.slices
-import core.model (Project, Track, TrackKind, Clip, MidiClip, MadeSet, Composer, Rounds, Curve, Shape, Shaped, Note, Device, Link, Sample, Slice, Param, Send, Section, Asset, Synth, Lane, Target, Point, What)
+import core.steps
+import core.model (Project, Track, TrackKind, Clip, MidiClip, MadeSet, Composer, Rounds, Cell, Grid, Curve, Shape, Shaped, Note, Device, Link, Sample, Slice, Param, Send, Section, Asset, Synth, Lane, Target, Point, What)
 import core.automation
 import core.devices
 import core.tempo
@@ -185,9 +186,54 @@ _midi(m: MidiClip) -> ptr {
     if m.disabled { json.set(o, "disabled", _b(true)) }
     c = m.composer
     if m.rounds.there { json.set(o, "loop", _rounds(m.rounds, "span")) }
+    if m.grid.steps > 0 { json.set(o, "pattern", _grid(m.grid)) }
     if c.part != 0 || c.genre != 0 || c.made.len > 0 || c.row != 0 || c.shapes.len > 0 { json.set(o, "composer", _composer(c)) }
     return o
 }
+_keys(those: int[]) -> ptr { a = json.arr()  for k in those { json.push(a, json.from_int(k)) }  return a }
+_grid(g: Grid) -> ptr {
+    o = json.obj()
+    json.set(o, "rate", json.str(steps.RATES[g.rate]))
+    json.set(o, "steps", json.from_int(g.steps))
+    json.set(o, "swing", json.num(g.swing))
+    if g.pitches { json.set(o, "rows", json.str("Pitches")) } else { json.set(o, "rows", json.str("Pads")) }
+    cs = json.arr()
+    for c in g.cells {
+        k = json.obj()
+        json.set(k, "key", json.from_int(c.key))
+        json.set(k, "step", json.from_int(c.step))
+        json.set(k, "velocity", json.from_int(c.velocity))
+        json.set(k, "offset", json.from_int(c.offset))
+        json.set(k, "repeat", json.from_int(c.repeat))
+        json.set(k, "tie", json.from_int(c.tie))
+        json.push(cs, k)
+    }
+    json.set(o, "cells", cs)
+    if g.muted.len > 0 { json.set(o, "muted", _keys(g.muted)) }
+    if g.soloed.len > 0 { json.set(o, "soloed", _keys(g.soloed)) }
+    return o
+}
+_read_keys(a: ptr) -> int[] { int[] out = []  for (i = 0; i < _len(a); i++) { out.push(json.get_number(_at(a, i)) as int) }  return out }
+// None, of one that cannot be: the notes are the clip's all the same.
+_read_grid(o: ptr) -> Grid {
+    if o == null { return Grid { steps: 0 } }
+    if json.type(o) != json.JSON_OBJECT { return Grid { steps: 0 } }
+    g = steps.new_grid(_str(o, "rows") == "Pitches")
+    g.rate = -1
+    for (i = 0; i < steps.RATES.len; i++) { if steps.RATES[i] == _str(o, "rate") { g.rate = i } }
+    g.steps = _int(o, "steps", 0)
+    g.swing = _num(o, "swing", 0.0)
+    cs = _get(o, "cells")
+    for (i = 0; i < _len(cs); i++) {
+        c = _at(cs, i)
+        g.cells.push(Cell { key: _int(c, "key", -1), step: _int(c, "step", -1), velocity: _int(c, "velocity", 100), offset: _int(c, "offset", 0), repeat: _int(c, "repeat", 1), tie: _int(c, "tie", 0) })
+    }
+    g.muted = _read_keys(_get(o, "muted"))
+    g.soloed = _read_keys(_get(o, "soloed"))
+    if steps.fault(g) != "" { return Grid { steps: 0 } }
+    return g
+}
+
 // The last of them is a clip of sound's length, and of notes the span it had.
 _rounds(r: Rounds, last: string) -> ptr {
     o = json.obj()
@@ -276,7 +322,7 @@ _composer(c: Composer) -> ptr {
     made = json.arr()
     for s in c.made {
         k = json.obj()
-        json.set(k, "part", json.str(library.PARTS[s.part]))
+        if s.part >= 0 { json.set(k, "part", json.str(library.PARTS[s.part])) }        // the drums' are of none
         json.set(k, "genre", json.from_int(s.genre))
         json.set(k, "set", json.from_int(s.set))
         json.set(k, "last", json.from_int(s.last))
@@ -285,6 +331,7 @@ _composer(c: Composer) -> ptr {
     json.set(o, "made", made)
     if c.row > 0 { json.set(o, "playing", json.from_int(c.row - 1)) }
     json.set(o, "kept", _notes(c.kept))
+    if c.kept_grid.steps > 0 { json.set(o, "kept_pattern", _grid(c.kept_grid)) }
     if c.shapes.len > 0 {
         those = json.arr()
         for x in c.shapes {
@@ -680,7 +727,7 @@ _read_track(o: ptr, ours: bool) -> Track {
     ms = _get(o, "midi_clips")
     for (i = 0; i < _len(ms); i++) {
         m = _at(ms, i)
-        t.midi.push(MidiClip { id: _long(m, "id", 0), name: _str(m, "name"), start: _long(m, "start", 0), length: _long(m, "length", 1), disabled: _bool(m, "disabled"), notes: _read_notes(_get(m, "notes")), composer: _read_composer(_get(m, "composer")), rounds: _read_rounds(_get(m, "loop"), "span") })
+        t.midi.push(MidiClip { id: _long(m, "id", 0), name: _str(m, "name"), start: _long(m, "start", 0), length: _long(m, "length", 1), disabled: _bool(m, "disabled"), notes: _read_notes(_get(m, "notes")), composer: _read_composer(_get(m, "composer")), rounds: _read_rounds(_get(m, "loop"), "span"), grid: _read_grid(_get(m, "pattern")) })
     }
     one, ok = _read_device(_get(o, "instrument_plugin"), ours)
     if ok && devices.is_instrument(devices.find(one.kind)) { t.devices.push(one) }
@@ -820,8 +867,7 @@ _read_composer(o: ptr) -> Composer {
     for (i = 0; i < _len(ms); i++) {
         s = _at(ms, i)
         k = _part(_str(s, "part"))
-        // The drums' are of no part.
-        if k >= 0 { sets.push(MadeSet { part: k, genre: _int(s, "genre", 0), set: _int(s, "set", 0), last: _int(s, "last", 0) }) }
+        if k >= 0 || _str(s, "part") == "" { sets.push(MadeSet { part: k, genre: _int(s, "genre", 0), set: _int(s, "set", 0), last: _int(s, "last", 0) }) }
     }
     Shaped[] shapes = []
     all = _get(o, "shapes")
@@ -834,12 +880,12 @@ _read_composer(o: ptr) -> Composer {
     row = 0
     v = _get(o, "playing")
     if v != null { if json.type(v) == json.JSON_NUMBER { row = _int(o, "playing", 0) + 1 } }
-    c = Composer { part: _part(_str(o, "part")), genre: _int(o, "genre", 0), made: sets, row: row, kept: _read_notes(_get(o, "kept")), shapes: shapes, unshaped: _read_notes(_get(o, "base")) }
+    c = Composer { part: _part(_str(o, "part")), genre: _int(o, "genre", 0), made: sets, row: row, kept: _read_notes(_get(o, "kept")), shapes: shapes, unshaped: _read_notes(_get(o, "base")), kept_grid: _read_grid(_get(o, "kept_pattern")) }
     if composer.fault(c) != "" { return none_ }
     return c
 }
 
-const KNOWN: string = " id kind name links samples slot slices chain label macro_names color gain pan trim width mono mute solo arm monitor clips midi_clips synth devices sends automation asset start source_offset source_length takes fades warp enabled mode original_bpm speed markers source beat transients_added transients_removed reverse transpose disabled length notes plugin enabled params transport master_gain master_mute tracks assets next_id sections input output state instrument_plugin master_automation composer part genre made set last playing kept shapes base loop on end span "
+const KNOWN: string = " id kind name links samples slot slices chain label macro_names color gain pan trim width mono mute solo arm monitor clips midi_clips synth devices sends automation asset start source_offset source_length takes fades warp enabled mode original_bpm speed markers source beat transients_added transients_removed reverse transpose disabled length notes plugin enabled params transport master_gain master_mute tracks assets next_id sections input output state instrument_plugin master_automation composer part genre made set last playing kept shapes base loop on end span pattern kept_pattern rate steps swing rows cells key step velocity offset repeat tie muted soloed "
 
 _note(out: string, what: string) -> string {
     if string.contains(out, what) == 1 { return out }

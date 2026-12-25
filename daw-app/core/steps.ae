@@ -1,0 +1,537 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// steps.ae: the grid of a clip that is played by steps: a row for each pad of a drum rack, or
+// for each pitch, and in it the steps that sound. A clip's notes are made from its grid when
+// that is edited; when its notes are, the rows of those are read back from them.
+//
+// Every edit gives a grid of its own, and leaves the one it was given alone.
+
+exports (
+    RATES, COUNTS, MOST_STEPS, LONGEST, FIRST_PAD, PADS,
+    VELOCITY, OFFSET, REPEAT, TIE, LANES, TIPS, lane_low, lane_high, lane_text,
+    new_grid, row_count, is_row, find, value_of, sounding, covered, audible, played_offset,
+    with_flag, toggled, with_lane, resized, doubled, cleared, with_rate, with_swing,
+    baked, baked_into, tiled, derived, from_notes, reread, fault
+)
+
+import core.model
+import core.model (Cell, Grid, Note)
+import std.math
+
+const PPQ: long = 960
+const RATES[] = ["1/1", "1/2", "1/4", "1/8", "1/16", "1/32", "1/8T", "1/16T", "1/32T"]
+const SIXTEENTH: int = 4
+const COUNTS[] = [8, 12, 16, 24, 32, 36, 48, 64]
+const MOST_STEPS: int = 64           // that are offered, or made by doubling
+const LONGEST: int = 4096            // that there may be, of a long clip
+const GAP: long = 19                 // between a hit and the next, a fiftieth of a beat
+const FIRST_PAD: int = 36
+const PADS: int = 16
+
+// What a step has, each a lane of the editor's.
+const VELOCITY: int = 0
+const OFFSET: int = 1                // early or late, in hundredths of a step
+const REPEAT: int = 2                // hits within it
+const TIE: int = 3                   // steps after it that it is held for
+const LANES[] = ["Velocity", "Offset", "Repeat", "Tie"]
+const TIPS[] = [
+    "How hard each step hits: drag a cell", "Push each step early or late: drag a cell",
+    "Repeat each hit within its step: drag a cell", "Hold each step into the next: drag a cell"
+]
+const LOWS[] = [1, -49, 1, 0]
+const HIGHS[] = [127, 49, 16, 63]
+lane_low(lane: int) -> int { return LOWS[lane] }
+lane_high(lane: int) -> int { return HIGHS[lane] }
+lane_text(lane: int, v: int) -> string {
+    if lane == OFFSET { if v > 0 { return "+${v}%" }  return "${v}%" }
+    if lane == TIE { if v == 0 { return "off" }  if v == 1 { return "→ 1 step" }  return "→ ${v} steps" }
+    return "${v}"
+}
+
+new_grid(pitches: bool) -> Grid {
+    Cell[] cells = []
+    int[] muted = []
+    int[] soloed = []
+    return Grid { steps: 16, rate: SIXTEENTH, swing: 0.0, pitches: pitches, cells: cells, muted: muted, soloed: soloed }
+}
+row_count(g: Grid) -> int { if g.pitches { return 128 } return PADS }
+is_row(g: Grid, key: int) -> bool { if g.pitches { return key >= 0 && key <= 127 } return key >= FIRST_PAD && key < FIRST_PAD + PADS }
+
+// Half is away from nothing, on either side.
+_round(x: float) -> long { if x < 0.0 { return -(math.floor(0.5 - x) as long) } return math.floor(x + 0.5) as long }
+
+_has(those: int[], key: int) -> bool { for k in those { if k == key { return true } } return false }
+
+// ── Its cells, in order of key and then of step ────────────────────────────
+
+_place(cs: Cell[], key: int, step: int) -> int {
+    lo = 0
+    hi = cs.len
+    while lo < hi {
+        mid = (lo + hi) / 2
+        if cs[mid].key < key || cs[mid].key == key && cs[mid].step < step { lo = mid + 1 } else { hi = mid }
+    }
+    return lo
+}
+// Which cell that is, or -1.
+find(g: Grid, key: int, step: int) -> int {
+    i = _place(g.cells, key, step)
+    if i < g.cells.len { if g.cells[i].key == key && g.cells[i].step == step { return i } }
+    return -1
+}
+value_of(c: Cell, lane: int) -> int {
+    if lane == VELOCITY { return c.velocity }
+    if lane == OFFSET { return c.offset }
+    if lane == REPEAT { return c.repeat }
+    return c.tie
+}
+_with(c: Cell, lane: int, value: int) -> Cell {
+    v = math.max_int(LOWS[lane], math.min_int(HIGHS[lane], value))
+    d = c
+    if lane == VELOCITY { d.velocity = v }
+    if lane == OFFSET { d.offset = v }
+    if lane == REPEAT { d.repeat = v }
+    if lane == TIE { d.tie = v }
+    return d
+}
+
+// A row's cells that sound, each tied no further than the end; not those under an earlier tie.
+sounding(g: Grid, key: int) -> Cell[] {
+    Cell[] out = []
+    held = -1
+    for (i = _place(g.cells, key, 0); i < g.cells.len; i++) {
+        c = g.cells[i]
+        if c.key != key { break }
+        if c.step <= held { continue }
+        if c.tie > g.steps - 1 - c.step { c.tie = g.steps - 1 - c.step }
+        held = c.step + c.tie
+        out.push(c)
+    }
+    return out
+}
+covered(g: Grid, key: int, step: int) -> bool {
+    for c in sounding(g, key) { if c.step < step && step <= c.step + c.tie { return true } }
+    return false
+}
+audible(g: Grid, key: int) -> bool { return !_has(g.muted, key) && (g.soloed.len == 0 || _has(g.soloed, key)) }
+
+// Every second step is late by the swing, up to 49 hundredths.
+_swing_of(g: Grid, step: int) -> int { if step % 2 == 1 { return _round(g.swing * 49.0) as int } return 0 }
+// The first cannot be before the clip.
+played_offset(g: Grid, c: Cell) -> int {
+    lo = -49
+    if c.step == 0 { lo = 0 }
+    return math.max_int(lo, math.min_int(49, c.offset + _swing_of(g, c.step)))
+}
+
+// ── Edits ──────────────────────────────────────────────────────────────────
+
+_without(those: int[], key: int) -> int[] { int[] out = []  for k in those { if k != key { out.push(k) } }  return out }
+_among(those: int[], key: int) -> int[] {
+    int[] out = []
+    put = false
+    for k in those { if !put && k > key { out.push(key)  put = true }  out.push(k) }
+    if !put { out.push(key) }
+    return out
+}
+// A row silenced, or heard alone; or no longer.
+with_flag(g: Grid, key: int, solo: bool) -> Grid {
+    q = model.copy_grid(g)
+    if solo { if _has(q.soloed, key) { q.soloed = _without(q.soloed, key) } else { q.soloed = _among(q.soloed, key) }  return q }
+    if _has(q.muted, key) { q.muted = _without(q.muted, key) } else { q.muted = _among(q.muted, key) }
+    return q
+}
+
+// With that cell where it goes, in place of one there.
+_put(cs: Cell[], c: Cell) -> Cell[] {
+    at = _place(cs, c.key, c.step)
+    Cell[] out = []
+    for (i = 0; i < at; i++) { out.push(cs[i]) }
+    out.push(c)
+    for (i = at; i < cs.len; i++) { if cs[i].key != c.key || cs[i].step != c.step { out.push(cs[i]) } }
+    return out
+}
+_cell(key: int, step: int) -> Cell { return Cell { key: key, step: step, velocity: 100, offset: 0, repeat: 1, tie: 0 } }
+
+toggled(g: Grid, key: int, step: int) -> Grid {
+    q = model.copy_grid(g)
+    at = find(g, key, step)
+    if at < 0 { q.cells = _put(g.cells, _cell(key, step))  return q }
+    Cell[] out = []
+    for (i = 0; i < g.cells.len; i++) { if i != at { out.push(g.cells[i]) } }
+    q.cells = out
+    return q
+}
+with_lane(g: Grid, key: int, step: int, lane: int, v: int) -> Grid {
+    q = model.copy_grid(g)
+    i = find(q, key, step)
+    if i >= 0 { q.cells[i] = _with(q.cells[i], lane, v) }
+    return q
+}
+// What is past a nearer end is gone.
+resized(g: Grid, steps: int) -> Grid {
+    q = model.copy_grid(g)
+    q.steps = math.max_int(1, math.min_int(LONGEST, steps))
+    Cell[] out = []
+    for c in g.cells { if c.step < q.steps { out.push(c) } }
+    q.cells = out
+    return q
+}
+// Twice over; the same, where that is more than there may be.
+doubled(g: Grid) -> Grid {
+    q = model.copy_grid(g)
+    if g.steps * 2 > MOST_STEPS { return q }
+    q.steps = g.steps * 2
+    for c in g.cells { d = c  d.step = c.step + g.steps  q.cells = _put(q.cells, d) }
+    return q
+}
+cleared(g: Grid) -> Grid { q = model.copy_grid(g)  Cell[] none_ = []  q.cells = none_  return q }
+with_rate(g: Grid, rate: int) -> Grid { q = model.copy_grid(g)  q.rate = rate  return q }
+with_swing(g: Grid, swing: float) -> Grid { q = model.copy_grid(g)  q.swing = math.max_float(0.0, math.min_float(1.0, swing))  return q }
+
+// ── The notes of it ────────────────────────────────────────────────────────
+
+_before(a: Note, b: Note) -> bool {
+    if a.start != b.start { return a.start < b.start }
+    if a.pitch != b.pitch { return a.pitch < b.pitch }
+    return a.length <= b.length
+}
+// In order, and numbered from 1. They are in runs already, so that is merged.
+_finished(ns: Note[]) -> Note[] {
+    from = ns
+    for (run = 1; run < ns.len; run = run * 2) {
+        Note[] out = []
+        for (a = 0; a < from.len; a = a + run * 2) {
+            i = a
+            m = math.min_int(a + run, from.len)
+            j = m
+            end = math.min_int(a + run * 2, from.len)
+            while i < m || j < end {
+                left = j >= end
+                if i < m && j < end { left = _before(from[i], from[j]) }
+                if left { out.push(from[i])  i = i + 1 } else { out.push(from[j])  j = j + 1 }
+            }
+        }
+        from = out
+    }
+    Note[] done = []
+    for n in from { q = n  q.id = done.len + 1  done.push(q) }
+    return done
+}
+
+// When a cell sounds, in ticks, on one tick.
+_onset(g: Grid, c: Cell, s: float) -> float { return _round(c.step * s + played_offset(g, c) * s / 100.0) * 1.0 }
+
+_bake_row(g: Grid, key: int) -> Note[] {
+    s = model.step_ticks(g) * 1.0
+    len = model.grid_length(g) * 1.0
+    Note[] out = []
+    row = sounding(g, key)
+    for (i = 0; i < row.len; i++) {
+        c = row[i]
+        // A hit on the very next step, or on the first when it goes round, cuts this short.
+        after_ = c.step + c.tie + 1
+        cut = false
+        at = 0.0
+        if after_ == g.steps {
+            if row[0].step == 0 { cut = true  at = math.max_float(0.0, _onset(g, row[0], s)) + len }
+        } else if i + 1 < row.len {
+            if row[i + 1].step == after_ { cut = true  at = _onset(g, row[i + 1], s) }
+        }
+        span = (1.0 + c.tie) * s / c.repeat
+        gate = span
+        if c.repeat > 1 { gate = math.max_float(span * 0.5, span - GAP) }
+        h = _onset(g, c, s)
+        for (k = 0; k < c.repeat; k++) {
+            start = _round(math.max_float(0.0, h + k * span)) * 1.0
+            if start >= len { continue }
+            long_ = gate
+            if cut {
+                // One with no room before the next is not played.
+                if at - GAP - start < math.min_float(GAP * 1.0, gate) - 0.5 { continue }
+                long_ = math.min_float(gate, at - GAP - start)
+            }
+            long ticks = _round(long_)
+            if ticks < 1 { ticks = 1 }
+            out.push(Note { id: 0, pitch: key, start: start as long, length: ticks, velocity: c.velocity })
+        }
+    }
+    return out
+}
+_bake(g: Grid, given: Note[]) -> Note[] {
+    Note[] out = given
+    last = -1
+    for c in g.cells {
+        if c.key == last { continue }
+        last = c.key
+        for n in _bake_row(g, c.key) { out.push(n) }
+    }
+    return _finished(out)
+}
+baked(g: Grid) -> Note[] { Note[] none_ = []  return _bake(g, none_) }
+// With those of the notes there are that are on no row of it.
+baked_into(g: Grid, ns: Note[]) -> Note[] {
+    Note[] others = []
+    for n in ns { if !is_row(g, n.pitch) { others.push(n) } }
+    return _bake(g, others)
+}
+// Over and over to the end of a clip, every row of them, as notes of their own.
+tiled(g: Grid, ns: Note[], length: long) -> Note[] { return _finished(model.tiled_notes(ns, model.grid_length(g), length)) }
+
+// ── And back ───────────────────────────────────────────────────────────────
+
+// A row of hits, by when they are; `s` ticks to a step.
+struct Row { hits: Note[]  s: long  steps: int }
+
+_step_at(r: Row, tick: long) -> long { return _round(tick * 1.0 / r.s) }
+
+// When the hit after the one before `j` is: the first again, after the last. -1 for none.
+_next(r: Row, i: int, j: int) -> long {
+    if j < r.hits.len { return r.hits[j].start }
+    if i > 0 && r.hits[0].start < r.s / 2 { return r.hits[0].start + r.s * r.steps }
+    return -1
+}
+
+_away(a: long) -> long { if a < 0 { return -a } return a }
+
+// The end of the longest run from `i` that might be the repeats of one cell: of one length but
+// for a last that the next cuts, evenly apart by a part of some steps, each as loud.
+_run_end(r: Row, i: int, may_cut: bool) -> int {
+    if i + 1 >= r.hits.len { return i + 1 }
+    lead = r.hits[i]
+    long s = r.s
+    long spacing = r.hits[i + 1].start - lead.start
+    splits = false
+    for (f = 2; f <= 16; f++) {
+        long k = _round(spacing * f * 1.0 / s)
+        if k >= 1 && _away(spacing * f - k * s) <= f / 2 + 1 { splits = true }
+    }
+    long gap = GAP
+    if spacing / 2 < gap { gap = spacing / 2 }
+    if lead.length % s == 0 || !splits || _away(lead.length - (spacing - gap)) > 1 { return i + 1 }
+    j = i + 1
+    while j < r.hits.len && j - i < 16 {
+        prev = r.hits[j - 1]
+        hit = r.hits[j]
+        long space = hit.start - prev.start - prev.length
+        apart = space > 0 && (_away(space - GAP) <= 1 || _away(space - lead.length) <= 1)
+        cut = false
+        if may_cut && hit.length < lead.length {
+            // Unless it begins a run of its own.
+            leads = false
+            if j + 1 < r.hits.len {
+                one = r.hits[j + 1]
+                leads = one.velocity == hit.velocity && _away(one.length - hit.length) <= 1 && one.start - hit.start - hit.length <= GAP + 1
+            }
+            long at = _next(r, i, j + 1)
+            cut = !leads && at >= 0 && _away(at - hit.start - hit.length - GAP) <= 1
+        }
+        even = _away(hit.start - prev.start - spacing) <= 2
+        if !apart || !even || hit.velocity != lead.velocity || (hit.length != lead.length && !cut) { break }
+        j = j + 1
+        if cut { break }
+    }
+    return j
+}
+
+// How often and how long a cell of the hits from `i` to `j` hits.
+_resolved(r: Row, i: int, j: int, step: long, may_repeat: bool) -> (long, long) {
+    long s = r.s
+    lead = r.hits[i]
+    last = r.hits[j - 1]
+    n = j - i
+    long hits = n
+    long tie = _round((last.start + last.length - lead.start) * 1.0 / s) - 1
+    if tie < 0 { tie = 0 }
+    if n > 1 {
+        // Those that had no room count too: the fewest that are so far apart.
+        avg = (last.start - lead.start) * 1.0 / (n - 1)
+        for (f = n; f <= 16; f++) {
+            long k = _round(avg * f / s)
+            if k >= 1 && math.abs_float(avg * f - k * s) <= f * 1.0 / (n - 1) + 0.5 { return f as long, k - 1 }
+        }
+        return hits, tie
+    }
+    long at = _next(r, i, j)
+    if at >= 0 {
+        long after_ = r.steps
+        if j < r.hits.len { after_ = _step_at(r, at) }
+        if _away(at - last.start - last.length - GAP) <= 1 && after_ > step { tie = after_ - step - 1 }
+    }
+    if !may_repeat || at < 0 || lead.length % s == 0 { return hits, tie }
+    // One shorter than its room, or with no room for a whole step, is the first of repeats
+    // whose others had none.
+    long room = at - GAP - lead.start
+    long least = GAP
+    if s < least { least = s }
+    if lead.length < room || room * 1.0 < least - 0.5 {
+        long gap = GAP
+        if lead.length < gap { gap = lead.length }
+        long each_ = lead.length + gap
+        for (f = 2; f <= 16; f++) {
+            long k = _round(each_ * f * 1.0 / s)
+            if k >= 1 && _away(each_ * f - k * s) <= f { return f as long, k - 1 }
+        }
+    }
+    return hits, tie
+}
+
+// Whether a cell of that would sound just when those do.
+_bakes_back(r: Row, i: int, j: int, step: long, hits: long, tie: long) -> bool {
+    s = r.s * 1.0
+    long held = tie
+    if held > r.steps - 1 - step { held = r.steps - 1 - step }
+    span = (1.0 + held) * s / hits
+    gate = math.max_float(span * 0.5, span - GAP)
+    long at = _next(r, i, j)
+    n = 0
+    for (k = 0; k < hits; k++) {
+        long when_ = _round(r.hits[i].start + k * span)
+        if when_ >= r.s * r.steps { break }
+        if at >= 0 && when_ * 1.0 > at - GAP - math.min_float(GAP * 1.0, gate) + 0.5 { break }
+        if i + n >= j { return false }
+        if r.hits[i + n].start != when_ { return false }
+        n = n + 1
+    }
+    if n != j - i { return false }
+    if j < r.hits.len { return _step_at(r, r.hits[j].start) > step + tie }
+    return true
+}
+
+_by_start(ns: Note[]) -> Note[] {
+    Note[] out = []
+    for n in ns {
+        k = out.len
+        q = n
+        out.push(q)
+        while k > 0 {
+            if out[k - 1].start < n.start || out[k - 1].start == n.start && out[k - 1].length <= n.length { break }
+            out[k] = out[k - 1]
+            k = k - 1
+        }
+        out[k] = n
+    }
+    return out
+}
+
+// A row's cells from its notes: each hit is of the step it is nearest, off by the difference.
+_read_row(g: Grid, key: int, ns: Note[]) -> Cell[] {
+    Cell[] out = []
+    long s = model.step_ticks(g)
+    Note[] mine = []
+    for n in ns { if n.pitch == key && n.start < model.grid_length(g) { mine.push(n) } }
+    r = Row { hits: _by_start(mine), s: s, steps: g.steps }
+    long held = -1
+    i = 0
+    while i < r.hits.len {
+        lead = r.hits[i]
+        long step = _step_at(r, lead.start)
+        if step > g.steps - 1 { step = g.steps - 1 }
+        if step < 0 { step = 0 }
+        to = 0
+        long hits = 1
+        long tie = 0
+        for (cut = 0; cut < 2 && to == 0; cut++) {
+            for (j = _run_end(r, i, cut == 0); j >= i + 2 && to == 0; j--) {
+                a, b = _resolved(r, i, j, step, true)
+                if _bakes_back(r, i, j, step, a, b) { to = j  hits = a  tie = b }
+            }
+        }
+        if to == 0 {
+            to = i + 1
+            a, b = _resolved(r, i, to, step, true)
+            if a > 1 { if !_bakes_back(r, i, to, step, a, b) { a, b = _resolved(r, i, to, step, false) } }
+            hits = a
+            tie = b
+        }
+        i = to
+        if step <= held { continue }
+        if tie > g.steps - 1 - step { tie = g.steps - 1 - step }
+        if tie > 63 { tie = 63 }
+        // A tick is coarser than a hundredth: the one of three that lands on it.
+        push_ = _swing_of(g, step as int)
+        measured = _round((lead.start - step * s) * 100.0 / s) as int - push_
+        offset = measured
+        for near in [measured + 1, measured - 1, measured] {
+            by = math.max_int(-49, math.min_int(49, near + push_))
+            if _round(math.max_float(0.0, step * s * 1.0 + by * s / 100.0)) == lead.start { offset = near }
+        }
+        c = _cell(key, step as int)
+        c = _with(c, VELOCITY, lead.velocity)
+        c = _with(c, OFFSET, offset)
+        c = _with(c, REPEAT, hits as int)
+        c = _with(c, TIE, tie as int)
+        out.push(c)
+        held = step + tie
+    }
+    return out
+}
+
+// The grid of some notes. What is on no row, past its end or on a step that is had is not in it.
+derived(ns: Note[], rate: int, steps: int, swing: float, pitches: bool) -> Grid {
+    g = new_grid(pitches)
+    g.rate = rate
+    g.steps = math.max_int(1, math.min_int(LONGEST, steps))
+    g.swing = swing
+    int[] had = []
+    for (k = 0; k < 128; k++) { had.push(0) }
+    for n in ns { if n.pitch >= 0 && n.pitch < 128 { had[n.pitch] = 1 } }
+    for (k = 0; k < 128; k++) { if had[k] == 1 && is_row(g, k) { for c in _read_row(g, k, ns) { g.cells.push(c) } } }
+    return g
+}
+// By sixteenths, of the fewest steps on offer that a clip as long as that has.
+from_notes(ns: Note[], length: long, pitches: bool) -> Grid {
+    long need = (length + PPQ / 4 - 1) / (PPQ / 4)
+    steps = LONGEST
+    if need < LONGEST { steps = need as int }
+    for (i = COUNTS.len - 1; i >= 0; i--) { if COUNTS[i] >= need { steps = COUNTS[i] } }
+    return derived(ns, SIXTEENTH, steps, 0.0, pitches)
+}
+
+_same_row(a: Note[], b: Note[], key: int) -> bool {
+    Note[] x = []
+    Note[] y = []
+    for n in a { if n.pitch == key { q = n  q.pitch = n.velocity  x.push(q) } }
+    for n in b { if n.pitch == key { q = n  q.pitch = n.velocity  y.push(q) } }
+    if x.len != y.len { return false }
+    // By start, how loud and how long.
+    u = _finished(x)
+    v = _finished(y)
+    for (i = 0; i < u.len; i++) { if u[i].start != v[i].start || u[i].length != v[i].length || u[i].pitch != v[i].pitch { return false } }
+    return true
+}
+// After its notes were edited: the rows where they are not as they were, read again.
+reread(g: Grid, old: Note[], new: Note[]) -> Grid {
+    q = model.copy_grid(g)
+    Cell[] out = []
+    for (k = 0; k < 128; k++) {
+        if !is_row(g, k) { continue }
+        if _same_row(old, new, k) { for c in g.cells { if c.key == k { out.push(c) } }  continue }
+        for c in _read_row(g, k, new) { out.push(c) }
+    }
+    q.cells = out
+    return q
+}
+
+// ── Whether it may be ──────────────────────────────────────────────────────
+
+_rising(g: Grid, those: int[]) -> bool {
+    for (i = 0; i < those.len; i++) { if !is_row(g, those[i]) { return false }  if i > 0 { if those[i] <= those[i - 1] { return false } } }
+    return true
+}
+// Why it may not, or "". One of no steps is none.
+fault(g: Grid) -> string {
+    if g.steps == 0 { return "" }
+    if g.steps < 0 || g.steps > LONGEST || g.rate < 0 || g.rate >= RATES.len { return "a pattern has 1 to ${LONGEST} steps" }
+    if !(g.swing >= 0.0 && g.swing <= 1.0) { return "swing is from none to all" }
+    if !_rising(g, g.muted) || !_rising(g, g.soloed) { return "a row that is not one of the pattern's" }
+    for (i = 0; i < g.cells.len; i++) {
+        c = g.cells[i]
+        if !is_row(g, c.key) || c.step < 0 || c.step >= g.steps { return "a step outside the pattern" }
+        for (lane = 0; lane < LANES.len; lane++) { v = value_of(c, lane)  if v < LOWS[lane] || v > HIGHS[lane] { return "a step's ${LANES[lane]} is ${LOWS[lane]} to ${HIGHS[lane]}" } }
+        if i > 0 { b = g.cells[i - 1]  if b.key > c.key || b.key == c.key && b.step >= c.step { return "a pattern's steps are in order" } }
+    }
+    return ""
+}
