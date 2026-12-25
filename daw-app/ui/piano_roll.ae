@@ -20,6 +20,7 @@ import ui.clip_sound (clip_sound)
 import ui.icons
 import ui.loop_view (loop_bar, loop_foot)
 import ui.shape_rack (shape_shown, shape_tools, curve_layer)
+import ui.step_view (shows_steps, step_view)
 import ui.studio
 import ui.studio (Studio)
 import ui.tokens
@@ -51,6 +52,7 @@ piano_roll(_ctx: ptr, st: *Studio) {
     }
     m = p.tracks[i].midi[j]
     hex = model.track_color(p.tracks[i].color)
+    if shows_steps(st, m) { step_view(_ctx, st, p.tracks[i], m, hex)  return }
     for (k = 0; k < 5; k++) {
         name = TOOLS[k]
         text_button(_ctx, TOOL_X[k], 6.0, 50.0, 14.0, name, 9.75, false, name) callback { studio.note_tool(st, name) }
@@ -77,6 +79,7 @@ piano_roll(_ctx: ptr, st: *Studio) {
 // As much of it as is edited: one that goes round, to the end of its notes and its loop and a
 // bar more if it is as long as that.
 _shown(st: *Studio, m: MidiClip) -> long {
+    if m.grid.steps > 0 { return model.grid_length(m.grid) }
     if !m.rounds.on { return m.length }
     long bar = model.ticks_per_bar(st.doc.project)
     long end = m.rounds.end
@@ -172,7 +175,10 @@ _grid(_ctx: ptr, st: *Studio, m: MidiClip, scale: float, h: float, hex: int) {
         tint(_ctx, GRID_X + m.rounds.end * scale, 0.0, math.max_float(0.0, w - GRID_X - m.rounds.end * scale), h, 0x000000, 0.35)
     }
     at = (studio.playhead(st) - m.start) * 1.0
-    if at < m.length { at = model.tick_in_round(m.rounds, at, m.length) }
+    if at < m.length {
+        at = model.tick_in_round(m.rounds, at, m.length)
+        if m.grid.steps > 0 { long round_ = model.grid_length(m.grid)  at = (at as long % round_) * 1.0 }
+    }
     x = GRID_X + at * scale
     if x >= GRID_X && x < w { tint(_ctx, x, 0.0, 1.0, h, tokens.WHITE, 0.7) }
 }

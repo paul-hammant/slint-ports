@@ -1,0 +1,387 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// step_view.ae: a clip that is played by steps, edited so: a row for each pad of its drum
+// rack, or for each pitch, whose steps are switched on and off, or have how hard, how late, how
+// often and how long they are pulled up and down.
+
+exports ( shows_steps, show_roll, step_view, convert )
+
+import core.command (SetGrid)
+import core.devices
+import core.model
+import core.model (Project, Track, MidiClip, Grid, Cell)
+import core.steps
+import core.taper
+import scenekit.menu
+import scenekit.menu (MenuItem)
+import scenekit.paint
+import scenekit.scene
+import scenekit.scene (element, clipped, within, text_at, text_in, text_elided, path_icon, tint, wash, bordered, faded, touch_area,
+    clicked, dragged, scrolled, hovering, width_of, height_of)
+import std.math
+import engine.desk
+import ui.icons
+import ui.studio
+import ui.studio (Studio)
+import ui.tokens
+import ui.widgets (text_button, tip)
+
+const COL_X: float = 136.5
+const COL: float = 25.5              // a step's, at the widest
+const BETWEEN: float = 2.5
+const ROW_Y: float = 55.0
+const ROW: float = 22.0
+const CELL_H: float = 19.5
+const FOOT_H: float = 40.0
+const REACH: float = 150.0           // how far up a lane's least is from its most
+const FLASH: float = 0.23            // seconds, of a step that is hit
+const TABS[] = ["Steps", "Velocity", "Offset", "Repeat", "Tie"]
+const TAB_X[] = [150.0, 208.0, 276.0, 336.0, 400.0]
+const FOLLOW: string = "M3 3.5V5.5M3 7V9M3 10.5V12.5M6 8H13M10 5L13 8L10 11"
+
+_now(st: *Studio, clip: long) -> Grid {
+    i, j = model.find_midi(st.doc.project, clip)
+    if i < 0 { return Grid { steps: 0 } }
+    return st.doc.project.tracks[i].midi[j].grid
+}
+_sets(st: *Studio, clip: long, g: Grid) { studio.run(st, SetGrid { clip: clip, grid: g }) }
+_once(st: *Studio, clip: long, g: Grid) { studio.end_gesture(st)  _sets(st, clip, g)  studio.end_gesture(st) }
+
+// The steps of a clip are shown, rather than its notes. One that is opened, or that comes to
+// be of steps, is shown by them, from its first page and its highest pitch.
+shows_steps(st: *Studio, m: MidiClip) -> bool {
+    v = st.stepping
+    if m.grid.steps == 0 { v.clip = 0  return false }
+    if v.clip != m.id {
+        v.clip = m.id
+        v.roll = false
+        v.lane = 0
+        v.page = 0
+        v.played = -1
+        v.dragging = false
+        v.scroll = 0.0
+        if m.grid.pitches {
+            top = 72
+            if m.grid.cells.len > 0 { top = math.min_int(127, m.grid.cells[m.grid.cells.len - 1].key + 2) }
+            v.scroll = (127 - top) * ROW
+        }
+    }
+    return !v.roll
+}
+show_roll(st: *Studio, on: bool) { st.stepping.roll = on  studio.changed(st) }
+
+// Of notes to steps, or of steps to notes.
+convert(st: *Studio, clip: long) {
+    p = st.doc.project
+    i, j = model.find_midi(p, clip)
+    if i < 0 { return }
+    m = p.tracks[i].midi[j]
+    if m.grid.steps > 0 { _once(st, clip, Grid { steps: 0 })  return }
+    g = steps.from_notes(m.notes, m.length, !studio.has_rack(p.tracks[i]))
+    long end = model.grid_length(g)
+    if m.length > end { studio.say(st, "Too long for a step pattern: ${steps.LONGEST} steps at most")  studio.changed(st)  return }
+    for n in m.notes { if n.start >= end { studio.say(st, "Notes past the clip's end: lengthen the clip first")  studio.changed(st)  return } }
+    _once(st, clip, g)
+}
+
+// ── Where things are ───────────────────────────────────────────────────────
+
+struct Place { cols: int  pages: int  first: int  pitch: float  cell_w: float  rows: int  tall: float }
+
+_place(st: *Studio, g: Grid, w: float, h: float) -> Place {
+    v = st.stepping
+    cols = 16
+    if w - 155.0 >= 20.5 * 32.0 { cols = 32 }
+    pages = (g.steps + cols - 1) / cols
+    if v.page > pages - 1 { v.page = pages - 1 }
+    pitch = math.max_float(6.0, math.min_float(COL, (w - COL_X - 8.0) / cols))
+    rows = steps.row_count(g)
+    tall = math.max_float(0.0, h - ROW_Y - FOOT_H)
+    most = math.max_float(0.0, rows * ROW - tall + 4.0)
+    if v.scroll > most { v.scroll = most }
+    if v.scroll < 0.0 { v.scroll = 0.0 }
+    return Place { cols: cols, pages: pages, first: v.page * cols, pitch: pitch, cell_w: math.max_float(3.0, pitch - BETWEEN), rows: rows, tall: tall }
+}
+_key(g: Grid, row: int) -> int { if g.pitches { return 127 - row } return steps.FIRST_PAD + row }
+
+_name(st: *Studio, t: Track, g: Grid, key: int) -> string {
+    if g.pitches { return "${taper.key_text(key % 12, false)}${key / 12 - 1}" }
+    pad = key - steps.FIRST_PAD
+    if studio.has_rack(t) {
+        i = model.sample_in(t.devices[0], pad * devices.LAYERS)
+        if i >= 0 { return t.devices[0].samples[i].name }
+    }
+    return "Pad ${pad + 1}"
+}
+
+// The step that is playing, -1 for none, and how far into its flash that is, 1 when over.
+_playing(st: *Studio, m: MidiClip) -> (int, float) {
+    long at = studio.playhead(st) - m.start
+    if !desk.is_playing(st.desk) || at < 0 || at >= m.length { return -1, 1.0 }
+    long s = model.step_ticks(m.grid)
+    long inside = at % model.grid_length(m.grid)
+    into = model.seconds_between(st.doc.project, m.start + at - inside % s, m.start + at) / FLASH
+    return (inside / s) as int, math.min_float(1.0, into)
+}
+
+// ── What is there ──────────────────────────────────────────────────────────
+
+step_view(_ctx: ptr, st: *Studio, t: Track, m: MidiClip, hex: int) {
+    w = width_of(_ctx)
+    h = height_of(_ctx)
+    v = st.stepping
+    g = m.grid
+    now, flash = _playing(st, m)
+    at = _place(st, g, w, h)
+    // The page turns with the playhead when that comes to another, and not till then.
+    if now >= 0 && now / at.cols != v.played {
+        v.played = now / at.cols
+        if !v.stays { v.page = v.played  at = _place(st, g, w, h) }
+    }
+    if now < 0 { v.played = -1 }
+    tint(_ctx, 0.0, 26.5, w, 0.5, tokens.SEPARATOR, 1.0)
+    every = 1
+    if at.pitch < 18.0 { every = math.max_int(1, (model.PPQ / model.step_ticks(g)) as int) }
+    for (c = 0; c < at.cols; c = c + every) {
+        s = at.first + c
+        ink = 0x6b6c70
+        if s < g.steps && s * model.step_ticks(g) % model.PPQ == 0 { ink = 0xe5e5e8 }
+        element(_ctx, COL_X + c * at.pitch, 39.0, at.cell_w, 14.0) { text_in("${s + 1}", 8.5, paint.BOLD, paint.CENTER, ink) }
+    }
+    clipped(_ctx, 0.0, ROW_Y, w, at.tall) callback |box: ptr| {
+        first = (v.scroll / ROW) as int
+        last = math.min_int(at.rows - 1, ((v.scroll + at.tall) / ROW) as int)
+        within(box) {
+            _pointer(st, m, at, w)
+            for (r = first; r <= last; r++) {
+                y = r * ROW - v.scroll
+                key = _key(g, r)
+                _row(st, m, _name(st, t, g, key), r, key, y)
+                _cells(st, g, key, y, at)
+                if now >= at.first && now < at.first + at.cols { _played(g, key, now, flash, v.lane == 0, COL_X + (now - at.first) * at.pitch, y, at.cell_w) }
+            }
+        }
+    }
+    element(_ctx, 0.0, h - FOOT_H, w, FOOT_H) { _foot(st, m, hex) }
+    _tools(_ctx, st, m, w, at)          // last: its tips are over the rest
+}
+
+_row(_ctx: ptr, st: *Studio, m: MidiClip, name: string, row: int, key: int, y: float) {
+    g = m.grid
+    heard = steps.audible(g, key)
+    bar = 0x3c3d43
+    ink = 0x4a4b50
+    if heard { bar = 0x63656c  ink = 0x8e8f93 }
+    wash(_ctx, 0.5, y + 2.25, 3.0, 15.0, 1.5, bar, 1.0)
+    n = row + 1
+    if g.pitches { n = key }
+    text_at(_ctx, 11.0, y + CELL_H / 2.0, "${n}", 9.0, paint.REGULAR, 0x6c6e74)
+    text_elided(_ctx, 28.0, y + CELL_H / 2.0, 62.0, name, 9.5, paint.BOLD, ink)
+    _flag(_ctx, st, m, key, y, "M", 95.0, "Mute row ${key}", steps.is_in(g.muted, key), 0x1253ff, 0xffffff, false)
+    _flag(_ctx, st, m, key, y, "S", 112.0, "Solo row ${key}", steps.is_in(g.soloed, key), 0xf1f607, 0x1a1b1e | tokens.KEEP, true)
+}
+_flag(_ctx: ptr, st: *Studio, m: MidiClip, key: int, y: float, text: string, x: float, label: string, on: bool, lit: int, ink: int, solo: bool) {
+    element(_ctx, x, y + 3.75, 12.0, 12.0) {
+        if on { wash(0.0, 0.0, 12.0, 12.0, 2.5, lit, 1.0) } else { wash(0.0, 0.0, 12.0, 12.0, 2.5, 0x232426, 1.0) }
+        over = 0x63656c
+        if on { over = ink }
+        text_in(text, 7.0, paint.BOLD, paint.CENTER, over)
+        touch_area(label) { clicked() callback { _once(st, m.id, steps.with_flag(m.grid, key, solo)) } }
+    }
+}
+
+// The row's steps, and over them those that sound, each as long as it is held for.
+_cells(_ctx: ptr, st: *Studio, g: Grid, key: int, y: float, at: Place) {
+    lane = st.stepping.lane
+    for (c = 0; c < at.cols; c++) {
+        fill = 0x212225
+        if at.first + c < g.steps && lane == 0 { fill = 0x28292c }
+        wash(_ctx, COL_X + c * at.pitch, y, at.cell_w, CELL_H, 3.0, fill, 1.0)
+    }
+    box = _ctx
+    if !steps.audible(g, key) { box = faded(_ctx, 0.45) }
+    for c in steps.sounding(g, key) {
+        a = math.max_int(c.step, at.first)
+        b = math.min_int(c.step + c.tie, at.first + at.cols - 1)
+        if a > b { continue }
+        x = COL_X + (a - at.first) * at.pitch
+        w = at.cell_w + (b - a) * at.pitch
+        fill = 0x353639
+        if lane == 1 || lane == 2 { fill = 0x28292c }
+        wash(box, x, y, w, CELL_H, 3.0, fill, 1.0)
+        if lane == 1 { tall = CELL_H * c.velocity / 127.0  wash(box, x, y + CELL_H - tall, w, tall, 3.0, 0x5a5b5f, 1.0) }
+        if lane == 2 { wash(box, x + at.cell_w * (steps.played_offset(g, c) + 49.0) / 98.0 - 1.0, y + 4.0, 2.0, CELL_H - 8.0, 1.0, 0x9a9ba0, 1.0) }
+        if lane == 3 { for (k = 1; k < c.repeat; k++) { tint(box, x + k * at.cell_w / c.repeat, y, 1.0, CELL_H, 0x1a1b1e, 1.0) } }
+        if lane == 4 { path_icon(box, icons.CHEVRON_RIGHT, x + w - 13.0, y + 4.75, 10.0, 1.6, 0xe5e5e8) }
+        v = st.stepping
+        if v.dragging && lane > 0 && v.key == key && v.step == c.step {
+            i = steps.find(g, key, c.step)
+            element(box, x, y, w, CELL_H) { text_in(steps.lane_text(lane - 1, steps.value_of(g.cells[i], lane - 1)), 8.5, paint.BOLD, paint.CENTER, tokens.WHITE) }
+        }
+    }
+}
+
+// The step that is playing has a ring, and one that it hits a flash.
+_played(_ctx: ptr, g: Grid, key: int, now: int, flash: float, lit: bool, x: float, y: float, w: float) {
+    bordered(_ctx, x, y, w, CELL_H, 3.0, 1.0, tokens.WHITE, 0.9)
+    if !lit || flash >= 1.0 || steps.find(g, key, now) < 0 { return }
+    ease = 1.0 - (1.0 - flash) * (1.0 - flash)
+    wash(_ctx, x, y, w, CELL_H, 3.0, tokens.WHITE, 0.18 * (1.0 - flash))
+    bordered(_ctx, x - 2.5 * ease, y - 2.5 * ease, w + 5.0 * ease, CELL_H + 5.0 * ease, 3.0 + 2.5 * ease, 1.0, tokens.WHITE, 0.4 * (1.0 - ease))
+}
+
+// ── The pointer ────────────────────────────────────────────────────────────
+
+_pointer(_ctx: ptr, st: *Studio, m: MidiClip, at: Place, w: float) {
+    v = st.stepping
+    turn = |dy: float| { v.scroll = v.scroll + dy * ROW  studio.changed(st) }
+    element(_ctx, 0.0, 0.0, w, at.tall) { touch_area("Step rows") { scrolled() callback |_dx: float, dy: float| { call(turn, dy) } } }
+    element(_ctx, COL_X, 0.0, at.cols * at.pitch, at.tall) {
+        touch_area("Step grid") {
+            scrolled() callback |_dx: float, dy: float| { call(turn, dy) }
+            dragged() callback |phase: int, x: float, y: float| {
+                row = math.floor((y + v.scroll) / ROW) as int
+                col = math.floor(x / at.pitch) as int
+                step = at.first + col
+                there = row >= 0 && row < at.rows && col >= 0 && col < at.cols && step < m.grid.steps && y >= 0.0 && y < at.tall
+                if phase == scene.DRAG_START { if there { _press(st, m, _key(m.grid, row), step, x, y) }  return }
+                if !v.dragging { return }
+                if v.lane > 0 && v.on { _pull(st, m, at, x, y) } else if there { _paint(st, m.id, _key(m.grid, row), step) }
+                if phase == scene.DRAG_END { v.dragging = false  studio.end_gesture(st)  studio.changed(st) }
+            }
+        }
+    }
+}
+
+// On a step that sounds, in a lane, its value is taken hold of; or else steps are switched, all
+// as the first was. What another is held over is that one's.
+_press(st: *Studio, m: MidiClip, key: int, step: int, x: float, y: float) {
+    v = st.stepping
+    studio.end_gesture(st)
+    v.dragging = true
+    v.on = false
+    v.key = key
+    v.step = step
+    for c in steps.sounding(m.grid, key) {
+        if step < c.step || step > c.step + c.tie { continue }
+        if v.lane > 0 { v.on = true  v.step = c.step  v.x = x  v.y = y  studio.changed(st)  return }
+        if step != c.step { return }
+    }
+    if v.lane > 0 { v.step = -1 }
+    v.puts = steps.find(m.grid, key, step) < 0
+    _sets(st, m.id, steps.toggled(m.grid, key, step))
+}
+_paint(st: *Studio, clip: long, key: int, step: int) {
+    v = st.stepping
+    g = _now(st, clip)
+    if (steps.find(g, key, step) >= 0) == v.puts || (v.puts && steps.covered(g, key, step)) { return }
+    _sets(st, clip, steps.toggled(g, key, step))
+}
+// `m` is the clip as it was when it was taken hold of.
+_pull(st: *Studio, m: MidiClip, at: Place, x: float, y: float) {
+    v = st.stepping
+    lane = v.lane - 1
+    i = steps.find(m.grid, v.key, v.step)
+    if i < 0 { return }
+    by = (v.y - y) / REACH * (steps.lane_high(lane) - steps.lane_low(lane))
+    if lane == steps.TIE { by = (x - v.x) / at.pitch }
+    _sets(st, m.id, steps.with_lane(m.grid, v.key, v.step, lane, steps.value_of(m.grid.cells[i], lane) + math.floor(by + 0.5) as int))
+}
+
+// ── Along the top, and at the foot ─────────────────────────────────────────
+
+_tools(_ctx: ptr, st: *Studio, m: MidiClip, w: float, at: Place) {
+    v = st.stepping
+    g = m.grid
+    may = g.steps * 2 <= steps.MOST_STEPS
+    double_tip = "Pattern already at max length"
+    if may { double_tip = "Double the pattern (up to ${steps.MOST_STEPS} steps)" }
+    text_button(faded(_ctx, _dim(may)), 7.0, 6.0, 34.0, 14.0, "Double", 9.75, false, "Double steps") callback { if may { _once(st, m.id, steps.doubled(g)) } }
+    text_button(faded(_ctx, _dim(g.cells.len > 0)), 46.0, 6.0, 28.0, 14.0, "Clear", 9.75, false, "Clear steps") callback { if g.cells.len > 0 { _once(st, m.id, steps.cleared(g)) } }
+    for (i = 0; i < TABS.len; i++) { _tab(_ctx, st, i) }
+    tabs = math.max_int(2, at.pages)
+    paged = at.pages > 1
+    x = w - 23.4 - (tabs - 1) * 36.6
+    element(_ctx, x - 50.0, 0.0, 27.3, 27.0) {
+        ink = 0x303236
+        if paged { ink = 0xe5e5e8  if v.stays { ink = 0x63656d } }
+        path_icon(FOLLOW, 3.4, 3.25, 20.5, 1.4, ink)
+        touch_area("Follow playhead") { clicked() callback { if paged { v.stays = !v.stays  studio.changed(st) } } }
+    }
+    for (i = 0; i < tabs; i++) { _page(_ctx, st, i, x + i * 36.6 - 11.5, i < at.pages, paged) }
+    tip(_ctx, "Double steps", double_tip, w)
+    tip(_ctx, "Clear steps", "Clear all cells", w)
+    tip(_ctx, "Follow playhead", "Follow playhead", w)
+    tip(_ctx, "Lane Steps", "Switch steps on and off", w)
+    for (i = 1; i < TABS.len; i++) { tip(_ctx, "Lane ${TABS[i]}", steps.lane_tip(i - 1), w) }
+}
+_dim(on: bool) -> float { if on { return 1.0 } return 0.5 }
+_tab(_ctx: ptr, st: *Studio, i: int) {
+    label = "Lane ${TABS[i]}"
+    w = paint.text_width(TABS[i], 10.2) + 26.7
+    element(_ctx, TAB_X[i] - 13.35, 3.0, w, 21.0) {
+        ink = 0xd0d0d1
+        if st.stepping.lane == i { wash(0.0, 0.0, w, 21.0, 10.5, tokens.ACCENT, 1.0)  ink = tokens.WHITE } else if hovering(label) { ink = tokens.WHITE }
+        text_in(TABS[i], 10.2, paint.BOLD, paint.CENTER, ink)
+        touch_area(label) { clicked() callback { st.stepping.lane = i  studio.changed(st) } }
+    }
+}
+_page(_ctx: ptr, st: *Studio, i: int, x: float, there: bool, paged: bool) {
+    label = "Steps page ${i + 1}"
+    element(_ctx, x, 3.0, 23.0, 21.0) {
+        ink = 0x303236
+        if paged {
+            ink = 0x4a4b50
+            if there { ink = 0xa6a8ad }
+            if i == st.stepping.page { wash(0.0, 0.0, 23.0, 21.0, 10.5, tokens.ACCENT, 1.0)  ink = tokens.WHITE } else if there && hovering(label) { wash(0.0, 0.0, 23.0, 21.0, 10.5, tokens.WHITE, 0.05)  ink = tokens.WHITE }
+        }
+        text_in("${i + 1}", 10.2, paint.BOLD, paint.CENTER, ink)
+        touch_area(label) { clicked() callback { if there { st.stepping.page = i  studio.changed(st) } } }
+    }
+}
+
+_foot(_ctx: ptr, st: *Studio, m: MidiClip, hex: int) {
+    p = st.doc.project
+    g = m.grid
+    long beat = model.ticks_per_beat(p)
+    tint(_ctx, 0.0, 0.0, width_of(_ctx), 0.5, tokens.SEPARATOR, 1.0)
+    text_at(_ctx, 13.5, 11.0, "Clip", 10.0, paint.BOLD, tokens.BRIGHT)
+    _pair(_ctx, 13.5, "Start", taper.bar_text(m.start, beat, p.sig_num), 29.0, hex)
+    _pair(_ctx, 86.0, "End", taper.bar_text(m.start + m.length, beat, p.sig_num), 24.0, hex)
+    text_at(_ctx, 174.0, 11.0, "Sequence", 10.0, paint.BOLD, tokens.BRIGHT)
+    _pair(_ctx, 174.0, "Length", "${g.steps}", 37.5, hex)
+    _pair(_ctx, 240.0, "Rate", steps.rate_text(g.rate), 26.5, hex)
+    _pair(_ctx, 309.0, "Swing", "${math.floor(g.swing * 100.0 + 0.5) as int}%", 33.5, hex)
+    _opens(_ctx, 174.0, 60.0, "Sequence length") callback |x: float, y: float| {
+        MenuItem[] items = []
+        for (i = 0; i < steps.COUNTS.len; i++) { items.push(menu.item(i, "${steps.COUNTS[i]}", "", steps.COUNTS[i] == g.steps)) }
+        studio.open_menu(st, items, x, y) callback |i: int| { _once(st, m.id, steps.resized(g, steps.COUNTS[i])) }
+    }
+    _opens(_ctx, 240.0, 60.0, "Sequence rate") callback |x: float, y: float| {
+        MenuItem[] items = []
+        for (i = 0; i < steps.RATES.len; i++) { items.push(menu.item(i, steps.rate_text(i), "", i == g.rate)) }
+        studio.open_menu(st, items, x, y) callback |i: int| { _once(st, m.id, steps.with_rate(g, i)) }
+    }
+    element(_ctx, 309.0, 18.0, 66.0, 18.0) {
+        touch_area("Sequence swing") {
+            dragged() callback |phase: int, x: float, y: float| {
+                if phase == scene.DRAG_START { st.grab_x = x - y  studio.end_gesture(st)  return }
+                v = g.swing + (x - y - st.grab_x) / REACH
+                _sets(st, m.id, steps.with_swing(g, math.floor(v * 100.0 + 0.5) / 100.0))
+                if phase == scene.DRAG_END { studio.end_gesture(st) }
+            }
+        }
+    }
+}
+_opens(_ctx: ptr, x: float, w: float, label: string, open: @keep fn) {
+    element(_ctx, x, 18.0, w, 18.0) {
+        mx, my = menu.window_xy(0.0, 18.0)
+        touch_area(label) { clicked() callback { call(open, mx, my) } }
+    }
+}
+_pair(_ctx: ptr, x: float, name: string, value: string, gap: float, hex: int) {
+    text_at(_ctx, x, 27.0, name, 9.75, paint.REGULAR, 0x8a8b90)
+    text_at(_ctx, x + gap, 27.0, value, 10.0, paint.BOLD, hex)
+}

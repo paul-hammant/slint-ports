@@ -2023,6 +2023,98 @@ main() {
             spec.assert_eq_long(p.tracks[1].midi[0].length, 3840 * 4, "and as long as it was")
         }
     }
+    spec.describe(fw, "the step sequencer") {
+        spec.it("is what a new clip on a drum rack has: its steps are switched, all alike in one stroke") callback {
+            st = fresh()
+            g = show_bottom(st)
+            p = st.doc.project
+            studio.select_track(st, 2)
+            studio.add_device(st, devices.find("drum-rack"))
+            studio.add_midi_clip(st, 2, 0)
+            spec.assert_true(p.tracks[1].midi[0].grid.steps == 16 && shows(g, "Pad 1") && shows(g, "Sequence"), "sixteen of them")
+            x, y, _w, _h = touch_box(g, "Step grid")
+            at = x + 1.0
+            pointer_down(g, at + 5.0, y + 5.0)
+            pointer_move(g, at + 5.0 + 25.5 * 2.0, y + 5.0)
+            pointer_move(g, at + 5.0 + 25.5 * 2.0, y + 5.0 + 22.0)
+            pointer_up(g, at + 5.0 + 25.5 * 2.0, y + 5.0 + 22.0)
+            m = p.tracks[1].midi[0]
+            spec.assert_true(m.grid.cells.len == 3 && m.notes.len == 3 && m.notes[0].pitch == 36, "two of the first pad and one of the second")
+            spec.assert_str_eq(document.undo_label(st.doc), "Edit Step Sequencer", "one step")
+            pointer_down(g, at + 5.0, y + 5.0)
+            pointer_up(g, at + 5.0, y + 5.0)
+            spec.assert_eq(p.tracks[1].midi[0].grid.cells.len, 2, "off again")
+            studio.undo(st)
+            studio.undo(st)
+            spec.assert_eq(p.tracks[1].midi[0].grid.cells.len, 0, "and undone in two")
+        }
+        spec.it("has a lane for each thing of a step, that is pulled, and silences rows") callback {
+            st = fresh()
+            g = show_bottom(st)
+            p = st.doc.project
+            studio.select_track(st, 2)
+            studio.add_device(st, devices.find("drum-rack"))
+            studio.add_midi_clip(st, 2, 0)
+            x, y, _w, _h = touch_box(g, "Step grid")
+            at = x + 6.0
+            pointer_down(g, at, y + 5.0)
+            pointer_up(g, at, y + 5.0)
+            press(g, "Lane Repeat")
+            pointer_down(g, at, y + 5.0)
+            pointer_move(g, at, y + 5.0 - 30.0)
+            spec.assert_true(shows(g, "4"), "said while it is pulled")
+            pointer_up(g, at, y + 5.0 - 30.0)
+            spec.assert_true(p.tracks[1].midi[0].grid.cells[0].repeat == 4 && p.tracks[1].midi[0].notes.len == 4, "four hits in it")
+            press(g, "Lane Tie")
+            pointer_down(g, at, y + 5.0)
+            pointer_move(g, at + 51.0, y + 5.0)
+            pointer_up(g, at + 51.0, y + 5.0)
+            spec.assert_eq(p.tracks[1].midi[0].grid.cells[0].tie, 2, "held for two more")
+            press(g, "Mute row 36")
+            ns, _once = model.played_notes(p.tracks[1].midi[0])
+            spec.assert_true(ns.len == 0 && p.tracks[1].midi[0].notes.len == 4, "not heard")
+            press(g, "Double steps")
+            spec.assert_true(p.tracks[1].midi[0].grid.steps == 32 && p.tracks[1].midi[0].grid.cells.len == 2, "twice over")
+            press(g, "Double steps")
+            press(g, "Double steps")
+            spec.assert_eq(p.tracks[1].midi[0].grid.steps, 64, "and no more than 64")
+            press(g, "Steps page 2")
+            spec.assert_true(shows(g, "33") || shows(g, "17"), "the rest are on another page")
+            press(g, "Clear steps")
+            spec.assert_eq(p.tracks[1].midi[0].notes.len, 0, "none")
+            m = show_menu(st)
+            press(g, "Sequence length")
+            press(m, "Menu 12")
+            press(g, "Sequence rate")
+            press(m, "Menu 1/8T")
+            drag_to(g, "Sequence swing", 75.0, 0.0)
+            q = p.tracks[1].midi[0].grid
+            spec.assert_true(q.steps == 12 && q.rate == 6 && q.swing == 0.5, "its numbers")
+        }
+        spec.it("has the genre's grooves at its left, and the clip's notes when they are asked for") callback {
+            st = fresh()
+            g = show_bottom(st)
+            m = show_menu(st)
+            t = show_timeline(st)
+            p = st.doc.project
+            studio.select_track(st, 2)
+            studio.add_device(st, devices.find("drum-rack"))
+            studio.add_midi_clip(st, 2, 0)
+            spec.assert_true(!has_touch(g, "Pattern type") && !has_touch(g, "Clip's Shape"), "no other kinds, and no shape")
+            press(g, "Create patterns")
+            spec.assert_true(shows(g, "Four on the floor") && p.tracks[1].midi[0].grid.cells.len > 8, "one plays")
+            press(g, "Piano roll tab")
+            spec.assert_true(has_touch(g, "Note grid") && !has_touch(g, "Step grid") && !has_touch(g, "Clip loops"), "its notes")
+            press(g, "Sequencer tab")
+            spec.assert_true(has_touch(g, "Step grid"), "and its steps")
+            press_right(t, "Clip Pattern ${st.clip}")
+            press(m, "Menu Convert to notes")
+            spec.assert_true(p.tracks[1].midi[0].grid.steps == 0 && has_touch(g, "Note grid") && !has_touch(g, "Sequencer tab"), "of notes")
+            press_right(t, "Clip Pattern ${st.clip}")
+            press(m, "Menu Convert to steps")
+            spec.assert_true(p.tracks[1].midi[0].grid.steps == 16 && has_touch(g, "Step grid"), "and of steps")
+        }
+    }
     spec.describe(fw, "a clip's patterns") {
         spec.it("are made, listed and played in place of its notes, and the notes had back") callback {
             st = fresh()

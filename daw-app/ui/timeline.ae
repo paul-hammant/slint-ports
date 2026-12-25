@@ -42,6 +42,7 @@ import ui.selection
 import ui.session
 import ui.sampling
 import ui.smart_fill (mark_drag, marked_range, fill_box, toggle_smart)
+import ui.step_view (convert)
 import ui.studio
 import ui.studio (Studio)
 import ui.tokens
@@ -625,7 +626,7 @@ _trim(st: *Studio, c: Clip, head: long, tail: long, phase: int) {
 
 _midi_edges(_ctx: ptr, st: *Studio, x: float, y: float, w: float, m: MidiClip) {
     if w < EDGE * 3.0 { return }
-    _corner(_ctx, st, x + w, y, m.id)
+    if m.grid.steps == 0 { _corner(_ctx, st, x + w, y, m.id) }
     _edge(_ctx, x + w - EDGE, y + CORNER, st.row_h - CORNER, "End of clip ${m.id}") callback |phase: int, dx: float| {
         if phase == scene.DRAG_START { return }
         long end = studio.snap_to(st, m.start + m.length + (dx / st.px_per_tick) as long)
@@ -819,7 +820,11 @@ _clip_menu(st: *Studio, id: long, disabled: bool, x: float, y: float) {
     if disabled { items.push(menu.item(2, "Enable", "0", false)) } else { items.push(menu.item(2, "Disable", "0", false)) }
     items.push(menu.item(9, "To the track above", "", false))
     items.push(menu.item(10, "To the track below", "", false))
-    if alone { g, _t = going_round.going(st.doc.project, id)  items.push(menu.item(14, "Goes round", "", g.rounds.on)) }
+    if alone {
+        g, turns = going_round.going(st.doc.project, id)
+        if turns { items.push(menu.item(14, "Goes round", "", g.rounds.on)) }
+        if ci < 0 { if turns { items.push(menu.item(15, "Convert to steps", "", false)) } else { items.push(menu.item(15, "Convert to notes", "", false)) } }
+    }
     items.push(menu.item(11, "Consolidate", "Ctrl+J", false))
     if alone { items.push(menu.item(12, "Bounce to a new track", "Ctrl+B", false))  items.push(menu.item(13, "Export audio…", "", false)) }
     if alone { if ci >= 0 { items.push(menu.item(4, "Send to Sampler", "", false)) } else { items.push(menu.item(5, "Export MIDI…", "", false)) } }
@@ -838,6 +843,7 @@ _clip_menu(st: *Studio, id: long, disabled: bool, x: float, y: float) {
         if i == 9 { selection.shift_track(st, -1) }
         if i == 10 { selection.shift_track(st, 1) }
         if i == 14 { toggle_loop(st, id) }
+        if i == 15 { convert(st, id) }
         if i == 11 { printing.consolidate(st) }
         if i == 12 { printing.bounce(st) }
         if i == 13 { printing.export_clip(st, id) }

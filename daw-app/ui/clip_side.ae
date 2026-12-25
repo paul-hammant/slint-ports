@@ -30,6 +30,7 @@ const EDGE: float = 10.5
 const WIDE: float = 234.0
 const FIELDS: float = 104.0
 const LIST: float = 129.0
+const LIST_DRUMS: float = 96.5     // that have no card, nor a type
 const ROW: float = 35.0
 const FOOT: float = 41.5             // the button's, under the list
 const PREVIEW: int = 96
@@ -61,22 +62,21 @@ clip_side(_ctx: ptr, st: *Studio, m: MidiClip, hex: int) {
             touch_area("Original notes") { clicked() callback { _does(st, m, "Load Original", composer.original(st.doc.project, m)) } }
         }
     }
+    drums = composer.is_drums(m)
     shaped = shape_shown(st, m)
-    wash(_ctx, EDGE, 71.0, WIDE, 25.0, 8.0, 0x212227, 1.0)
-    _side_tab(_ctx, EDGE + 5.0, "Patterns", !shaped) callback { show_shape(st, false) }
-    _side_tab(_ctx, EDGE + 119.5, "Shape", shaped) callback { show_shape(st, true) }
     c = m.composer
-    text_at(_ctx, 17.5, FIELDS + 8.5, "Type", 9.5, paint.REGULAR, 0x6c6e74)
-    _field(_ctx, 46.5, 63.0, library.PARTS[c.part], "Pattern type") callback |x: float, y: float| {
-        MenuItem[] items = []
-        for (i = 0; i < library.PARTS.len; i++) { items.push(menu.item(i, library.PARTS[i], "", i == c.part)) }
-        studio.open_menu(st, items, x, y) callback |i: int| { if i != c.part { _does(st, m, "Pattern Type Change", composer.typed(st.doc.project, m, i)) } }
-    }
-    text_at(_ctx, 117.5, FIELDS + 8.5, "Genre", 9.5, paint.REGULAR, 0x6c6e74)
-    _field(_ctx, 151.5, 89.5, library.GENRES[c.genre], "Pattern genre") callback |x: float, y: float| {
-        MenuItem[] items = []
-        for (i = 0; i < library.GENRES.len; i++) { items.push(menu.item(i, library.GENRES[i], "", i == c.genre)) }
-        studio.open_menu(st, items, x, y) callback |i: int| { if i != c.genre { _does(st, m, "Pattern Genre Change", composer.with_genre(m, i)) } }
+    if drums { _genre(_ctx, st, m, 17.5, 52.0, 71.5) } else {
+        // Steps have no shape.
+        wash(_ctx, EDGE, 71.0, WIDE, 25.0, 8.0, 0x212227, 1.0)
+        _side_tab(_ctx, EDGE + 5.0, "Patterns", !shaped) callback { show_shape(st, false) }
+        if m.grid.steps == 0 { _side_tab(_ctx, EDGE + 119.5, "Shape", shaped) callback { show_shape(st, true) } }
+        text_at(_ctx, 17.5, FIELDS + 8.5, "Type", 9.5, paint.REGULAR, 0x6c6e74)
+        _field(_ctx, 46.5, FIELDS, 63.0, library.PARTS[c.part], "Pattern type") callback |x: float, y: float| {
+            MenuItem[] items = []
+            for (i = 0; i < library.PARTS.len; i++) { items.push(menu.item(i, library.PARTS[i], "", i == c.part)) }
+            studio.open_menu(st, items, x, y) callback |i: int| { if i != c.part { _does(st, m, "Pattern Type Change", composer.typed(st.doc.project, m, i)) } }
+        }
+        _genre(_ctx, st, m, 117.5, 151.5, FIELDS)
     }
     if shaped { shape_rack(_ctx, st, m, LIST, h - LIST - 8.0, hex)  return }
     rows = composer.rows(p, m)
@@ -84,9 +84,12 @@ clip_side(_ctx: ptr, st: *Studio, m: MidiClip, hex: int) {
         element(_ctx, 0.0, 151.0, 255.0, 15.0) { text_in("No patterns", 9.75, paint.REGULAR, paint.CENTER, 0xa5a6aa) }
         element(_ctx, 0.0, 169.0, 255.0, 14.0) { text_in("Create some with the button below.", 8.75, paint.REGULAR, paint.CENTER, 0x6c6e74) }
     }
-    _list(_ctx, st, m, rows, h - LIST - FOOT, hex)
+    y = LIST
+    if drums { y = LIST_DRUMS }
+    _list(_ctx, st, m, rows, y, h - y - FOOT, hex)
     word = "Create ${PLURAL[c.part]}"
     if rows.len > 0 { word = "Create new ${PLURAL[c.part]}" }
+    if drums { word = "Create new patterns" }
     element(_ctx, EDGE, h - 37.5, WIDE, 27.0) {
         fill = hex
         if hovering("Create patterns") { fill = paint.mix(0xffffff, hex, 0.12) }
@@ -94,6 +97,17 @@ clip_side(_ctx: ptr, st: *Studio, m: MidiClip, hex: int) {
         text_at(12.0, 13.5, word, 10.0, paint.BOLD, ink)
         path_icon(icons.SPARKLE, WIDE - 21.5, 7.0, 13.0, 1.1, ink)
         touch_area("Create patterns") { clicked() callback { _does(st, m, "Create Patterns", composer.created(st.doc.project, m)) } }
+    }
+}
+
+// What the next set that is made is built on.
+_genre(_ctx: ptr, st: *Studio, m: MidiClip, x: float, field: float, y: float) {
+    now = m.composer.genre
+    text_at(_ctx, x, y + 8.5, "Genre", 9.5, paint.REGULAR, 0x6c6e74)
+    _field(_ctx, field, y, 89.5, library.GENRES[now], "Pattern genre") callback |mx: float, my: float| {
+        MenuItem[] items = []
+        for (i = 0; i < library.GENRES.len; i++) { items.push(menu.item(i, library.GENRES[i], "", i == now)) }
+        studio.open_menu(st, items, mx, my) callback |i: int| { if i != now { _does(st, m, "Pattern Genre Change", composer.with_genre(m, i)) } }
     }
 }
 
@@ -107,8 +121,8 @@ _side_tab(_ctx: ptr, x: float, text: string, on: bool, press: @keep fn) {
     }
 }
 
-_field(_ctx: ptr, x: float, w: float, text: string, label: string, open: @keep fn) {
-    element(_ctx, x, FIELDS, w, 17.0) {
+_field(_ctx: ptr, x: float, y: float, w: float, text: string, label: string, open: @keep fn) {
+    element(_ctx, x, y, w, 17.0) {
         fill = 0x2a2b30
         if hovering(label) { fill = 0x34353b }
         wash(0.0, 0.0, w, 17.0, 8.5, fill, 1.0)
@@ -120,11 +134,11 @@ _field(_ctx: ptr, x: float, w: float, text: string, label: string, open: @keep f
 }
 
 // Each with its notes in miniature; the one that plays is lit.
-_list(_ctx: ptr, st: *Studio, m: MidiClip, rows: Pattern[], h: float, hex: int) {
+_list(_ctx: ptr, st: *Studio, m: MidiClip, rows: Pattern[], top: float, h: float, hex: int) {
     most = rows.len * ROW - h
     if most < 0.0 { most = 0.0 }
     if st.patterns_y > most { st.patterns_y = most }
-    clipped(_ctx, 0.0, LIST, 255.0, h) callback |box: ptr| {
+    clipped(_ctx, 0.0, top, 255.0, h) callback |box: ptr| {
         within(box) {
             touch_area("Patterns") {
                 scrolled() callback |_dx: float, dy: float| {

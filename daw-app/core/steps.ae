@@ -10,8 +10,8 @@
 
 exports (
     RATES, COUNTS, MOST_STEPS, LONGEST, FIRST_PAD, PADS,
-    VELOCITY, OFFSET, REPEAT, TIE, LANES, TIPS, lane_low, lane_high, lane_text,
-    new_grid, row_count, is_row, find, value_of, sounding, covered, audible, played_offset,
+    VELOCITY, OFFSET, REPEAT, TIE, LANES, lane_low, lane_high, lane_text, lane_tip, rate_text,
+    new_grid, row_count, is_row, find, value_of, sounding, covered, audible, is_in, played_offset,
     with_flag, toggled, with_lane, resized, doubled, cleared, with_rate, with_swing,
     baked, baked_into, tiled, derived, from_notes, reread, fault
 )
@@ -44,6 +44,8 @@ const LOWS[] = [1, -49, 1, 0]
 const HIGHS[] = [127, 49, 16, 63]
 lane_low(lane: int) -> int { return LOWS[lane] }
 lane_high(lane: int) -> int { return HIGHS[lane] }
+lane_tip(lane: int) -> string { return TIPS[lane] }
+rate_text(rate: int) -> string { return RATES[rate] }
 lane_text(lane: int, v: int) -> string {
     if lane == OFFSET { if v > 0 { return "+${v}%" }  return "${v}%" }
     if lane == TIE { if v == 0 { return "off" }  if v == 1 { return "→ 1 step" }  return "→ ${v} steps" }
@@ -62,7 +64,7 @@ is_row(g: Grid, key: int) -> bool { if g.pitches { return key >= 0 && key <= 127
 // Half is away from nothing, on either side.
 _round(x: float) -> long { if x < 0.0 { return -(math.floor(0.5 - x) as long) } return math.floor(x + 0.5) as long }
 
-_has(those: int[], key: int) -> bool { for k in those { if k == key { return true } } return false }
+is_in(those: int[], key: int) -> bool { for k in those { if k == key { return true } } return false }
 
 // ── Its cells, in order of key and then of step ────────────────────────────
 
@@ -115,7 +117,7 @@ covered(g: Grid, key: int, step: int) -> bool {
     for c in sounding(g, key) { if c.step < step && step <= c.step + c.tie { return true } }
     return false
 }
-audible(g: Grid, key: int) -> bool { return !_has(g.muted, key) && (g.soloed.len == 0 || _has(g.soloed, key)) }
+audible(g: Grid, key: int) -> bool { return !is_in(g.muted, key) && (g.soloed.len == 0 || is_in(g.soloed, key)) }
 
 // Every second step is late by the swing, up to 49 hundredths.
 _swing_of(g: Grid, step: int) -> int { if step % 2 == 1 { return _round(g.swing * 49.0) as int } return 0 }
@@ -139,8 +141,8 @@ _among(those: int[], key: int) -> int[] {
 // A row silenced, or heard alone; or no longer.
 with_flag(g: Grid, key: int, solo: bool) -> Grid {
     q = model.copy_grid(g)
-    if solo { if _has(q.soloed, key) { q.soloed = _without(q.soloed, key) } else { q.soloed = _among(q.soloed, key) }  return q }
-    if _has(q.muted, key) { q.muted = _without(q.muted, key) } else { q.muted = _among(q.muted, key) }
+    if solo { if is_in(q.soloed, key) { q.soloed = _without(q.soloed, key) } else { q.soloed = _among(q.soloed, key) }  return q }
+    if is_in(q.muted, key) { q.muted = _without(q.muted, key) } else { q.muted = _among(q.muted, key) }
     return q
 }
 
