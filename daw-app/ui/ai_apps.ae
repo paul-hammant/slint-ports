@@ -218,7 +218,7 @@ _apply(st: *Studio, args: ptr) -> string {
     there = list != null
     if there { there = json.type(list) == json.JSON_ARRAY }
     if !there { return mcp.fault_text("Nothing was changed: apply_actions needs `actions`, a list of actions.") }
-    x = actions.plan(st.doc.project, list, "AI App Edit")
+    x = actions.plan(st.doc.project, list, "AI App Edit", false)
     if x.why != "" { return mcp.fault_text("Nothing was changed: ${x.why}") }
     studio.end_gesture(st)
     if x.said.len > 0 { if !studio.run(st, x.step) { return mcp.fault_text("Nothing was changed: ${st.status}") } }
@@ -226,11 +226,11 @@ _apply(st: *Studio, args: ptr) -> string {
     told = ""
     done = json.arr()
     for s in x.said { json.push(done, json.str(s))  if told != "" { told = "${told} " }  told = "${told}${s}" }
-    for s in x.notes { if told != "" { told = "${told} " }  told = "${told}${s}" }
+    for s in x.spots { if told != "" { told = "${told} " }  told = "${told}${s.note}" }
     if told != "" { studio.say(st, told)  studio.changed(st) }
     o = json.obj()
     json.set(o, "applied", done)
-    json.set(o, "highlighted", json.from_int(x.notes.len))
+    json.set(o, "highlighted", json.from_int(x.spots.len))
     json.set(o, "next_id_hint", json.from_int(st.doc.project.next_id))
     return mcp.answer_text(o)
 }

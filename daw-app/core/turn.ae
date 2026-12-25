@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// turn.ae: one turn of the assistant's: what the model is sent, by Anthropic's Messages API,
+// and what is made of its answer. Nothing here goes anywhere, or knows the key.
+
+exports ( Asked, Exchange, Mind, body, answer_in, mind_in, bad_key, worked_text, MODELS, MESSAGES, VERSION, FALLBACK )
+
+import core.actions
+import core.persist
+import core.taper
+import std.json
+import std.string
+
+const MESSAGES: string = "/v1/messages"
+const MODELS: string = "/v1/models"
+const VERSION: string = "2026-10-21"
+const FALLBACK: string = "server-side-fallback-2026-07-01"   // the beta by which another may answer what one declines
+const TOOL: string = "daw_turn"
+const MOST_TOKENS: int = 16000
+const REMEMBERED: int = 6            // exchanges told again
+
+struct Exchange { asked: string  answered: string }
+// `state` is the song, `selection` "" for nothing, `heard` what was measured of its sound or "".
+struct Asked { point: bool  prompt: string  state: string  selection: string  heard: string  before: Exchange[] }
+// Which model answers, and whether it can be told how hard to think. `stands_in`: another may
+// answer what it declines.
+struct Mind { model: string  effort: bool  stands_in: bool }
+
+// ── What it is told ────────────────────────────────────────────────────────
+
+const ABOUT: string = "You are the assistant inside Device, a desktop digital audio workstation (DAW). The window has a header with a transport bar (play, loop, bar/time readouts, BPM, key, time signature, metronome, master volume), a sound browser on the left, a timeline with track headers (mute, solo, arm, pan knob, volume slider) and lanes holding audio clips, a master row, and a bottom panel with the track inspector and devices, which can switch to a mixer. Time positions are in ticks (960 per quarter note). Volumes in the state are in dB. Each track lists its effect chain (`devices`, in order) and its `instrument`, each with its id and the parameters changed from their defaults; the built-in device list after these rules gives every built-in effect and instrument you can add, with each parameter as [id, min, max, default, name]; `assets` are the project's audio files, which audio clips and sample slots can use; `sends` go into return tracks.\n\nAlways answer by calling the `daw_turn` tool exactly once with the actions to perform; put any prose for the user in `explain` actions. Keep explanations short (one to three sentences). Highlight targets must be ids from the tool schema (`UI target` list) or `track:<id>:<header|mute|solo|arm|pan|volume|lane>` for an existing track."
+const ASSIST: string = "MODE: ASSIST. You may change the project with `edit`, `set_track_volume_db`, `add_builtin_device` and `load_sample` actions. All edits in one turn are validated together and applied as ONE undo step; if any edit is invalid, nothing is applied. Use real ids from the project state. To refer to a track you create in the same turn, give it an explicit id equal to `next_id_hint` (then +1 for each further new object) instead of 0. You may also highlight controls and explain."
+const POINT: string = "MODE: TEACH. You must NEVER change the project: do not emit `edit`, `set_track_volume_db`, `add_builtin_device` or `load_sample` actions (they are rejected and the whole turn fails). Only `highlight` the controls the user should use (each with a short note on what to do) and `explain` the steps in plain language, so the user learns to do it themselves."
+
+_text(o: ptr) -> string { t = json.encode(o) or ""  return t }
+_kind(kind: string) -> ptr { o = json.obj()  json.set(o, "type", json.str(kind))  return o }
+_block(text: string) -> ptr { o = _kind("text")  json.set(o, "text", json.str(text))  return o }
+_says(who: string, text: string) -> ptr {
+    o = json.obj()
+    json.set(o, "role", json.str(who))
+    json.set(o, "content", json.str(text))
+    return o
+}
+
+_now(a: Asked) -> string {
+    chosen = a.selection
+    if chosen == "" { chosen = "nothing selected" }
+    s = "Project state (JSON):\n${a.state}\n\nCurrent selection: ${chosen}"
+    if a.heard != "" { s = "${s}\n\nWhat it sounds like (measured by Device, not heard by you): ${a.heard}" }
+    return "${s}\n\nRequest: ${a.prompt}"
+}
+
+_tool() -> ptr {
+    inner = json.obj()
+    json.set(inner, "actions", actions.schema())
+    needs = json.arr()
+    json.push(needs, json.str("actions"))
+    schema = _kind("object")
+    json.set(schema, "required", needs)
+    json.set(schema, "properties", inner)
+    o = json.obj()
+    json.set(o, "name", json.str(TOOL))
+    json.set(o, "description", json.str("Perform one assistant turn in the DAW: a list of edits (Assist mode only), UI highlights and explanations."))
+    json.set(o, "input_schema", schema)
+    return o
+}
+
+// The request. What is long and never changes, the tool and the devices, is before what does,
+// and is kept by the service from one turn to the next.
+body(m: Mind, a: Asked) -> string {
+    o = json.obj()
+    json.set(o, "model", json.str(m.model))
+    json.set(o, "max_tokens", json.from_int(MOST_TOKENS))
+    system = json.arr()
+    json.push(system, _block(ABOUT))
+    known = _block("Built-in devices (JSON):\n${_text(actions.catalogue())}")
+    json.set(known, "cache_control", _kind("ephemeral"))
+    json.push(system, known)
+    rules = ASSIST
+    if a.point { rules = POINT }
+    json.push(system, _block(rules))
+    json.set(o, "system", system)
+    tools = json.arr()
+    json.push(tools, _tool())
+    json.set(o, "tools", tools)
+    // Not every model may be made to use one, but each does as it is told above.
+    choice = _kind("auto")
+    json.set(choice, "disable_parallel_tool_use", persist.flag(true))
+    json.set(o, "tool_choice", choice)
+    said = json.arr()
+    from = a.before.len - REMEMBERED
+    if from < 0 { from = 0 }
+    for (i = from; i < a.before.len; i++) {
+        json.push(said, _says("user", a.before[i].asked))
+        json.push(said, _says("assistant", a.before[i].answered))
+    }
+    json.push(said, _says("user", _now(a)))
+    json.set(o, "messages", said)
+    if m.effort { e = json.obj()  json.set(e, "effort", json.str("medium"))  json.set(o, "output_config", e) }
+    if m.stands_in { json.set(o, "fallbacks", json.str("default")) }
+    return _text(o)
+}
+
+// ── What it answers ────────────────────────────────────────────────────────
+
+_read(status: int, text: string) -> ptr! {
+    v, bad = json.parse(text)
+    if bad != "" { return null, "Unexpected response from the API (HTTP ${status})" }
+    e = persist.field(v, "error")
+    if status != 200 || e != null {
+        why = ""
+        if e != null { why = persist.text_of(e, "message") }
+        if why == "" { why = "request failed" }
+        return null, "API error (HTTP ${status}): ${why}"
+    }
+    return v
+}
+
+// The actions it asks for, a JSON list; or why there are none. What it only says is an action too.
+answer_in(status: int, text: string) -> ptr! {
+    v, why = _read(status, text)
+    if why != "" { return null, why }
+    ended = persist.text_of(v, "stop_reason")
+    if ended == "refusal" { return null, "The model declined this request." }
+    if ended == "max_tokens" { return null, "The response was cut off (max_tokens)." }
+    blocks = persist.field(v, "content")
+    prose = ""
+    if blocks != null {
+        for (i = 0; i < json.array_size(blocks); i++) {
+            b = persist.item(blocks, i)
+            kind = persist.text_of(b, "type")
+            // It is whole only where that is what it stopped for.
+            if kind == "tool_use" && ended == "tool_use" && persist.text_of(b, "name") == TOOL {
+                list = persist.field(persist.field(b, "input"), "actions")
+                if list != null { if json.type(list) == json.JSON_ARRAY { return list } }
+                return null, "Couldn't use the reply: it has no list of actions"
+            }
+            if kind == "text" { if prose != "" { prose = "${prose}\n" }  prose = "${prose}${persist.text_of(b, "text")}" }
+        }
+    }
+    prose = string.trim(prose)
+    if prose == "" { return null, "The model returned no actions." }
+    one = _kind("explain")
+    json.set(one, "text", json.str(prose))
+    out = json.arr()
+    json.push(out, one)
+    return out
+}
+
+_supports(m: ptr, what: string) -> bool {
+    all = persist.field(m, "capabilities")
+    if all == null { return false }
+    one = persist.field(all, what)
+    if one == null { return false }
+    return persist.is_set(one, "supported")
+}
+
+// Which to ask, of those that a key may use: the newest Opus, or failing that the newest there
+// is. An answer about one, which was asked for by name, is that one.
+mind_in(status: int, text: string) -> Mind! {
+    nobody = Mind { model: "", effort: false, stands_in: false }
+    v, why = _read(status, text)
+    if why != "" { return nobody, why }
+    all = persist.field(v, "data")
+    if all == null { return Mind { model: persist.text_of(v, "id"), effort: _supports(v, "effort"), stands_in: false } }
+    best = nobody
+    since = ""
+    known = false
+    for (i = 0; i < json.array_size(all); i++) {
+        m = persist.item(all, i)
+        id = persist.text_of(m, "id")
+        made = persist.text_of(m, "created_at")
+        opus = string.contains(id, "opus") == 1
+        if best.model != "" && (known && !opus || known == opus && string.compare(made, since) <= 0) { continue }
+        best = Mind { model: id, effort: _supports(m, "effort"), stands_in: opus }
+        since = made
+        known = opus
+    }
+    if best.model == "" { return nobody, "This API key has no model to use" }
+    return best
+}
+
+// ── Words ──────────────────────────────────────────────────────────────────
+
+// Why a text cannot be a key, "" if it may be one.
+bad_key(key: string) -> string {
+    if key == "" { return "the key is empty" }
+    for (i = 0; i < string.length(key); i++) {
+        c = string.char_at(key, i)
+        if c <= 32 { return "the key has spaces or line breaks in it" }
+        if c > 126 || c == 34 || c == 39 || c == 92 { return "the key has characters in it that no key has" }
+    }
+    return ""
+}
+
+worked_text(ms: long, steps: int) -> string {
+    if ms <= 0 { if steps == 1 { return "1 step" }  return "${steps} steps" }
+    if ms < 60000 { return "Worked for ${taper.fixed(ms / 1000.0, 1)}s" }
+    long s = (ms + 500) / 1000
+    return "Worked for ${s / 60}m ${s % 60}s"
+}

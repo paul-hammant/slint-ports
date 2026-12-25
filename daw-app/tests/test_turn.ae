@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// test_turn.ae: what the assistant's model is sent, and what is made of its answers.
+
+import core.persist
+import core.turn
+import core.turn (Asked, Exchange, Mind)
+import std.json
+import std.spec
+import std.string
+
+const TOOL_ANSWER: string = "{\"stop_reason\":\"tool_use\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"\"},{\"type\":\"text\",\"text\":\"x\"},{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"daw_turn\",\"input\":{\"actions\":[{\"type\":\"explain\",\"text\":\"Hello\"}]}}]}"
+
+asked(point: bool, many: int) -> Asked {
+    Exchange[] before = []
+    for (i = 0; i < many; i++) { before.push(Exchange { asked: "ask ${i}", answered: "answer ${i}" }) }
+    return Asked { point: point, prompt: "make it faster", state: "{\"tempo_bpm\":120}", selection: "track 1", heard: "", before: before }
+}
+mind() -> Mind { return Mind { model: "some-model", effort: true, stands_in: true } }
+sent(m: Mind, a: Asked) -> ptr { v, err = json.parse(turn.body(m, a))  spec.assert_str_eq(err, "", "it is JSON")  return v }
+at(v: ptr, name: string, i: int) -> ptr { return persist.item(persist.field(v, name), i) }
+last_words(v: ptr) -> string { all = persist.field(v, "messages")  return persist.text_of(persist.item(all, json.array_size(all) - 1), "content") }
+why_not(status: int, text: string) -> string { _v, why = turn.answer_in(status, text)  return why }
+said_in(status: int, text: string) -> string { v, why = turn.answer_in(status, text)  spec.assert_str_eq(why, "", "it is used")  return persist.text_of(persist.item(v, 0), "text") }
+model_in(text: string) -> Mind { m, why = turn.mind_in(200, text)  spec.assert_str_eq(why, "", "there is one")  return m }
+no_model(status: int, text: string) -> string { _m, why = turn.mind_in(status, text)  return why }
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "a turn") {
+        spec.it("sends the song, what is selected and what is asked, after what was said before") callback {
+            v = sent(mind(), asked(false, 2))
+            spec.assert_true(json.array_size(persist.field(v, "messages")) == 5, "two exchanges and this")
+            spec.assert_str_eq(persist.text_of(at(v, "messages", 0), "content"), "ask 0", "the oldest first")
+            spec.assert_str_eq(persist.text_of(at(v, "messages", 1), "role"), "assistant", "and what it answered")
+            spec.assert_str_eq(last_words(v), "Project state (JSON):\n{\"tempo_bpm\":120}\n\nCurrent selection: track 1\n\nRequest: make it faster", "now")
+        }
+        spec.it("tells no more than the last six exchanges again") callback {
+            v = sent(mind(), asked(false, 9))
+            spec.assert_true(json.array_size(persist.field(v, "messages")) == 13, "six and this")
+            spec.assert_str_eq(persist.text_of(at(v, "messages", 0), "content"), "ask 3", "the last of them")
+        }
+        spec.it("says what was measured only when something was, and that nothing is selected") callback {
+            a = asked(false, 0)
+            spec.assert_true(string.contains(last_words(sent(mind(), a)), "What it sounds like") == 0, "not listened")
+            a.heard = "-9.8 LUFS"
+            a.selection = ""
+            spec.assert_contains(last_words(sent(mind(), a)), "nothing selected\n\nWhat it sounds like (measured by Device, not heard by you): -9.8 LUFS\n\nRequest", "in its place")
+        }
+        spec.it("has one tool, which is not forced, and rules for the mode after what is kept") callback {
+            v = sent(mind(), asked(true, 0))
+            spec.assert_str_eq(persist.text_of(at(v, "tools", 0), "name"), "daw_turn", "the tool")
+            spec.assert_str_eq(persist.text_of(persist.field(v, "tool_choice"), "type"), "auto", "any model takes that")
+            spec.assert_str_eq(persist.text_of(persist.field(at(v, "system", 1), "cache_control"), "type"), "ephemeral", "the devices are kept")
+            spec.assert_contains(persist.text_of(at(v, "system", 1), "text"), "\"compressor\"", "and are there")
+            spec.assert_contains(persist.text_of(at(v, "system", 2), "text"), "MODE: TEACH", "only to point")
+            spec.assert_contains(persist.text_of(at(sent(mind(), asked(false, 0)), "system", 2), "text"), "MODE: ASSIST", "or to do")
+            spec.assert_true(persist.field(v, "temperature") == null, "which none takes")
+        }
+        spec.it("asks of a model only what it can do") callback {
+            v = sent(mind(), asked(false, 0))
+            spec.assert_str_eq(persist.text_of(persist.field(v, "output_config"), "effort"), "medium", "how hard")
+            spec.assert_str_eq(persist.text_of(v, "fallbacks"), "default", "and who stands in")
+            w = sent(Mind { model: "plain", effort: false, stands_in: false }, asked(false, 0))
+            spec.assert_true(persist.field(w, "output_config") == null && persist.field(w, "fallbacks") == null, "neither")
+        }
+    }
+    spec.describe(fw, "its answer") {
+        spec.it("is the actions of its tool, or what it said where it used none") callback {
+            spec.assert_str_eq(said_in(200, TOOL_ANSWER), "Hello", "the tool's")
+            spec.assert_str_eq(said_in(200, "{\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\" Use the BPM field. \"}]}"), "Use the BPM field.", "words alone")
+        }
+        spec.it("is not used when it was declined, cut off or empty") callback {
+            spec.assert_str_eq(why_not(200, "{\"stop_reason\":\"refusal\",\"content\":[]}"), "The model declined this request.", "declined")
+            spec.assert_str_eq(why_not(200, string.replace_all(TOOL_ANSWER, "\"stop_reason\":\"tool_use\"", "\"stop_reason\":\"max_tokens\"")), "The response was cut off (max_tokens).", "half a tool's input")
+            spec.assert_str_eq(why_not(200, "{\"stop_reason\":\"end_turn\",\"content\":[]}"), "The model returned no actions.", "empty")
+            spec.assert_contains(why_not(200, "{\"stop_reason\":\"tool_use\",\"content\":[{\"type\":\"tool_use\",\"name\":\"daw_turn\",\"input\":{}}]}"), "no list of actions", "not as it was asked")
+        }
+        spec.it("may be that something is wrong, and what") callback {
+            spec.assert_str_eq(why_not(401, "{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"invalid x-api-key\"}}"), "API error (HTTP 401): invalid x-api-key", "as it says")
+            spec.assert_str_eq(why_not(502, "<html>"), "Unexpected response from the API (HTTP 502)", "not JSON")
+            spec.assert_str_eq(why_not(500, "{}"), "API error (HTTP 500): request failed", "or nothing")
+        }
+    }
+    spec.describe(fw, "the model that is asked") {
+        spec.it("is the newest Opus a key may use, wherever it is in the list") callback {
+            m = model_in("{\"data\":[{\"id\":\"new-other\",\"created_at\":\"2031-01-01T00:00:00Z\"},{\"id\":\"opus-old\",\"created_at\":\"2029-01-01T00:00:00Z\"},{\"id\":\"opus-new\",\"created_at\":\"2030-01-01T00:00:00Z\",\"capabilities\":{\"effort\":{\"supported\":true}}}]}")
+            spec.assert_str_eq(m.model, "opus-new", "not the other, and not the old")
+            spec.assert_true(m.effort && m.stands_in, "with what it can do")
+        }
+        spec.it("is the newest of any where there is none, and none where there are none") callback {
+            m = model_in("{\"data\":[{\"id\":\"a\",\"created_at\":\"2029-01-01T00:00:00Z\"},{\"id\":\"b\",\"created_at\":\"2030-01-01T00:00:00Z\"}]}")
+            spec.assert_true(m.model == "b" && !m.effort && !m.stands_in, "b, as it is")
+            spec.assert_contains(no_model(200, "{\"data\":[]}"), "no model", "none")
+            spec.assert_contains(no_model(401, "{\"error\":{\"message\":\"invalid x-api-key\"}}"), "invalid x-api-key", "nor for a wrong key")
+        }
+        spec.it("is one by name where that is asked about") callback {
+            m = model_in("{\"id\":\"mine\",\"capabilities\":{\"effort\":{\"supported\":false}}}")
+            spec.assert_true(m.model == "mine" && !m.effort && !m.stands_in, "that one")
+        }
+    }
+    spec.describe(fw, "words") {
+        spec.it("refuse what cannot be a key") callback {
+            spec.assert_str_eq(turn.bad_key("sk-ant-abc_123"), "", "a key")
+            spec.assert_contains(turn.bad_key(""), "empty", "nothing")
+            spec.assert_contains(turn.bad_key("sk ant"), "spaces", "two")
+            spec.assert_contains(turn.bad_key("sk\nant"), "line breaks", "lines")
+            spec.assert_contains(turn.bad_key("sk\"ant"), "no key has", "a quote")
+        }
+        spec.it("say how long it worked") callback {
+            spec.assert_str_eq(turn.worked_text(4800, 2), "Worked for 4.8s", "seconds")
+            spec.assert_str_eq(turn.worked_text(65400, 2), "Worked for 1m 5s", "minutes")
+            spec.assert_str_eq("${turn.worked_text(0, 1)}, ${turn.worked_text(0, 3)}", "1 step, 3 steps", "or how much")
+        }
+    }
+    return spec.run_summary(fw)
+}

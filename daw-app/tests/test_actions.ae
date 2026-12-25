@@ -28,7 +28,8 @@ song() -> *Project {
     p.next_id = 9
     return p
 }
-asked(p: *Project, text: string) -> Planned { v, err = json.parse(text)  spec.assert_str_eq(err, "", text)  return actions.plan(p, v, "AI App Edit") }
+asked(p: *Project, text: string) -> Planned { v, err = json.parse(text)  spec.assert_str_eq(err, "", text)  return actions.plan(p, v, "AI App Edit", false) }
+pointed(p: *Project, text: string) -> Planned { v, err = json.parse(text)  spec.assert_str_eq(err, "", text)  return actions.plan(p, v, "Assistant Edit", true) }
 edit(p: *Project, command: string) -> Planned { return asked(p, "[{\"type\":\"edit\",\"command\":${command}}]") }
 
 main() {
@@ -56,11 +57,25 @@ main() {
             spec.assert_contains(asked(p, "[7]").why, "unknown action", "not one")
             spec.assert_contains(asked(p, "[{\"type\":\"highlight\",\"target\":\"window.self_destruct\",\"note\":\"\"}]").why, "unknown UI target", "nowhere")
         }
+        spec.it("are not done at all where it may only point, though it may point and tell") callback {
+            p = song()
+            x = pointed(p, "[{\"type\":\"highlight\",\"target\":\"transport.bpm\",\"note\":\"Double-click it.\"},{\"type\":\"explain\",\"text\":\"The tempo is there.\"}]")
+            spec.assert_true(x.why == "" && x.said.len == 0, "nothing is changed")
+            spec.assert_str_eq("${x.spots[0].place}: ${x.spots[0].note} ${x.told[0]}", "transport.bpm: Double-click it. The tempo is there.", "only shown")
+            y = pointed(p, "[{\"type\":\"explain\",\"text\":\"There.\"},{\"type\":\"set_track_volume_db\",\"track\":1,\"db\":-6}]")
+            spec.assert_str_eq(y.why, "Point mode cannot modify the project (action 1)", "whatever it asks")
+            spec.assert_true(y.told.len == 0, "and none of it is used")
+        }
+        spec.it("point at places that have names") callback {
+            spec.assert_str_eq(actions.spot_name("transport.bpm"), "Tempo (BPM)", "its own")
+            spec.assert_str_eq(actions.spot_name("timeline.smart_fill"), "Smart fill", "or by what it is")
+            spec.assert_str_eq("${actions.spot_name("track:3:volume")}, ${actions.spot_name("track:3:arm")}", "Track volume, Arm track (R)", "a track's")
+        }
         spec.it("may name what an earlier one makes") callback {
             p = song()
             x = asked(p, "[{\"type\":\"edit\",\"command\":{\"op\":\"add_track\",\"track\":{\"id\":9,\"kind\":\"audio\",\"name\":\"Vox\"}}},{\"type\":\"edit\",\"command\":{\"op\":\"set_track_pan\",\"track\":9,\"pan\":-0.25}},{\"type\":\"highlight\",\"target\":\"track:9:volume\",\"note\":\"here\"}]")
             spec.assert_str_eq(x.why, "", "may be")
-            spec.assert_true(x.said[1] == "Panned Vox 25% left." && x.notes[0] == "here", "said")
+            spec.assert_true(x.said[1] == "Panned Vox 25% left." && x.spots[0].note == "here", "said")
         }
         spec.it("are every one that they are told of in the schema, as it is told") callback {
             v = actions.schema()
