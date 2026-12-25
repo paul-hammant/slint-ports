@@ -13,6 +13,7 @@ And how, where it is not plain from the window. Back to [the README](README.md).
   pulled, or painted across. Notes and keys sound when they are pressed. It zooms in time and
   pitch, has the clip's ends to drag, and Smart Quantize puts notes on the grid they were
   played to, as the original does.
+- The window's zoom, from half to twice, with Ctrl and + or −, or in the View menu.
 - Musical typing: K, or the piano in the header, and the computer's keys play the open clip's
   instrument, once its notes were last pressed. If another window is gone to while one is held,
   a press in this one's timeline lets go of it.
@@ -150,7 +151,6 @@ And how, where it is not plain from the window. Back to [the README](README.md).
 
 - Timeline: Smart Fill's description of a part, which is the
   assistant's to write.
-- The window's own zoom.
 - MIDI on other than Linux.
 - AU, VST3 and CLAP plugins.
 - The assistant, and MCP.

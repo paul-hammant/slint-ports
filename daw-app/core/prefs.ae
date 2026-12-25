@@ -5,7 +5,7 @@
 // prefs.ae: what is this computer's and not a song's: its microphone, the
 // keyboards not listened to, its folders, its colours. A "name=value" to a line.
 
-exports ( Prefs, INSTRUMENTS, new_prefs, read, text, MOST_OFFSET, CARDS )
+exports ( Prefs, INSTRUMENTS, new_prefs, read, text, zoomed, MOST_OFFSET, CARDS )
 
 import core.taper
 import std.string
@@ -29,13 +29,20 @@ struct Prefs {
     songs: string        // where songs are kept, "" for nowhere in particular
     windows: bool        // an effect that is added has its large window opened
     instrument: string   // one of INSTRUMENTS
+    zoom: int            // the window's, in hundredths
     follow: bool         // markers take the clips and automation under them along
     preset: string       // the program whose keys these are: see keymap.ae
     keys: string[]       // and those that were changed, "id=keys" each
     deaf: string[]       // the ids of the keyboards switched off
 }
 
-new_prefs() -> *Prefs { p = heap.new(Prefs)  p.microphone = ""  p.last = ""  p.songs = ""  p.instrument = ""  p.preset = "Device"  p.card = CARD  return p }
+new_prefs() -> *Prefs { p = heap.new(Prefs)  p.microphone = ""  p.last = ""  p.songs = ""  p.instrument = ""  p.preset = "Device"  p.card = CARD  p.zoom = 100  return p }
+// By fives, from half to twice.
+zoomed(percent: int) -> int {
+    if percent < 50 { return 50 }
+    if percent > 200 { return 200 }
+    return percent
+}
 
 read(s: string) -> *Prefs {
     p = new_prefs()
@@ -54,6 +61,7 @@ read(s: string) -> *Prefs {
             if k == "keys-of" { p.preset = v }
             if k == "key" { p.keys.push(v) }
             if k == "mute-input" { p.mute = v == "yes" }
+            if k == "zoom" { n, bad = string.to_int(v)  if bad == "" { p.zoom = zoomed(n) } }
             if k == "markers" { p.follow = v == "move-clips" }
             if k == "stop" { p.in_place = v == "in-place" }
             if k == "reopen" { p.reopen = v == "yes" }
@@ -77,6 +85,7 @@ text(p: *Prefs) -> string {
     if p.reopen { out = "${out}reopen=yes\n" }
     if p.last != "" { out = "${out}last=${p.last}\n" }
     if p.songs != "" { out = "${out}songs=${p.songs}\n" }
+    if p.zoom != 100 { out = "${out}zoom=${p.zoom}\n" }
     if p.follow { out = "${out}markers=move-clips\n" }
     if p.windows { out = "${out}effect-windows=yes\n" }
     if p.instrument != "" { out = "${out}instrument=${p.instrument}\n" }

@@ -81,7 +81,6 @@ main() {
         if no_thread == "" { end_sound = ender } else { threaded = false }
     }
 
-    z = 1.1
     if os.args_count() > 1 { studio.open_from(st, os.args_get(1)) } else { studio.open_last(st) }
 
     window("Device DAW, ported to Aether", 1540, 900) {
@@ -89,23 +88,24 @@ main() {
             bg_color(0.063, 0.067, 0.078, 1.0)
             vstack(tokens.GUTTER) {
                 margin(tokens.GUTTER, tokens.GUTTER, tokens.GUTTER, tokens.GUTTER)
-                top = surface(1200, _px(tokens.HEADER_H, z)) callback |root: ptr| { header(root, st) }
-                ui.style_height(surface_widget(top), _px(tokens.HEADER_H, z))
+                top = surface(1200, _px(tokens.HEADER_H, FULL)) callback |root: ptr| { header(root, st) }
+                _sized(st, |z: float| { ui.style_height(surface_widget(top), _px(tokens.HEADER_H, z)) })
                 ui.fill_width(surface_widget(top))
-                _live(st, top, z, true)
+                _live(st, top, true)
                 hstack(tokens.GUTTER) {
                     weight(1)
-                    side = zstack() { width(_px(tokens.BROWSER_W, z))  _browser(st, z) }
+                    side = zstack() { width(_px(tokens.BROWSER_W, FULL))  _browser(st) }
+                    _sized(st, |z: float| { ui.set_width(side, _px(tokens.BROWSER_W, z)) })
                     studio.watch(st, || { ui.set_hidden(side, _is(!st.browser)) }, false)
                     lanes = surface(900, 300) callback |root: ptr| { timeline(root, st) }
                     ui.style_weight(surface_widget(lanes), 1)
                     st.lanes_surface = lanes
-                    _live(st, lanes, z, true)
+                    _live(st, lanes, true)
                 }
-                low = surface(1200, _px(tokens.BOTTOM_H, z)) callback |root: ptr| { bottom_panel(root, st) }
-                ui.style_height(surface_widget(low), _px(tokens.BOTTOM_H, z))
+                low = surface(1200, _px(tokens.BOTTOM_H, FULL)) callback |root: ptr| { bottom_panel(root, st) }
+                _sized(st, |z: float| { ui.style_height(surface_widget(low), _px(tokens.BOTTOM_H, z)) })
                 ui.fill_width(surface_widget(low))
-                _live(st, low, z, true)
+                _live(st, low, true)
                 foot = surface_widget(low)
                 scene.key_let_go(low, |key: string| { typing.released(st, key) })
                 studio.watch(st, || { ui.set_hidden(foot, _is(st.collapsed)) }, false)
@@ -114,10 +114,10 @@ main() {
                 ui.style_font_size(status, 8.5)
                 studio.watch(st, || { ui.set_text(status, st.status) }, false)
             }
-            _device(st, z)
-            _settings(st, z)
+            _device(st)
+            _settings(st)
             over = surface(1200, 700) callback |root: ptr| { menu_layer(root, st.menu, _skin(), || { studio.changed(st) }) }
-            _live(st, over, z, false)
+            _live(st, over, false)
             shown = surface_widget(over)
             ui.set_hidden(shown, 1)
             studio.watch(st, || { ui.set_hidden(shown, _is(!menu.is_shown(st.menu))) }, false)
@@ -148,11 +148,28 @@ main() {
     end_sound()
 }
 
+// What a unit is in dots: at 100% as much as the original's.
+const FULL: float = 1.1
+_scale(st: *Studio) -> float { return FULL * st.prefs.zoom / 100.0 }
+// Done now, with the scale, and again when that is another.
+_sized(st: *Studio, put_: @keep fn) {
+    was = 0.0
+    go = || {
+        z = _scale(st)
+        if z == was { return }
+        was = z
+        call(put_, z)
+    }
+    call(go)
+    studio.watch(st, || { call(go) }, false)
+}
+
 // A surface that is drawn again when anything changes, in the colours that are chosen.
-_live(st: *Studio, s: @keep *Surface, z: float, always: bool) {
+_live(st: *Studio, s: @keep *Surface, always: bool) {
     studio.watch(st, || { scene.set_light(s, st.prefs.light) }, false)
     scene.set_light(s, st.prefs.light)
-    watchers.live(st.watchers, s, z, always)
+    watchers.live(st.watchers, s, _scale(st), always)
+    _sized(st, |z: float| { scene.set_zoom(s, z) })
 }
 // The same colours for what the toolkit draws: its part of the window, in thousandths.
 _native(st: *Studio, hex: int, put_: @keep fn) {
@@ -168,14 +185,16 @@ _native(st: *Studio, hex: int, put_: @keep fn) {
 }
 
 // A device's large window, where it has been moved to.
-_device(_ctx: ptr, st: *Studio, z: float) {
-    s = surface(_ctx, _px(WINDOW_W as int, z), 300) callback |root: ptr| { device_window(root, st) }
-    _live(st, s, z, true)
+_device(_ctx: ptr, st: *Studio) {
+    s = surface(_ctx, _px(WINDOW_W as int, FULL), 300) callback |root: ptr| { device_window(root, st) }
+    _live(st, s, true)
     pane = surface_widget(s)
     put_ = || {
         w, h = window_size(st)
         ui.set_hidden(pane, _is(w == 0.0))
         if w == 0.0 { return }
+        z = _scale(st)
+        ui.set_width(pane, _px(WINDOW_W as int, z))
         ui.set_height(pane, _px(h as int, z))
         ui.zstack_place(pane, _px(st.window_x as int, z), _px(st.window_y as int, z))
     }
@@ -184,9 +203,9 @@ _device(_ctx: ptr, st: *Studio, z: float) {
 }
 
 // The settings, with a native field over their place for one.
-_settings(_ctx: ptr, st: *Studio, z: float) {
+_settings(_ctx: ptr, st: *Studio) {
     s = surface(_ctx, 1200, 700) callback |root: ptr| { settings_panel(root, st) }
-    _live(st, s, z, false)
+    _live(st, s, false)
     pane = surface_widget(s)
     find = textfield(_ctx, "Search settings") callback |typed: string| {
         st.panel.typed = typed
@@ -198,20 +217,24 @@ _settings(_ctx: ptr, st: *Studio, z: float) {
     }
     _native(st, tokens.CONTROL, |r: float, g: float, b: float| { ui.style_bg_color(find, r, g, b, 1.0) })
     _native(st, tokens.TEXT, |r: float, g: float, b: float| { ui.style_text_color(find, r, g, b) })
-    ui.style_font_size(find, 9.0)
     ui.style_corner_radius(find, 10.0)
-    ui.set_width(find, _px((SIDE_W - 20.5) as int, z))
-    ui.set_height(find, _px(20, z))
-    ui.zstack_place(find, _px((PANEL_X + 10.0) as int, z), _px((PANEL_Y + 64.5) as int, z))
+    _sized(st, |z: float| {
+        ui.style_font_size(find, 9.0 * z / FULL)
+        ui.set_width(find, _px((SIDE_W - 20.5) as int, z))
+        ui.set_height(find, _px(20, z))
+        ui.zstack_place(find, _px((PANEL_X + 10.0) as int, z), _px((PANEL_Y + 64.5) as int, z))
+    })
     question.watch_typing(st.asking, find)
     seek = textfield(_ctx, "Search actions or keys") callback |typed: string| { st.panel.sought = typed  st.panel.past = 0.0  studio.changed(st) }
     _native(st, tokens.CONTROL, |r: float, g: float, b: float| { ui.style_bg_color(seek, r, g, b, 1.0) })
     _native(st, tokens.TEXT, |r: float, g: float, b: float| { ui.style_text_color(seek, r, g, b) })
-    ui.style_font_size(seek, 9.0)
     ui.style_corner_radius(seek, 10.0)
-    ui.set_width(seek, _px(FIND_W as int, z))
-    ui.set_height(seek, _px(20, z))
-    ui.zstack_place(seek, _px((PANEL_X + SIDE_W + FIND_X) as int, z), _px((PANEL_Y + FIND_Y) as int, z))
+    _sized(st, |z: float| {
+        ui.style_font_size(seek, 9.0 * z / FULL)
+        ui.set_width(seek, _px(FIND_W as int, z))
+        ui.set_height(seek, _px(20, z))
+        ui.zstack_place(seek, _px((PANEL_X + SIDE_W + FIND_X) as int, z), _px((PANEL_Y + FIND_Y) as int, z))
+    })
     question.watch_typing(st.asking, seek)
     was = true
     keyed = true
@@ -229,17 +252,19 @@ _settings(_ctx: ptr, st: *Studio, z: float) {
 }
 
 // The browser, with a native field over its place for one.
-_browser(_ctx: ptr, st: *Studio, z: float) {
-    list = surface(_ctx, _px(tokens.BROWSER_W, z), 300) callback |root: ptr| { browser(root, st, || { return host.sound_files(st.files_dir) }) }
-    _live(st, list, z, false)
+_browser(_ctx: ptr, st: *Studio) {
+    list = surface(_ctx, _px(tokens.BROWSER_W, FULL), 300) callback |root: ptr| { browser(root, st, || { return host.sound_files(st.files_dir) }) }
+    _live(st, list, false)
     find = textfield(_ctx, "Search") callback |s: string| { st.search = s  studio.changed(st) }
     _native(st, tokens.FIELD, |r: float, g: float, b: float| { ui.style_bg_color(find, r, g, b, 1.0) })
     _native(st, tokens.TEXT, |r: float, g: float, b: float| { ui.style_text_color(find, r, g, b) })
-    ui.style_font_size(find, 9.0)
     ui.style_corner_radius(find, 10.0)
-    ui.set_width(find, _px(tokens.BROWSER_W - 16, z))
-    ui.set_height(find, _px(22, z))
-    ui.zstack_place(find, _px(8, z), _px(31, z))
+    _sized(st, |z: float| {
+        ui.style_font_size(find, 9.0 * z / FULL)
+        ui.set_width(find, _px(tokens.BROWSER_W - 16, z))
+        ui.set_height(find, _px(22, z))
+        ui.zstack_place(find, _px(8, z), _px(31, z))
+    })
     question.watch_typing(st.asking, find)
 }
 
@@ -295,6 +320,18 @@ _menus(st: *Studio) {
     ui.menu_item(create, "Return track", || { studio.add_return(st, 0) })
     ui.menu_item(create, "MIDI clip", || { studio.add_midi_clip(st, st.track, studio.snap_to(st, studio.playhead(st))) })
     ui.menu_bar_add(bar, create)
+    view = ui.menu("View")
+    ui.menu_item(view, "Zoom in", || { studio.zoom_window(st, st.prefs.zoom + 5) })
+    ui.menu_item(view, "Zoom out", || { studio.zoom_window(st, st.prefs.zoom - 5) })
+    ui.menu_item(view, "Reset zoom", || { studio.zoom_window(st, 100) })
+    ui.menu_separator(view)
+    ui.menu_item(view, "Fit the song's length", || { studio.fit_song(st) })
+    ui.menu_item(view, "Fit the tracks' heights", || { studio.fit_height(st) })
+    ui.menu_separator(view)
+    ui.menu_item(view, "Mixer", || { st.mixer = !st.mixer  studio.changed(st) })
+    ui.menu_item(view, "Automation", || { studio.toggle_lanes(st) })
+    ui.menu_item(view, "Bottom panel", || { studio.toggle_bottom(st) })
+    ui.menu_bar_add(bar, view)
     ui.attach_menu_bar(0, bar)
 }
 
