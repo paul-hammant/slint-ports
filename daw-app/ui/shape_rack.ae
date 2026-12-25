@@ -1,0 +1,335 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// shape_rack.ae: a clip's shape: its controls, at the left of the notes; and over the notes
+// the curves that change them from beat to beat, which can be drawn there.
+
+exports ( shape_shown, show_shape, shape_rack, shape_tools, curve_layer )
+
+import core.command (SetComposer)
+import core.composer
+import core.composer (Sounding)
+import core.model
+import core.model (MidiClip, Shape, Curve)
+import core.shape
+import scenekit.paint
+import scenekit.scene
+import scenekit.scene (element, clipped, within, bordered, text_at, text_in, path_icon, tint, wash, line_at, circle, touch_area, clicked, double_clicked, dragged, scrolled, hovering)
+import std.math
+import ui.studio
+import ui.studio (Studio)
+import ui.tokens
+
+const EDGE: float = 10.5
+const WIDE: float = 234.0
+const PITCH: float = 17.5
+const HIGH: float = 15.0
+const SLIDE_X: float = 72.0
+const SLIDE_W: float = 118.0
+const TRACK: int = 0x2a2b30
+const PENCIL: int = 0
+const STEPS: int = 1
+const RAMP: int = 2
+const BRUSHES[] = ["Pencil", "Steps", "Ramp"]
+const BRUSH_ICONS[] = ["M3 12.5 L11.5 4 L13 5.5 L4.5 14 Z M3 12.5 L2.5 14.5 L4.5 14 Z", "M2 13 H6 V8 H10 V3 H14", "M3 13 L13 3"]
+const CURVE_ICON: string = "M1 12 C 3.5 12 4.5 3 7 3 S 10.5 12 13 12"
+
+// Until one of the two is picked, a clip that plays notes of its own opens at its shape.
+shape_shown(st: *Studio, m: MidiClip) -> bool {
+    if st.shaping.picked { return st.shaping.shown }
+    return composer.plays_own(m) && m.notes.len > 0
+}
+show_shape(st: *Studio, on: bool) { st.shaping.picked = true  st.shaping.shown = on  studio.changed(st) }
+
+_becomes(st: *Studio, m: MidiClip, was: Shape, s: Shape) {
+    if shape.same(was, s) { return }
+    x = composer.reshaped(st.doc.project, m, s)
+    studio.run(st, SetComposer { clip: m.id, composer: x.composer, notes: x.notes, label: "Shape Change" })
+}
+// A press that is not a drag is a step of its own.
+_sets(st: *Studio, m: MidiClip, s: Shape, k: int, v: f32) {
+    studio.end_gesture(st)
+    _becomes(st, m, s, shape.set_norm(s, k, v))
+    studio.end_gesture(st)
+}
+
+_may(now: Sounding, k: int) -> bool {
+    if k == shape.VOICES { return shape.has_voices(now.notes, now.part) }
+    if shape.is_harmony(k) { return shape.has_harmony(now.notes, now.part) }
+    return true
+}
+_why_not(k: int) -> string { if k == shape.VOICES { return "No single line to add voices to" } return "Only for chords" }
+
+// ── The rack ───────────────────────────────────────────────────────────────
+
+shape_rack(_ctx: ptr, st: *Studio, m: MidiClip, y: float, h: float, hex: int) {
+    now = composer.sounding(st.doc.project, m)
+    // The arp's pattern and octaves are there while it plays.
+    rows = shape.KEYS
+    if !shape.is_active(now.shape, shape.ARP, now.part) { rows = shape.ARP_PATTERN }
+    most = math.max_float(0.0, rows * PITCH - h)
+    if st.shaping.past > most { st.shaping.past = most }
+    clipped(_ctx, 0.0, y, 255.0, h) callback |box: ptr| {
+        within(box) {
+            touch_area("Shape controls") {
+                scrolled() callback |_dx: float, dy: float| {
+                    st.shaping.past = math.max_float(0.0, math.min_float(most, st.shaping.past + dy * PITCH))
+                    studio.changed(st)
+                }
+            }
+            for (k = 0; k < rows; k++) { _row(st, m, now, k, k * PITCH - st.shaping.past, hex) }
+        }
+    }
+    if st.shaping.past < most - 0.5 { tint(_ctx, EDGE, y + h - 1.0, WIDE, 1.0, tokens.WHITE, 0.12) }
+}
+
+_row(_ctx: ptr, st: *Studio, m: MidiClip, now: Sounding, key: int, y: float, hex: int) {
+    k = key
+    name = shape.LABELS[k]
+    may = _may(now, k)
+    on = st.shaping.key == k
+    element(_ctx, EDGE, y, WIDE, HIGH) {
+        ink = 0xa6a8ac
+        fill = hex
+        if on { ink = tokens.BRIGHT }
+        if !may { ink = 0x4a4b51  fill = 0x3c3d43 }
+        if on && may { wash(0.0, 3.0, 2.0, 9.0, 1.0, shape.COLORS[k], 1.0) }
+        if shape.curve_of(now.shape, k) >= 0 { circle(62.0, 7.5, 2.0, shape.COLORS[k]) }
+        text_at(7.0, 7.5, name, 9.5, paint.BOLD, ink)
+        if !may {
+            touch_area("Shape ${name}")
+            if hovering("Shape ${name}") { text_at(SLIDE_X, 7.5, _why_not(k), 8.75, paint.REGULAR, 0x8a8b90) } else { wash(SLIDE_X, 5.0, SLIDE_W, 5.0, 2.5, TRACK, 1.0) }
+        } else {
+            element(0.0, 0.0, 66.0, HIGH) { touch_area("Shape ${name}") { clicked() callback { st.shaping.key = k  studio.changed(st) } } }
+            if k == shape.VOICES { _segments(st, m, now, k) } else if shape.options(k) > 1 { _stepper(st, m, now, k, fill) } else { _slider(st, m, now, k, fill) }
+        }
+    }
+}
+
+_percent(s: Shape, k: int) -> string {
+    v = s.base[k]
+    if k != shape.NUDGE { return "${(v * 100.0 + 0.5) as int}%" }
+    n = math.floor((v - 0.5) * 200.0 + 0.5) as int
+    if n >= 0 { return "+${n}%" }
+    return "${n}%"
+}
+
+_slider(_ctx: ptr, st: *Studio, m: MidiClip, now: Sounding, key: int, fill: int) {
+    k = key
+    s = now.shape
+    float v = s.base[k]
+    wash(_ctx, SLIDE_X, 5.0, SLIDE_W, 5.0, 2.5, TRACK, 1.0)
+    if k == shape.NUDGE { wash(_ctx, SLIDE_X + math.min_float(v, 0.5) * SLIDE_W, 5.0, math.abs_float(v - 0.5) * SLIDE_W, 5.0, 2.5, fill, 1.0) }
+    else { wash(_ctx, SLIDE_X, 5.0, v * SLIDE_W, 5.0, 2.5, fill, 1.0) }
+    wash(_ctx, SLIDE_X + v * SLIDE_W - 1.0, 2.5, 2.0, 10.0, 1.0, tokens.WHITE, 1.0)
+    element(_ctx, 196.0, 0.0, 34.0, HIGH) { text_in(_percent(s, k), 9.0, paint.BOLD, paint.RIGHT, fill) }
+    element(_ctx, SLIDE_X - 4.0, 0.0, SLIDE_W + 8.0, HIGH) {
+        touch_area("Amount of ${shape.LABELS[k]}") {
+            // Each step from the shape there was when it was taken hold of.
+            dragged() callback |phase: int, px: float, _y: float| {
+                st.shaping.key = k
+                if phase == scene.DRAG_START { studio.end_gesture(st) }
+                if phase != scene.DRAG_END { _becomes_from(st, m, now, shape.set_norm(s, k, ((px - 4.0) / SLIDE_W) as f32)) } else { studio.end_gesture(st) }
+                studio.changed(st)
+            }
+            double_clicked() callback { _back(st, m.id, k) }
+        }
+    }
+}
+// `m` as it is by now, its shape another.
+_becomes_from(st: *Studio, m: MidiClip, was: Sounding, s: Shape) {
+    i, j = model.find_midi(st.doc.project, m.id)
+    if i < 0 { return }
+    live = st.doc.project.tracks[i].midi[j]
+    _becomes(st, live, composer.sounding(st.doc.project, live).shape, s)
+}
+_back(st: *Studio, clip: long, k: int) {
+    i, j = model.find_midi(st.doc.project, clip)
+    if i < 0 { return }
+    m = st.doc.project.tracks[i].midi[j]
+    now = composer.sounding(st.doc.project, m)
+    st.shaping.key = k
+    _sets(st, m, now.shape, k, shape.neutral(now.part).base[k])
+    studio.changed(st)
+}
+
+_stepper(_ctx: ptr, st: *Studio, m: MidiClip, now: Sounding, key: int, fill: int) {
+    k = key
+    s = now.shape
+    i = shape.index_of(k, s.base[k])
+    wash(_ctx, SLIDE_X, 0.0, 158.0, HIGH, 7.5, TRACK, 1.0)
+    element(_ctx, SLIDE_X, 0.0, 18.0, HIGH) { text_in("‹", 11.0, paint.BOLD, paint.CENTER, fill) }
+    element(_ctx, SLIDE_X + 18.0, 0.0, 122.0, HIGH) { text_in(shape.option(k, i), 9.5, paint.BOLD, paint.CENTER, fill) }
+    element(_ctx, SLIDE_X + 140.0, 0.0, 18.0, HIGH) { text_in("›", 11.0, paint.BOLD, paint.CENTER, fill) }
+    for (side = 0; side < 2; side++) {
+        by = side * 2 - 1
+        word = "Less"
+        if by > 0 { word = "More" }
+        element(_ctx, SLIDE_X + side * 79.0, 0.0, 79.0, HIGH) {
+            touch_area("${word} ${shape.LABELS[k]}") {
+                clicked() callback {
+                    st.shaping.key = k
+                    to = math.max_int(0, math.min_int(shape.options(k) - 1, i + by))
+                    _sets(st, m, s, k, shape.value_of(k, to))
+                    studio.changed(st)
+                }
+            }
+        }
+    }
+}
+
+_segments(_ctx: ptr, st: *Studio, m: MidiClip, now: Sounding, key: int) {
+    k = key
+    s = now.shape
+    n = shape.options(k)
+    lit = shape.index_of(k, s.base[k])
+    wide = 160.0 / n
+    for (i = 0; i < n; i++) {
+        at = i
+        element(_ctx, SLIDE_X + i * wide, 0.0, wide - 2.0, HIGH) {
+            ink = 0xa6a8ac
+            fill = TRACK
+            if at == lit { fill = 0x484a4f  ink = tokens.BRIGHT }
+            wash(0.0, 0.0, wide - 2.0, HIGH, 4.0, fill, 1.0)
+            text_in(shape.option(k, at), 9.5, paint.BOLD, paint.CENTER, ink)
+            touch_area("${shape.LABELS[k]} ${at + 1}") { clicked() callback { st.shaping.key = k  _sets(st, m, s, k, shape.value_of(k, at))  studio.changed(st) } }
+        }
+    }
+}
+
+// ── Over the notes ─────────────────────────────────────────────────────────
+
+// Whether curves are being drawn, with what, and all of them gone again.
+shape_tools(_ctx: ptr, st: *Studio, m: MidiClip, x: float, hex: int) {
+    now = composer.sounding(st.doc.project, m)
+    on = st.shaping.drawing
+    element(_ctx, x, 3.0, 56.0, 20.0) {
+        fill = 0x292a2f
+        ink = 0xa6a8ad
+        if on { fill = hex  ink = paint.darker(hex, 4.5) | tokens.KEEP }
+        wash(0.0, 0.0, 56.0, 20.0, 10.0, fill, 1.0)
+        path_icon(CURVE_ICON, 8.0, 4.0, 12.0, 1.4, ink)
+        text_at(23.0, 10.0, "Shape", 9.5, paint.BOLD, ink)
+        touch_area("Draw the shape") { clicked() callback { st.shaping.drawing = !st.shaping.drawing  studio.changed(st) } }
+    }
+    if on {
+        wash(_ctx, x + 62.0, 3.0, 66.0, 20.0, 10.0, 0x292a2f, 1.0)
+        for (i = 0; i < 3; i++) {
+            brush = i
+            element(_ctx, x + 64.0 + i * 21.0, 5.0, 20.0, 16.0) {
+                ink = 0xa6a8ad
+                if st.shaping.brush == brush { wash(0.0, 0.0, 20.0, 16.0, 8.0, 0x46474d, 1.0)  ink = tokens.WHITE }
+                path_icon(BRUSH_ICONS[brush], 4.0, 2.0, 12.0, 1.4, ink)
+                touch_area(BRUSHES[brush]) { clicked() callback { st.shaping.brush = brush  studio.changed(st) } }
+            }
+        }
+    }
+    if now.shape.curves.len == 0 { return }
+    element(_ctx, x + 134.0, 3.0, 44.0, 20.0) {
+        wash(0.0, 0.0, 44.0, 20.0, 10.0, 0x292a2f, 1.0)
+        text_in("Reset", 9.5, paint.BOLD, paint.CENTER, 0xd0d0d1)
+        touch_area("Reset curves") {
+            clicked() callback {
+                s = model.copy_shape(now.shape)
+                Curve[] none_ = []
+                s.curves = none_
+                studio.end_gesture(st)
+                _becomes(st, m, now.shape, s)
+                studio.end_gesture(st)
+            }
+        }
+    }
+}
+
+const MARGIN: float = 8.0            // over the top of a curve and under its foot
+_y_of(v: float, h: float) -> float { return h - MARGIN - v * (h - 2.0 * MARGIN) }
+_value_at(y: float, h: float) -> float { return math.max_float(0.0, math.min_float(1.0, (h - MARGIN - y) / (h - 2.0 * MARGIN))) }
+
+// Every curve there is, over the grid, and that of the control that is chosen brighter, or its
+// value where it has none. `ppb` is how wide a beat is.
+curve_layer(_ctx: ptr, st: *Studio, m: MidiClip, ppb: float, w: float, h: float) {
+    now = composer.sounding(st.doc.project, m)
+    s = now.shape
+    beats = m.length * 1.0 / model.PPQ
+    for c in s.curves { if c.key != st.shaping.key { _curve(_ctx, s, c.key, beats, ppb, h, 0.45) } }
+    k = st.shaping.key
+    if _may(now, k) {
+        a = 0.55
+        if st.shaping.drawing { a = 1.0 }
+        if k == shape.OCTAVE || k == shape.LENGTH || k == shape.NUDGE { tint(_ctx, 0.0, h / 2.0, w, 0.5, tokens.WHITE, 0.25) }
+        _curve(_ctx, s, k, beats, ppb, h, a)
+        i = shape.curve_of(s, k)
+        if i >= 0 { for (b = 0; b < s.curves[i].points.len; b++) { float v = shape.at(s, k, b * 1.0)  circle(_ctx, b * ppb, _y_of(v, h), 2.2, shape.COLORS[k]) } }
+    }
+    if !st.shaping.drawing { return }
+    element(_ctx, 0.0, 0.0, w, h) {
+        touch_area("Shape curve") {
+            dragged() callback |phase: int, px: float, py: float| { _draw(st, m.id, phase, math.max_float(0.0, px / ppb), _value_at(py, h)) }
+        }
+    }
+}
+
+_curve(_ctx: ptr, s: Shape, k: int, beats: float, ppb: float, h: float, a: float) {
+    step = 3.0 / ppb
+    float was = shape.at(s, k, 0.0)
+    if shape.curve_of(s, k) < 0 { step = beats }
+    b = 0.0
+    while b < beats {
+        to = math.min_float(beats, b + step)
+        float v = shape.at(s, k, math.min_float(to, beats - 0.001))
+        line_at(_ctx, b * ppb, _y_of(was, h), to * ppb, _y_of(v, h), 1.6, shape.COLORS[k], a)
+        was = v
+        b = to
+    }
+}
+
+// The pencil sets the beat that is nearest, the steps the one that it is in, with those
+// that were gone over since; the ramp is a line from where it was pressed.
+_draw(st: *Studio, clip: long, phase: int, beat: float, value: float) {
+    g = st.shaping
+    if phase == scene.DRAG_END { studio.end_gesture(st)  return }
+    i, j = model.find_midi(st.doc.project, clip)
+    if i < 0 { return }
+    m = st.doc.project.tracks[i].midi[j]
+    now = composer.sounding(st.doc.project, m)
+    if !_may(now, g.key) { return }
+    n = shape.curve_len(m.length)
+    f32[] ps = _fitted(now.shape, g.key, n)
+    if phase == scene.DRAG_START {
+        studio.end_gesture(st)
+        g.before = _fitted(now.shape, g.key, n)
+        g.from_beat = beat
+        g.from_value = value
+    }
+    if g.brush == RAMP && phase != scene.DRAG_START { for (q = 0; q < n && q < g.before.len; q++) { ps[q] = g.before[q] } }
+    a = _index(g.brush, g.from_beat, n)
+    b = _index(g.brush, beat, n)
+    lo = math.min_int(a, b)
+    hi = math.max_int(a, b)
+    float base = now.shape.base[g.key]
+    for (q = lo; q <= hi; q++) {
+        t = 1.0
+        if a != b { t = (q - a) * 1.0 / (b - a) }
+        ps[q] = math.max_float(-1.0, math.min_float(1.0, g.from_value + (value - g.from_value) * t - base)) as f32
+    }
+    if g.brush != RAMP { g.from_beat = beat  g.from_value = value }
+    _becomes(st, m, now.shape, shape.set_curve(now.shape, g.key, ps))
+}
+_index(brush: int, beat: float, n: int) -> int {
+    i = (beat + 0.5) as int
+    if brush == STEPS { i = beat as int }
+    if i > n - 1 { i = n - 1 }
+    return i
+}
+// As long as the clip is now.
+_fitted(s: Shape, k: int, n: int) -> f32[] {
+    f32[] out = []
+    i = shape.curve_of(s, k)
+    f32 last = 0.0
+    for (q = 0; q < n; q++) {
+        if i >= 0 { if q < s.curves[i].points.len { last = s.curves[i].points[q] } }
+        out.push(last)
+    }
+    return out
+}

@@ -33,6 +33,5 @@ different sizes, and has to give the same to the last bit or near it.
 
 A change made to it here has a test of its own beside upstream's, listed in
 [`vendor/README.md`](vendor/README.md). Aether's whole suite is not vendored. It has been
-run once with these changes on 0.1029.0, in a full checkout: 2,558 passed, 42 were skipped and
-7 failed. Of those, 6 fail without the changes too, on a machine with no IPv6, for one; and one,
-about time limits, passes by itself, with them and without.
+run once with these changes on 0.1029.0, in a full checkout: 2,560 passed, 42 were skipped and
+6 failed, which fail without the changes too, on a machine with no IPv6, for one.

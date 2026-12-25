@@ -1975,6 +1975,59 @@ main() {
             spec.assert_false(has_touch(g, "Original notes"), "and it is what plays")
         }
     }
+    spec.describe(fw, "a clip's shape") {
+        spec.it("is had by its controls, each drag one step, and by two presses is as it was") callback {
+            st = fresh()
+            g = show_bottom(st)
+            studio.add_midi_clip(st, 2, 0)
+            press(g, "Create patterns")
+            press(g, "Clip's Shape")
+            p = st.doc.project
+            before = p.tracks[1].midi[0].notes.len
+            spec.assert_true(shows(g, "Density") && shows(g, "100%"), "the rack")
+            x, y, w, _h = touch_box(g, "Amount of Density")
+            pointer_down(g, x + w * 0.9, y + 5.0)
+            pointer_move(g, x + w * 0.5, y + 5.0)
+            pointer_move(g, x + w * 0.4, y + 5.0)
+            pointer_up(g, x + w * 0.4, y + 5.0)
+            spec.assert_true(p.tracks[1].midi[0].notes.len < before && shows(g, "39%"), "fewer notes")
+            studio.undo(st)
+            spec.assert_eq(p.tracks[1].midi[0].notes.len, before, "one step")
+            wheel(g, "Amount of Density", 0.0, 20.0)
+            press(g, "More Arp")
+            wheel(g, "Less Arp", 0.0, 20.0)
+            spec.assert_true(shows(g, "Up & down") && p.tracks[1].midi[0].notes.len == 8, "an arp, and how it goes")
+            wheel(g, "Less Arp", 0.0, 0.0 - 20.0)
+            press_double(g, "Amount of Density")
+            press(g, "Clip's Patterns")
+            spec.assert_true(shows(g, "Held chords"), "and back at its patterns")
+        }
+        spec.it("may be drawn over its notes, a curve to a control, and reset") callback {
+            st = fresh()
+            g = show_bottom(st)
+            studio.add_midi_clip(st, 2, 0)
+            press(g, "Create patterns")
+            press(g, "Clip's Shape")
+            press(g, "Shape Velocity")
+            spec.assert_false(has_touch(g, "Shape curve"), "not before it is asked for")
+            press(g, "Draw the shape")
+            press(g, "Ramp")
+            p = st.doc.project
+            x, y, w, h = touch_box(g, "Shape curve")
+            pointer_down(g, x + 1.0, y + h * 0.9)
+            pointer_move(g, x + w - 1.0, y + h * 0.2)
+            pointer_up(g, x + w - 1.0, y + h * 0.2)
+            m = p.tracks[1].midi[0]
+            spec.assert_true(m.composer.shapes[0].shape.curves.len == 1 && m.notes[0].velocity < 40, "from soft")
+            spec.assert_true(m.notes[m.notes.len - 1].velocity > m.notes[0].velocity, "to loud")
+            press(g, "Pencil")
+            pointer_down(g, x + 1.0, y + h * 0.1)
+            pointer_up(g, x + 1.0, y + h * 0.1)
+            spec.assert_true(p.tracks[1].midi[0].notes[0].velocity > 90, "one beat by itself")
+            press(g, "Reset curves")
+            spec.assert_eq(p.tracks[1].midi[0].composer.shapes.len, 0, "gone")
+        }
+    }
     spec.describe(fw, "Smart Fill") {
         spec.it("fills what is marked on a track with a part, in one step") callback {
             st = fresh()

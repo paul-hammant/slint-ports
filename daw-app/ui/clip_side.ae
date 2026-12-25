@@ -3,7 +3,7 @@
 // Ported to Aether from github.com/devicedaw/device at 2988be7.
 //
 // clip_side.ae: at the left of a clip of notes, in the inspector's place: the patterns that the
-// library has made for it, to be played instead of its own.
+// library has made for it, to be played instead of its own, or the shape of what plays.
 
 exports ( clip_side )
 
@@ -21,12 +21,14 @@ import scenekit.scene
 import scenekit.scene (element, clipped, within, rectangle, bordered, text_at, text_in, text_elided, path_icon, tint, wash, touch_area, clicked, scrolled, hovering, height_of)
 import ui.icons
 import ui.inspector (track_title)
+import ui.shape_rack (shape_shown, show_shape, shape_rack)
 import ui.studio
 import ui.studio (Studio)
 import ui.tokens
 
 const EDGE: float = 10.5
 const WIDE: float = 234.0
+const FIELDS: float = 104.0
 const LIST: float = 129.0
 const ROW: float = 35.0
 const FOOT: float = 41.5             // the button's, under the list
@@ -59,19 +61,24 @@ clip_side(_ctx: ptr, st: *Studio, m: MidiClip, hex: int) {
             touch_area("Original notes") { clicked() callback { _does(st, m, "Load Original", composer.original(st.doc.project, m)) } }
         }
     }
+    shaped = shape_shown(st, m)
+    wash(_ctx, EDGE, 71.0, WIDE, 25.0, 8.0, 0x212227, 1.0)
+    _side_tab(_ctx, EDGE + 5.0, "Patterns", !shaped) callback { show_shape(st, false) }
+    _side_tab(_ctx, EDGE + 119.5, "Shape", shaped) callback { show_shape(st, true) }
     c = m.composer
-    text_at(_ctx, 17.5, 88.5, "Type", 9.5, paint.REGULAR, 0x6c6e74)
+    text_at(_ctx, 17.5, FIELDS + 8.5, "Type", 9.5, paint.REGULAR, 0x6c6e74)
     _field(_ctx, 46.5, 63.0, library.PARTS[c.part], "Pattern type") callback |x: float, y: float| {
         MenuItem[] items = []
         for (i = 0; i < library.PARTS.len; i++) { items.push(menu.item(i, library.PARTS[i], "", i == c.part)) }
         studio.open_menu(st, items, x, y) callback |i: int| { if i != c.part { _does(st, m, "Pattern Type Change", composer.typed(st.doc.project, m, i)) } }
     }
-    text_at(_ctx, 117.5, 88.5, "Genre", 9.5, paint.REGULAR, 0x6c6e74)
+    text_at(_ctx, 117.5, FIELDS + 8.5, "Genre", 9.5, paint.REGULAR, 0x6c6e74)
     _field(_ctx, 151.5, 89.5, library.GENRES[c.genre], "Pattern genre") callback |x: float, y: float| {
         MenuItem[] items = []
         for (i = 0; i < library.GENRES.len; i++) { items.push(menu.item(i, library.GENRES[i], "", i == c.genre)) }
         studio.open_menu(st, items, x, y) callback |i: int| { if i != c.genre { _does(st, m, "Pattern Genre Change", composer.with_genre(m, i)) } }
     }
+    if shaped { shape_rack(_ctx, st, m, LIST, h - LIST - 8.0, hex)  return }
     rows = composer.rows(p, m)
     if rows.len == 0 {
         element(_ctx, 0.0, 151.0, 255.0, 15.0) { text_in("No patterns", 9.75, paint.REGULAR, paint.CENTER, 0xa5a6aa) }
@@ -90,8 +97,18 @@ clip_side(_ctx: ptr, st: *Studio, m: MidiClip, hex: int) {
     }
 }
 
+_side_tab(_ctx: ptr, x: float, text: string, on: bool, press: @keep fn) {
+    element(_ctx, x, 73.5, 110.5, 20.0) {
+        ink = 0x6c6e74
+        if hovering("Clip's ${text}") { ink = 0xa6a8ac }
+        if on { wash(0.0, 0.0, 110.5, 20.0, 10.0, 0x484a4f, 1.0)  ink = tokens.BRIGHT }
+        text_in(text, 9.5, paint.BOLD, paint.CENTER, ink)
+        touch_area("Clip's ${text}") { clicked() callback { call(press) } }
+    }
+}
+
 _field(_ctx: ptr, x: float, w: float, text: string, label: string, open: @keep fn) {
-    element(_ctx, x, 80.0, w, 17.0) {
+    element(_ctx, x, FIELDS, w, 17.0) {
         fill = 0x2a2b30
         if hovering(label) { fill = 0x34353b }
         wash(0.0, 0.0, w, 17.0, 8.5, fill, 1.0)

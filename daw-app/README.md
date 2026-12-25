@@ -26,6 +26,10 @@ instruments and effects, and recording. It is a port of
 *A drum loop made at 100 to the minute in a song at 112. The pins hold two of its hits to
 the beat, one of them early.*
 
+![A clip's notes, with a curve drawn over them](screenshots/shape.png)
+*Chords from the library, played in place of the clip's own, with the curve of their loudness
+being drawn.*
+
 ![An equaliser's large window, with its meters](screenshots/window.png)
 *An effect's large window, with all its controls and its meters.*
 
