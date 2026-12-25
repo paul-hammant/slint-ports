@@ -5,3 +5,6 @@ Made up for the screenshots, and nobody's own.
 - `Break.dsproj`: a song with one clip of sound, warped, with two of its markers pulled off
   the beat. Its sound, eight hits at 100 to the minute, is synthesised by `tests/shots.ae`
   and so is not kept here.
+
+`shapes.txt`: notes, and what to do to them, for `test_shape.ae`: made up at random. The sum it
+is held to is of what the original's own `shape.rs` gives for them.

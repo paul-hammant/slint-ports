@@ -1,0 +1,681 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// shape.ae: notes played otherwise than they were written: higher, thinner, longer, as an
+// arp, with more to a chord. Each of sixteen controls has a value from 0 to 1 and may have a
+// curve on top of it, a point to a beat. The numbers are of 32 bits, as the original's are, so
+// that they come out the same.
+
+exports (
+    OCTAVE, VOICES, DENSITY, LENGTH, VELOCITY, VARY, NUDGE, REPEAT, AIR, SUB, SPREAD, TENSION, INVERSION, ARP, ARP_PATTERN, ARP_OCTAVES,
+    KEYS, LABELS, COLORS, NO_PART, neutral, is_neutral, same, copy_shape, norm, set_norm, options, option, index_of, value_of, is_harmony,
+    curve_of, set_curve, curve_len, at, is_active, has_voices, has_harmony, played, fault
+)
+
+import core.library
+import core.model
+import core.model (Note, Shape, Curve)
+import std.math
+import std.string
+
+const OCTAVE: int = 0
+const VOICES: int = 1
+const DENSITY: int = 2
+const LENGTH: int = 3
+const VELOCITY: int = 4
+const VARY: int = 5
+const NUDGE: int = 6
+const REPEAT: int = 7
+const AIR: int = 8
+const SUB: int = 9
+const SPREAD: int = 10
+const TENSION: int = 11
+const INVERSION: int = 12
+const ARP: int = 13
+const ARP_PATTERN: int = 14
+const ARP_OCTAVES: int = 15
+const KEYS: int = 16
+const LABELS[] = ["Octave", "Voices", "Density", "Length", "Velocity", "Vary", "Nudge", "Repeat", "Air", "Sub", "Spread", "Tension", "Inversion", "Arp", "Pattern", "Octaves"]
+const COLORS[] = [
+    0x60D890, 0x30A098, 0x7888C8, 0xD0A050, 0xD85088, 0x9080D0, 0x50B8B0, 0xA0D050,
+    0xC07030, 0xB068D0, 0x68A8C0, 0xC86040, 0x30A098, 0xD098D8, 0xB8A0D8, 0xE08880
+]
+// What a clip's own notes are of, beside the library's parts.
+const NO_PART: int = -1
+
+const BEAT: long = 960
+const REPEAT_BEATS[] = [0.0, 1.0, 0.5, 0.25, 0.125]
+const ARP_BEATS[] = [0.0, 0.5, 0.3333333333333333, 0.25, 0.16666666666666666, 0.125]
+const UP: int = 0
+const DOWN: int = 1
+const UP_DOWN: int = 2
+const RANDOM: int = 3
+const THUMB: int = 4
+const PINKY: int = 5
+const WHOLE: int = 6
+const MOST_POINTS: int = 4097
+const GATE: float = 0.86             // the part of a step that sounds, at the length it was made
+const LEAST_GATE: float = 0.1
+const LEAST: long = 15               // ticks that a note is left
+const JOIN: long = 30                // notes of a pitch that are nearer become one, when held
+const MOST_HOLD: long = 3840
+const LEAST_DENSITY: float = 0.15
+
+// ── The controls ───────────────────────────────────────────────────────────
+
+const OPTIONS[] = [
+    "−2,−1,0,+1,+2", "1,2,3", "", "", "", "", "", "Off,¼,⅛,16,32", "", "", "", "", "Root,1st,2nd,3rd",
+    "Off,1/8,1/8T,1/16,1/16T,1/32", "Up,Down,Up & down,Random,Thumb,Pinky,Chord", "1,2,3,4"
+]
+const COUNTS[] = [5, 3, 1, 1, 1, 1, 1, 5, 1, 1, 1, 1, 4, 6, 7, 4]
+// How many there are to choose from; 1 for what slides.
+options(k: int) -> int { return COUNTS[k] }
+option(k: int, i: int) -> string {
+    rest = OPTIONS[k]
+    for (n = 0; n < i; n++) { rest = string.substring(rest, string.index_of(rest, ",") + 1, string.length(rest)) }
+    cut = string.index_of(rest, ",")
+    if cut < 0 { return rest }
+    return string.substring(rest, 0, cut)
+}
+
+is_harmony(k: int) -> bool { return k >= AIR && k <= INVERSION }
+_by_ends(k: int) -> bool { return k == OCTAVE || k == VOICES || k == INVERSION }
+
+_unit(v: f32) -> f32 { if v < 0.0 { return 0.0 } if v > 1.0 { return 1.0 } return v }
+// Which option a value is, and the value that stands for one.
+index_of(k: int, v: f32) -> int {
+    n = COUNTS[k]
+    f32 u = _unit(v)
+    if _by_ends(k) { return (u * ((n - 1) as f32) + 0.5) as int }
+    i = (u * (n as f32)) as int
+    if i > n - 1 { i = n - 1 }
+    return i
+}
+value_of(k: int, i: int) -> f32 {
+    n = COUNTS[k]
+    if _by_ends(k) { return (i as f32) / ((n - 1) as f32) }
+    return ((i as f32) + 0.5) / (n as f32)
+}
+
+_neutral_of(k: int, part: int) -> f32 {
+    if k == OCTAVE { return value_of(OCTAVE, 2) }
+    if k == DENSITY { return 1.0 }
+    if k == LENGTH || k == NUDGE { return 0.5 }
+    if k == VELOCITY { if part == library.BASS { return 0.85 }  return 0.8 }
+    if k == ARP_PATTERN { return value_of(ARP_PATTERN, UP_DOWN) }
+    if options(k) > 1 && k != ARP_OCTAVES { return value_of(k, 0) }
+    if k == ARP_OCTAVES { return value_of(ARP_OCTAVES, 1) }
+    return 0.0
+}
+neutral(part: int) -> Shape {
+    f32[] base = []
+    for (k = 0; k < KEYS; k++) { base.push(_neutral_of(k, part)) }
+    Curve[] none_ = []
+    return Shape { base: base, curves: none_ }
+}
+norm(s: Shape, k: int) -> f32 { return s.base[k] }
+
+copy_shape(s: Shape) -> Shape {
+    f32[] base = []
+    for v in s.base { base.push(v) }
+    Curve[] curves = []
+    for c in s.curves {
+        f32[] ps = []
+        for q in c.points { ps.push(q) }
+        curves.push(Curve { key: c.key, points: ps })
+    }
+    return Shape { base: base, curves: curves }
+}
+// With one control's value another, the nearest option's for one of those.
+set_norm(s: Shape, k: int, v: f32) -> Shape {
+    t = copy_shape(s)
+    t.base[k] = _unit(v)
+    if options(k) > 1 { t.base[k] = value_of(k, index_of(k, v)) }
+    return t
+}
+
+same(a: Shape, b: Shape) -> bool {
+    if a.curves.len != b.curves.len { return false }
+    for (k = 0; k < KEYS; k++) { if a.base[k] != b.base[k] { return false } }
+    for (i = 0; i < a.curves.len; i++) {
+        x = a.curves[i]
+        y = b.curves[i]
+        if x.key != y.key || x.points.len != y.points.len { return false }
+        for (j = 0; j < x.points.len; j++) { if x.points[j] != y.points[j] { return false } }
+    }
+    return true
+}
+is_neutral(s: Shape, part: int) -> bool { return s.base.len == 0 || same(s, neutral(part)) }
+
+// ── Their curves ───────────────────────────────────────────────────────────
+
+// A point to a beat, and one at the end.
+curve_len(clip: long) -> int {
+    n = (clip * 1.0 / BEAT + 0.5) as int + 1
+    if n < 2 { return 2 }
+    if n > MOST_POINTS { return MOST_POINTS }
+    return n
+}
+// Its place among them, -1 for none.
+curve_of(s: Shape, k: int) -> int { for (i = 0; i < s.curves.len; i++) { if s.curves[i].key == k { return i } } return -1 }
+// One that is flat is none.
+set_curve(s: Shape, k: int, points: f32[]) -> Shape {
+    t = copy_shape(s)
+    Curve[] out = []
+    bent = false
+    for q in points { if q > 0.0001 || q < -0.0001 { bent = true } }
+    put = !bent
+    for c in t.curves {
+        if c.key == k { continue }
+        if !put && c.key > k { out.push(_curve(k, points))  put = true }
+        out.push(c)
+    }
+    if !put { out.push(_curve(k, points)) }
+    t.curves = out
+    return t
+}
+_curve(k: int, points: f32[]) -> Curve { f32[] ps = []  for q in points { ps.push(q) }  return Curve { key: k, points: ps } }
+
+_point(base: f32, c: Curve, i: int) -> f32 { return _unit(base + c.points[i]) }
+_tangent(base: f32, c: Curve, j: int) -> f32 {
+    n = c.points.len - 1
+    f32 l = 0.0
+    f32 r = 0.0
+    if j > 0 { l = _point(base, c, j) - _point(base, c, j - 1) } else { l = _point(base, c, j + 1) - _point(base, c, j) }
+    if j < n { r = _point(base, c, j + 1) - _point(base, c, j) } else { r = l }
+    if l * r <= 0.0 { return 0.0 }
+    return 2.0 * l * r / (l + r)
+}
+// A control's value at a beat of the clip. Those of a chord hold for the whole of a beat;
+// the others go smoothly from one to the next.
+at(s: Shape, k: int, beat: float) -> f32 {
+    f32 base = s.base[k]
+    ci = curve_of(s, k)
+    if ci < 0 { return base }
+    c = s.curves[ci]
+    n = c.points.len - 1
+    x = math.max_float(0.0, math.min_float(n * 1.0, beat))
+    whole = x as int
+    if is_harmony(k) { return _point(base, c, math.min_int(whole, n)) }
+    i = math.min_int(whole, n - 1)
+    f32 t = (x - i) as f32
+    if t == 0.0 { return _point(base, c, i) }
+    f32 p0 = _point(base, c, i)
+    f32 p1 = _point(base, c, i + 1)
+    f32 m0 = _tangent(base, c, i)
+    f32 m1 = _tangent(base, c, i + 1)
+    f32 t2 = t * t
+    f32 t3 = t * t * t
+    return _unit((2.0 * t3 - 3.0 * t2 + 1.0) * p0 + (t3 - 2.0 * t2 + t) * m0 + (-2.0 * t3 + 3.0 * t2) * p1 + (t3 - t2) * m1)
+}
+_index_at(s: Shape, k: int, beat: float) -> int { return index_of(k, at(s, k, beat)) }
+
+// Whether it does anything anywhere.
+is_active(s: Shape, k: int, part: int) -> bool {
+    f32 off = s.base[k] - _neutral_of(k, part)
+    return curve_of(s, k) >= 0 || off > 0.0001 || off < -0.0001
+}
+
+fault(s: Shape) -> string {
+    if s.base.len != KEYS { return "a shape has sixteen values" }
+    for v in s.base { if !(v >= 0.0 && v <= 1.0) { return "a shape's values are 0 to 1" } }
+    for (i = 0; i < s.curves.len; i++) {
+        c = s.curves[i]
+        if c.key < 0 || c.key >= KEYS || curve_of(s, c.key) != i { return "a curve twice, or of nothing" }
+        if c.points.len < 2 || c.points.len > MOST_POINTS { return "a curve has a point to a beat" }
+        for q in c.points { if !(q >= -1.0 && q <= 1.0) { return "a curve is -1 to 1" } }
+    }
+    return ""
+}
+
+// ── What may be done to some notes ─────────────────────────────────────────
+
+_beat(t: long) -> float { return t * 1.0 / BEAT }
+
+_earlier(a: Note, b: Note) -> bool { return a.start < b.start || a.start == b.start && a.pitch <= b.pitch }
+_by_start(ns: Note[]) -> Note[] {
+    Note[] out = []
+    for n in ns {
+        k = out.len
+        out.push(n)
+        while k > 0 { if _earlier(out[k - 1], n) { break }  out[k] = out[k - 1]  k = k - 1 }
+        out[k] = n
+    }
+    return out
+}
+_by_pitch(ns: Note[]) -> Note[] {
+    Note[] out = []
+    for n in ns {
+        k = out.len
+        out.push(n)
+        while k > 0 {
+            b = out[k - 1]
+            if b.pitch < n.pitch || b.pitch == n.pitch && b.start <= n.start { break }
+            out[k] = b
+            k = k - 1
+        }
+        out[k] = n
+    }
+    return out
+}
+
+_several(ns: Note[]) -> bool {
+    v = _by_start(ns)
+    for (i = 1; i < v.len; i++) { if v[i].start == v[i - 1].start || v[i].start + BEAT / 8 < v[i - 1].start + v[i - 1].length { return true } }
+    return false
+}
+// A line by itself, that is not a bass, may have others under it.
+has_voices(ns: Note[], part: int) -> bool { return part != library.BASS && part != library.CHORDS && ns.len > 0 && !_several(ns) }
+has_harmony(ns: Note[], part: int) -> bool { if part == NO_PART { return _several(ns) } return part == library.CHORDS }
+
+// ── Doing it ───────────────────────────────────────────────────────────────
+
+const MIX_A: long = -7046029254386353131
+const MIX_B: long = -4658895280553007687
+const MIX_C: long = -7723592293110705685
+// A number from 0 to 1 that only looks random.
+_noise(i: long) -> float {
+    long z = i + MIX_A
+    z = (z ^ ((z >> 30) & 0x3ffffffff)) * MIX_B
+    z = (z ^ ((z >> 27) & 0x1fffffffff)) * MIX_C
+    long y = z ^ ((z >> 31) & 0x1ffffffff)
+    return ((y >> 11) & 0x1fffffffffffff) * 1.0 / 9007199254740992.0
+}
+// 0, 1/2, 1/4, 3/4…: which go first, for those that stay to be evenly spread.
+_rank(i: int) -> float {
+    r = 0.0
+    f = 0.5
+    n = i
+    while n > 0 { r = r + (n & 1) * f  n = n >> 1  f = f / 2.0 }
+    return r
+}
+
+_group_end(v: Note[], i: int) -> int { k = i  while k < v.len && v[k].start == v[i].start { k = k + 1 }  return k }
+
+struct Scale { root: int  minor: bool }
+const MAJOR[] = [0, 2, 4, 5, 7, 9, 11]
+const MINOR[] = [0, 2, 3, 5, 7, 8, 10]
+_step(sc: Scale, i: int) -> int { if sc.minor { return MINOR[i] } return MAJOR[i] }
+_mod(a: int, n: int) -> int { return ((a % n) + n) % n }
+_div(a: int, n: int) -> int { return (a - _mod(a, n)) / n }
+
+// The song's key, or the one that most of the notes are in.
+_scale_of(v: Note[], root: int, minor: bool) -> Scale {
+    if root >= 0 { return Scale { root: root % 12, minor: minor } }
+    first = 0
+    if v.len > 0 { first = v[0].pitch % 12 }
+    out = Scale { root: 0, minor: false }
+    best = 0
+    for (r = 0; r < 12; r++) {
+        for (m = 0; m < 2; m++) {
+            sc = Scale { root: r, minor: m == 1 }
+            fit = 0
+            for n in v { for (i = 0; i < 7; i++) { if _step(sc, i) == _mod(n.pitch - r, 12) { fit = fit + 2 } } }
+            if r == first { fit = fit + 1 }
+            if fit > best { best = fit  out = sc }
+        }
+    }
+    return out
+}
+_pitch_of(deg: int, sc: Scale) -> int { return sc.root + _step(sc, _mod(deg, 7)) + 12 * _div(deg, 7) }
+_degree(p: int, sc: Scale) -> int {
+    rel = p - sc.root
+    step = 0
+    for (i = 0; i < 7; i++) { if _step(sc, i) <= _mod(rel, 12) { step = i } }
+    return 7 * _div(rel, 12) + step
+}
+
+_ints(v: int[]) -> int[] {
+    int[] out = []
+    for x in v { k = out.len  out.push(x)  while k > 0 { if out[k - 1] <= x { break }  out[k] = out[k - 1]  k = k - 1 }  out[k] = x }
+    return out
+}
+_has(v: int[], x: int) -> bool { for y in v { if y == x { return true } } return false }
+
+// More of the chord's own notes, above it or below.
+_extended(keys: int[], own: int[], count: int, way: int) -> int[] {
+    int[] out = []
+    for x in keys { out.push(x) }
+    p = keys[0]
+    if way > 0 { p = keys[keys.len - 1] }
+    for (i = 0; i < count; i++) {
+        p = p + way
+        while p >= 0 && p <= 127 && !_has(own, _mod(p, 12)) { p = p + way }
+        if p < 0 || p > 127 { break }
+        out.push(p)
+    }
+    return _ints(out)
+}
+_round(v: f32) -> int { if v < 0.0 { return 0 - ((0.5 - v) as int) } return (v + 0.5) as int }
+
+_harmonised(v: Note[], s: Shape, sc: Scale) -> Note[] {
+    Note[] out = []
+    i = 0
+    while i < v.len {
+        end = _group_end(v, i)
+        b = _beat(v[i].start)
+        int[] keys = []
+        int[] own = []
+        for (k = i; k < end; k++) { keys.push(v[k].pitch)  own.push(v[k].pitch % 12) }
+        keys = _extended(keys, own, _round(at(s, AIR, b) * 3.0), 1)
+        keys = _extended(keys, own, _round(at(s, SUB, b) * 3.0), -1)
+        more = math.min_int((at(s, TENSION, b) * 5.0) as int, 4)
+        top = keys[keys.len - 1]
+        for (k = 0; k < more; k++) { top = _pitch_of(_degree(top, sc) + 2, sc)  keys.push(top) }
+        turns = math.min_int(index_of(INVERSION, at(s, INVERSION, b)), keys.len - 1)
+        for (k = 0; k < turns; k++) { keys = _ints(keys)  keys[0] = keys[0] + 12 }
+        keys = _ints(keys)
+        f32 wide = at(s, SPREAD, b)
+        if keys.len > 2 && wide > 0.0 {
+            f32 mid = ((keys.len - 1) as f32) / 2.0
+            for (k = 0; k < keys.len; k++) {
+                by = _round(wide * ((k as f32) - mid))
+                if by < -2 { by = -2 }
+                if by > 2 { by = 2 }
+                keys[k] = keys[k] + 12 * by
+            }
+        }
+        last = -1
+        put = 0
+        for x in _ints(keys) {
+            if x < 0 || x > 127 || x == last { continue }
+            last = x
+            n = v[i]
+            if i + put < end { n = v[i + put] }
+            n.pitch = x
+            out.push(n)
+            put = put + 1
+        }
+        i = end
+    }
+    return out
+}
+
+// By Density and Vary. Of a chord the lowest and the highest stay longest.
+_thinned(v: Note[], s: Shape, chords: bool) -> Note[] {
+    int[] starts = []
+    i = 0
+    while i < v.len { starts.push(i)  i = _group_end(v, i) }
+    n = starts.len
+    keep = make([]bool, v.len)
+    fall = -1
+    lowest = 0.0
+    any = false
+    for (g = 0; g < n; g++) {
+        from = starts[g]
+        end = _group_end(v, from)
+        b = _beat(v[from].start)
+        float density = at(s, DENSITY, b)
+        float vary = at(s, VARY, b)
+        if !chords || end - from == 1 {
+            // Its place among all, by rank.
+            place = 0
+            mine = _rank(g)
+            for (o = 0; o < n; o++) { if _rank(o) < mine { place = place + 1 } }
+            share = 0.0
+            if n > 1 { share = place * 1.0 / n }
+            score = share * (1.0 - vary) + _noise(g + 1013) * vary
+            if fall < 0 || score < lowest { fall = g  lowest = score }
+            if density >= 1.0 || score < LEAST_DENSITY + density * (1.0 - LEAST_DENSITY) { for (k = from; k < end; k++) { keep[k] = true  any = true } }
+            continue
+        }
+        size = end - from
+        int[] order = []
+        order.push(from)
+        for (k = end - 1; k > from; k--) { order.push(k) }
+        float[] score = []
+        for (j = 0; j < size; j++) { score.push((1.0 - vary) * (j * 1.0 / size) + vary * _noise(g * 31 + j + 1013)) }
+        stay = math.max_int(1, math.ceil(density * size) as int)
+        for (t = 0; t < stay && t < size; t++) {
+            best = -1
+            for (j = 0; j < size; j++) { if !keep[order[j]] { if best < 0 { best = j } else if score[j] < score[best] { best = j } } }
+            keep[order[best]] = true
+            any = true
+        }
+    }
+    if !any && fall >= 0 { for (k = starts[fall]; k < _group_end(v, starts[fall]); k++) { keep[k] = true } }
+    Note[] out = []
+    for (k = 0; k < v.len; k++) { if keep[k] { out.push(v[k]) } }
+    return out
+}
+
+// The notes of a chord go together, and less far where one would leave the keyboard.
+_octaves_off(v: Note[], s: Shape) {
+    i = 0
+    while i < v.len {
+        end = _group_end(v, i)
+        by = 12 * (_index_at(s, OCTAVE, _beat(v[i].start)) - 2)
+        lo = v[i].pitch
+        hi = v[i].pitch
+        for (k = i; k < end; k++) { lo = math.min_int(lo, v[k].pitch)  hi = math.max_int(hi, v[k].pitch) }
+        while by > 0 && hi + by > 127 { by = by - 12 }
+        while by < 0 && lo + by < 0 { by = by + 12 }
+        for (k = i; k < end; k++) { v[k].pitch = v[k].pitch + by }
+        i = end
+    }
+}
+
+// A third under each note, and a fifth.
+_voiced(v: Note[], s: Shape, sc: Scale) -> Note[] {
+    Note[] out = []
+    for n in v { out.push(n) }
+    for n in v {
+        voices = _index_at(s, VOICES, _beat(n.start)) + 1
+        deg = _degree(n.pitch, sc)
+        off = n.pitch - _pitch_of(deg, sc)
+        for (k = 1; k < voices; k++) {
+            p = _pitch_of(deg - 2 * k, sc) + off
+            if p < 0 || p > 127 { continue }
+            q = n
+            q.pitch = p
+            q.velocity = math.max_int(1, n.velocity * 7 / 8)
+            out.push(q)
+        }
+    }
+    return out
+}
+
+_step_ticks(beats: float) -> long { return math.floor(beats * BEAT + 0.5) as long }
+
+// Which of `m` notes a step `k` plays.
+_pick(pattern: int, k: int, m: int) -> int {
+    if pattern == UP { return k % m }
+    if pattern == DOWN { return m - 1 - k % m }
+    if pattern == UP_DOWN {
+        cycle = m
+        if m >= 3 { cycle = 2 * m - 2 }
+        j = k % cycle
+        if j < m { return j }
+        return cycle - j
+    }
+    if pattern == RANDOM {
+        // Each once in every round, by the noise they have in it.
+        round = k / m
+        want = k % m
+        for (a = 0; a < m; a++) {
+            before = 0
+            mine = _noise(round * 131 + a)
+            for (o = 0; o < m; o++) { it = _noise(round * 131 + o)  if it < mine || it == mine && o < a { before = before + 1 } }
+            if before == want { return a }
+        }
+        return 0
+    }
+    if m < 2 { return 0 }
+    j = k % (2 * (m - 1))
+    if pattern == THUMB { if j % 2 == 0 { return 0 } return 1 + j / 2 }
+    if j % 2 == 0 { return j / 2 }
+    return m - 1
+}
+
+// One of the chord at a time, on the clip's own grid, until the next chord.
+_arpeggiated(v: Note[], s: Shape) -> Note[] {
+    Note[] out = []
+    i = 0
+    while i < v.len {
+        end = _group_end(v, i)
+        long start = v[i].start
+        b = _beat(start)
+        rate = ARP_BEATS[_index_at(s, ARP, b)]
+        if rate == 0.0 { for (k = i; k < end; k++) { out.push(v[k]) }  i = end  continue }
+        long stop = start
+        for (k = i; k < end; k++) { if v[k].start + v[k].length > stop { stop = v[k].start + v[k].length } }
+        if end < v.len { if v[end].start < stop { stop = v[end].start } }
+        long step = _step_ticks(rate)
+        // The chord, lowest first and each pitch once, the softest of it.
+        Note[] chord = []
+        for (k = i; k < end; k++) {
+            if chord.len > 0 { if chord[chord.len - 1].pitch == v[k].pitch { if v[k].velocity < chord[chord.len - 1].velocity { chord[chord.len - 1].velocity = v[k].velocity }  continue } }
+            chord.push(v[k])
+        }
+        pattern = _index_at(s, ARP_PATTERN, b)
+        octaves = _index_at(s, ARP_OCTAVES, b) + 1
+        if pattern == WHOLE { octaves = 1 }
+        Note[] pool = []
+        for (o = 0; o < octaves; o++) { for c in chord { if c.pitch + 12 * o <= 127 { q = c  q.pitch = c.pitch + 12 * o  pool.push(q) } } }
+        long len = math.floor(step * GATE + 0.5) as long
+        long t = (start + step - 1) / step * step
+        if t >= stop { t = start }
+        while t < stop {
+            long most = stop - t
+            if len < most { most = len }
+            if pattern == WHOLE { for c in chord { out.push(Note { id: 0, pitch: c.pitch, start: t, length: most, velocity: c.velocity }) } } else {
+                c = pool[_pick(pattern, (t / step) as int, pool.len)]
+                out.push(Note { id: 0, pitch: c.pitch, start: t, length: most, velocity: c.velocity })
+            }
+            t = t + step
+        }
+        i = end
+    }
+    return out
+}
+
+// Shorter, or held towards the next: those of one pitch that then touch are one. Notes that
+// repeat keep theirs, for it is their repeats that Length is for.
+_lengthened(v: Note[], s: Shape, clip: long) -> Note[] {
+    Note[] now = []
+    for n in v {
+        q = n
+        b = _beat(n.start)
+        if _index_at(s, REPEAT, b) == 0 {
+            float t = at(s, LENGTH, b)
+            l = n.length * 1.0
+            if l < 1.0 { l = 1.0 }
+            to = l
+            if t < 0.5 { to = math.max_float(l * t / 0.5, LEAST * 1.0) } else {
+                long most = n.start + MOST_HOLD
+                if clip < most { most = clip }
+                long onset = clip
+                long again = clip
+                for o in v {
+                    if o.start > n.start && o.start < onset { onset = o.start }
+                    if o.start > n.start && o.pitch == n.pitch && o.start - LEAST < again { again = o.start - LEAST }
+                }
+                if onset > most { onset = most }
+                if again > most { again = most }
+                target = math.max_float(l, math.max_float((onset - n.start) * 1.0, (again - n.start) * 1.0))
+                to = l * math.pow(target / l, (t - 0.5) / 0.5)
+            }
+            q.length = math.floor(to + 0.5) as long
+            if q.length < 1 { q.length = 1 }
+        }
+        now.push(q)
+    }
+    Note[] out = []
+    for n in _by_pitch(now) {
+        if out.len > 0 {
+            z = out[out.len - 1]
+            if z.pitch == n.pitch && at(s, LENGTH, _beat(z.start)) > 0.5 && z.start + z.length >= n.start - JOIN {
+                if n.start + n.length - z.start > z.length { out[out.len - 1].length = n.start + n.length - z.start }
+                continue
+            }
+        }
+        out.push(n)
+    }
+    return out
+}
+
+_repeated(v: Note[], s: Shape) -> Note[] {
+    Note[] out = []
+    for n in v {
+        b = _beat(n.start)
+        rate = REPEAT_BEATS[_index_at(s, REPEAT, b)]
+        if rate == 0.0 { out.push(n)  continue }
+        long step = _step_ticks(rate)
+        float l = at(s, LENGTH, b)
+        gate = GATE + (1.0 - GATE) * (l - 0.5) / 0.5
+        if l <= 0.5 { gate = LEAST_GATE + (GATE - LEAST_GATE) * l / 0.5 }
+        long len = math.floor(step * gate + 0.5) as long
+        if len < 1 { len = 1 }
+        long end = n.start + n.length
+        for (long t = n.start; t < end; t = t + step) {
+            q = n
+            q.start = t
+            q.length = len
+            if end - t < len { q.length = end - t }
+            out.push(q)
+        }
+    }
+    return out
+}
+
+_velocity(n: Note, v: f32, base: f32) -> int {
+    f32 to = (n.velocity as f32) * v / base
+    x = _round(to)
+    if x < 6 { x = 6 }
+    if x > 127 { x = 127 }
+    return x
+}
+
+// The notes as the shape has them, in order and numbered. `root` is the song's key, -1 for none.
+played(ns: Note[], s: Shape, part: int, root: int, minor: bool, clip: long) -> Note[] {
+    Note[] v = []
+    Note[] beyond = []
+    long end = clip
+    if end < 1 { end = 1 }
+    if is_neutral(s, part) { for n in ns { v.push(n) }  return v }
+    for n in ns { if n.start < end { v.push(n) } else { beyond.push(n) } }
+    v = _by_start(v)
+    sc = _scale_of(v, root, minor)
+    chordal = false
+    for (k = AIR; k <= INVERSION; k++) { if is_active(s, k, part) { chordal = true } }
+    if chordal && has_harmony(v, part) { v = _harmonised(v, s, sc) }
+    if is_active(s, DENSITY, part) || is_active(s, VARY, part) { v = _thinned(v, s, part == library.CHORDS || part == NO_PART && _several(v)) }
+    _octaves_off(v, s)
+    f32 base = _neutral_of(VELOCITY, part)
+    for (i = 0; i < v.len; i++) { v[i].velocity = _velocity(v[i], at(s, VELOCITY, _beat(v[i].start)), base) }
+    if is_active(s, VOICES, part) && has_voices(v, part) { v = _by_start(_voiced(v, s, sc)) }
+    arp = is_active(s, ARP, part)
+    if arp { v = _arpeggiated(v, s) }
+    if is_active(s, LENGTH, part) && !arp { v = _lengthened(v, s, clip) }
+    if is_active(s, REPEAT, part) && !arp { v = _repeated(v, s) }
+    Note[] w = []
+    for n in v { if n.start < end { w.push(n) } }
+    if is_active(s, NUDGE, part) {
+        for (i = 0; i < w.len; i++) {
+            float to = at(s, NUDGE, _beat(w[i].start))
+            by = (to - 0.5) * 2.0 * 0.5 * BEAT
+            long shift = 0
+            if by < 0.0 { shift = 0 - math.floor(0.5 - by) as long } else { shift = math.floor(by + 0.5) as long }
+            long t = (w[i].start + shift) % end
+            if t < 0 { t = t + end }
+            w[i].start = t
+        }
+    }
+    for n in beyond { w.push(n) }
+    Note[] out = []
+    for n in _by_start(w) {
+        if out.len > 0 {
+            z = out[out.len - 1]
+            // Two of a pitch at once are one, as long and as loud as either.
+            if z.start == n.start && z.pitch == n.pitch {
+                if n.length > z.length { out[out.len - 1].length = n.length }
+                if n.velocity > z.velocity { out[out.len - 1].velocity = n.velocity }
+                continue
+            }
+        }
+        out.push(n)
+    }
+    for (i = 0; i < out.len; i++) { out[i].id = i + 1 }
+    return out
+}
