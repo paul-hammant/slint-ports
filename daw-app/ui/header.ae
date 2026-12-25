@@ -15,6 +15,7 @@ import scenekit.scene (within, element, text_at, text_in, path_icon, tint, wash,
     double_clicked, right_clicked, width_of, hovering, circle)
 import core.command (SetTimeSignature, SetProjectKey)
 import core.automation
+import core.key_change
 import core.model
 import core.model (What)
 import core.taper
@@ -174,6 +175,23 @@ _sig_menu(st: *Studio, x: float, y: float) {
     studio.open_menu(st, items, x, y) callback |i: int| { studio.run(st, SetTimeSignature { num: SIGS_NUM[i], den: SIGS_DEN[i] }) }
 }
 
+// Of a song that has a key and notes, it is asked whether they go along.
+_new_key(st: *Studio, root: int, minor: bool, x: float, y: float) {
+    p = st.doc.project
+    n = key_change.clip_count(p)
+    if p.key_root == root && p.key_minor == minor { return }
+    if p.key_root < 0 || n == 0 { studio.run(st, SetProjectKey { root: root, minor: minor })  return }
+    word = "clips"
+    if n == 1 { word = "clip" }
+    MenuItem[] items = []
+    items.push(menu.item(0, "Transpose ${n} ${word} with it", "", false))
+    items.push(menu.item(1, "Leave the notes as they are", "", false))
+    studio.open_menu(st, items, x, y) callback |i: int| {
+        studio.end_gesture(st)
+        if i == 0 { studio.run(st, key_change.with_notes(st.doc.project, root, minor)) } else { studio.run(st, SetProjectKey { root: root, minor: minor }) }
+    }
+}
+
 _key_menu(st: *Studio, x: float, y: float) {
     p = st.doc.project
     MenuItem[] items = []
@@ -184,6 +202,6 @@ _key_menu(st: *Studio, x: float, y: float) {
     for (i = 0; i < 12; i++) { items.push(menu.item(12 + i, taper.key_text(i, true), "", p.key_root == i && p.key_minor)) }
     studio.open_menu(st, items, x, y) callback |i: int| {
         if i == 24 { studio.run(st, SetProjectKey { root: -1, minor: false }) }
-        else { studio.run(st, SetProjectKey { root: i % 12, minor: i >= 12 }) }
+        else { _new_key(st, i % 12, i >= 12, x, y) }
     }
 }

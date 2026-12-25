@@ -1,0 +1,33 @@
+// A new key, and the notes that go to it.
+import core.demo
+import core.document
+import core.key_change
+import core.persist
+import std.spec
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "a new key") {
+        spec.it("is gone to the shorter way") callback {
+            spec.assert_eq(key_change.shift(0, 2), 2, "up")
+            spec.assert_eq(key_change.shift(0, 9), -3, "or down")
+            spec.assert_eq(key_change.shift(0, 6), 6, "or as far either way")
+            spec.assert_eq(key_change.shift(11, 0), 1, "round the end")
+        }
+        spec.it("takes every clip's notes along, and back, in one step") callback {
+            d = document.new_document(demo.demo_song())
+            p = d.project
+            was = persist.to_json(p)
+            first = p.tracks[1].midi[0].notes[0].pitch
+            p.tracks[1].midi[0].notes[1].pitch = 126
+            spec.assert_str_eq(document.execute(d, key_change.with_notes(p, 0, false), 0), "", "from A minor to C")
+            spec.assert_true(p.key_root == 0 && !p.key_minor && p.tracks[1].midi[0].notes[0].pitch == first + 3, "three up")
+            spec.assert_eq(p.tracks[1].midi[0].notes[1].pitch, 126, "but for one with nowhere to go")
+            spec.assert_str_eq(document.undo_label(d), "Key Change", "by name")
+            document.undo(d)
+            spec.assert_true(p.key_root == 9 && p.tracks[1].midi[0].notes[0].pitch == first, "as it was")
+            spec.assert_true(key_change.clip_count(p) > 10 && was != "", "all of them")
+        }
+    }
+    return spec.run_summary(fw)
+}

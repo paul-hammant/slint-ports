@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// key_change.ae: the song's key another, with the notes of its clips moved to it.
+
+exports ( shift, clip_count, with_notes )
+
+import core.command (Command, SetMidiNotes, SetProjectKey, Batch)
+import core.model
+import core.model (Project)
+
+// Semitones from one root to another, the shorter way: -5 to 6.
+shift(from: int, to: int) -> int {
+    d = ((to - from) % 12 + 12) % 12
+    if d > 6 { return d - 12 }
+    return d
+}
+
+clip_count(p: *Project) -> int { n = 0  for t in p.tracks { n = n + t.midi.len }  return n }
+
+// One step. A note that would leave the keyboard stays where it is.
+with_notes(p: *Project, root: int, minor: bool) -> Command {
+    by = shift(p.key_root, root)
+    Command[] all = []
+    for t in p.tracks {
+        for m in t.midi {
+            if by == 0 || m.notes.len == 0 { continue }
+            ns = model.copy_midi(m).notes
+            for (i = 0; i < ns.len; i++) { to = ns[i].pitch + by  if to >= 0 && to <= 127 { ns[i].pitch = to } }
+            all.push(SetMidiNotes { clip: m.id, notes: ns })
+        }
+    }
+    all.push(SetProjectKey { root: root, minor: minor })
+    return Batch { label: "Key Change", commands: all }
+}
