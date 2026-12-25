@@ -13,7 +13,7 @@ import core.document
 import core.model
 import core.warp
 import core.windows
-import core.model (Asset, Clip, Project, TrackKind, Target, Lane, Point, What)
+import core.model (Asset, Clip, Note, Project, TrackKind, Target, Lane, Point, What)
 import core.persist
 import core.automation
 import core.prefs
@@ -323,6 +323,13 @@ fill_drag(t: *Surface, lane: string, from: float, to: float) {
     pointer_down(t, x + from, y + 12.0)
     pointer_move(t, x + to, y + 12.0)
     pointer_up(t, x + to, y + 12.0)
+}
+
+// On each beat, one higher than the last.
+four() -> Note[] {
+    Note[] ns = []
+    for (i = 0; i < 4; i++) { ns.push(Note { id: i + 1, pitch: 60 + i, start: 960 * i, length: 480, velocity: 100 }) }
+    return ns
 }
 
 main() {
@@ -1653,19 +1660,98 @@ main() {
             st = fresh()
             b = show_bottom(st)
             studio.add_midi_clip(st, 2, 0)
+            press_double(b, "Note grid")
+            ns = st.doc.project.tracks[1].midi[0].notes
+            spec.assert_eq(ns.len, 1, "a note, pressed twice")
+            pitch = ns[0].pitch
+            drag_to(b, "Note 1", 0.0, 20.0)
+            spec.assert_eq(st.doc.project.tracks[1].midi[0].notes[0].pitch, pitch - 2, "two rows down")
+            press_double(b, "Note 1")
+            spec.assert_eq(st.doc.project.tracks[1].midi[0].notes.len, 0, "gone")
+            press(b, "Paint pen")
+            st.snap = 2
             x, y, _w, _h = touch_box(b, "Note grid")
             pointer_down(b, x + 5.0, y + 5.0)
             pointer_up(b, x + 5.0, y + 5.0)
             ns = st.doc.project.tracks[1].midi[0].notes
-            spec.assert_eq(ns.len, 1, "a note")
-            spec.assert_eq_long(ns[0].start, 0, "at the start")
-            pitch = ns[0].pitch
-            drag_to(b, "Note 1", 0.0, 20.0)
-            spec.assert_eq(st.doc.project.tracks[1].midi[0].notes[0].pitch, pitch - 2, "two rows down")
-            drag_to(b, "Velocity 1", 0.0, 0.0)
-            spec.assert_true(st.doc.project.tracks[1].midi[0].notes[0].velocity < 100, "softer")
-            press_double(b, "Note 1")
-            spec.assert_eq(st.doc.project.tracks[1].midi[0].notes.len, 0, "gone")
+            spec.assert_true(ns.len == 1 && ns[0].start == 0 && ns[0].length == 960, "the pen draws at once, as long as the grid")
+        }
+        spec.it("picks notes with a box, or one more with shift, and moves them together") callback {
+            w = world()
+            st = studio_with(model.default_project(), w)
+            b = show_bottom(st)
+            p = st.doc.project
+            studio.add_midi_clip(st, 2, 0)
+            st.snap = 2                                      // quarters
+            st.roll_scroll = 55.0
+            studio.set_notes(st, st.clip, four())
+            x, y, w_, h = touch_box(b, "Note grid")
+            beat = w_ / 4.0
+            pointer_down(b, x + beat * 0.8, y + 1.0)
+            pointer_move(b, x + beat * 2.3, y + h - 1.0)
+            pointer_up(b, x + beat * 2.3, y + h - 1.0)
+            spec.assert_true(st.roll.picked.len == 2 && shows(b, "2 notes"), "the second and the third")
+            drag_to(b, "Note 2", beat, 0.0)
+            ns = p.tracks[1].midi[0].notes
+            spec.assert_true(ns[0].start == 0 && ns[1].start == 1920 && ns[2].start == 2880 && ns[3].start == 2880, "a beat on")
+            studio.undo(st)
+            w.mods = 1
+            press(b, "Note 4")
+            press(b, "Note 2")
+            w.mods = 0
+            spec.assert_true(st.roll.picked.len == 2 && st.roll.picked[1] == 4, "the third and the fourth")
+            drag_to(b, "End of note 4", 0.0 - beat / 4.0, 0.0)
+            w.mods = 4
+            drag_to(b, "Note 3", 0.0, -10.0)
+            w.mods = 0
+            ns = p.tracks[1].midi[0].notes
+            spec.assert_true(ns.len == 6 && ns[4].pitch == ns[2].pitch + 1 && st.roll.picked[0] == 5, "with alt, copies")
+        }
+        spec.it("has keys of its own once it is pressed: they move, loudens, glue and delete") callback {
+            st = fresh()
+            b = show_bottom(st)
+            p = st.doc.project
+            studio.add_midi_clip(st, 2, 0)
+            st.snap = 2
+            studio.set_notes(st, st.clip, four())
+            pressed(st, "Up", 0, false)
+            spec.assert_true(p.tracks[1].midi[0].notes[0].pitch == 60, "the timeline's, till then")
+            studio.select_clip(st, p.tracks[1].midi[0].id)
+            press(b, "Note 1")
+            pressed(st, "Up", 0, false)
+            pressed(st, "Right", 0, false)
+            pressed(st, "Down", 4, false)
+            n = p.tracks[1].midi[0].notes[0]
+            spec.assert_true(n.pitch == 61 && n.start == 960 && n.velocity == 90, "that one")
+            pressed(st, "a", 2, false)
+            spec.assert_eq(st.roll.picked.len, 4, "all of them")
+            pressed(st, "Delete", 0, false)
+            spec.assert_true(p.tracks[1].midi.len == 1 && p.tracks[1].midi[0].notes.len == 0, "gone, and the clip is not")
+            studio.undo(st)
+            studio.select_clip(st, p.tracks[1].midi[0].id)
+            pressed(st, "Up", 1, false)
+            spec.assert_true(p.tracks[1].midi[0].notes[1].pitch == 62, "a clip's own, from the timeline")
+        }
+        spec.it("pulls a note's velocity with those that are picked, and paints others") callback {
+            st = fresh()
+            b = show_bottom(st)
+            p = st.doc.project
+            studio.add_midi_clip(st, 2, 0)
+            studio.set_notes(st, st.clip, four())
+            x, y, w_, _h = touch_box(b, "Velocities")
+            beat = w_ / 4.0
+            pointer_down(b, x + beat, y + 30.0)
+            pointer_move(b, x + beat, y + 39.0)
+            pointer_up(b, x + beat, y + 39.0)
+            ns = p.tracks[1].midi[0].notes
+            spec.assert_true(ns[1].velocity < 75 && ns[1].velocity > 60 && ns[0].velocity == 100, "softer by as much as that")
+            int[] none_ = []
+            st.roll.picked = none_
+            pointer_down(b, x + beat * 1.5, y + 5.0)
+            pointer_move(b, x + beat * 3.5, y + 5.0)
+            pointer_up(b, x + beat * 3.5, y + 5.0)
+            ns = p.tracks[1].midi[0].notes
+            spec.assert_true(ns[2].velocity > 120 && ns[3].velocity == ns[2].velocity && ns[0].velocity == 100, "where it went")
         }
         spec.it("runs the tools as one undo each") callback {
             st = studio_with(demo.demo_song(), world())
@@ -2039,9 +2125,7 @@ main() {
             press(g, "Scale rows only")
             c = p.tracks[1].midi[0]
             spec.assert_true(c.scale.lit && c.scale.fold && c.scale.root == 3 && c.scale.kind == 11, "D pentatonic")
-            x, y, _w, _h = touch_box(g, "Note grid")
-            pointer_down(g, x + 10.0, y + 35.0)
-            pointer_up(g, x + 10.0, y + 35.0)
+            press_double(g, "Note grid")
             n = p.tracks[1].midi[0].notes[0]
             in_scale = 0
             for k in [2, 4, 6, 9, 11] { if n.pitch % 12 == k { in_scale = 1 } }

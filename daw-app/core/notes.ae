@@ -5,7 +5,10 @@
 // notes.ae: the piano roll's tools. Each takes notes and gives back others; the
 // editor puts them in a clip with one command, so each is one step of undo.
 
-exports ( quantize, humanize, reverse, legato, double, transpose, set_velocity, next_id )
+exports (
+    quantize, humanize, reverse, legato, double, transpose, next_id,
+    is_in, ids_of, among, without, replaced, toggled, moved, stretched, copied, louder, painted, glued
+)
 
 import core.model (Note)
 
@@ -51,14 +54,14 @@ humanize(notes: Note[], amount: float, seed: int, clip_length: long) -> Note[] {
     return out
 }
 
-// Back to front within the clip.
-reverse(notes: Note[], clip_length: long) -> Note[] {
+// Back to front, from where the first begins to where the last ends.
+reverse(notes: Note[]) -> Note[] {
     Note[] out = []
-    for n in notes {
-        long to = clip_length - n.start - n.length
-        if to < 0 { to = 0 }
-        out.push(_with(n, to, n.length))
-    }
+    if notes.len == 0 { return out }
+    long lo = notes[0].start
+    long hi = lo
+    for n in notes { if n.start < lo { lo = n.start }  if n.start + n.length > hi { hi = n.start + n.length } }
+    for n in notes { out.push(_with(n, lo + hi - n.start - n.length, n.length)) }
     return out
 }
 
@@ -81,6 +84,7 @@ double(notes: Note[], clip_length: long) -> Note[] {
     id = next_id(notes)
     for n in notes { out.push(n) }
     for n in notes {
+        if n.start >= clip_length { continue }
         out.push(Note { id: id, pitch: n.pitch, start: n.start + clip_length, length: n.length, velocity: n.velocity })
         id = id + 1
     }
@@ -95,13 +99,91 @@ transpose(notes: Note[], by: int) -> Note[] {
     return out
 }
 
-set_velocity(notes: Note[], id: int, velocity: int) -> Note[] {
-    v = velocity
-    if v < 1 { v = 1 }
-    if v > 127 { v = 127 }
+// ── Some of them ───────────────────────────────────────────────────────────
+//
+// Those that are picked are known by their ids; what is not picked is left as it is.
+
+is_in(those: int[], id: int) -> bool { for k in those { if k == id { return true } } return false }
+ids_of(notes: Note[]) -> int[] { int[] out = []  for n in notes { out.push(n.id) }  return out }
+among(notes: Note[], ids: int[]) -> Note[] { Note[] out = []  for n in notes { if is_in(ids, n.id) { out.push(n) } }  return out }
+without(notes: Note[], ids: int[]) -> Note[] { Note[] out = []  for n in notes { if !is_in(ids, n.id) { out.push(n) } }  return out }
+// With one more, or without it.
+toggled(ids: int[], id: int) -> int[] {
+    int[] out = []
+    for k in ids { if k != id { out.push(k) } }
+    if out.len == ids.len { out.push(id) }
+    return out
+}
+// Each that is in `changed`, as it is there; and what is only there after them.
+replaced(notes: Note[], changed: Note[]) -> Note[] {
+    Note[] out = []
+    for n in notes { q = n  for c in changed { if c.id == n.id { q = c } }  out.push(q) }
+    for c in changed { if !is_in(ids_of(notes), c.id) { out.push(c) } }
+    return out
+}
+
+// How far they may all go: none before the start, and none off the keyboard.
+_reach(those: Note[], by: long, pitches: int) -> (long, int) {
+    long d = by
+    up = pitches
+    for n in those {
+        if n.start + d < 0 { d = -n.start }
+        if n.pitch + up < 0 { up = -n.pitch }
+        if n.pitch + up > 127 { up = 127 - n.pitch }
+    }
+    return d, up
+}
+_shifted(those: Note[], by: long, pitches: int) -> Note[] {
+    d, up = _reach(those, by, pitches)
+    Note[] out = []
+    for n in those { q = n  q.start = n.start + d  q.pitch = n.pitch + up  out.push(q) }
+    return out
+}
+moved(notes: Note[], ids: int[], by: long, pitches: int) -> Note[] { return replaced(notes, _shifted(among(notes, ids), by, pitches)) }
+// Others like them there, with ids of their own, which are given back too.
+copied(notes: Note[], ids: int[], by: long, pitches: int) -> (Note[], int[]) {
+    those = _shifted(among(notes, ids), by, pitches)
+    id = next_id(notes)
+    for (i = 0; i < those.len; i++) { those[i].id = id + i }
+    return replaced(notes, those), ids_of(those)
+}
+// Each longer or shorter by that, but no shorter than `least`, or than it is if that is less.
+stretched(notes: Note[], ids: int[], by: long, least: long) -> Note[] {
+    Note[] out = []
+    for n in among(notes, ids) {
+        long floor = least
+        if n.length < floor { floor = n.length }
+        long to = n.length + by
+        if to < floor { to = floor }
+        out.push(_with(n, n.start, to))
+    }
+    return replaced(notes, out)
+}
+_loud(n: Note, velocity: int) -> Note { q = n  q.velocity = velocity  if q.velocity < 1 { q.velocity = 1 }  if q.velocity > 127 { q.velocity = 127 }  return q }
+louder(notes: Note[], ids: int[], by: int) -> Note[] {
+    Note[] out = []
+    for n in among(notes, ids) { out.push(_loud(n, n.velocity + by)) }
+    return replaced(notes, out)
+}
+// Those of them that begin from one tick to another, all as loud as that.
+painted(notes: Note[], ids: int[], from: long, to: long, velocity: int) -> Note[] {
+    Note[] out = []
+    for n in among(notes, ids) { if n.start >= from && n.start <= to { out.push(_loud(n, velocity)) } }
+    return replaced(notes, out)
+}
+// Those of each pitch made one, from the first of them to the end of the last.
+glued(notes: Note[], ids: int[]) -> Note[] {
     Note[] out = []
     for n in notes {
-        if n.id == id { out.push(Note { id: n.id, pitch: n.pitch, start: n.start, length: n.length, velocity: v }) } else { out.push(n) }
+        if !is_in(ids, n.id) { out.push(n)  continue }
+        first = n
+        long end = n.start + n.length
+        for m in notes {
+            if m.pitch != n.pitch || !is_in(ids, m.id) { continue }
+            if m.start < first.start || m.start == first.start && m.id < first.id { first = m }
+            if m.start + m.length > end { end = m.start + m.length }
+        }
+        if first.id == n.id { out.push(_with(n, n.start, end - n.start)) }
     }
     return out
 }

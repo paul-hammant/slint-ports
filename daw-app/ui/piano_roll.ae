@@ -19,6 +19,8 @@ import core.taper
 import std.math
 import ui.clip_sound (clip_sound)
 import ui.icons
+import ui.note_edit
+import ui.note_edit (Rows, rows_at, row_of, pitch_at, VEL_H, vel_y, press_grid, draw_at, pull_grid, press_note, pull_note, stretch_note, press_velocity, pull_velocity, take_out)
 import ui.loop_view (loop_bar, loop_foot)
 import ui.scale_view (lit_row, lit_key, fold_button, scale_foot)
 import ui.shape_rack (shape_shown, shape_tools, curve_layer)
@@ -27,12 +29,11 @@ import ui.studio
 import ui.studio (Studio)
 import ui.tokens
 import ui.widgets
-import ui.widgets (text_button)
+import ui.widgets (text_button, icon_button)
 
 const GRID_X: float = 51.0
 const GRID_Y: float = 41.0
 const FOOT_H: float = 40.0
-const VEL_H: float = 48.0
 const ROW: float = 10.0
 const TOOLS[] = ["Quantize", "Humanize", "Reverse", "Legato", "Double"]
 const TOOL_X[] = [7.0, 61.0, 118.0, 168.0, 212.0]
@@ -57,9 +58,10 @@ piano_roll(_ctx: ptr, st: *Studio) {
     if shows_steps(st, m) { step_view(_ctx, st, p.tracks[i], m, hex)  return }
     for (k = 0; k < 5; k++) {
         name = TOOLS[k]
-        text_button(_ctx, TOOL_X[k], 6.0, 50.0, 14.0, name, 9.75, false, name) callback { studio.note_tool(st, name) }
+        text_button(_ctx, TOOL_X[k], 6.0, 50.0, 14.0, name, 9.75, false, name) callback { note_edit.tool(st, name) }
     }
     if shape_shown(st, m) { shape_tools(_ctx, st, m, 270.0, hex) }
+    icon_button(_ctx, w - 30.0, 3.5, 20.0, icons.PENCIL, 13.0, 1.2, 0x6b6c70, st.roll.pen, "Paint pen") callback { note_edit.toggle_pen(st) }
     tint(_ctx, 0.0, 26.5, w, 0.5, tokens.SEPARATOR, 1.0)
     grid_h = h - GRID_Y - FOOT_H - VEL_H
     long shown = _shown(st, m)
@@ -104,32 +106,13 @@ _bars(_ctx: ptr, st: *Studio, shown: long, scale: float) {
     }
 }
 
-// The pitches that have rows, the highest first, and which of them is at the top.
-struct Rows { pitches: int[]  first: int }
-_row(r: Rows, pitch: int) -> int { for (i = 0; i < r.pitches.len; i++) { if r.pitches[i] <= pitch { return i } } return r.pitches.len - 1 }
-_pitch(r: Rows, row: int) -> int { return r.pitches[math.max_int(0, math.min_int(r.pitches.len - 1, row))] }
-_rows(st: *Studio, m: MidiClip, fit: int) -> Rows {
-    r = Rows { pitches: scale.rows(st.doc.project, m), first: 0 }
-    r.first = _row(r, _top_pitch(st, fit))
-    if r.first > r.pitches.len - 1 - fit { r.first = math.max_int(0, r.pitches.len - 1 - fit) }
-    return r
-}
-// The top row's pitch: scrolled so that `rows` fit below it.
-_top_pitch(st: *Studio, rows: int) -> int {
-    top = st.roll_scroll as int + rows
-    if top > 127 { top = 127 }
-    if top < rows { top = rows }
-    return top
-}
-
 _grid(_ctx: ptr, st: *Studio, m: MidiClip, zoom: float, h: float, hex: int) {
     p = st.doc.project
     w = width_of(_ctx)
     rows = (h / ROW) as int
-    list = _rows(st, m, rows)
+    list = rows_at(st, m, rows)
     k = scale.shown(p, m)
-    long step = studio.snap_ticks(st)
-    if step <= 0 || st.snap == 0 { step = 240 }
+    long step = note_edit.step(st)
     long bar = model.ticks_per_bar(p)
     long beat = model.ticks_per_beat(p)
     for (r = 0; r <= rows; r++) {
@@ -157,25 +140,12 @@ _grid(_ctx: ptr, st: *Studio, m: MidiClip, zoom: float, h: float, hex: int) {
         tint(_ctx, GRID_X + t * zoom, 0.0, 0.5, h, tokens.WHITE, a)
         t = t + step
     }
-    clip = m.id
     element(_ctx, GRID_X, 0.0, w - GRID_X, h) {
-        // Press on an empty place draws a note there; dragging on makes it longer.
         touch_area("Note grid") {
             dragged() callback |phase: int, px: float, py: float| {
-                if phase == scene.DRAG_START {
-                    long start = (px / zoom) as long / step * step
-                    n = Note { id: notes.next_id(m.notes), pitch: _pitch(list, list.first + (py / ROW) as int), start: start, length: step, velocity: 100 }
-                    st.note = n.id
-                    st.drawn = n
-                    studio.set_notes(st, clip, _plus(m.notes, n))
-                } else {
-                    long len = (px / zoom) as long / step * step + step - st.drawn.start
-                    if len < step { len = step }
-                    st.drawn.length = len
-                    studio.set_notes(st, clip, _plus(m.notes, st.drawn))
-                    if phase == scene.DRAG_END { studio.end_gesture(st) }
-                }
+                if phase == scene.DRAG_START { press_grid(st, m, list, zoom, ROW, px, py) } else { pull_grid(st, m, list, zoom, ROW, px, py, phase == scene.DRAG_END) }
             }
+            double_clicked() callback { draw_at(st, m, list, zoom, ROW) }
             scrolled() callback |_dx: float, dy: float| {
                 st.roll_scroll = st.roll_scroll - dy * 3.0
                 if st.roll_scroll < 0.0 { st.roll_scroll = 0.0 }
@@ -184,7 +154,16 @@ _grid(_ctx: ptr, st: *Studio, m: MidiClip, zoom: float, h: float, hex: int) {
             }
         }
     }
-    for n in m.notes { if n.start < m.length { _note(_ctx, st, m, n, zoom, list, step, hex) } }
+    for n in m.notes { if n.start < m.length { _note(_ctx, st, m, n, zoom, list, hex) } }
+    v = st.roll
+    if v.drag == studio.MARKING {
+        bx = GRID_X + math.min_float(v.x0, v.x1)
+        by = math.min_float(v.y0, v.y1)
+        bw = math.abs_float(v.x1 - v.x0)
+        bh = math.abs_float(v.y1 - v.y0)
+        tint(_ctx, bx, by, bw, bh, tokens.WHITE, 0.08)
+        bordered(_ctx, bx, by, bw, bh, 0.0, 0.7, tokens.WHITE, 0.6)
+    }
     if m.rounds.on {
         // What is outside the loop is not heard again, and after it not at all.
         tint(_ctx, GRID_X, 0.0, m.rounds.start * zoom, h, 0x000000, 0.12)
@@ -199,56 +178,27 @@ _grid(_ctx: ptr, st: *Studio, m: MidiClip, zoom: float, h: float, hex: int) {
     if x >= GRID_X && x < w { tint(_ctx, x, 0.0, 1.0, h, tokens.WHITE, 0.7) }
 }
 
-_plus(ns: Note[], n: Note) -> Note[] {
-    Note[] out = []
-    for k in ns { if k.id != n.id { out.push(k) } }
-    out.push(n)
-    return out
-}
-
-_without(ns: Note[], id: int) -> Note[] {
-    Note[] out = []
-    for k in ns { if k.id != id { out.push(k) } }
-    return out
-}
-
-_note(_ctx: ptr, st: *Studio, m: MidiClip, n: Note, zoom: float, list: Rows, step: long, hex: int) {
+_note(_ctx: ptr, st: *Studio, m: MidiClip, n: Note, zoom: float, list: Rows, hex: int) {
     x = GRID_X + n.start * zoom
-    y = (_row(list, n.pitch) - list.first) * ROW
+    row = row_of(list, n.pitch)
+    y = (row - list.first) * ROW
     nw = n.length * zoom - 0.7
     if nw < 3.0 { nw = 3.0 }
     fill = paint.mix(hex, 0x1f2024, 0.45 + 0.55 * n.velocity / 127.0)
     clip = m.id
     element(_ctx, x, y, nw, ROW - 0.7) {
         wash(0.0, 0.0, nw, ROW - 0.7, 1.7, fill, 1.0)
-        if n.id == st.note { bordered(0.0, 0.0, nw, ROW - 0.7, 1.7, 1.0, tokens.WHITE, 0.9) }
+        if notes.is_in(st.roll.picked, n.id) { bordered(0.0, 0.0, nw, ROW - 0.7, 1.7, 1.0, tokens.WHITE, 0.9) }
         touch_area("Note ${n.id}") {
             dragged() callback |phase: int, px: float, py: float| {
-                if phase == scene.DRAG_START { st.note = n.id  st.grab_x = px  studio.changed(st)  return }
-                long by = ((px - st.grab_x) / zoom) as long
-                by = (by + step * 1000 + step / 2) / step * step - step * 1000
-                long start = n.start + by
-                if start < 0 { start = 0 }
-                pitch = _pitch(list, _row(list, n.pitch) + _floor(py / ROW))
-                if start != n.start || pitch != n.pitch {
-                    studio.set_notes(st, clip, _plus(m.notes, Note { id: n.id, pitch: pitch, start: start, length: n.length, velocity: n.velocity }))
-                }
-                if phase == scene.DRAG_END { studio.end_gesture(st) }
+                if phase == scene.DRAG_START { press_note(st, n.id, px)  return }
+                pull_note(st, m, n, zoom, px, pitch_at(list, row + _floor(py / ROW)) - n.pitch, phase == scene.DRAG_END)
             }
-            double_clicked() callback { studio.set_notes(st, clip, _without(m.notes, n.id)) }
+            double_clicked() callback { take_out(st, m, n.id) }
         }
         if nw > 9.0 {
             element(nw - 4.0, 0.0, 4.0, ROW - 0.7) {
-                touch_area("End of note ${n.id}") {
-                    dragged() callback |phase: int, px: float, _y: float| {
-                        if phase == scene.DRAG_START { return }
-                        long end = (n.start + n.length + (px / zoom) as long + step / 2) / step * step
-                        long len = end - n.start
-                        if len < step / 4 { len = step / 4 }
-                        studio.set_notes(st, clip, _plus(m.notes, Note { id: n.id, pitch: n.pitch, start: n.start, length: len, velocity: n.velocity }))
-                        if phase == scene.DRAG_END { studio.end_gesture(st) }
-                    }
-                }
+                touch_area("End of note ${n.id}") { dragged() callback |phase: int, px: float, _y: float| { stretch_note(st, m, n, zoom, px, phase) } }
             }
         }
     }
@@ -261,22 +211,19 @@ _floor(v: float) -> int {
 }
 
 _velocities(_ctx: ptr, st: *Studio, m: MidiClip, scale: float, hex: int) {
-    clip = m.id
     for n in m.notes {
-        if n.start < m.length {
-            x = n.start * scale
-            bar = (VEL_H - 12.0) * n.velocity / 127.0
-            element(_ctx, x - 2.0, 4.0, 8.0, VEL_H - 6.0) {
-                tint(2.0, VEL_H - 8.0 - bar, 1.7, bar, hex, 0.9)
-                scene.circle(2.8, VEL_H - 8.0 - bar, 2.6, hex)
-                touch_area("Velocity ${n.id}") {
-                    dragged() callback |phase: int, _x: float, py: float| {
-                        v = ((VEL_H - 8.0 - py) / (VEL_H - 12.0) * 127.0) as int
-                        st.note = n.id
-                        studio.set_notes(st, clip, notes.set_velocity(m.notes, n.id, v))
-                        if phase == scene.DRAG_END { studio.end_gesture(st) }
-                    }
-                }
+        if n.start >= m.length { continue }
+        x = n.start * scale
+        ink = hex
+        if notes.is_in(st.roll.picked, n.id) { ink = tokens.WHITE }
+        y = vel_y(n.velocity)
+        tint(_ctx, x, y, 1.7, vel_y(0) - y, ink, 0.9)
+        scene.circle(_ctx, x + 0.8, y, 2.6, ink)
+    }
+    element(_ctx, 0.0, 0.0, width_of(_ctx), VEL_H) {
+        touch_area("Velocities") {
+            dragged() callback |phase: int, px: float, py: float| {
+                if phase == scene.DRAG_START { press_velocity(st, m, scale, px, py) } else { pull_velocity(st, m, scale, px, py, phase == scene.DRAG_END) }
             }
         }
     }
@@ -308,8 +255,9 @@ _foot(_ctx: ptr, st: *Studio, m: MidiClip, hex: int) {
             }
         }
     }
+    if st.roll.picked.len > 1 { text_at(_ctx, 440.0, 11.0, "${st.roll.picked.len} notes", 10.0, paint.BOLD, tokens.BRIGHT) }
     for n in m.notes {
-        if n.id == st.note {
+        if st.roll.picked.len == 1 && n.id == st.roll.picked[0] {
             text_at(_ctx, 440.0, 11.0, "Note", 10.0, paint.BOLD, tokens.BRIGHT)
             _pair(_ctx, 440.0, "Pitch", "${taper.key_text(n.pitch % 12, false)}${n.pitch / 12 - 1}", 30.0, hex)
             _pair(_ctx, 510.0, "Velocity", "${n.velocity}", 42.0, hex)

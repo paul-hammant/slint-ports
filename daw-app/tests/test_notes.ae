@@ -25,10 +25,11 @@ main() {
             h = notes.quantize(two(), 240, 0.5)
             at(h, 0, 50, 200, "half way")
         }
-        spec.it("reverse within the clip, and twice is as before") callback {
-            r = notes.reverse(two(), 1920)
-            at(r, 0, 1620, 200, "the first is last")
-            at(notes.reverse(r, 1920), 0, 100, 200, "and back")
+        spec.it("reverse from the first of them to the last, and twice is as before") callback {
+            r = notes.reverse(two())
+            at(r, 0, 750, 200, "the first is last")
+            at(r, 1, 100, 100, "and the last where that was")
+            at(notes.reverse(r), 0, 100, 200, "and back")
         }
         spec.it("hold each note to the next") callback {
             l = notes.legato(two(), 1920)
@@ -56,10 +57,40 @@ main() {
                 spec.assert_true(a[i].velocity >= 1 && a[i].velocity <= 127, "a velocity")
             }
         }
-        spec.it("keep a velocity in range") callback {
-            v = notes.set_velocity(two(), 2, 400)
-            spec.assert_eq(v[1].velocity, 127, "at most 127")
-            spec.assert_eq(v[0].velocity, 90, "the other is as it was")
+    }
+    spec.describe(fw, "some of the notes") {
+        spec.it("move together, no further than all of them can") callback {
+            ns = notes.moved(two(), [2], 100, 1)
+            at(ns, 0, 100, 200, "not that one")
+            spec.assert_true(ns[1].start == 950 && ns[1].pitch == 65, "that one")
+            ns = notes.moved(two(), [1, 2], -500, 100)
+            spec.assert_true(ns[0].start == 0 && ns[1].start == 750 && ns[1].pitch == 127 && ns[0].pitch == 123, "as far apart as they were")
+        }
+        spec.it("are copied with ids of their own") callback {
+            ns, ids = notes.copied(two(), [2], 100, 0)
+            spec.assert_true(ns.len == 3 && ns[1].start == 850 && ns[2].start == 950 && ns[2].id == 3 && ids.len == 1 && ids[0] == 3, "one more")
+        }
+        spec.it("are made longer, but no shorter than the grid or than they were") callback {
+            ns = notes.stretched(two(), [1, 2], -150, 120)
+            at(ns, 0, 100, 120, "to the grid")
+            at(ns, 1, 850, 100, "shorter than that already")
+        }
+        spec.it("are louder by as much each, or painted as one") callback {
+            ns = notes.louder(two(), [1, 2], 20)
+            spec.assert_true(ns[0].velocity == 110 && ns[1].velocity == 127, "at most 127")
+            ns = notes.painted(two(), [1, 2], 0, 500, 33)
+            spec.assert_true(ns[0].velocity == 33 && ns[1].velocity == 120, "where it went")
+        }
+        spec.it("are glued, those of a pitch, from the first to the end of the last") callback {
+            ns = two()
+            ns.push(Note { id: 3, pitch: 60, start: 1000, length: 50, velocity: 1 })
+            ns = notes.glued(ns, [1, 2, 3])
+            spec.assert_true(ns.len == 2 && ns[0].velocity == 90, "one of each")
+            at(ns, 0, 100, 950, "all the way")
+        }
+        spec.it("are picked and not, one by one") callback {
+            ids = notes.toggled(notes.toggled([1], 2), 1)
+            spec.assert_true(ids.len == 1 && ids[0] == 2 && notes.without(two(), ids).len == 1, "the second")
         }
     }
     return spec.run_summary(fw)

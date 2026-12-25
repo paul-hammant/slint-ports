@@ -8,7 +8,7 @@
 // A chord is written as "primary+shift+z": primary is Ctrl, or on a Mac the command key.
 
 exports (
-    Action, ACTIONS, ALWAYS, TRACK, CLIP, Keymap, PRESETS, new_map, preset_name, chords_of, chord_of, action_for,
+    Action, ACTIONS, ALWAYS, TRACK, CLIP, NOTES_CLIP, ROLL, When, Keymap, PRESETS, new_map, preset_name, chords_of, chord_of, action_for,
     assign, changes, index_of, id_of, same_section, label_of, section_of, needs_of, preset_at, badges, sections, is_shown
 )
 
@@ -18,7 +18,11 @@ import std.string
 const ALWAYS: int = 0
 const TRACK: int = 1                     // a track is selected
 const CLIP: int = 2                      // a clip is
-const NEEDS[] = ["Always", "Track selected", "Clip selected"]
+const NOTES_CLIP: int = 3                // of notes
+const ROLL: int = 4                      // the piano roll was last pressed
+const NEEDS[] = ["Always", "Track selected", "Clip selected", "MIDI clip selected", "Piano roll in use"]
+// What there is now, of those.
+struct When { track: bool  clip: bool  notes: bool  roll: bool }
 
 // `keys` has a space between two that do the same.
 struct Action { id: string  section: string  label: string  keys: string  needs: int }
@@ -43,6 +47,11 @@ const ACTIONS[] = [
     Action { id: "clip.consolidate", section: "Editing", label: "Consolidate clips into one", keys: "primary+j", needs: CLIP },
     Action { id: "clip.bounce_to_track", section: "Editing", label: "Bounce clip to a new track", keys: "primary+b", needs: CLIP },
     Action { id: "clip.delete", section: "Editing", label: "Delete selected clip", keys: "delete backspace", needs: CLIP },
+    Action { id: "clip.octave_up", section: "Editing", label: "Transpose clip up one octave", keys: "primary+shift+up", needs: NOTES_CLIP },
+    Action { id: "clip.octave_down", section: "Editing", label: "Transpose clip down one octave", keys: "primary+shift+down", needs: NOTES_CLIP },
+    Action { id: "clip.transpose_up", section: "Editing", label: "Transpose clip up one semitone", keys: "shift+up", needs: NOTES_CLIP },
+    Action { id: "clip.transpose_down", section: "Editing", label: "Transpose clip down one semitone", keys: "shift+down", needs: NOTES_CLIP },
+    Action { id: "clip.quantize", section: "Editing", label: "Quantize notes", keys: "primary+u q", needs: NOTES_CLIP },
     Action { id: "tool.scissors", section: "Editing", label: "Scissors tool", keys: "t", needs: ALWAYS },
     Action { id: "tool.select_selector", section: "Editing", label: "Selector tool", keys: "", needs: ALWAYS },
     Action { id: "tool.select_marquee", section: "Editing", label: "Marquee tool", keys: "", needs: ALWAYS },
@@ -66,6 +75,23 @@ const ACTIONS[] = [
     Action { id: "track.select_prev", section: "Navigation", label: "Select previous track", keys: "up", needs: TRACK },
     Action { id: "track.select_next", section: "Navigation", label: "Select next track", keys: "down", needs: TRACK },
     Action { id: "view.zoom_in", section: "Navigation", label: "Zoom timeline in", keys: "primary+period", needs: ALWAYS },
+    Action { id: "midi.transpose_up", section: "MIDI", label: "Move notes up a semitone", keys: "up primary+alt+up", needs: ROLL },
+    Action { id: "midi.transpose_down", section: "MIDI", label: "Move notes down a semitone", keys: "down primary+alt+down", needs: ROLL },
+    Action { id: "midi.octave_up", section: "MIDI", label: "Move notes up an octave", keys: "shift+up primary+shift+up shift+alt+up", needs: ROLL },
+    Action { id: "midi.octave_down", section: "MIDI", label: "Move notes down an octave", keys: "shift+down primary+shift+down shift+alt+down", needs: ROLL },
+    Action { id: "midi.velocity_up", section: "MIDI", label: "Raise note velocity by 1", keys: "primary+up", needs: ROLL },
+    Action { id: "midi.velocity_down", section: "MIDI", label: "Lower note velocity by 1", keys: "primary+down", needs: ROLL },
+    Action { id: "midi.velocity_up_10", section: "MIDI", label: "Raise note velocity by 10", keys: "alt+up", needs: ROLL },
+    Action { id: "midi.velocity_down_10", section: "MIDI", label: "Lower note velocity by 10", keys: "alt+down", needs: ROLL },
+    Action { id: "midi.nudge_left", section: "MIDI", label: "Move notes left a grid step", keys: "left", needs: ROLL },
+    Action { id: "midi.nudge_right", section: "MIDI", label: "Move notes right a grid step", keys: "right", needs: ROLL },
+    Action { id: "midi.nudge_bar_left", section: "MIDI", label: "Move notes left a bar", keys: "shift+left", needs: ROLL },
+    Action { id: "midi.nudge_bar_right", section: "MIDI", label: "Move notes right a bar", keys: "shift+right", needs: ROLL },
+    Action { id: "midi.glue", section: "MIDI", label: "Glue notes", keys: "", needs: ROLL },
+    Action { id: "midi.select_all", section: "MIDI", label: "Select all notes", keys: "primary+a", needs: ROLL },
+    Action { id: "midi.delete_notes", section: "MIDI", label: "Delete selected notes", keys: "delete backspace", needs: ROLL },
+    Action { id: "midi.reverse", section: "MIDI", label: "Reverse selected notes", keys: "r", needs: ROLL },
+    Action { id: "midi.paint_pen", section: "MIDI", label: "MIDI paint pen", keys: "b e", needs: ROLL },
     Action { id: "file.new", section: "Files", label: "New project", keys: "primary+n", needs: ALWAYS },
     Action { id: "file.open", section: "Files", label: "Open project", keys: "primary+o", needs: ALWAYS },
     Action { id: "file.open_live", section: "Files", label: "Open an Ableton Live set", keys: "primary+shift+o", needs: ALWAYS },
@@ -81,13 +107,13 @@ const ACTIONS[] = [
 // them; one with no keys is not to be had there.
 const PRESETS[] = [
     "Device", "",
-    "Ableton Live", "transport.record=r f9; track.arm=c; track.mute=0; view.switch_bottom_tab=shift+tab f12; file.export_audio=primary+shift+r",
-    "Logic Pro", "transport.record=r *; transport.loop_toggle=c; clip.split_at_marker=primary+t; clip.reverse=ctrl+shift+r; clip.duplicate=primary+r; track.add_instrument=primary+alt+s; track.add_audio=primary+alt+a; track.arm=ctrl+r; track.mute=m ctrl+m; track.fold=; view.toggle_mixer=x; clip.bounce_to_track=ctrl+b",
-    "GarageBand", "transport.record=r *; transport.loop_toggle=c; clip.split_at_marker=primary+t; clip.reverse=ctrl+shift+r; clip.duplicate=primary+r; track.add_instrument=primary+alt+s; track.add_audio=primary+alt+a; track.arm=ctrl+r; track.mute=m ctrl+m; track.fold=; view.toggle_mixer=x; clip.bounce_to_track=ctrl+b",
-    "FL Studio", "clip.consolidate=primary+g primary+j; clip.bounce_to_track=primary+alt+c; clip.move_to_track_above=shift+up; clip.move_to_track_below=shift+down; transport.tap_tempo=; clip.duplicate=primary+b; track.group=; track.ungroup=; track.duplicate=primary+b; track.add_audio=shift+t; track.arm=r; transport.record=primary+r; clip.reverse=; track.mute=m; view.toggle_mixer=f9",
-    "Fender Studio Pro", "transport.record=r *; transport.loop_toggle=/; clip.split_at_marker=alt+x; clip.duplicate=d; clip.insert_midi=primary+p; track.duplicate=d; track.arm=r; track.mute=m; view.toggle_mixer=f3",
-    "Bitwig", "transport.loop_toggle=\\; track.add_instrument=primary+t; track.add_audio=; track.arm=a; view.toggle_automation=; track.mute=m; view.toggle_mixer=f4",
-    "Pro Tools", "clip.consolidate=shift+alt+3; clip.bounce_to_track=; transport.record=r f12; transport.loop_toggle=primary+shift+l; track.duplicate=; track.add_instrument=; track.add_audio=primary+shift+n; track.arm=shift+r; track.mute=shift+m; track.solo=shift+s; track.monitor=shift+i; view.toggle_mixer=primary+=; view.fit_width=alt+a",
+    "Ableton Live", "transport.record=r f9; track.arm=c; track.mute=0; view.switch_bottom_tab=shift+tab f12; file.export_audio=primary+shift+r; midi.paint_pen=b",
+    "Logic Pro", "transport.record=r *; transport.loop_toggle=c; clip.split_at_marker=primary+t; clip.reverse=ctrl+shift+r; clip.duplicate=primary+r; track.add_instrument=primary+alt+s; track.add_audio=primary+alt+a; track.arm=ctrl+r; track.mute=m ctrl+m; track.fold=; view.toggle_mixer=x; clip.bounce_to_track=ctrl+b; clip.quantize=q",
+    "GarageBand", "transport.record=r *; transport.loop_toggle=c; clip.split_at_marker=primary+t; clip.reverse=ctrl+shift+r; clip.duplicate=primary+r; track.add_instrument=primary+alt+s; track.add_audio=primary+alt+a; track.arm=ctrl+r; track.mute=m ctrl+m; track.fold=; view.toggle_mixer=x; clip.bounce_to_track=ctrl+b; clip.quantize=q",
+    "FL Studio", "clip.consolidate=primary+g primary+j; clip.bounce_to_track=primary+alt+c; clip.move_to_track_above=shift+up; clip.move_to_track_below=shift+down; transport.tap_tempo=; clip.duplicate=primary+b; track.group=; track.ungroup=; track.duplicate=primary+b; track.add_audio=shift+t; track.arm=r; transport.record=primary+r; clip.reverse=; track.mute=m; view.toggle_mixer=f9; midi.paint_pen=p shift+p; clip.transpose_up=; clip.transpose_down=; clip.quantize=alt+q primary+u q; midi.transpose_up=shift+up up; midi.transpose_down=shift+down down; midi.octave_up=primary+up; midi.octave_down=primary+down; midi.velocity_up=; midi.velocity_down=; midi.nudge_left=shift+left left; midi.nudge_right=shift+right right; midi.nudge_bar_left=; midi.nudge_bar_right=; midi.glue=primary+g",
+    "Fender Studio Pro", "transport.record=r *; transport.loop_toggle=/; clip.split_at_marker=alt+x; clip.duplicate=d; clip.insert_midi=primary+p; track.duplicate=d; track.arm=r; track.mute=m; view.toggle_mixer=f3; midi.paint_pen=5 shift+5",
+    "Bitwig", "transport.loop_toggle=\\; track.add_instrument=primary+t; track.add_audio=; track.arm=a; view.toggle_automation=; track.mute=m; view.toggle_mixer=f4; midi.paint_pen=3 shift+3",
+    "Pro Tools", "clip.consolidate=shift+alt+3; clip.bounce_to_track=; transport.record=r f12; transport.loop_toggle=primary+shift+l; track.duplicate=; track.add_instrument=; track.add_audio=primary+shift+n; track.arm=shift+r; track.mute=shift+m; track.solo=shift+s; track.monitor=shift+i; view.toggle_mixer=primary+=; view.fit_width=alt+a; midi.paint_pen=f10 primary+6; clip.quantize=alt+0 q",
     "BandLab", "transport.loop_toggle=c; clip.split_at_marker=s; track.arm=r; transport.record=shift+r; track.mute=shift+m; track.solo=shift+s"
 ]
 
@@ -200,12 +226,12 @@ _for_a_field(chord: string) -> bool {
 
 // What a chord does now: of two, the one that needs more. -1 for nothing, as while
 // something is typed and the field wants it.
-action_for(m: *Keymap, chord: string, track: bool, clip: bool, typing: bool) -> int {
+action_for(m: *Keymap, chord: string, now: When, typing: bool) -> int {
     if chord == "" || typing && _for_a_field(chord) { return -1 }
     best = -1
     for (i = 0; i < ACTIONS.len; i++) {
         needs = ACTIONS[i].needs
-        if needs == TRACK && !track || needs == CLIP && !clip { continue }
+        if needs == TRACK && !now.track || needs == CLIP && !now.clip || needs == NOTES_CLIP && !now.notes || needs == ROLL && !now.roll { continue }
         if best >= 0 { if ACTIONS[best].needs >= needs { continue } }
         for c in chords_of(m, i) { if c == chord { best = i } }
     }

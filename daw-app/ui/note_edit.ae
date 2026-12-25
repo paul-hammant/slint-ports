@@ -1,0 +1,299 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// note_edit.ae: the notes of the open clip: which are picked, and what the pointer, the
+// toolbar and the keys do to them. Where there is a question of which, it is those that are
+// picked, or all of them when none is.
+
+exports (
+    Rows, rows_at, row_of, pitch_at, VEL_H, vel_y, step, tool, shift, louder, glue, pick_all, remove, toggle_pen,
+    press_grid, draw_at, pull_grid, press_note, pull_note, stretch_note, press_velocity, pull_velocity, take_out
+)
+
+import core.command (SetMidiNotes, ResizeMidiClip, SetRounds, SetGrid, Batch, Command)
+import core.model
+import core.model (MidiClip, Note)
+import core.notes
+import core.scale
+import core.steps
+import scenekit.scene
+import std.math
+import ui.studio
+import ui.studio (Studio, Roll)
+
+const LEAST_ROOM: float = 4.0        // units from a note's stem that are on it
+const VEL_H: float = 48.0
+const VEL_TOP: float = 4.0
+const VEL_LOW: float = 40.0          // where the least is, in the lane
+
+// ── The rows ───────────────────────────────────────────────────────────────
+
+// The pitches that have rows, the highest first, and which of them is at the top.
+struct Rows { pitches: int[]  first: int }
+// `fit` of them go below the one at the top.
+rows_at(st: *Studio, m: MidiClip, fit: int) -> Rows {
+    top = st.roll_scroll as int + fit
+    if top > 127 { top = 127 }
+    if top < fit { top = fit }
+    r = Rows { pitches: scale.rows(st.doc.project, m), first: 0 }
+    r.first = row_of(r, top)
+    if r.first > r.pitches.len - 1 - fit { r.first = math.max_int(0, r.pitches.len - 1 - fit) }
+    return r
+}
+row_of(r: Rows, pitch: int) -> int { for (i = 0; i < r.pitches.len; i++) { if r.pitches[i] <= pitch { return i } } return r.pitches.len - 1 }
+pitch_at(r: Rows, row: int) -> int { return r.pitches[math.max_int(0, math.min_int(r.pitches.len - 1, row))] }
+
+vel_y(velocity: int) -> float { return VEL_LOW - (VEL_LOW - VEL_TOP) * velocity / 127.0 }
+
+// ── What there is ──────────────────────────────────────────────────────────
+
+_open(st: *Studio) -> (MidiClip, bool) {
+    i, j = model.find_midi(st.doc.project, st.clip)
+    if i < 0 { return MidiClip { id: 0 }, false }
+    return st.doc.project.tracks[i].midi[j], true
+}
+_picked(st: *Studio, m: MidiClip) -> int[] { if st.roll.picked.len > 0 { return st.roll.picked } return notes.ids_of(m.notes) }
+_pick(st: *Studio, ids: int[]) { st.roll.picked = ids  studio.changed(st) }
+_one(id: int) -> int[] { int[] out = []  out.push(id)  return out }
+
+// The grid, which a new note is as long as; and what things are moved by, a tick when they are
+// not to snap to it.
+step(st: *Studio) -> long { long g = studio.snap_ticks(st)  if g <= 0 || st.snap == 0 { return 240 } return g }
+_fine(st: *Studio) -> long { if st.snap == 0 { return 1 } return step(st) }
+_nearest(st: *Studio, t: long) -> long { long g = _fine(st)  return math.floor(t * 1.0 / g + 0.5) as long * g }
+
+// No step, where nothing is other than it was.
+_sets(st: *Studio, clip: long, ns: Note[]) -> bool {
+    i, j = model.find_midi(st.doc.project, clip)
+    if i < 0 { return false }
+    now = st.doc.project.tracks[i].midi[j].notes
+    same = now.len == ns.len
+    for (k = 0; k < ns.len && same; k++) { a = now[k]  b = ns[k]  same = a.id == b.id && a.pitch == b.pitch && a.start == b.start && a.length == b.length && a.velocity == b.velocity }
+    if same { return false }
+    studio.set_notes(st, clip, ns)
+    return true
+}
+_once(st: *Studio, clip: long, ns: Note[]) -> bool {
+    studio.end_gesture(st)
+    did = _sets(st, clip, ns)
+    studio.end_gesture(st)
+    return did
+}
+
+// ── The toolbar and the keys ───────────────────────────────────────────────
+
+tool(st: *Studio, what: string) {
+    m, there = _open(st)
+    if !there || m.notes.len == 0 { return }
+    ids = _picked(st, m)
+    those = notes.among(m.notes, ids)
+    if what == "Quantize" { _once(st, m.id, notes.replaced(m.notes, notes.quantize(those, step(st), st.quantize))) }
+    if what == "Humanize" { _once(st, m.id, notes.replaced(m.notes, notes.humanize(those, 0.5, st.doc.marks, m.length))) }
+    if what == "Reverse" { _once(st, m.id, notes.replaced(m.notes, notes.reverse(those))) }
+    if what == "Legato" { _once(st, m.id, notes.replaced(m.notes, notes.legato(those, m.length))) }
+    if what != "Double" { return }
+    if m.grid.steps > 0 { studio.run(st, SetGrid { clip: m.id, grid: steps.doubled(m.grid) })  return }
+    // What is not picked stays where it is.
+    Note[] ns = []
+    for n in m.notes { ns.push(n) }
+    id = notes.next_id(m.notes)
+    twice = notes.double(those, m.length)
+    for (i = those.len; i < twice.len; i++) { q = twice[i]  q.id = id  id = id + 1  ns.push(q) }
+    Command[] parts = []
+    parts.push(ResizeMidiClip { clip: m.id, start: m.start, length: m.length * 2 })
+    parts.push(SetMidiNotes { clip: m.id, notes: ns })
+    // What went round the whole of it goes round the whole of it still.
+    if m.rounds.there && m.rounds.start == 0 && m.rounds.end == m.length { r = m.rounds  r.end = m.length * 2  parts.push(SetRounds { clip: m.id, rounds: r, length: m.length * 2 }) }
+    studio.run(st, Batch { label: "Double Clip", commands: parts })
+}
+
+// These are of what is picked alone.
+shift(st: *Studio, by: long, pitches: int) {
+    m, there = _open(st)
+    if !there || st.roll.picked.len == 0 { return }
+    if pitches != 0 {
+        for n in notes.among(m.notes, st.roll.picked) {
+            if n.pitch + pitches < 0 || n.pitch + pitches > 127 { studio.say(st, "Transpose: notes would leave the MIDI range")  studio.changed(st)  return }
+        }
+    }
+    _once(st, m.id, notes.moved(m.notes, st.roll.picked, by, pitches))
+}
+louder(st: *Studio, by: int) {
+    m, there = _open(st)
+    if there { _once(st, m.id, notes.louder(m.notes, st.roll.picked, by)) }
+}
+glue(st: *Studio) {
+    m, there = _open(st)
+    if !there { return }
+    ns = notes.glued(m.notes, st.roll.picked)
+    if _once(st, m.id, ns) { _pick(st, notes.ids_of(notes.among(ns, st.roll.picked))) }
+}
+pick_all(st: *Studio) { m, there = _open(st)  if there { _pick(st, notes.ids_of(m.notes)) } }
+// Whether there were any.
+remove(st: *Studio) -> bool {
+    m, there = _open(st)
+    if !there || st.roll.picked.len == 0 { return false }
+    gone = st.roll.picked
+    int[] none_ = []
+    _pick(st, none_)
+    return _once(st, m.id, notes.without(m.notes, gone))
+}
+take_out(st: *Studio, m: MidiClip, id: int) {
+    if notes.is_in(st.roll.picked, id) { _pick(st, notes.toggled(st.roll.picked, id)) }
+    _once(st, m.id, notes.without(m.notes, _one(id)))
+}
+toggle_pen(st: *Studio) { st.roll.pen = !st.roll.pen  studio.changed(st) }
+
+// ── The pointer, on the grid ───────────────────────────────────────────────
+//
+// `m` is always the clip as it was at the press, so what is dragged back is as it was.
+
+// With the pen a note; or else a box, and with shift what was picked stays so.
+press_grid(st: *Studio, m: MidiClip, r: Rows, zoom: float, row_h: float, x: float, y: float) {
+    v = st.roll
+    v.used = true
+    v.x0 = x
+    v.y0 = y
+    v.x1 = x
+    v.y1 = y
+    if v.pen { _draw(st, m, r, zoom, row_h)  return }
+    int[] base = []
+    if (studio.modifiers(st) & 1) != 0 { base = v.picked }
+    v.before = base
+    v.drag = studio.MARKING
+    _pick(st, base)
+}
+_draw(st: *Studio, m: MidiClip, r: Rows, zoom: float, row_h: float) {
+    v = st.roll
+    studio.end_gesture(st)
+    long fine = _fine(st)
+    long start = (v.x0 / zoom) as long / fine * fine
+    v.drawn = Note { id: notes.next_id(m.notes), pitch: pitch_at(r, r.first + (v.y0 / row_h) as int), start: start, length: step(st), velocity: 100 }
+    v.drag = studio.DRAWING
+    _pick(st, _one(v.drawn.id))
+    _sets(st, m.id, _with(m.notes, v.drawn))
+}
+_with(ns: Note[], n: Note) -> Note[] { Note[] one = []  one.push(n)  return notes.replaced(ns, one) }
+// Pressed twice where there is none: a note there, whether there is a pen or not.
+draw_at(st: *Studio, m: MidiClip, r: Rows, zoom: float, row_h: float) {
+    if st.roll.pen { return }
+    _draw(st, m, r, zoom, row_h)
+    st.roll.drag = studio.NO_DRAG
+    studio.end_gesture(st)
+}
+pull_grid(st: *Studio, m: MidiClip, r: Rows, zoom: float, row_h: float, x: float, y: float, last: bool) {
+    v = st.roll
+    if v.drag == studio.DRAWING {
+        long fine = _fine(st)
+        long end = math.ceil(x / zoom / fine) as long * fine
+        v.drawn.length = step(st)
+        if end - v.drawn.start > v.drawn.length { v.drawn.length = end - v.drawn.start }
+        _sets(st, m.id, _with(m.notes, v.drawn))
+    }
+    if v.drag == studio.MARKING {
+        v.x1 = x
+        v.y1 = y
+        int[] ids = []
+        for id in v.before { ids.push(id) }
+        lo = math.min_float(v.x0, x)
+        hi = math.max_float(v.x0, x)
+        top = math.min_float(v.y0, y)
+        low = math.max_float(v.y0, y)
+        for n in m.notes {
+            at = (row_of(r, n.pitch) - r.first) * row_h
+            if n.start * zoom < hi && (n.start + n.length) * zoom > lo && at < low && at + row_h > top && !notes.is_in(ids, n.id) { ids.push(n.id) }
+        }
+        _pick(st, ids)
+    }
+    if last { v.drag = studio.NO_DRAG  studio.end_gesture(st)  studio.changed(st) }
+}
+
+// ── On a note ──────────────────────────────────────────────────────────────
+
+_take(st: *Studio, id: int) {
+    v = st.roll
+    v.used = true
+    v.drag = studio.TAKEN
+    studio.end_gesture(st)
+    if (studio.modifiers(st) & 1) != 0 {
+        _pick(st, notes.toggled(v.picked, id))
+        if !notes.is_in(v.picked, id) { v.drag = studio.NO_DRAG }
+    } else if !notes.is_in(v.picked, id) { _pick(st, _one(id)) }
+    v.before = v.picked
+}
+// It is picked, and with shift the others stay so, or it is no longer. With alt what is
+// dragged is a copy.
+press_note(st: *Studio, id: int, x: float) {
+    _take(st, id)
+    st.roll.copies = (studio.modifiers(st) & 4) != 0
+    st.grab_x = x
+}
+// All that is picked, by as much as this one goes to the grid and by its rows.
+pull_note(st: *Studio, m: MidiClip, n: Note, zoom: float, x: float, pitches: int, last: bool) {
+    v = st.roll
+    if v.drag == studio.TAKEN {
+        long by = _nearest(st, n.start + ((x - st.grab_x) / zoom) as long) - n.start
+        // Pressed, and not yet dragged, one off the grid stays where it is.
+        if math.abs_float(x - st.grab_x) < 2.0 { by = 0 }
+        if v.copies && (by != 0 || pitches != 0) {
+            ns, ids = notes.copied(m.notes, v.before, by, pitches)
+            v.picked = ids
+            _sets(st, m.id, ns)
+        } else {
+            v.picked = v.before
+            _sets(st, m.id, notes.moved(m.notes, v.before, by, pitches))
+        }
+    }
+    if last { v.drag = studio.NO_DRAG  studio.end_gesture(st) }
+}
+stretch_note(st: *Studio, m: MidiClip, n: Note, zoom: float, x: float, phase: int) {
+    if phase == scene.DRAG_START { _take(st, n.id)  st.grab_x = x  return }
+    if st.roll.drag == studio.TAKEN {
+        long end = n.start + n.length
+        long by = _nearest(st, end + ((x - st.grab_x) / zoom) as long) - end
+        if math.abs_float(x - st.grab_x) < 2.0 { by = 0 }
+        _sets(st, m.id, notes.stretched(m.notes, st.roll.before, by, step(st)))
+    }
+    if phase == scene.DRAG_END { st.roll.drag = studio.NO_DRAG  studio.end_gesture(st) }
+}
+
+// ── In the velocity lane ───────────────────────────────────────────────────
+
+_velocity_at(y: float) -> int { return math.max_int(1, math.min_int(127, math.floor((VEL_LOW - y) / (VEL_LOW - VEL_TOP) * 127.0 + 0.5) as int)) }
+
+// On a note's stem, that and what is picked with it; anywhere else they are painted.
+press_velocity(st: *Studio, m: MidiClip, zoom: float, x: float, y: float) {
+    v = st.roll
+    v.used = true
+    v.x0 = x
+    v.y0 = y
+    best = -1
+    near = LEAST_ROOM
+    for (i = 0; i < m.notes.len; i++) {
+        n = m.notes[i]
+        away = math.abs_float(n.start * zoom - x)
+        if away > near || y < vel_y(n.velocity) - 2.5 || y > VEL_LOW + 1.0 { continue }
+        // Of two as near, one that is picked.
+        if best >= 0 && away == near && !notes.is_in(v.picked, n.id) { continue }
+        best = i
+        near = away
+    }
+    if best >= 0 { _take(st, m.notes[best].id)  v.drag = studio.TAKEN  v.before = v.picked  return }
+    studio.end_gesture(st)
+    v.drag = studio.PAINTING
+    v.before = _picked(st, m)
+    pull_velocity(st, m, zoom, x, y, false)
+}
+pull_velocity(st: *Studio, m: MidiClip, zoom: float, x: float, y: float, last: bool) {
+    v = st.roll
+    if v.drag == studio.TAKEN { _sets(st, m.id, notes.louder(m.notes, v.before, math.floor((v.y0 - y) / (VEL_LOW - VEL_TOP) * 127.0 + 0.5) as int)) }
+    if v.drag == studio.PAINTING {
+        now, there = _open(st)
+        long a = ((math.min_float(v.x0, x) - LEAST_ROOM) / zoom) as long
+        long b = ((math.max_float(v.x0, x) + LEAST_ROOM) / zoom) as long
+        if there { _sets(st, m.id, notes.painted(now.notes, v.before, a, b, _velocity_at(y))) }
+        v.x0 = x
+    }
+    if last { v.drag = studio.NO_DRAG  studio.end_gesture(st) }
+}

@@ -6,15 +6,16 @@
 // copied, pasted, copied beside itself, deleted. And each edit of a marker, which takes the
 // clips under it along when the settings say that it does.
 
-exports ( cut, copy, paste, paste_at, duplicate, remove, split, loop, silence, shift_track, take_clips, carry_clips, drop_clips, marked, choose_marker, edit_marker, new_marker, copy_marker, cut_marker, paste_marker, duplicate_marker, remove_marker, clear_markers, name_marker, color_marker )
+exports ( cut, copy, paste, paste_at, duplicate, remove, split, loop, silence, transpose, shift_track, take_clips, carry_clips, drop_clips, marked, choose_marker, edit_marker, new_marker, copy_marker, cut_marker, paste_marker, duplicate_marker, remove_marker, clear_markers, name_marker, color_marker )
 
 import core.command
 import core.clips
 import core.clips (Item)
-import core.command (Command, AddSection, RemoveSection, SetSection, Batch)
+import core.command (Command, AddSection, RemoveSection, SetSection, SetMidiNotes, Batch)
 import core.markers
 import core.markers (Content)
 import core.model
+import core.notes
 import core.model (TrackKind, Section)
 import std.string
 import ui.studio
@@ -107,6 +108,22 @@ _lay(st: *Studio, those: Item[], later: long, verb: string) {
 }
 
 // Silent, or heard again.
+// The notes of those clips up or down, but of one that has some with nowhere to go.
+transpose(st: *Studio, by: int) {
+    Command[] parts = []
+    for a in _chosen(st) {
+        if !a.midi || a.notes.notes.len == 0 { continue }
+        ns = notes.transpose(a.notes.notes, by)
+        if ns[0].pitch == a.notes.notes[0].pitch { studio.say(st, "Transpose: notes would leave the MIDI range")  studio.changed(st)  continue }
+        parts.push(SetMidiNotes { clip: a.notes.id, notes: ns })
+    }
+    if parts.len == 0 { return }
+    label = "Transpose Clips"
+    if parts.len == 1 { label = "Transpose Clip" }
+    studio.end_gesture(st)
+    studio.run(st, Batch { label: label, commands: parts })
+}
+
 silence(st: *Studio) { if st.clip > 0 { studio.run(st, clips.silenced(_chosen(st))) } }
 
 // To the nearest tracks above (-1) or below (1) that take them.

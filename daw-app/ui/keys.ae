@@ -9,12 +9,14 @@ exports ( load_keys, pressed, act, record_key, clear_key, reset_keys, pick_prese
 
 import core.command (Flag, RemoveTrack)
 import core.keymap
+import core.keymap (When)
 import core.keymap (Keymap)
 import core.model
 import core.model (TrackKind)
 import engine.desk
 import std.os
 import scenekit.menu
+import ui.note_edit
 import ui.printing
 import ui.selection
 import ui.session
@@ -64,12 +66,18 @@ pressed(st: *Studio, key: string, mods: int, mac: bool) -> bool {
         return true
     }
     if chord == "escape" { return _escape(st) }
-    i = keymap.action_for(st.keys, chord, st.track > 0, st.clip > 0 || selection.marked(st) > 0 || tools.has_range(st), st.asking.typing)
+    i = keymap.action_for(st.keys, chord, _when(st), st.asking.typing)
     if i < 0 { return false }
     // The song waits while the settings are over it.
     if st.panel.shown && keymap.id_of(i) != "app.settings" { return false }
     act(st, i)
     return true
+}
+
+_when(st: *Studio) -> When {
+    i, _j = model.find_midi(st.doc.project, st.clip)
+    roll = i >= 0 && st.tab == 0 && !st.mixer && st.roll.used
+    return When { track: st.track > 0, clip: st.clip > 0 || selection.marked(st) > 0 || tools.has_range(st), notes: i >= 0, roll: roll }
 }
 
 // What is uppermost goes: this is no action, and is not to be changed.
@@ -133,6 +141,28 @@ act(st: *Studio, i: int) {
     if id == "track.select_prev" { _step(st, -1) }
     if id == "track.select_next" { _step(st, 1) }
     if id == "view.zoom_in" { studio.zoom_by(st, 1.25, st.lanes_w / 2.0) }
+    if id == "clip.transpose_up" { selection.transpose(st, 1) }
+    if id == "clip.transpose_down" { selection.transpose(st, -1) }
+    if id == "clip.octave_up" { selection.transpose(st, 12) }
+    if id == "clip.octave_down" { selection.transpose(st, -12) }
+    if id == "clip.quantize" { note_edit.tool(st, "Quantize") }
+    if id == "midi.transpose_up" { note_edit.shift(st, 0, 1) }
+    if id == "midi.transpose_down" { note_edit.shift(st, 0, -1) }
+    if id == "midi.octave_up" { note_edit.shift(st, 0, 12) }
+    if id == "midi.octave_down" { note_edit.shift(st, 0, -12) }
+    if id == "midi.nudge_left" { note_edit.shift(st, -note_edit.step(st), 0) }
+    if id == "midi.nudge_right" { note_edit.shift(st, note_edit.step(st), 0) }
+    if id == "midi.nudge_bar_left" { note_edit.shift(st, -model.ticks_per_bar(st.doc.project), 0) }
+    if id == "midi.nudge_bar_right" { note_edit.shift(st, model.ticks_per_bar(st.doc.project), 0) }
+    if id == "midi.velocity_up" { note_edit.louder(st, 1) }
+    if id == "midi.velocity_down" { note_edit.louder(st, -1) }
+    if id == "midi.velocity_up_10" { note_edit.louder(st, 10) }
+    if id == "midi.velocity_down_10" { note_edit.louder(st, -10) }
+    if id == "midi.glue" { note_edit.glue(st) }
+    if id == "midi.select_all" { note_edit.pick_all(st) }
+    if id == "midi.delete_notes" { if !note_edit.remove(st) { selection.remove(st) } }
+    if id == "midi.reverse" { note_edit.tool(st, "Reverse") }
+    if id == "midi.paint_pen" { note_edit.toggle_pen(st) }
     if id == "file.new" { studio.new_song(st) }
     if id == "file.open" { studio.open_song(st) }
     if id == "file.open_live" { studio.open_live(st) }
