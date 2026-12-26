@@ -257,6 +257,29 @@ main() {
             _c, e3 = project_file.from_text("{\"concat-project\":1}")
             spec.assert_err_contains(e3, "damaged", "no timeline")
         }
+        spec.it("puts a transition that lies over a cut on that cut") callback {
+            p, v, _t = cut()
+            edits.place_media(p, p.media[0].id, 0, S * 10)
+            edits.place_media(p, p.media[0].id, 0, S * 20)
+            ls = p.timelines[0].lanes
+            lane = ls[ls.len - 1].id
+            over = |package: string, from: long| {
+                return string.replace_all(project_file.to_text(p), "\"items\":{\n", "\"items\":{\n\"c900\":{\"lane\":\"t${lane}\",\"start\":${from},\"len\":${S * 2},\"content\":{\"transition\":{\"id\":\"e901\",\"package\":\"${package}\",\"params\":{\"direction\":3}}}},\n")
+            }
+            string text = over("concat.push", S * 91 / 10)
+            q, err = project_file.from_text(text)
+            spec.assert_ok(err, "opened")
+            c = q.timelines[0].lanes[0].clips[1]
+            spec.assert_true(c.start == S * 10 && c.cut.package == "concat.push" && c.cut_len == S * 2 && c.cut.params[0].value == 3.0, "the nearest one, as it was set")
+            spec.assert_eq_long(q.timelines[0].lanes[0].clips[2].cut_len, 0, "and no other")
+            spec.assert_str_eq(project_file.left_out(text), "", "with nothing lost")
+            string other = over("someone.elses", S * 10)
+            r, _e2 = project_file.from_text(other)
+            spec.assert_str_eq(r.timelines[0].lanes[0].clips[1].cut.package, "concat.dissolve", "one that is not known dissolves")
+            spec.assert_contains(project_file.left_out(other), "someone.elses", "and is named")
+            string bare = over("concat.push", S * 3)
+            spec.assert_contains(project_file.left_out(bare), "a transition over no cut", "so is one that has no cut")
+        }
         spec.it("names what it does not keep") callback {
             p, _v, _t = cut()
             text = string.replace_all(project_file.to_text(p), "\"items\":{\n", "\"fonts\":[1],\n\"items\":{\n\"c900\":{\"lane\":\"t2\",\"start\":0,\"len\":1,\"content\":{\"nest\":{}},\"masks\":[],\"picture\":{\"stabilize\":{},\"blend\":\"dodge\"},\"effects\":[{\"package\":\"someone.elses\"}]},\n")

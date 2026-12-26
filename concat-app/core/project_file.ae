@@ -562,6 +562,7 @@ from_text(text: string) -> *Project! {
         t = model.new_timeline(_id(k), _str(o, "name", "Timeline"), _long(f, "width", 1920) as int, _long(f, "height", 1080) as int, num, den)
         t.ground = _hex(_str(f, "canvas", ""), 0)
         t.lanes = _read_lanes(env, k)
+        _lay_cuts(env, k, t.lanes, model.frame_len(t))
         if t.lanes.len == 0 { t.lanes.push(model.new_lane(1000000 + i)) }
         p.timelines.push(t)
         if t.id > top { top = t.id }
@@ -608,6 +609,48 @@ _read_lanes(env: ptr, seq: string) -> Lane[] {
         out.push(l)
     }
     return out
+}
+
+// The original keeps a transition as an item over the lanes, too: each such one goes to
+// the cut it lies over, half either side of it. What could not be is said, "" for nothing.
+_lay_cuts(env: ptr, seq: string, lanes: Lane[], frame: long) -> string {
+    said = ""
+    cs = _get(env, "items")
+    for (i = 0; i < json.object_size(cs); i++) {
+        _k, o, _e = json.object_entry(cs, i)
+        fx = _get(_get(o, "content"), "transition")
+        if fx == null { continue }
+        on = -1
+        id = _id(_str(o, "lane", ""))
+        for (n = 0; n < lanes.len; n++) { if lanes[n].id == id { on = n } }
+        if on < 0 { continue }
+        k, known = _read_effect(fx, 0)
+        if known { known = effects.is_transition(effects.find(k.package)) }
+        long len = _long(o, "len", 0)
+        n, j = _cut_under(lanes, on, _long(o, "start", 0), len, frame)
+        if n < 0 { said = _note(said, "a transition over no cut")  continue }
+        lanes[n].clips[j].cut_len = len
+        if known { lanes[n].clips[j].cut = k } else { said = _note(said, "the transition ${_str(fx, "package", "")} (kept as a dissolve)") }
+    }
+    return said
+}
+
+// The lane and the place on it of the clip that comes in at the cut nearest to the
+// middle of a stretch, on a lane under `on`; of two as near, the one on top.
+_cut_under(lanes: Lane[], on: int, start: long, len: long, frame: long) -> (int, int) {
+    lane = -1
+    at = -1
+    long best = 0
+    for (n = 0; n < on; n++) {
+        for (j = 0; j < lanes[n].clips.len; j++) {
+            c = lanes[n].clips[j]
+            if c.sound_only || c.start < start - frame / 2 || c.start > start + len + frame / 2 || model.before_of(lanes[n], c) < 0 { continue }
+            long far = c.start - start - len / 2
+            if far < 0 { far = -far }
+            if lane < 0 || far <= best { lane = n  at = j  best = far }
+        }
+    }
+    return lane, at
 }
 
 _sort(cs: Clip[]) {
@@ -677,7 +720,12 @@ left_out(text: string) -> string {
     ms = _get(env, "media")
     for (i = 0; i < json.object_size(ms); i++) { _k, o, _e = json.object_entry(ms, i)  out = _strangers(o, MEDIA, out) }
     qs = _get(env, "sequences")
-    for (i = 0; i < json.object_size(qs); i++) { _k, o, _e = json.object_entry(qs, i)  out = _strangers(o, SEQUENCE, out) }
+    for (i = 0; i < json.object_size(qs); i++) {
+        k, o, _e = json.object_entry(qs, i)
+        out = _strangers(o, SEQUENCE, out)
+        why = _lay_cuts(env, k, _read_lanes(env, k), model.SECOND / 30)
+        if why != "" { out = _note(out, why) }
+    }
     ls = _get(env, "lanes")
     for (i = 0; i < json.object_size(ls); i++) { _k, o, _e = json.object_entry(ls, i)  out = _strangers(o, LANE, out) }
     cs = _get(env, "items")
@@ -691,7 +739,7 @@ left_out(text: string) -> string {
         for one in BLENDS { if one == b_ { known_ = true } }
         if !known_ { out = _note(out, "the blend ${b_}") }
         _c, why = _read_clip(_id(k), o)
-        if why != "" { b, _x, _y = json.object_entry(_get(o, "content"), 0)  out = _note(out, "a ${b} clip") }
+        if why != "" && _get(_get(o, "content"), "transition") == null { b, _x, _y = json.object_entry(_get(o, "content"), 0)  out = _note(out, "a ${b} clip") }
         if _get(_get(_get(_get(o, "content"), "media"), "time"), "keyed") != null { out = _note(out, "speed curves") }
         es = _get(o, "effects")
         if es != null {
