@@ -1854,6 +1854,24 @@ static const char* missing_import_hint(const char* prefix, SymbolTable* table) {
     }
 }
 
+/* #3925: the hint for a call `prefix.name(...)` whose prefix is a std module
+ * no file of the program imports, so it was never loaded and
+ * missing_import_hint does not know it. Only for a call: a lone undefined
+ * variable may be called `path` or `time` and have nothing to do with std. */
+static const char* missing_std_import_hint(const char* prefix, const char* call_name,
+                                           SymbolTable* table) {
+    if (!prefix || !*prefix || is_visible_namespace(prefix, table)) return NULL;
+    if (lookup_symbol(table, prefix)) return NULL;
+    /* std names are lower case, and a disk that ignores case (Windows, macOS)
+     * would find std/json for `JSON.parse` and name an import that is none. */
+    for (const char* c = prefix; *c; c++)
+        if (isupper((unsigned char)*c)) return NULL;
+    char* path = module_resolve_stdlib_path(prefix);
+    if (!path) return NULL;
+    free(path);
+    return aether_internf("'%s' needs `import std.%s`", call_name, prefix);
+}
+
 void type_warning(const char* message, int line, int column);
 
 /* ---- string-interpolation operand check -------------------------------
@@ -2259,6 +2277,12 @@ static int is_all_digits(const char* s) {
         if (*p < '0' || *p > '9') return 0;
     }
     return 1;
+}
+
+/* The names a reader from another language tries for a length (#3924). */
+static int is_length_name(const char* name) {
+    return name && (strcmp(name, "len") == 0 || strcmp(name, "length") == 0 ||
+                    strcmp(name, "size") == 0 || strcmp(name, "count") == 0);
 }
 
 // Return a human-readable type name (static buffer — for error messages only)
@@ -6988,78 +7012,6 @@ children:
     return var_count;
 }
 
-/* `l.xs.push(v)` where `l` is a struct parameter grows the function's own
- * copy of `l`: the caller's `l.xs` does not see it. Nothing is wrong with
- * that while the function goes on to use `l` (`return l` hands the grown one
- * back), so only a push after which it does not is warned of: it does
- * nothing at all, where a slice parameter's is refused (E0901). */
-typedef struct {
-    const char* name;
-    int at;              /* the node being visited, in reading order */
-    int last_use;        /* the last that reads the parameter past a push */
-    ASTNode* push;       /* the last push into it, and where that ends */
-    int push_end;
-    int rebound;
-} LostPush;
-
-/* Is `call` a push into a slice that the by-value struct `name` holds,
- * through structs held by value all the way? */
-static int pushes_into_value(ASTNode* call, const char* name) {
-    if (call->type != AST_FUNCTION_CALL || !call->value ||
-        strcmp(call->value, "__slice_push") != 0 || call->child_count != 2) return 0;
-    ASTNode* p = call->children[0];
-    if (!p || p->type != AST_MEMBER_ACCESS) return 0;
-    while (p && p->type == AST_MEMBER_ACCESS) {
-        p = p->child_count > 0 ? p->children[0] : NULL;
-        if (!p || !p->node_type || p->node_type->kind != TYPE_STRUCT) return 0;
-    }
-    return p && p->type == AST_IDENTIFIER && p->value && strcmp(p->value, name) == 0;
-}
-
-static void lost_push_walk(ASTNode* n, LostPush* w) {
-    if (!n) return;
-    w->at++;
-    if (n->type == AST_IDENTIFIER && n->value && strcmp(n->value, w->name) == 0)
-        w->last_use = w->at;
-    if (n->type == AST_VARIABLE_DECLARATION && n->value && strcmp(n->value, w->name) == 0)
-        w->rebound = 1;
-    if (pushes_into_value(n, w->name)) {
-        lost_push_walk(n->children[1], w);
-        w->push = n;
-        w->push_end = ++w->at;
-        return;
-    }
-    int loops = n->type == AST_FOR_LOOP || n->type == AST_WHILE_LOOP;
-    int start = w->at;
-    ASTNode* before = w->push;
-    for (int i = 0; i < n->child_count; i++) lost_push_walk(n->children[i], w);
-    /* Round a loop, what is read before the push is read after it too; a
-     * closure or a deferred statement runs who knows when. */
-    int later = loops || n->type == AST_CLOSURE || n->type == AST_DEFER_STATEMENT;
-    if (later && w->push != before && w->last_use > start) w->last_use = ++w->at;
-}
-
-static void check_lost_pushes(ASTNode* fn, ASTNode* body) {
-    for (int i = 0; i + 1 < fn->child_count; i++) {
-        ASTNode* p = fn->children[i];
-        if (!p || !p->value || !p->node_type || p->node_type->kind != TYPE_STRUCT) continue;
-        LostPush w = { p->value, 0, 0, NULL, 0, 0 };
-        lost_push_walk(body, &w);
-        if (!w.push || w.rebound || w.last_use > w.push_end) continue;
-        char msg[320];
-        snprintf(msg, sizeof(msg), "this push is lost: '%s' is a parameter, and a copy of the "
-                 "caller's struct", p->value);
-        AetherError warn = {
-            .filename = w.push->source_file, .source_code = NULL,
-            .line = w.push->line, .column = w.push->column, .message = msg,
-            .suggestion = "take a pointer to the struct, or return the changed one",
-            .context = NULL, .code = AETHER_WARN_LOST_PUSH
-        };
-        aether_warning_report(&warn);
-        warning_count++;
-    }
-}
-
 static void check_unused_variables(ASTNode* body, const char** global_names,
                                    int global_count) {
     if (!body) return;
@@ -10086,7 +10038,6 @@ static int typecheck_program_checked(ASTNode* program) {
         if ((child->type == AST_FUNCTION_DEFINITION || child->type == AST_BUILDER_FUNCTION) && child->child_count > 0) {
             ASTNode* body = child->children[child->child_count - 1];
             check_unused_variables(body, global_var_names, global_var_count);
-            check_lost_pushes(child, body);
             check_unreachable_code(body);
             scoped_check_bindings(body, body);  // #521
             iso_check_function(child, body);    // #479 Isolated[T] move check
@@ -17418,7 +17369,9 @@ int typecheck_statement(ASTNode* stmt, SymbolTable* table) {
             ASTNode* rhs = stmt->children[var_count];  // Last child is RHS
 
             // Typecheck the RHS
+            int errors_before_rhs = error_count;
             typecheck_expression(rhs, table);
+            int rhs_failed = error_count > errors_before_rhs;
             Type* rhs_type = NULL;
             if (rhs->type == AST_SEND_ASK && var_count == 2) {
                 /* `v, err = actor ? Msg {}` (#3151): the reply and why there
@@ -17440,6 +17393,10 @@ int typecheck_statement(ASTNode* stmt, SymbolTable* table) {
 
             // Verify RHS is a tuple with matching element count
             if (!rhs_type || rhs_type->kind != TYPE_TUPLE) {
+                /* #3925: a right side that is already an error has no type to
+                 * complain about; its own error is the one to read. */
+                int already_reported =
+                    rhs_failed && (!rhs_type || rhs_type->kind == TYPE_UNKNOWN);
                 const char* msg = "";
                 msg = aether_internf(
                     "cannot destructure, '%s' returns '%s', not a tuple",
@@ -17462,8 +17419,10 @@ int typecheck_statement(ASTNode* stmt, SymbolTable* table) {
                         "is typed `void`. Give the parameter a signature so the "
                         "tuple survives, e.g. `f: fn(int, int) -> (int, string)`.";
                 }
-                aether_error_with_suggestion(msg, stmt->line, stmt->column, hint);
-                error_count++;
+                if (!already_reported) {
+                    aether_error_with_suggestion(msg, stmt->line, stmt->column, hint);
+                    error_count++;
+                }
                 /* Still bind the target names (with an unknown/void type) so a
                  * later use of `y`/`e2` does not cascade into a misleading
                  * "Undefined variable" reported at a bogus location (#1778's
@@ -21878,11 +21837,26 @@ int typecheck_expression(ASTNode* expr, SymbolTable* table) {
                 if (base_type && (base_type->kind == TYPE_INT || base_type->kind == TYPE_FLOAT ||
                                   base_type->kind == TYPE_BOOL || base_type->kind == TYPE_STRING)) {
                     const char* error_msg = "";
+                    const char* hint = "";
                     error_msg = aether_internf(
                              "Type '%s' has no field '%s'",
                              type_name(base_type), expr->value ? expr->value : "?");
+                    /* #3924: `.len` is what a Go or Python reader tries on a
+                     * string; say what to write. */
+                    if (base_type->kind == TYPE_STRING && !base_type->distinct_name &&
+                        is_length_name(expr->value)) {
+                        ASTNode* base = expr->child_count > 0 ? expr->children[0] : NULL;
+                        hint = aether_internf(
+                                 "a string's length is `string.length(%s)`, with "
+                                 "`import std.string`; `.len` is for arrays and slices",
+                                 base && base->type == AST_IDENTIFIER && base->value
+                                     ? base->value : "s");
+                    } else {
+                        hint = aether_internf("a value of type '%s' has no fields",
+                                              type_name(base_type));
+                    }
                     free_type(base_type);
-                    type_error(error_msg, expr->line, expr->column);
+                    type_error_hint(error_msg, hint, expr->line, expr->column);
                     return 0;
                 }
 
@@ -25445,6 +25419,7 @@ static int typecheck_function_call_inner(ASTNode* call, SymbolTable* table) {
                 return 0;
             }
             const char* hint = missing_import_hint(tmp, table);
+            if (!hint) hint = missing_std_import_hint(tmp, call->value, table);
             if (hint) {
                 error_msg = aether_internf(
                          "Undefined function '%s'", call->value);

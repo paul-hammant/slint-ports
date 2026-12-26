@@ -3875,9 +3875,7 @@ static int is_written_through(ASTNode* node, const char* name) {
     ASTNode* target = NULL;
     if ((node->type == AST_BINARY_EXPRESSION && is_assignment_op(node->value)) ||
         node->type == AST_ASSIGNMENT) {
-        /* A struct literal's field is an AST_ASSIGNMENT of one child, its
-         * value: `Out { v: k.a }` reads `k` and writes nothing. */
-        target = node->child_count >= 2 ? node->children[0] : NULL;
+        target = node->child_count >= 1 ? node->children[0] : NULL;
     } else if (node->type == AST_UNARY_EXPRESSION && node->value && node->child_count == 1 &&
                (strcmp(node->value, "++") == 0 || strcmp(node->value, "--") == 0)) {
         target = node->children[0];
@@ -4590,46 +4588,6 @@ static void quote_add_closure_captures(CodeGenerator* gen) {
     }
 }
 
-/* The other way from promote_up_from: a name in a cell, because a closure
- * writes it, is in that cell in a sibling closure too, and in every closure
- * within that. One that captures it only to hand it on to a closure of its own
- * holds a `T*`, and has to tell that one so: told nothing, it gave a `T*` to an
- * environment with a slot for a `T`, which did not compile. */
-static void promote_down(CodeGenerator* gen) {
-    int changed = 1;
-    while (changed) {
-        changed = 0;
-        for (int ci = 0; ci < gen->closure_count; ci++) {
-            const char* parent = gen->closures[ci].parent_func;
-            if (!parent || strncmp(parent, "__closure_", 10) != 0) continue;
-            ASTNode* pnode = find_closure_by_name(gen->program, parent);
-            if (!pnode) continue;
-            const char* up = find_enclosing_scope_name(gen->program, NULL, pnode);
-            char** above = NULL;
-            char** here = NULL;
-            int above_count = 0, here_count = 0;
-            get_promoted_names_for_func(gen, up, &above, &above_count);
-            if (above_count == 0) continue;
-            for (int j = 0; j < gen->closures[ci].capture_count; j++) {
-                const char* cap = gen->closures[ci].captures[j];
-                if (!cap || is_closure_param(pnode, cap) ||
-                    subtree_declares(last_block_child(pnode), cap)) continue;
-                int in_cell = 0, known = 0;
-                get_promoted_names_for_func(gen, up, &above, &above_count);
-                for (int p = 0; p < above_count; p++)
-                    if (strcmp(above[p], cap) == 0) in_cell = 1;
-                if (!in_cell) continue;
-                get_promoted_names_for_func(gen, parent, &here, &here_count);
-                for (int p = 0; p < here_count; p++)
-                    if (strcmp(here[p], cap) == 0) known = 1;
-                if (known) continue;
-                add_promoted_name(gen, parent, cap);
-                changed = 1;
-            }
-        }
-    }
-}
-
 static void quote_promote_captures(CodeGenerator* gen) {
     for (int qi = 0; qi < quote_count(); qi++) {
         QuoteInfo* q = quote_at(qi);
@@ -4654,7 +4612,6 @@ void discover_closures(CodeGenerator* gen, ASTNode* node) {
     quote_promote_captures(gen);
     // Fourth pass: compute which captures need heap promotion per function.
     compute_promoted_captures(gen);
-    promote_down(gen);
 }
 
 // Find the enclosing AST_ACTOR_DEFINITION that contains `arm_node`.
@@ -8926,15 +8883,6 @@ static int array_literal_arg_temp(CodeGenerator* gen, ASTNode* arg) {
     return 1;
 }
 
-/* The struct literal that a composite argument's temporary owns: a variant
- * passed where a sum is taken (`apply(p, Add { d: mk() })`). It is destroyed
- * with that temporary, and so is what its fields hold, while a struct that a
- * call gives one of them may be held by a temporary of the statement too
- * (stmt_struct_temp_of), which destroys it as well. Such a field takes a
- * reference of its own. A literal that a call only borrows is not destroyed
- * so, and its fields take none. */
-static const ASTNode* g_owned_literal = NULL;
-
 /* R3: the caller owns what it passes. A fresh optional or tuple argument is
  * a temporary of the statement, as an array literal is: taken, journaled,
  * and dropped when its block is done. */
@@ -8948,10 +8896,7 @@ static void emit_composite_arg_temp(CodeGenerator* gen, ASTNode* arg, Type* t) {
     else
         fprintf(gen->output, "(aether_unwind_track((const void*)&%s, %s), %s(&%s), %s = ", tv,
                 own_fn(gen, t, "drop_unwind"), own_fn(gen, t, "drop"), tv, tv);
-    const ASTNode* outer_literal = g_owned_literal;
-    g_owned_literal = arg && arg->type == AST_STRUCT_LITERAL ? arg : NULL;
     emit_composite_take(gen, arg, t);
-    g_owned_literal = outer_literal;
     fprintf(gen->output, ", %s)", tv);
     push_own_drop_carrier(gen, tv, t, 0, 0);
 }
@@ -9076,12 +9021,9 @@ static int ie_const_value(CodeGenerator* gen, const ASTNode* e, long long* out, 
         return 1;
     }
     if (e->type == AST_LITERAL && e->value && ie_int_kind(e->node_type)) {
-        char digits[72];
-        size_t k = 0;
-        for (const char* p = e->value; *p && k + 1 < sizeof(digits); p++)
-            if (*p != '_') digits[k++] = *p;
-        digits[k] = '\0';
-        const char* s = digits;
+        /* The lexer removes digit separators. Never parse a bounded prefix:
+         * padding with zeros can push significant digits past any cutoff. */
+        const char* s = e->value;
         int neg = 0;
         if (*s == '-' || *s == '+') neg = *s++ == '-';
         int base = 10;
@@ -9111,6 +9053,107 @@ static long long ie_in_width(long long v, AeIntWidth w) {
         case AE_IW_U32: return (long long)(unsigned int)(unsigned long long)v;
         default: return v;
     }
+}
+
+/* Only consider a scalar that feeds its own next iteration through
+ * signed arithmetic. Independent remainders can vectorize as written. */
+static int serial_input(ASTNode* e, const char* name, int depth) {
+    if (!e || depth > 32 || !e->node_type || e->node_type->kind != TYPE_INT) return -1;
+    if (e->type == AST_LITERAL) return 0;
+    if (e->type == AST_IDENTIFIER && e->value) return !strcmp(e->value, name);
+    if (e->type != AST_BINARY_EXPRESSION || e->child_count != 2 || !e->value ||
+        (strcmp(e->value, "+") && strcmp(e->value, "-") && strcmp(e->value, "*"))) return -1;
+    int a = serial_input(e->children[0], name, depth + 1);
+    int b = serial_input(e->children[1], name, depth + 1);
+    return a < 0 || b < 0 ? -1 : a || b;
+}
+
+/* A shift and a difference can execute in parallel, unlike the usual
+ * shift, subtract, add sequence for x * (2^k - 1) + y. Widen only the
+ * subtraction so it cannot overflow, and do the shift and sum in u32.
+ * Restrict operands to int names. No calls, duplicated reads or conversions. */
+static int emit_shift_add(CodeGenerator* gen, ASTNode* e) {
+    if (!gen->loop_nest_depth || gen->in_const_init || e->child_count != 2 ||
+        !e->node_type || e->node_type->kind != TYPE_INT) return 0;
+    ASTNode* mul = e->children[0];
+    ASTNode* y = e->children[1];
+    if (!mul || mul->type != AST_BINARY_EXPRESSION || mul->child_count != 2 ||
+        !mul->value || strcmp(mul->value, "*") || !mul->node_type ||
+        mul->node_type->kind != TYPE_INT || !y || y->type != AST_IDENTIFIER ||
+        !y->node_type || y->node_type->kind != TYPE_INT) return 0;
+    ASTNode* x = mul->children[0];
+    ASTNode* m = mul->children[1];
+    long long factor;
+    if (!x || x->type != AST_IDENTIFIER || !x->node_type || x->node_type->kind != TYPE_INT ||
+        !m || m->type != AST_LITERAL || !m->node_type || m->node_type->kind != TYPE_INT ||
+        !m->value || (m->value[0] == '0' && isdigit((unsigned char)m->value[1])) ||
+        !ie_const_value(gen, m, &factor, 0) || factor < 15 || factor > INT32_MAX ||
+        (factor & (factor + 1))) return 0;
+    unsigned k = 0;
+    for (; factor; factor >>= 1) ++k;
+    fprintf(gen->output, "_ae_shift_add_i32(");
+    generate_read(gen, x);
+    fprintf(gen->output, ", ");
+    generate_read(gen, y);
+    fprintf(gen->output, ", %u)", k);
+    return 1;
+}
+
+int serial_reciprocal(long long d, long long* multiplier, unsigned* shift) {
+    if (d < 3 || d > INT32_MAX || !(d & (d - 1))) return 0;
+    /* Find the smallest shift for which rounding up changes x/d by
+     * less than 1/d, except at INT_MIN where the error can be -1/d.
+     * A negative input can land exactly on the next lower integer: floor
+     * still gives trunc(x/d) - 1. For a negative exact multiple, the
+     * nonzero error is essential. Correct the dividend in parallel with
+     * the product. The multiplier fits in 32 unsigned bits, so the signed
+     * 64-bit product also fits when x is INT_MIN. */
+    for (unsigned k = 31; k <= 62; k++) {
+        int64_t scale = INT64_C(1) << k;
+        int64_t m = scale / d + 1;
+        if (m > UINT32_MAX) return 0;
+        if (m * d - scale > (scale >> 31)) continue;
+        if (m <= INT32_MAX) return 0;  /* Native signed multiply suffices. */
+        *multiplier = m;
+        *shift = k;
+        return 1;
+    }
+    return 0;
+}
+
+static int emit_serial_remainder(CodeGenerator* gen, ASTNode* e) {
+    ASTNode* block = gen->range_block;
+    if (!gen->loop_nest_depth || !block || block->child_count != 1 ||
+        !e->node_type || e->node_type->kind != TYPE_INT) return 0;
+    ASTNode* s = block->children[0];
+    if (!s) return 0;
+    if (s->type == AST_EXPRESSION_STATEMENT && s->child_count == 1) s = s->children[0];
+    if (!s) return 0;
+    const char* name = NULL;
+    if (s->type == AST_VARIABLE_DECLARATION && s->child_count == 1 && s->children[0] == e)
+        name = s->value;
+    else if ((s->type == AST_ASSIGNMENT || (s->type == AST_BINARY_EXPRESSION &&
+              s->value && !strcmp(s->value, "="))) && s->child_count == 2 &&
+              s->children[1] == e && s->children[0]->type == AST_IDENTIFIER)
+        name = s->children[0]->value;
+    ASTNode* x = e->children[0];
+    ASTNode* divisor = e->children[1];
+    long long d;
+    if (!name || divisor->type != AST_LITERAL || !divisor->node_type ||
+        divisor->node_type->kind != TYPE_INT || !divisor->value) return 0;
+    /* The ordinary C path preserves a bare leading zero, which C reads
+     * as octal. Do not reinterpret that spelling as a decimal divisor. */
+    if (divisor->value[0] == '0' && isdigit((unsigned char)divisor->value[1])) return 0;
+    if (!ie_const_value(gen, divisor, &d, 0) ||
+        serial_input(x, name, 0) != 1) return 0;
+
+    long long m;
+    unsigned k;
+    if (!serial_reciprocal(d, &m, &k)) return 0;
+    fprintf(gen->output, "_ae_serial_mod_i32(");
+    generate_read(gen, x);
+    fprintf(gen->output, ", %lld, %lldLL, %u)", d, m, k);
+    return 1;
 }
 
 static void ie_emit_operand(CodeGenerator* gen, ASTNode* n, const char* text) {
@@ -12189,6 +12232,12 @@ void generate_expression(CodeGenerator* gen, ASTNode* expr) {
                     fprintf(gen->output, "_AE_FDIV0(");
                     generate_expression(gen, expr->children[0]);
                     fprintf(gen->output, ", %d)", neg ? -1 : 1);
+                } else if (!is_assignment && expr->value && !strcmp(expr->value, "+") &&
+                           emit_shift_add(gen, expr)) {
+                    /* A wrapping multiply-add with a shiftable constant. */
+                } else if (!is_assignment && expr->value && !strcmp(expr->value, "%") &&
+                           emit_serial_remainder(gen, expr)) {
+                    /* A loop-carried scalar remainder with a constant divisor. */
                 } else if (!is_assignment &&
                            emit_int_edge_op(gen, expr->value, expr->children[0], NULL,
                                             expr->children[0]->node_type, expr->children[1],
@@ -14723,7 +14772,6 @@ void generate_expression(CodeGenerator* gen, ASTNode* expr) {
              * char*`, the payload, and its literal is spelled `(struct
              * Name){...}` because the header need not typedef the tag. */
             int c_imported = aether_is_c_import_struct(expr->value);
-            int owned_literal = g_owned_literal == expr;
             /* #2688: a fixed-size array field given another array is filled
              * once the literal is built (emit_struct_literal_array_field). */
             int any_array_field = 0;
@@ -14797,12 +14845,7 @@ void generate_expression(CodeGenerator* gen, ASTNode* expr) {
                     /* #2528: a `string[N]` / `fn[N]` field owns every element:
                      * a literal's elements are copied or taken. */
                     emit_owned_array_literal(gen, fv, fdecl->element_type->kind == TYPE_STRING ? 1 : 2);
-                } else if (owned_literal && fv && fv->type == AST_STRUCT_LITERAL) {
-                    g_owned_literal = fv;   /* what it holds goes with it */
-                    generate_expression(gen, fv);
-                    g_owned_literal = expr;
-                } else if (struct_owning_strings(gen, fv ? fv->node_type : NULL) &&
-                           (struct_take_shape(fv) || (owned_literal && stmt_struct_temp_of(fv)))) {
+                } else if (struct_owning_strings(gen, fv ? fv->node_type : NULL) && struct_take_shape(fv)) {
                     /* #2497: a struct field held by value takes the struct. */
                     emit_struct_take(gen, fv, struct_owning_strings(gen, fv->node_type), NULL);
                 } else if ((fdecl && fdecl->kind == TYPE_FUNCTION && !fdecl->is_fnptr) ||
@@ -15419,6 +15462,7 @@ void generate_expression(CodeGenerator* gen, ASTNode* expr) {
             } else {
                 // Heap-allocate the environment (portable, no use-after-free)
                 fprintf(gen->output, "\n#if AETHER_GCC_COMPAT\n");
+                codegen_force_line(gen, expr);
                 fprintf(gen->output, "({ _closure_env_%d* _e = (_closure_env_%d*)_aether_alloc(sizeof(_closure_env_%d), 0, \"out of memory allocating a closure environment\"); _e->_dtor = _closure_env_%d_free; atomic_init(&_e->_refs, 1); ", id, id, id, id);
                 for (int i = 0; i < cap_count; i++) {
                     const char* src = capture_source(gen, captures[i]);   /* #2890 */
@@ -15460,6 +15504,7 @@ void generate_expression(CodeGenerator* gen, ASTNode* expr) {
                 }
                 fprintf(gen->output, "(_AeClosure){ .fn = (void(*)(void))_closure_fn_%d, .env = _e }; })", id);
                 fprintf(gen->output, "\n#else\n");
+                codegen_force_line(gen, expr);
                 /* Without statement expressions the env is built by
                  * `_aether_make_env_<id>`, and the value is a compound
                  * literal around it, as above. A constructor returning the
@@ -15477,6 +15522,7 @@ void generate_expression(CodeGenerator* gen, ASTNode* expr) {
                 }
                 fprintf(gen->output, ") }");
                 fprintf(gen->output, "\n#endif\n");
+                codegen_force_line(gen, expr);
             }
             break;
         }
