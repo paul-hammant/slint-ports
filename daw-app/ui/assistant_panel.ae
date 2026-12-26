@@ -5,23 +5,23 @@
 // assistant_panel.ae: the assistant's panel, at the right: what was said, and under it the card
 // where more is asked. The two fields to type in are the toolkit's own, over their places.
 
-exports ( assistant_panel, PANEL_W, ask_place, key_place )
+exports ( assistant_panel, ask_place, key_place )
 
 import core.model
 import core.tour
 import core.turn
 import scenekit.paint
 import scenekit.scene
-import scenekit.scene (element, clipped, rectangle, bordered, text_at, text_in, text_elided, path_icon, tint, wash, circle, touch_area, clicked, scrolled, width_of, height_of, hovering)
+import scenekit.scene (element, clipped, rectangle, bordered, text_at, text_in, text_elided, path_icon, tint, wash, circle, touch_area, clicked, double_clicked, dragged, scrolled, width_of, height_of, hovering)
 import ui.assistant
 import ui.assistant (Context)
 import ui.icons
+import ui.sizes
 import ui.studio
 import ui.studio (Studio, Said, ASKED, ANSWERED, FAILED, WAITING)
 import ui.tokens
 import ui.widgets (panel, icon_button, text_button)
 
-const PANEL_W: float = 252.0
 const TOP: float = 27.2
 const LINE: float = 15.3
 const SIZE: float = 10.2
@@ -41,11 +41,11 @@ const FOOT_H: float = 27.2
 
 _card_h(st: *Studio) -> float { h = CHIP_H + TYPED_H + FOOT_H  if st.helper.notice { h = h + NOTICE_H }  return h }
 
-// Where the fields go in a panel so high: x, y, w and h.
-ask_place(st: *Studio, high: float) -> (float, float, float, float) {
-    return GAP + 7.0, high - GAP - FOOT_H - TYPED_H + 4.0, PANEL_W - 2.0 * GAP - 14.0, TYPED_H - 8.0
+// Where the fields go in a panel so wide and high: x, y, w and h.
+ask_place(st: *Studio, wide: float, high: float) -> (float, float, float, float) {
+    return GAP + 7.0, high - GAP - FOOT_H - TYPED_H + 4.0, wide - 2.0 * GAP - 14.0, TYPED_H - 8.0
 }
-key_place() -> (float, float, float, float) { return 2.0 * GAP + 3.0, TOP + 68.0, PANEL_W - 4.0 * GAP - 60.0, 22.0 }
+key_place(wide: float) -> (float, float, float, float) { return 2.0 * GAP + 3.0, TOP + 68.0, wide - 4.0 * GAP - 60.0, 22.0 }
 
 // ── What was said, laid out ────────────────────────────────────────────────
 
@@ -175,7 +175,15 @@ assistant_panel(_ctx: ptr, st: *Studio) {
         else if h.said.len == 0 { _empty(st, w) } else { _talk(st, w, room) }
         if assistant.able(st) { _ask_card(st, w, high - GAP - card, card) }
     }
+    element(_ctx, 0.0, 0.0, 4.0, high) {
+        if hovering(PULL) { tint(0.0, 6.0, 1.0, high - 12.0, tokens.ACCENT, 1.0) }
+        touch_area(PULL) {
+            dragged() callback |phase: int, x: float, _y: float| { sizes.pull_helper(st, phase, x) }
+            double_clicked() callback { sizes.helper_as_it_comes(st) }
+        }
+    }
 }
+const PULL: string = "Assistant's width"
 
 // Nothing said yet: the first steps, till they are over, and a word.
 _empty(_ctx: ptr, st: *Studio, w: float) {

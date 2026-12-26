@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// sizes.ae: how high the bottom panel is, for each of the three things it shows, which is the
+// song's, and how wide the assistant is, which is this computer's; both dragged by their
+// edges, and no steps to undo.
+
+exports ( low_height, is_folded_low, fold_low, pull_low, helper_width, pull_helper, helper_as_it_comes, FOLDED, LEAST_WIDE, MOST_WIDE )
+
+import core.document
+import core.model
+import scenekit.menu
+import scenekit.scene
+import scenekit.scene (Surface)
+import std.math
+import ui.studio
+import ui.studio (Studio)
+import ui.tokens
+
+const FOLDED: float = 27.0           // to its row of tabs
+const SNAPS: float = 80.0            // lower than which it folds
+const MIXER_H: float = 390.0
+const ROOM: float = 150.0            // left for the timeline, whatever is pulled
+const LEAST_WIDE: float = 252.0
+const MOST_WIDE: float = 510.0
+const TIMELINE_W: float = 774.0      // what the timeline's own row of controls takes
+
+_kind(st: *Studio) -> int {
+    if st.mixer { return model.LOW_MIXER }
+    if st.tab == 0 { return model.LOW_CLIP }
+    return model.LOW_DEVICES
+}
+_as_it_comes(kind: int) -> float { if kind == model.LOW_MIXER { return MIXER_H } return tokens.BOTTOM_H * 1.0 }
+
+// All there is for the timeline and it together, once they have been laid out.
+_most(st: *Studio) -> float {
+    f = st.helper.faces
+    if f.lanes == null || f.low == null { return 10000.0 }
+    if f.lanes.canvas <= 0 || f.low.canvas <= 0 { return 10000.0 }
+    return math.max_float(SNAPS, f.lanes.h + f.low.h - ROOM)
+}
+low_height(st: *Studio) -> float {
+    k = _kind(st)
+    h = st.doc.project.low[k]
+    if h <= 0.0 { h = _as_it_comes(k) }
+    if h < SNAPS { return FOLDED }
+    return math.min_float(h, _most(st))
+}
+is_folded_low(st: *Studio) -> bool { return low_height(st) <= FOLDED }
+// To its tabs, or back to what it was before.
+fold_low(st: *Studio) {
+    k = _kind(st)
+    if is_folded_low(st) {
+        document.set_low(st.doc, k, st.unfolds[k])
+    } else {
+        st.unfolds[k] = st.doc.project.low[k]
+        document.set_low(st.doc, k, FOLDED)
+    }
+    studio.changed(st)
+}
+
+_window_y(s: *Surface, y: float) -> float { if s == null { return y }  _x, top = menu.surface_xy(s)  return y + top }
+_window_x(s: *Surface, x: float) -> float { if s == null { return x }  left, _y = menu.surface_xy(s)  return x + left }
+
+// By its top edge, `y` down it: what is under the pointer moves with it, so it is the
+// window's own measure that counts.
+pull_low(st: *Studio, phase: int, y: float) {
+    at = _window_y(st.helper.faces.low, y)
+    if phase == scene.DRAG_START { st.grab_y = at  st.grab_x = low_height(st)  return }
+    k = _kind(st)
+    h = math.min_float(st.grab_x + st.grab_y - at, _most(st))
+    if h < SNAPS { h = FOLDED }
+    st.unfolds[k] = 0.0
+    document.set_low(st.doc, k, h)
+    studio.changed(st)
+}
+
+helper_width(st: *Studio) -> float { return math.max_float(LEAST_WIDE, math.min_float(MOST_WIDE, st.prefs.wide)) }
+// By its left edge.
+pull_helper(st: *Studio, phase: int, x: float) {
+    f = st.helper.faces
+    at = _window_x(f.helper, x)
+    if phase == scene.DRAG_START { st.grab_x = at  st.grab_y = helper_width(st)  return }
+    w = st.grab_y + st.grab_x - at
+    if f.lanes != null { if f.lanes.canvas > 0 { w = math.min_float(w, helper_width(st) + math.max_float(0.0, f.lanes.w - TIMELINE_W)) } }
+    st.prefs.wide = math.max_float(LEAST_WIDE, math.min_float(MOST_WIDE, w))
+    if phase == scene.DRAG_END { studio.keep_prefs(st) }
+    studio.changed(st)
+}
+helper_as_it_comes(st: *Studio) { st.prefs.wide = 0.0  studio.keep_prefs(st)  studio.changed(st) }

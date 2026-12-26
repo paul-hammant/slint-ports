@@ -61,7 +61,9 @@ And how, where it is not plain from the window. Back to [the README](README.md).
 - A clip's shape, beside them: sixteen controls that thin its notes, lengthen, repeat, nudge
   or voice them, turn chords over or play them as an arp, each with a curve that can be drawn
   over the notes; what they were is kept. The same notes come out as in the original.
-- A track of its own height: drag the foot of its header.
+- A track of its own height: drag the foot of its header. The bottom panel is pulled by its top
+  edge, folds to its tabs (P, or a double click there), and has a height for the clip, the
+  devices and the mixer each, kept with the song; the assistant is pulled by its left.
 - A new key for the song, with the notes of its clips moved to it if you like.
 - Piano roll: draw, move, resize, velocity, quantise.
 - Mixer: faders, pan, sends, mute, solo, meters.
@@ -172,7 +174,6 @@ And how, where it is not plain from the window. Back to [the README](README.md).
 - MIDI on other than Linux.
 - AU, VST3 and CLAP plugins.
 - Talking to the assistant.
-- Panels dragged to another size.
 - Autosave, and a song brought back after a crash.
 - Looking for audio files that have moved.
 - Hearing a file or an instrument's sound from the browser, and its list of projects.

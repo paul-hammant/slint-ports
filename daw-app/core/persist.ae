@@ -529,6 +529,7 @@ _written(o: ptr) -> string {
     return out
 }
 
+const LOWS[] = ["clip", "devices", "mixer"]       // by model.LOW_
 to_json(p: *Project) -> string {
     env = json.obj()
     json.set(env, "format", json.str(FORMAT))
@@ -566,6 +567,9 @@ to_json(p: *Project) -> string {
         json.set(t, "key", k)
     }
     json.set(o, "transport", t)
+    lows = json.obj()
+    for (i = 0; i < LOWS.len; i++) { if p.low[i] > 0.0 { json.set(lows, LOWS[i], json.num(p.low[i])) } }
+    if json.object_size(lows) > 0 { json.set(o, "bottom_panel_heights", lows) }
     json.set(o, "master_gain", json.num(p.master_gain))
     if p.master_mute { json.set(o, "master_mute", flag(true)) }
     if p.master_lanes.len > 0 { json.set(o, "master_automation", _lanes(p.master_lanes)) }
@@ -809,6 +813,8 @@ from_json(text: string) -> *Project! {
         k = field(t, "key")
         if json.type(k) == json.JSON_OBJECT { p.key_root = int_of(k, "root", 0)  p.key_minor = is_set(k, "minor") }
     }
+    lows = field(o, "bottom_panel_heights")
+    if lows != null { for (i = 0; i < LOWS.len; i++) { p.low[i] = math.max_float(0.0, num_of(lows, LOWS[i], 0.0)) } }
     p.master_gain = num_of(o, "master_gain", 1.0)
     p.master_mute = is_set(o, "master_mute")
     p.master_lanes = _read_lanes(field(o, "master_automation"), true)
@@ -929,7 +935,7 @@ _read_composer(o: ptr) -> Composer {
     return c
 }
 
-const KNOWN: string = " id kind name links samples slot slices chain label macro_names color gain pan trim width height mono mute solo arm monitor clips midi_clips synth devices sends automation asset start source_offset source_length takes fades warp enabled mode original_bpm speed markers source beat transients_added transients_removed reverse transpose disabled length notes plugin enabled params transport master_gain master_mute tracks assets next_id sections input output state instrument_plugin master_automation composer part genre made set last playing kept shapes base loop on end span pattern kept_pattern rate steps swing rows cells key step velocity offset repeat tie muted soloed scale root highlight fold "
+const KNOWN: string = " bottom_panel_heights id kind name links samples slot slices chain label macro_names color gain pan trim width height mono mute solo arm monitor clips midi_clips synth devices sends automation asset start source_offset source_length takes fades warp enabled mode original_bpm speed markers source beat transients_added transients_removed reverse transpose disabled length notes plugin enabled params transport master_gain master_mute tracks assets next_id sections input output state instrument_plugin master_automation composer part genre made set last playing kept shapes base loop on end span pattern kept_pattern rate steps swing rows cells key step velocity offset repeat tie muted soloed scale root highlight fold "
 
 _note(out: string, what: string) -> string {
     if string.contains(out, what) == 1 { return out }

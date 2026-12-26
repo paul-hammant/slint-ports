@@ -34,7 +34,7 @@ import ui (window, zstack, vstack, hstack, text, btn, textfield, spacer, weight,
     corner_radius, font_size, font_bold, enable_test_server)
 import ui.ai_apps
 import ui.assistant
-import ui.assistant_panel (assistant_panel, PANEL_W, ask_place, key_place)
+import ui.assistant_panel (assistant_panel, ask_place, key_place)
 import ui.bottom (bottom_panel)
 import ui.browser (browser)
 import ui.device_window (device_window, window_size, WINDOW_W)
@@ -51,6 +51,7 @@ import ui.key_press (load_keys, pressed, is_mac)
 import ui.panel_keys (FIND_X, FIND_Y, FIND_W)
 import ui.panel (settings_panel, PANEL_X, PANEL_Y, SIDE_W)
 import ui.pointers (pointers, any)
+import ui.sizes
 import ui.studio
 import ui.studio (Studio)
 import ui.timeline (timeline)
@@ -125,19 +126,24 @@ main() {
                             st.lanes_surface = lanes
                             st.helper.faces.lanes = lanes
                             _live(st, lanes, true)
-                            beside = zstack() { width(_px(PANEL_W as int, FULL))  _assistant(st, false) }
+                            beside = zstack() { width(_px(sizes.LEAST_WIDE as int, FULL))  _assistant(st, false) }
                             _where(st, beside, false)
                         }
                         low = surface(1200, _px(tokens.BOTTOM_H, FULL)) callback |root: ptr| { bottom_panel(root, st) }
-                        _sized(st, |z: float| { ui.style_height(surface_widget(low), _px(tokens.BOTTOM_H, z)) })
                         ui.fill_width(surface_widget(low))
                         _live(st, low, true)
                         st.helper.faces.low = low
                         foot = surface_widget(low)
                         scene.key_let_go(low, |key: string| { typing.released(st, key) })
-                        studio.watch(st, || { ui.set_hidden(foot, _is(st.collapsed)) }, false)
+                        high = 0
+                        low_ = || {
+                            now = _px(sizes.low_height(st) as int, _scale(st))
+                            if now != high { high = now  ui.style_height(foot, now) }
+                        }
+                        call(low_)
+                        studio.watch(st, || { call(low_) }, false)
                     }
-                    tall = zstack() { width(_px(PANEL_W as int, FULL))  _assistant(st, true) }
+                    tall = zstack() { width(_px(sizes.LEAST_WIDE as int, FULL))  _assistant(st, true) }
                     _where(st, tall, true)
                 }
                 status = text(st.status)
@@ -307,7 +313,7 @@ _browser(_ctx: ptr, st: *Studio) {
 // The assistant, beside the timeline or, when it is `tall`, beside that and what is under it;
 // with native fields over their places in it, for a question and for a key.
 _assistant(_ctx: ptr, st: *Studio, tall: bool) {
-    s = surface(_ctx, _px(PANEL_W as int, FULL), 300) callback |root: ptr| { assistant_panel(root, st) }
+    s = surface(_ctx, _px(sizes.LEAST_WIDE as int, FULL), 300) callback |root: ptr| { assistant_panel(root, st) }
     _live(st, s, false)
     more = ui.textarea(_ctx, "") callback |typed: string| { if st.helper.draft != typed { st.helper.draft = typed  studio.changed(st) } }
     ui.textarea_on_key(more) callback |key: string, mods: int| {
@@ -327,6 +333,7 @@ _assistant(_ctx: ptr, st: *Studio, tall: bool) {
     focused = 0
     at_z = 0.0
     at_h = 0.0
+    at_w = 0.0
     put_ = || {
         h = st.helper
         if !h.shown || st.prefs.tall != tall { here = false  return }
@@ -338,12 +345,13 @@ _assistant(_ctx: ptr, st: *Studio, tall: bool) {
         seen = here
         here = true
         z = _scale(st)
-        if z != at_z || s.h != at_h {
+        if z != at_z || s.h != at_h || s.w != at_w {
             at_z = z
             at_h = s.h
-            x, y, w, high = ask_place(st, s.h)
+            at_w = s.w
+            x, y, w, high = ask_place(st, s.w, s.h)
             _over(more, z, x, y, w, high)
-            x, y, w, high = key_place()
+            x, y, w, high = key_place(s.w)
             _over(secret, z, x, y, w, high)
         }
         if seen && h.wants_focus != focused { focused = h.wants_focus  if may { ui.focus(more) } else { ui.focus(secret) } }
@@ -353,8 +361,12 @@ _assistant(_ctx: ptr, st: *Studio, tall: bool) {
     ui.timer(SETTLE_MS) callback { call(put_) }
 }
 _where(st: *Studio, side: Widget, tall: bool) {
-    _sized(st, |z: float| { ui.set_width(side, _px(PANEL_W as int, z)) })
-    put_ = || { ui.set_hidden(side, _is(!st.helper.shown || st.prefs.tall != tall)) }
+    was = 0
+    put_ = || {
+        now = _px(sizes.helper_width(st) as int, _scale(st))
+        if now != was { was = now  ui.set_width(side, now) }
+        ui.set_hidden(side, _is(!st.helper.shown || st.prefs.tall != tall))
+    }
     call(put_)
     studio.watch(st, || { call(put_) }, false)
 }
@@ -437,7 +449,7 @@ _menus(st: *Studio) {
     ui.menu_separator(view)
     ui.menu_item(view, "Mixer", || { st.mixer = !st.mixer  studio.changed(st) })
     ui.menu_item(view, "Automation", || { studio.toggle_lanes(st) })
-    ui.menu_item(view, "Bottom panel", || { studio.toggle_bottom(st) })
+    ui.menu_item(view, "Bottom panel", || { sizes.fold_low(st) })
     ui.menu_bar_add(bar, view)
     ui.attach_menu_bar(0, bar)
 }

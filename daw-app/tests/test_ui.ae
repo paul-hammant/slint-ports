@@ -45,6 +45,7 @@ import ui.sampling
 import ui.note_edit
 import ui.key_press (load_keys, pressed, act, record_key, clear_key, reset_keys, pick_preset)
 import ui.selection
+import ui.sizes
 import ui.studio
 import ui.tools
 import ui.typing
@@ -1617,7 +1618,7 @@ main() {
             pressed(st, "Right", 0, false)
             spec.assert_eq_long(st.track, p.tracks[1].id, "the next strip")
             pressed(st, "p", 0, false)
-            spec.assert_true(st.collapsed, "away")
+            spec.assert_true(sizes.is_folded_low(st), "away")
             pressed(st, "p", 0, false)
             pressed(st, "h", 0, false)
             pressed(st, "equal", 2, false)
@@ -2410,6 +2411,38 @@ main() {
             spec.assert_true(p.tracks[1].midi[0].notes[0].velocity > 90, "one beat by itself")
             press(g, "Reset curves")
             spec.assert_eq(p.tracks[1].midi[0].composer.shapes.len, 0, "gone")
+        }
+    }
+    spec.describe(fw, "the bottom panel") {
+        spec.it("is pulled by its top, to a height for each thing in it that the song keeps") callback {
+            st = fresh()
+            b = show_bottom(st)
+            document.mark_saved(st.doc)
+            near(sizes.low_height(st), 306.0, 0.01, "as it comes")
+            drag_to(b, "Bottom panel's height", 0.0, -50.0)
+            near(sizes.low_height(st), 356.0, 0.01, "higher")
+            spec.assert_true(document.is_dirty(st.doc) && !document.can_undo(st.doc), "to be saved, not undone")
+            st.mixer = true
+            near(sizes.low_height(st), 390.0, 0.01, "the mixer has its own")
+            st.mixer = false
+            text = persist.to_json(st.doc.project)
+            spec.assert_str_eq(persist.left_out(text), "", "with nothing it does not know")
+            q, _e = persist.from_json(text)
+            near(q.low[model.LOW_DEVICES], 356.0, 0.01, "kept")
+            near(model.copy_project(q).low[model.LOW_DEVICES], 356.0, 0.01, "and copied")
+        }
+        spec.it("folds to its tabs when it is pulled low, and by its key, and comes back as it was") callback {
+            st = fresh()
+            b = show_bottom(st)
+            drag_to(b, "Bottom panel's height", 0.0, -50.0)
+            pressed(st, "p", 0, false)
+            near(sizes.low_height(st), sizes.FOLDED, 0.01, "by the key")
+            pressed(st, "p", 0, false)
+            near(sizes.low_height(st), 356.0, 0.01, "as it was")
+            drag_to(b, "Bottom panel's height", 0.0, 300.0)
+            spec.assert_true(sizes.is_folded_low(st), "pulled down")
+            pressed(st, "p", 0, false)
+            near(sizes.low_height(st), 306.0, 0.01, "as it comes")
         }
     }
     spec.describe(fw, "a track's height") {
