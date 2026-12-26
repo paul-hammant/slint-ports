@@ -19,6 +19,9 @@ keyframes, and a film at the end of it. It is a port of
 ![The Filters page, each filter on a small view](screenshots/filters.png)
 *The filters on the Retro shelf, and Vintage laid over the demo film.*
 
+![The Effects page, and an effect's settings](screenshots/effects.png)
+*A light leak over that, its settings at the right.*
+
 ![A film seen through a round mask](screenshots/mask.png)
 *A film with a circle for a mask, and the grips that move, size, turn and soften it.*
 

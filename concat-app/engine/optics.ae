@@ -1,0 +1,584 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// optics.ae: the effects that look about them, or go by where a point is or by the
+// time: each is one of the original's shaders, line for line. A length that is so
+// many of the picture's points there is so many of the timeline's here, so that a
+// small preview shows what the film will.
+
+exports ( Optic, optic_of, ready, drawn )
+
+import core.effects
+import core.model (Effect)
+import engine.lens
+import engine.lens (Lens, Dot, dot, light_at, shown_at, alike)
+import engine.noise
+import engine.noise (hash)
+import engine.picture
+import engine.tones
+import engine.tones (Rgb, rgb, smoothstep, luma)
+import std.math
+
+// `n` is its place below, -1 for none; its settings are in the order it has them.
+// One that is `shown` works on a colour as a screen has it, and any other in light.
+struct Optic { n: int  shown: bool  a: float  b: float  c: float  d: float  e: float }
+
+const SHOWN: int = 8                // so many of them are
+const OPTICS[] = [
+    "concat.vhs", "concat.falling-dust", "concat.retro-cartoon", "concat.sharpen", "concat.halftone",
+    "concat.posterize", "concat.duotone", "concat.luma-key",
+    "concat.film-grain", "concat.chromatic-aberration", "concat.fisheye", "concat.mirror", "concat.kaleidoscope",
+    "concat.rgb-flash", "concat.flash", "concat.flicker", "concat.strobe", "concat.remove-black",
+    "concat.scan-lines", "concat.vhs-tracking", "concat.glitch", "concat.split-screen", "concat.displace",
+    "concat.lens-flare", "concat.light-leak", "concat.white-balance"
+]
+
+optic_of(e: Effect) -> Optic {
+    o = Optic { n: -1, shown: false, a: _knob(e, 0), b: _knob(e, 1), c: _knob(e, 2), d: _knob(e, 3), e: _knob(e, 4) }
+    for (i = 0; i < OPTICS.len; i++) { if OPTICS[i] == e.package { o.n = i  o.shown = i < SHOWN } }
+    return o
+}
+_knob(e: Effect, i: int) -> float {
+    n = 0
+    for p in e.params { if p.key != effects.INTENSITY { if n == i { return p.value }  n = n + 1 } }
+    return 0.0
+}
+
+// The colour it puts at (u, v).
+drawn(o: Optic, l: Lens, u: float, v: float) -> Dot {
+    n = o.n
+    if n == 0 { return _vhs(o, l, u, v) }
+    if n == 1 { return _falling_dust(o, l, u, v) }
+    if n == 2 { return _retro_cartoon(o, l, u, v) }
+    if n == 3 { return _sharpen(o, l, u, v) }
+    if n == 4 { return _halftone(o, l, u, v) }
+    if n == 5 { return _posterize(o, l, u, v) }
+    if n == 6 { return _duotone(o, l, u, v) }
+    if n == 7 { return _luma_key(o, l, u, v) }
+    if n == 8 { return _film_grain(o, l, u, v) }
+    if n == 9 { return _chromatic_aberration(o, l, u, v) }
+    if n == 10 { return _fisheye(o, l, u, v) }
+    if n == 11 { return _mirror(o, l, u, v) }
+    if n == 12 { return _kaleidoscope(o, l, u, v) }
+    if n == 13 { return _rgb_flash(o, l, u, v) }
+    if n == 14 { return _flash(o, l, u, v) }
+    if n == 15 { return _flicker(o, l, u, v) }
+    if n == 16 { return _strobe(o, l, u, v) }
+    if n == 17 { return _remove_black(o, l, u, v) }
+    if n == 18 { return _scan_lines(o, l, u, v) }
+    if n == 19 { return _vhs_tracking(o, l, u, v) }
+    if n == 20 { return _glitch(o, l, u, v) }
+    if n == 21 { return _split_screen(o, l, u, v) }
+    if n == 22 { return _displace(o, l, u, v) }
+    if n == 23 { return _lens_flare(o, l, u, v) }
+    if n == 24 { return _light_leak(o, l, u, v) }
+    if n == 25 { return _white_balance(o, l, u, v) }
+    return light_at(l, u, v)
+}
+
+// ── What they share ────────────────────────────────────────────────────────
+
+_clamp(v: float, lo: float, hi: float) -> float { if v < lo { return lo } if v > hi { return hi } return v }
+_share(v: float) -> float { return _clamp(v, 0.0, 100.0) / 100.0 }
+_mix(a: float, b: float, t: float) -> float { return a + (b - a) * t }
+_fract(v: float) -> float { return v - math.floor(v) }
+_step(edge: float, v: float) -> float { if v < edge { return 0.0 } return 1.0 }
+_round(v: float) -> float { return math.floor(v + 0.5) }
+_most(d: Dot) -> float { return math.max_float(math.max_float(d.r, d.g), d.b) }
+_rgb(d: Dot) -> Rgb { return rgb(d.r, d.g, d.b) }
+_times(d: Dot, k: float) -> Dot { return dot(d.r * k, d.g * k, d.b * k, d.a) }
+_plus(d: Dot, c: Rgb, k: float) -> Dot { return dot(d.r + c.r * k, d.g + c.g * k, d.b + c.b * k, d.a) }
+_towards(d: Dot, c: Rgb, t: float) -> Dot { return dot(_mix(d.r, c.r, t), _mix(d.g, c.g, t), _mix(d.b, c.b, t), d.a) }
+// The grain at a point, from -0.5 to 0.5.
+_grain(l: Lens, u: float, v: float) -> float { return hash(math.floor(u * l.w), math.floor(v * l.h), _fract(l.time * 7.31)) - 0.5 }
+
+_log(v: float) -> float { if v <= 0.0078125 { return v * 10.5402377416545 + 0.0729055341958355 } return (math.log(v) / 0.6931471805599453 + 9.72) / 17.52 }
+_from_log(v: float) -> float { if v <= 0.155251141552511 { return (v - 0.0729055341958355) / 10.5402377416545 } return math.pow(2.0, v * 17.52 - 9.72) }
+
+// A colour setting, 0xRRGGBBAA, as a screen has it or in light.
+_tint(v: float) -> Rgb { long n = v as long  return rgb(((n >> 24) & 255) / 255.0, ((n >> 16) & 255) / 255.0, ((n >> 8) & 255) / 255.0) }
+_lit(v: float) -> Rgb { c = _tint(v)  return rgb(math.pow(c.r, 2.4), math.pow(c.g, 2.4), math.pow(c.b, 2.4)) }
+
+// What an effect wants worked out once for all of a frame.
+ready(o: Optic, l_: Lens) -> Lens {
+    l = l_
+    if o.n == 0 && !l.flat { l.near = picture.around(l.p, l.scale, 0.0, false) }
+    if o.n == 3 && !l.flat { l.near = picture.around(l.p, l.scale, 0.0, true) }
+    if o.n == 1 { l.marks = _motes(l.time) }
+    return l
+}
+
+// The mean about the point, as `ready` has it.
+_about(l: Lens, u: float, v: float) -> Rgb {
+    if l.flat { return _rgb(shown_at(l, u, v)) }
+    i = ((v * l.h) as int * l.p.w + (u * l.w) as int) * 4
+    a = l.near[i + 3] * 1.0
+    if a < 1.0 { a = 1.0 }
+    return rgb(l.near[i] / a, l.near[i + 1] / a, l.near[i + 2] / a)
+}
+
+// ── On a colour as a screen has it ─────────────────────────────────────────
+
+_vhs(o: Optic, l: Lens, u: float, v: float) -> Dot {
+    bleed = o.a / 100.0
+    lines = o.b / 100.0
+    off = bleed * 3.0 * l.scale / l.w
+    down = l.scale / l.h
+    c = shown_at(l, u, v)
+    out = rgb(shown_at(l, u - off, v).r, c.g, shown_at(l, u + off, v).b)
+    s1 = shown_at(l, u, v - down)
+    s2 = shown_at(l, u, v - 2.0 * down)
+    out = tones.mix(out, rgb((s1.r + s2.r) * 0.5, (s1.g + s2.g) * 0.5, (s1.b + s2.b) * 0.5), bleed * 0.25)
+    out = tones.mix(out, _about(l, u, v), bleed * 0.3)
+    out = tones.saturation(out, 1.3)
+    k = 1.0 - lines * 0.25 * _step(0.5, _fract(v * l.h / l.scale / 3.0))
+    return alike(tones.grain(rgb(out.r * k, out.g * k, out.b * k), _grain(l, u, v), lines * 0.08), c.a)
+}
+
+// Where the motes are: across, down, how far they reach and how bright.
+const MOTES: int = 28
+_motes(time: float) -> float[] {
+    m = make([]float, MOTES * 4)
+    for (i = 0; i < MOTES; i++) {
+        k = i * 1.0
+        a = hash(k, 1.0, 3.0)
+        b = hash(k, 2.0, 5.0)
+        c = hash(k, 3.0, 7.0)
+        m[i * 4] = _fract(c + math.sin(time * (0.3 + a) + k) * 0.02)
+        m[i * 4 + 1] = _fract(a - time * (0.02 + b * 0.05))
+        m[i * 4 + 2] = 0.003 + b * 0.006
+        m[i * 4 + 3] = 0.4 + c * 0.6
+    }
+    return m
+}
+_dusty(l: Lens, u: float, v: float) -> float {
+    glow = 0.0
+    m = l.marks
+    for (i = 0; i < m.len; i = i + 4) {
+        dx = (u - m[i]) * l.w / l.h
+        dy = v - m[i + 1]
+        far = dx * dx + dy * dy
+        if far < m[i + 2] * m[i + 2] { glow = glow + (1.0 - smoothstep(0.0, m[i + 2], math.sqrt(far))) * m[i + 3] }
+    }
+    return math.min_float(glow, 1.0)
+}
+_falling_dust(o: Optic, l: Lens, u: float, v: float) -> Dot {
+    c = shown_at(l, u, v)
+    dust = o.a / 100.0
+    leak = o.b / 100.0
+    out = tones.matte(_rgb(c), 0.04, 0.97)
+    out = tones.split_tone(out, rgb(0.0, 0.0, 0.0), rgb(0.12, 0.03, -0.08), leak)
+    wash = (1.0 - smoothstep(0.0, 0.9, math.sqrt((u - 1.05) * (u - 1.05) + (v + 0.1) * (v + 0.1)))) * leak * 0.55
+    out = rgb(1.0 - (1.0 - out.r) * (1.0 - wash), 1.0 - (1.0 - out.g) * (1.0 - 0.72 * wash), 1.0 - (1.0 - out.b) * (1.0 - 0.4 * wash))
+    glow = _dusty(l, u, v) * dust * 0.8
+    return dot(out.r + glow, out.g + 0.95 * glow, out.b + 0.85 * glow, c.a)
+}
+
+_brightness(l: Lens, u: float, v: float) -> float { return luma(_rgb(shown_at(l, u, v))) }
+_edge(l: Lens, u: float, v: float) -> float {
+    if l.flat { return 0.0 }
+    x = l.scale / l.w
+    y = l.scale / l.h
+    tl = _brightness(l, u - x, v - y)
+    tr = _brightness(l, u + x, v - y)
+    bl = _brightness(l, u - x, v + y)
+    br = _brightness(l, u + x, v + y)
+    gx = (tr + 2.0 * _brightness(l, u + x, v) + br) - (tl + 2.0 * _brightness(l, u - x, v) + bl)
+    gy = (bl + 2.0 * _brightness(l, u, v + y) + br) - (tl + 2.0 * _brightness(l, u, v - y) + tr)
+    return _clamp(math.sqrt(gx * gx + gy * gy), 0.0, 1.0)
+}
+_band(v: float, levels: float) -> float { if v > 1.0 { return v } return math.min_float(math.floor(v * levels), levels - 1.0) / (levels - 1.0) }
+_retro_cartoon(o: Optic, l: Lens, u: float, v: float) -> Dot {
+    c = shown_at(l, u, v)
+    levels = math.max_float(_round(o.a), 2.0)
+    k = 1.0 - _edge(l, u, v) * o.b / 100.0
+    return dot(_band(c.r, levels) * k, _band(c.g, levels) * k, _band(c.b, levels) * k, c.a)
+}
+
+_sharpen(o: Optic, l: Lens, u: float, v: float) -> Dot {
+    c = shown_at(l, u, v)
+    m = _about(l, u, v)
+    return dot(c.r + (c.r - m.r) * o.a, c.g + (c.g - m.g) * o.a, c.b + (c.b - m.b) * o.a, c.a)
+}
+
+_halftone(o: Optic, l: Lens, u: float, v: float) -> Dot {
+    c = shown_at(l, u, v)
+    cell = math.max_float(o.a, 2.0) * l.scale
+    x = u * l.w
+    y = v * l.h
+    mx = (math.floor(x / cell) + 0.5) * cell
+    my = (math.floor(y / cell) + 0.5) * cell
+    seen = _brightness(l, mx / l.w, my / l.h)
+    radius = math.sqrt(1.0 - _clamp(seen, 0.0, 1.0)) * cell * 0.7071
+    far = math.sqrt((x - mx) * (x - mx) + (y - my) * (y - my))
+    paper = smoothstep(radius - 0.75, radius + 0.75, far) * math.max_float(seen, 1.0)
+    return dot(paper, paper, paper, c.a)
+}
+
+// A half goes to the even one, as in a shader.
+_even(v: float) -> float { n = _round(v)  if n - v == 0.5 && math.floor(n / 2.0) * 2.0 != n { return n - 1.0 } return n }
+_posterize(o: Optic, l: Lens, u: float, v: float) -> Dot {
+    c = shown_at(l, u, v)
+    steps = math.max_float(_round(o.a), 2.0) - 1.0
+    return dot(_even(c.r * steps) / steps, _even(c.g * steps) / steps, _even(c.b * steps) / steps, c.a)
+}
+
+_duotone(o: Optic, l: Lens, u: float, v: float) -> Dot {
+    c = shown_at(l, u, v)
+    y = luma(_rgb(c))
+    t = _clamp(y, 0.0, 1.0)
+    past = math.max_float(y - 1.0, 0.0)
+    toned = tones.mix(_tint(o.a), _tint(o.b), _mix(t, t * t * (3.0 - 2.0 * t), 0.5))
+    return _towards(c, rgb(toned.r + past, toned.g + past, toned.b + past), _share(o.c))
+}
+
+_luma_key(o: Optic, l: Lens, u: float, v: float) -> Dot {
+    c = shown_at(l, u, v)
+    at = o.a / 100.0
+    soft = math.max_float(o.b / 100.0, 0.001)
+    y = luma(_rgb(c))
+    keep = smoothstep(at - soft, at, y)
+    if o.c > 0.5 { keep = 1.0 - smoothstep(at, at + soft, y) }
+    return dot(c.r, c.g, c.b, c.a * keep)
+}
+
+// ── In light ───────────────────────────────────────────────────────────────
+
+_film_grain(o: Optic, l: Lens, u: float, v: float) -> Dot {
+    c = light_at(l, u, v)
+    by = _grain(l, u, v) * o.a * 0.008
+    return dot(_from_log(_log(c.r) + by), _from_log(_log(c.g) + by), _from_log(_log(c.b) + by), c.a)
+}
+
+_chromatic_aberration(o: Optic, l: Lens, u: float, v: float) -> Dot {
+    c = light_at(l, u, v)
+    k = o.a * l.scale / (0.5 * l.w)
+    out = 1.0 + k
+    in_ = math.max_float(1.0 - k, 0.01)
+    return dot(light_at(l, 0.5 + (u - 0.5) / out, 0.5 + (v - 0.5) / out).r, c.g, light_at(l, 0.5 + (u - 0.5) / in_, 0.5 + (v - 0.5) / in_).b, c.a)
+}
+
+_fisheye(o: Optic, l: Lens, u: float, v: float) -> Dot {
+    s = o.a / 100.0 * 0.6
+    aspect = l.w / l.h
+    x = (u - 0.5) * aspect
+    y = v - 0.5
+    pulled = (1.0 - s) + s * (x * x + y * y) / ((aspect * aspect + 1.0) * 0.25)
+    return light_at(l, 0.5 + x * pulled / aspect, 0.5 + y * pulled)
+}
+
+_mirror(o: Optic, l: Lens, u: float, v: float) -> Dot {
+    pick = _round(_clamp(o.a, 0.0, 4.0)) as int
+    if pick == 0 { return light_at(l, math.min_float(u, 1.0 - u), v) }
+    if pick == 1 { return light_at(l, math.max_float(u, 1.0 - u), v) }
+    if pick == 2 { return light_at(l, u, math.min_float(v, 1.0 - v)) }
+    if pick == 3 { return light_at(l, u, math.max_float(v, 1.0 - v)) }
+    return light_at(l, math.min_float(u, 1.0 - u), math.min_float(v, 1.0 - v))
+}
+
+_fold(v: float) -> float { return _clamp(math.abs_float(v - 2.0 * math.floor(v * 0.5 + 0.5)), 0.0, 1.0) }
+_kaleidoscope(o: Optic, l: Lens, u: float, v: float) -> Dot {
+    n = _clamp(_round(o.a), 3.0, 16.0)
+    aspect = l.w / l.h
+    x = (u - 0.5) * aspect
+    y = v - 0.5
+    r = math.sqrt(x * x + y * y) * _mix(1.0, 0.35, _share(o.c))
+    wedge = 6.28318531 / n
+    turn = math.atan2(y, x) + l.time * _share(o.b) * 0.8
+    turn = math.abs_float(turn - wedge * math.floor(turn / wedge) - wedge * 0.5)
+    return light_at(l, _fold(math.cos(turn) * r / aspect + 0.5), _fold(math.sin(turn) * r + 0.5))
+}
+
+_rgb_flash(o: Optic, l: Lens, u: float, v: float) -> Dot {
+    t = math.max_float(l.into, 0.0) * _clamp(o.b, 0.5, 8.0)
+    n = math.floor(t)
+    e = math.exp(-6.0 * (t - n)) * _share(o.a)
+    turn = hash(n, 5.0, 11.0) * 6.28318531
+    reach = 0.05 * _share(o.c) * e
+    x = math.cos(turn) * reach
+    y = math.sin(turn) * l.w / l.h * reach
+    g = light_at(l, u, v)
+    return _times(dot(light_at(l, u + x, v + y).r, g.g, light_at(l, u - x, v - y).b, g.a), math.pow(2.0, 1.5 * e))
+}
+
+_flash(o: Optic, l: Lens, u: float, v: float) -> Dot {
+    c = light_at(l, u, v)
+    left = 1.0 - _clamp(math.max_float(l.into, 0.0) / _clamp(o.b, 0.05, 2.0), 0.0, 1.0)
+    e = left * left * left * _share(o.a)
+    tint = _lit(o.c)
+    k = math.pow(2.0, 3.0 * e)
+    lit = dot(c.r * k * _mix(1.0, tint.r, e), c.g * k * _mix(1.0, tint.g, e), c.b * k * _mix(1.0, tint.b, e), c.a)
+    return _towards(lit, tint, e * e * 0.8)
+}
+
+_flickering(n: float) -> float {
+    by = (hash(n, 17.0, 3.0) - 0.65) * 0.9
+    if hash(n, 29.0, 3.0) > 0.82 { by = by - 1.6 }
+    if hash(n, 41.0, 3.0) > 0.9 { by = by + 0.7 }
+    return by
+}
+_flicker(o: Optic, l: Lens, u: float, v: float) -> Dot {
+    t = math.max_float(l.into, 0.0) * _clamp(o.b, 2.0, 30.0)
+    n = math.floor(t)
+    return _times(light_at(l, u, v), math.pow(2.0, _mix(_flickering(n), _flickering(n + 1.0), smoothstep(0.8, 1.0, t - n)) * _share(o.a)))
+}
+
+_strobe(o: Optic, l: Lens, u: float, v: float) -> Dot {
+    phase = _fract(math.max_float(l.into, 0.0) * _clamp(o.a, 1.0, 20.0))
+    return _towards(light_at(l, u, v), _lit(o.c), (1.0 - smoothstep(0.28, 0.4, phase)) * _share(o.b))
+}
+
+_remove_black(o: Optic, l: Lens, u: float, v: float) -> Dot {
+    c = light_at(l, u, v)
+    most = _most(c)
+    if most <= 0.0 { return dot(0.0, 0.0, 0.0, 0.0) }
+    black = _clamp(o.a / 100.0, 0.0, 0.99)
+    lit = math.pow(math.max_float(math.pow(most, 1.0 / 2.4) - black, 0.0) / (1.0 - black), 2.4)
+    a = _clamp(lit * o.b / 100.0, 0.0, 1.0)
+    kept = _times(c, math.min_float(lit / most, 1.0))
+    ceiling = math.max_float(_most(kept), 1.0)
+    k = math.max_float(a, 0.0001)
+    return dot(math.min_float(kept.r / k, ceiling), math.min_float(kept.g / k, ceiling), math.min_float(kept.b / k, ceiling), c.a * a)
+}
+
+// How much is dark of the lines up to `x`, and of a stretch of them `w` long.
+_dark_to(x: float, duty: float) -> float { return math.floor(x) * duty + _clamp(_fract(x) - (1.0 - duty), 0.0, duty) }
+_dark_over(x: float, w: float, duty: float) -> float {
+    low = x - 0.5 * w
+    base = math.floor(low)
+    return (_dark_to(low + w - base, duty) - _dark_to(low - base, duty)) / w
+}
+_scan_lines(o: Optic, l: Lens, u: float, v: float) -> Dot {
+    count = math.max_float(o.a, 1.0)
+    duty = _share(o.b)
+    s = _share(o.c)
+    travel = l.time * _share(o.d) * 6.0
+    x = v * count - (travel - 2.0 * math.floor(travel * 0.5))
+    px = l.h / count
+    w = math.max_float(1.0 / px, 0.15)
+    lines = _mix(duty, _dark_over(x, w, duty), smoothstep(2.1, 3.0, px))
+    field = math.floor(l.time * 30.0)
+    odd = field - 2.0 * math.floor(field * 0.5)
+    pair = _mix(0.5, _dark_over((x + odd) * 0.5, w * 0.5, 0.5), smoothstep(2.1, 3.0, px * 2.0))
+    return _times(light_at(l, u, v), (1.0 - s * lines) * (1.0 - s * _share(o.e) * 0.6 * pair))
+}
+
+_vhs_tracking(o: Optic, l: Lens, u: float, v: float) -> Dot {
+    w = _share(o.a)
+    nz = _share(o.c)
+    t = l.time
+    field = math.floor(t * 30.0)
+    line = math.floor(v * 480.0)
+    dx = math.sin(v * 18.0 + t * 2.3) * 0.0012 * w + (hash(line, field, 3.0) - 0.5) * 0.0018 * w
+    gap = _fract(v - _fract(t * 0.09) + 0.5) - 0.5
+    band = math.exp(-(gap / 0.035) * (gap / 0.035)) * _share(o.b)
+    dx = dx + (hash(line, field, 7.0) - 0.3) * 0.05 * band
+    fray = smoothstep(0.955, 0.975, v) * w
+    dx = dx + fray * (0.025 + 0.015 * math.sin(v * 300.0 + t * 40.0))
+    at = u + dx
+    c = light_at(l, at, v)
+    smear = 0.001 + 0.004 * w
+    c1 = light_at(l, at - smear, v)
+    c2 = light_at(l, at - smear * 2.0, v)
+    y = luma(_rgb(c))
+    y1 = luma(_rgb(c1))
+    y2 = luma(_rgb(c2))
+    k = 1.0 + 0.3 * w
+    snow = hash(math.floor(u * l.w / 2.0), math.floor(v * l.h), _fract(t * 7.31)) - 0.5
+    add = snow * (0.05 * nz + 0.5 * band * nz + 0.4 * fray * nz) * (0.25 + math.min_float(y, 1.0))
+    add = add + _step(0.996 - 0.04 * band, hash(math.floor(u * l.w / l.scale / 24.0), line + field * 512.0, 11.0)) * 0.7 * nz * (band + 0.05)
+    return dot(y + ((c.r - y) * 0.4 + (c1.r - y1) * 0.35 + (c2.r - y2) * 0.25) * k + add, y + ((c.g - y) * 0.4 + (c1.g - y1) * 0.35 + (c2.g - y2) * 0.25) * k + add,
+        y + ((c.b - y) * 0.4 + (c1.b - y1) * 0.35 + (c2.b - y2) * 0.25) * k + add, c.a)
+}
+
+_glitch(o: Optic, l: Lens, u: float, v: float) -> Dot {
+    a = _share(o.a)
+    n = math.floor(l.time * _clamp(o.b, 1.0, 30.0))
+    g = a * _mix(0.4, 1.0, hash(n, 5.0, 7.0)) * _step(0.6 - 0.5 * a, hash(n, 3.0, 7.0))
+    cx = math.floor(u * _mix(3.0, 12.0, hash(n, 11.0, 7.0)))
+    cy = math.floor(v * _mix(6.0, 26.0, hash(n, 13.0, 7.0)))
+    hit = _step(1.0 - 0.4 * g, hash(cx + n * 7.0, cy + n * 3.0, 17.0))
+    x = u + (hash(cx, cy, n + 19.0) - 0.5) * 0.25 * g * hit
+    row = math.floor(v * l.h / l.scale / 2.0)
+    x = _fract(x + (hash(row, n, 29.0) - 0.5) * 0.1 * g * _step(0.985 - 0.05 * g, hash(row, n, 23.0)))
+    reach = (0.002 + 0.012 * g * (1.0 + 2.0 * hit)) * _share(o.c)
+    c = light_at(l, x, v)
+    r = light_at(l, x + reach, v).r
+    b = light_at(l, x - reach, v).b
+    k = 1.0 - 0.2 * a * _step(0.5, _fract(v * l.h / l.scale / 3.0))
+    if hit * _step(0.75, hash(cx, cy, n + 31.0)) > 0.0 { return dot(c.g * k, b * k, r * k, c.a) }
+    return dot(r * k, c.g * k, b * k, c.a)
+}
+
+_split_screen(o: Optic, l: Lens, u: float, v: float) -> Dot {
+    pick = _round(_clamp(o.a, 0.0, 5.0)) as int
+    gx = 2.0
+    gy = 2.0
+    if pick == 0 { gy = 1.0 }
+    if pick == 1 { gx = 1.0 }
+    if pick == 2 { gx = 3.0  gy = 1.0 }
+    if pick == 3 { gx = 1.0  gy = 3.0 }
+    if pick == 5 { gx = 3.0  gy = 3.0 }
+    x = u * gx - math.min_float(math.floor(u * gx), gx - 1.0)
+    y = v * gy - math.min_float(math.floor(v * gy), gy - 1.0)
+    tw = l.w / gx
+    th = l.h / gy
+    shape = tw / th
+    whole = l.w / l.h
+    px = x - 0.5
+    py = y - 0.5
+    if shape < whole { px = px * shape / whole } else { py = py * whole / shape }
+    c = light_at(l, px + 0.5, py + 0.5)
+    gap = _share(o.b) * 0.04 * l.h
+    if gap < 0.5 { return c }
+    near = math.min_float(math.min_float(x, 1.0 - x) * tw, math.min_float(y, 1.0 - y) * th)
+    k = smoothstep(gap * 0.5 - 0.5, gap * 0.5 + 0.5, near)
+    fill = _lit(o.c)
+    return dot(_mix(fill.r, c.r, k), _mix(fill.g, c.g, k), _mix(fill.b, c.b, k), _mix(1.0, c.a, k))
+}
+
+// Smooth noise, from 0 to 1: `ex` and `ey` are how far into its cell a point is, eased.
+_cells(cx: float, cy: float, ex: float, ey: float, seed: float) -> float {
+    return _mix(_mix(hash(cx, cy, seed), hash(cx + 1.0, cy, seed), ex), _mix(hash(cx, cy + 1.0, seed), hash(cx + 1.0, cy + 1.0, seed), ex), ey)
+}
+_quintic(f: float) -> float { return f * f * f * (f * (f * 6.0 - 15.0) + 10.0) }
+_wave(x: float, y: float, seed: float) -> float {
+    cx = math.floor(x)
+    cy = math.floor(y)
+    return _cells(cx, cy, _quintic(x - cx), _quintic(y - cy), seed) * 2.0 - 1.0
+}
+_across(x: float, y: float, seed: float) -> float { return _wave(x, y, seed) }
+_down(x: float, y: float, seed: float) -> float { return _wave(x + 17.3, y + 5.9, seed + 1.0) }
+_reflected(v: float) -> float { t = math.abs_float(v)  f = t - 2.0 * math.floor(t * 0.5)  if f > 1.0 { return 2.0 - f } return f }
+_displace(o: Optic, l: Lens, u: float, v: float) -> Dot {
+    style = _round(_clamp(o.d, 0.0, 3.0)) as int
+    aspect = l.w / l.h
+    ripple = 0.03 * math.pow(16.0, _share(o.b))
+    reach = _share(o.a) * (0.005 + 0.15 * ripple)
+    t = l.time * _share(o.c)
+    x = u * aspect
+    dx = 0.0
+    dy = 0.0
+    if style == 0 {
+        p = x / (ripple * 0.5)
+        q = v / (ripple * 0.5)
+        dx = _across(p, q + t * 1.6, 1.0) * 0.65 + _across(p * 2.3 + 0.4 * t, q * 2.3 + t * 2.9, 3.0) * 0.35
+        dy = (_down(p, q + t * 1.6, 1.0) * 0.65 + _down(p * 2.3 + 0.4 * t, q * 2.3 + t * 2.9, 3.0) * 0.35) * 0.35
+    }
+    if style == 1 {
+        p = x / (ripple * 1.4)
+        q = v / (ripple * 1.4)
+        dx = _across(p + 0.22 * t, q + 0.15 * t, 5.0) * 0.6 + _across(p * 1.7 - 0.19 * t, q * 1.7 + 0.24 * t, 7.0) * 0.4
+        dy = _down(p + 0.22 * t, q + 0.15 * t, 5.0) * 0.6 + _down(p * 1.7 - 0.19 * t, q * 1.7 + 0.24 * t, 7.0) * 0.4
+    }
+    if style == 2 {
+        p = x / ripple
+        q = v / ripple
+        dx = (_across(p + 0.5 * t, q - 0.3 * t, 9.0) * 0.5 + _across(p * 2.1 - 0.7 * t, q * 2.1 + 0.6 * t, 11.0) * 0.3 + _across(p * 4.3 + 0.9 * t, q * 4.3 + 1.1 * t, 13.0) * 0.2) * 1.3
+        dy = (_down(p + 0.5 * t, q - 0.3 * t, 9.0) * 0.5 + _down(p * 2.1 - 0.7 * t, q * 2.1 + 0.6 * t, 11.0) * 0.3 + _down(p * 4.3 + 0.9 * t, q * 4.3 + 1.1 * t, 13.0) * 0.2) * 1.3
+    }
+    if style == 3 { dx = math.sin(6.28318531 * (v / ripple - 0.5 * t)) }
+    return light_at(l, _reflected(u + dx * reach / aspect), _reflected(v + dy * reach))
+}
+
+_ghost(x: float, y: float, cx: float, cy: float, radius: float) -> float {
+    r = math.sqrt((x - cx) * (x - cx) + (y - cy) * (y - cy)) / radius
+    if r >= 1.0 { return 0.0 }
+    return (1.0 - smoothstep(0.75, 1.0, r)) * (0.6 + 0.4 * smoothstep(0.3, 0.95, r))
+}
+_lens_flare(o: Optic, l: Lens, u: float, v: float) -> Dot {
+    c = light_at(l, u, v)
+    aspect = l.w / l.h
+    x = (u - 0.5) * aspect
+    y = v - 0.5
+    sx = (o.b / 100.0 - 0.5) * aspect
+    sy = o.c / 100.0 - 0.5
+    dx = x - sx
+    dy = y - sy
+    r = math.sqrt(dx * dx + dy * dy)
+    warm = _share(o.d)
+    tint = tones.mix(rgb(0.72, 0.86, 1.0), rgb(1.0, 0.76, 0.48), warm)
+    soft = tones.mix(rgb(0.5, 0.8, 1.0), rgb(1.0, 0.6, 0.3), warm)
+    k = _share(o.a) * 1.3
+    c = _plus(c, tint, (math.exp(-r * r / 0.0003) * 2.5 + 0.3 / (1.0 + (r / 0.05) * (r / 0.05)) + math.exp(-math.abs_float(dy) / 0.004) * math.exp(-math.abs_float(dx) / 0.4) * 0.7) * k)
+    ring = math.exp(-((r - 0.24) / 0.012) * ((r - 0.24) / 0.012)) * 0.05 * k
+    c = _plus(c, rgb(math.sin(r * 80.0) * 0.3 + 0.9, math.sin(r * 80.0 + 2.1) * 0.3 + 0.9, math.sin(r * 80.0 + 4.2) * 0.3 + 0.9), ring)
+    // Its ghosts, along the line from it through the middle.
+    c = _plus(c, soft, 0.05 * _ghost(x, y, sx * 0.45, sy * 0.45, 0.035) * k)
+    c = _plus(c, tint, 0.035 * _ghost(x, y, sx * 0.05, sy * 0.05, 0.07) * k)
+    c = _plus(c, rgb(0.6, 1.0, 0.7), 0.05 * _ghost(x, y, sx * -0.35, sy * -0.35, 0.02) * k)
+    c = _plus(c, soft, 0.03 * _ghost(x, y, sx * -0.7, sy * -0.7, 0.12) * k)
+    return _plus(c, rgb(1.0, 0.5, 0.7), 0.04 * _ghost(x, y, sx * -1.2, sy * -1.2, 0.05) * k)
+}
+
+_cubic(f: float) -> float { return f * f * (3.0 - 2.0 * f) }
+_cloud(x: float, y: float) -> float { cx = math.floor(x)  cy = math.floor(y)  return _cells(cx, cy, _cubic(x - cx), _cubic(y - cy), 9.0) }
+_light_leak(o: Optic, l: Lens, u: float, v: float) -> Dot {
+    pick = _round(_clamp(o.c, 0.0, 3.0)) as int
+    hot = rgb(1.0, 0.42, 0.1)
+    soft = rgb(1.0, 0.72, 0.32)
+    if pick == 1 { hot = rgb(1.0, 0.25, 0.3)  soft = rgb(1.0, 0.58, 0.5) }
+    if pick == 2 { hot = rgb(1.0, 0.7, 0.2)  soft = rgb(1.0, 0.88, 0.55) }
+    if pick == 3 { hot = rgb(0.15, 0.75, 0.85)  soft = rgb(0.5, 0.6, 1.0) }
+    t = l.time * _mix(0.05, 0.7, _share(o.b))
+    aspect = l.w / l.h
+    x = u * aspect
+    ax = x - aspect * (0.15 + 0.7 * (0.5 + 0.5 * math.sin(t * 0.9)))
+    ay = v - (-0.05 + 0.2 * (0.5 + 0.5 * math.sin(t * 0.6 + 1.3)))
+    bx = x - aspect * (1.02 - 0.12 * (0.5 + 0.5 * math.sin(t * 0.7 + 2.0)))
+    by = v - (0.25 + 0.6 * (0.5 + 0.5 * math.sin(t * 0.5 + 0.4)))
+    n = _cloud(x * 2.5 + t * 0.7, v * 2.5 - t * 0.4)
+    m = _cloud(x * 1.3 - t * 0.3 + 7.0, v * 1.3 - t * 0.5 + 7.0)
+    k = _share(o.a) * 1.4
+    c = _plus(light_at(l, u, v), hot, math.exp(-(ax * ax + ay * ay) / (0.16 * (0.6 + 0.8 * n))) * (0.5 + n) * k)
+    return _plus(c, soft, math.exp(-(bx * bx + by * by) / (0.1 * (0.6 + 0.8 * m))) * (0.4 + m) * k)
+}
+
+// Where a body glowing at `kelvin` is in CIE 1960's (u, v).
+_planckian(kelvin: float) -> (float, float) {
+    t = _clamp(kelvin, 1667.0, 25000.0)
+    k = 1000.0 / t
+    x = ((-3.0258469 * k + 2.1070379) * k + 0.2226347) * k + 0.240390
+    if t <= 4000.0 { x = ((-0.2661239 * k - 0.2343589) * k + 0.8776956) * k + 0.179910 }
+    y = ((3.0817580 * x - 5.87338670) * x + 3.75112997) * x - 0.37001483
+    if t <= 4000.0 { y = ((-0.9549476 * x - 1.37418593) * x + 2.09137015) * x - 0.16748867 }
+    if t <= 2222.0 { y = ((-1.1063814 * x - 1.34811020) * x + 2.18555832) * x - 0.20219683 }
+    d = -2.0 * x + 12.0 * y + 3.0
+    return 4.0 * x / d, 6.0 * y / d
+}
+// That light as the eye's three cones answer it, moved `tint` towards magenta.
+_white(kelvin: float, tint: float) -> Rgb {
+    hu, hv = _planckian(kelvin)
+    nu, nv = _planckian(kelvin * 1.01)
+    du = nu - hu
+    dv = nv - hv
+    long_ = math.sqrt(du * du + dv * dv)
+    mu = dv / long_
+    mv = -du / long_
+    if mv > 0.0 { mu = -mu  mv = -mv }
+    u = hu + mu * tint * 0.0007
+    v = hv + mv * tint * 0.0007
+    d = 2.0 * u - 8.0 * v + 4.0
+    x = 3.0 * u / d
+    y = 2.0 * v / d
+    a = x / y
+    c = (1.0 - x - y) / y
+    return rgb(0.8951 * a + 0.2664 - 0.1614 * c, -0.7502 * a + 1.7135 + 0.0367 * c, 0.0389 * a - 0.0685 + 1.0296 * c)
+}
+// The picture as those cones would have it by that light in place of 6500 K's.
+_adapted(c: Rgb, g: Rgb) -> Rgb {
+    p = (0.4227252927 * c.r + 0.4913453244 * c.g + 0.0273579445 * c.b) * g.r
+    q = (0.0556997770 * c.r + 0.9615340509 * c.g + 0.0231838105 * c.b) * g.g
+    s = (0.0213826437 * c.r + 0.0876418678 * c.g + 0.9805081326 * c.b) * g.b
+    return rgb(2.5380445168 * p - 1.2932769979 * q - 0.0402368843 * s, -0.1460040576 * p + 1.1166483055 * q - 0.0223290262 * s, -0.0422985104 * p - 0.0716072203 * q + 1.0227526883 * s)
+}
+_white_balance(o: Optic, l: Lens, u: float, v: float) -> Dot {
+    c = light_at(l, u, v)
+    to = _white(o.a, o.b)
+    day = _white(6500.0, 0.0)
+    g = rgb(to.r / day.r, to.g / day.g, to.b / day.b)
+    y = luma(_adapted(rgb(1.0, 1.0, 1.0), g))
+    out = _adapted(_rgb(c), g)
+    return dot(out.r / y, out.g / y, out.b / y, c.a)
+}

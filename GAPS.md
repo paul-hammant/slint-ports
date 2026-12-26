@@ -1,6 +1,6 @@
 # Gaps met in Aether and aether-ui
 
-Any that is met goes in this file, and comes out of it when it is fixed. There are three in
+Any that is met goes in this file, and comes out of it when it is fixed. There are four in
 Aether at 0.1034.0 and one in aether-ui at `eb17c47`, which is mended here: [the changes made
 to each](vendor/README.md):
 
@@ -26,6 +26,30 @@ do with. That can build, and then stop when it runs: `for q in names` in a closu
 function that has a `q` of another type.
 
 Until it is fixed, give each its own name.
+
+## Two modules' enums of one name are taken for each other
+
+An enum is a module's own until it is exported, and another module may have one of the same
+name. A program that uses both does not build: the constants of the one are looked for in the
+other, and the line it names is in neither.
+
+```
+// table.ae
+exports ( Kind, Row, ROWS )
+enum Kind { A, B }
+struct Row { k: Kind }
+const ROWS[] = [ Row { k: Kind.B } ]
+
+// uses.ae
+import table
+exports ( many )
+enum Kind { C, D }
+many() -> int { k = Kind.D  if k == Kind.D { return table.ROWS.len }  return 0 }
+```
+
+> error[E0200]: 'B' is not a member of enum 'Kind'
+
+Until it is fixed, give each a name no other has.
 
 ## A string field of another module's constants is compared by its address
 

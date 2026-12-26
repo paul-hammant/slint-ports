@@ -11,7 +11,7 @@ import core.animate
 import core.animate (Row, Owner)
 import core.edits
 import core.effects
-import core.effect_table (Setting)
+import core.effect_table (Setting, Knob)
 import core.model
 import core.model (Blend, Crop, Project, Clip, Content, ShapeKind, Align, Effect, MediaKind, Mask, MaskShape, MaskMode)
 import scenekit.menu
@@ -432,6 +432,15 @@ _effect(_ctx: ptr, ed: *Editor, c: Clip, e: Effect) {
 _param(_ctx: ptr, ed: *Editor, c: Clip, e: Effect, d: Setting) {
     v = effects.value_of(e, d.key)
     q = animate.of_effect(e.id, d.key)
+    if d.kind == Knob.Choice {
+        _choose(_ctx, ed, d.label, v as int, effects.choices_of(d)) callback |i: int| { keying.drag_number(ed, d.label, q, i * 1.0) }
+        return
+    }
+    if d.kind == Knob.Switch { _toggle(_ctx, d.label, v > 0.5) callback { keying.drag_number(ed, d.label, q, 1.0 - v) }  return }
+    if d.kind == Knob.Colour {
+        _colour(_ctx, ed, d.label, ((v as long) >> 8) as int) callback |hex: int| { keying.drag_number(ed, d.label, q, hex * 256.0 + 255.0) }
+        return
+    }
     r = stacked(_ctx, 46.0)
     w = width_of(r)
     text_at(r, 0.0, 10.0, d.label, tokens.FS, paint.REGULAR, tokens.MUTED)

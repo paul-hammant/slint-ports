@@ -64,6 +64,8 @@ shot(p: *Project, t: long) -> Picture {
 
 change(p: *Project, id: int, f: fn) { int[] ids = []  ids.push(id)  edits.change_clips(p, ids, f) }
 
+differ(a: Picture, b: Picture) -> int { n = 0  for (i = 0; i < a.px.len; i++) { if a.px[i] != b.px[i] { n = n + 1 } }  return n }
+
 main() {
     fw = spec.init()
     spec.describe(fw, "a picture") {
@@ -138,7 +140,7 @@ main() {
     spec.describe(fw, "effects, by the original's probes") {
         spec.it("vignette: the middle as it came, the corners down") callback {
             v = with("concat.vignette", "strength", 50.0)
-            r, _g, _b = grade.shade(v, 0.18, 0.18, 0.18, 0.0, 0.0)
+            r, _g, _b, _a = grade.shade(v, 0.18, 0.18, 0.18, 1.0, 0.0, 0.0)
             spec.assert_true(r < 0.05, "a corner")
         }
         spec.it("all the original's own probes come out as they do there") callback {
@@ -162,20 +164,48 @@ main() {
                 }
                 c = pieces(f[3], " ")
                 w = pieces(f[4], " ")
-                r_, g_, b_ = grade.shade(e, num(c[0]), num(c[1]), num(c[2]), 0.5625, 0.5625)
+                r_, g_, b_, a_ = grade.shade(e, num(c[0]), num(c[1]), num(c[2]), num(c[3]), 0.5625, 0.5625)
                 about(r_, num(w[0]), num(f[5]), "${f[0]}, ${f[1]}: red")
                 about(g_, num(w[1]), num(f[5]), "${f[0]}, ${f[1]}: green")
                 about(b_, num(w[2]), num(f[5]), "${f[0]}, ${f[1]}: blue")
+                about(a_, num(w[3]), num(f[5]), "${f[0]}, ${f[1]}: how opaque")
                 n = n + 1
             }
-            spec.assert_true(n > 100, "${n} of them")
+            spec.assert_true(n > 250, "${n} of them")
+        }
+        spec.it("that look about them leave one colour alone, and find an edge") callback {
+            for w in ["concat.sharpen", "concat.fisheye", "concat.mirror", "concat.kaleidoscope", "concat.displace", "concat.chromatic-aberration"] {
+                p = flat(32, 18, 0x406080)
+                grade.apply(p, effects.new_effect(1, effects.find(w)), 1.0, 1.0, 1.0)
+                spec.assert_eq(at(p, 9, 9), 0x406080, w)
+            }
+            p = flat(32, 18, 0x404040)
+            for (y = 0; y < 18; y++) { for (x = 16; x < 32; x++) { for (k = 0; k < 3; k++) { p.px[(y * 32 + x) * 4 + k] = 192 as byte } } }
+            q = picture.part(p, 0, 0, 32, 18)
+            grade.apply(q, effects.new_effect(1, effects.find("concat.sharpen")), 1.0, 0.0, 0.0)
+            spec.assert_true(red(q, 15, 9) < 60 && red(q, 16, 9) > 196 && red(q, 4, 9) == 64, "darker and lighter at it, as it was away from it")
+            grade.apply(p, effects.new_effect(1, effects.find("concat.mirror")), 1.0, 0.0, 0.0)
+            spec.assert_true(red(p, 30, 9) == 64 && red(p, 2, 9) == 64, "the left on the right")
+        }
+        spec.it("go by the time, and are the same at the same time") callback {
+            for w in ["concat.glitch", "concat.film-grain", "concat.falling-dust", "concat.vhs-tracking", "concat.strobe"] {
+                e = effects.new_effect(1, effects.find(w))
+                a = flat(64, 36, 0x406080)
+                b = flat(64, 36, 0x406080)
+                c = flat(64, 36, 0x406080)
+                grade.apply(a, e, 0.1, 2.0, 0.0)
+                grade.apply(b, e, 0.1, 2.0, 0.0)
+                grade.apply(c, e, 0.1, 3.7, 0.1)
+                spec.assert_eq(differ(a, b), 0, "${w} again")
+                spec.assert_true(differ(a, c) > 0, "${w} later")
+            }
         }
         spec.it("over a picture come to what they come to on a colour") callback {
             p = flat(8, 8, 0x808080)
-            grade.apply(p, with("concat.exposure", "stops", 1.0), 1.0, 0.0)
+            grade.apply(p, with("concat.exposure", "stops", 1.0), 1.0, 0.0, 0.0)
             near(red(p, 4, 4) / 255.0, grade.to_display(grade.to_light(128.0 / 255.0) * 2.0), 0.004, "a stop up")
-            grade.apply(p, with("concat.pixelate", "size", 4.0), 1.0, 0.0)
-            grade.apply(p, with("concat.gaussian-blur", "radius", 3.0), 1.0, 0.0)
+            grade.apply(p, with("concat.pixelate", "size", 4.0), 1.0, 0.0, 0.0)
+            grade.apply(p, with("concat.gaussian-blur", "radius", 3.0), 1.0, 0.0, 0.0)
             near(red(p, 4, 4) / 255.0, grade.to_display(grade.to_light(128.0 / 255.0) * 2.0), 0.004, "flat through a blur and blocks")
         }
     }

@@ -4,6 +4,7 @@ import core.animate
 import core.demo
 import core.edits
 import core.document
+import core.effects
 import core.model
 import core.model (Blend, Project, Clip, Media, MediaKind, Content, ShapeKind, LaneSize, MaskShape, MaskMode)
 import core.project_file
@@ -129,6 +130,8 @@ shape_at(ed: *Editor, i: int) -> MaskShape { c, _o = editor.one_selected(ed)  re
 
 clip_label(ed: *Editor, lane: int, i: int) -> string { cs = clips(ed, lane)  return "Clip ${model.clip_name(editor.project(ed), cs[i])} ${cs[i].id}" }
 
+set_to(ed: *Editor, i: int, key: string) -> float { c, _o = editor.one_selected(ed)  return effects.value_of(c.effects[i], key) }
+
 main() {
     fw = spec.init()
     spec.describe(fw, "the bin") {
@@ -211,6 +214,7 @@ main() {
             spec.assert_true(d.shape.kind == ShapeKind.Star, "a star")
             spec.assert_eq(count(ed, 1), 1, "over the title")
             press(s, "Effects page")
+            press(s, "Color")
             press(s, "Add Exposure")
             e, _o2 = editor.one_selected(ed)
             spec.assert_eq(e.effects.len, 1, "on the star")
@@ -218,6 +222,23 @@ main() {
             press(s, "Add Exposure")
             f, _o3 = editor.one_selected(ed)
             spec.assert_true(f.content == Content.Layer, "on a layer with nothing chosen")
+        }
+        spec.it("sets an effect's choice, switch and colour, a step each") callback {
+            ed = with_clip(world())
+            s = side_of(ed)
+            c, _o = editor.one_selected(ed)
+            for w in ["concat.light-leak", "concat.luma-key", "concat.split-screen"] { editor.add_effect(ed, c.id, w) }
+            press(s, "Effects")
+            steps = ed.doc.past.len
+            press(s, "Colour")
+            press(menu_of(ed), "Menu Teal")
+            spec.assert_true(set_to(ed, 0, "colour") == 3.0, "the fourth of its colours")
+            press(s, "Invert")
+            spec.assert_true(set_to(ed, 1, "invert") == 1.0, "on")
+            press(s, "Gap Colour digits")
+            editor.answer(ed, "ff8000")
+            spec.assert_true(set_to(ed, 2, "colour") == 4286578943.0, "with nothing seen through it")
+            spec.assert_eq(ed.doc.past.len, steps + 3, "three steps")
         }
         spec.it("lays a filter over the lanes, found on its shelf") callback {
             ed = with_clip(world())

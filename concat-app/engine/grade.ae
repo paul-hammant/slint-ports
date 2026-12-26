@@ -9,10 +9,14 @@ exports ( shade, apply, to_light, to_display )
 
 import core.effects
 import core.model (Effect)
+import engine.lens
+import engine.lens (Lens)
 import engine.light
 import engine.looks
 import engine.looks (Look, Spot)
 import engine.noise
+import engine.optics
+import engine.optics (Optic)
 import engine.picture
 import engine.picture (Picture)
 import engine.tones
@@ -68,21 +72,28 @@ _levels(l: Levels, r: float, g: float, b: float, u: float, v: float) -> (float, 
 
 // One colour of the picture in light, (u, v) from 0 to 1 across and down it. An
 // effect that looks at more than one pixel leaves a colour as it is here.
-shade(e: Effect, r: float, g: float, b: float, u: float, v: float) -> (float, float, float) {
+shade(e: Effect, r: float, g: float, b: float, a: float, u: float, v: float) -> (float, float, float, float) {
     if e.package == "concat.exposure" {
         k = math.pow(2.0, effects.value_of(e, "stops"))
-        return r * k, g * k, b * k
+        return r * k, g * k, b * k, a
     }
     if e.package == "concat.contrast" {
         k = 1.0 + effects.value_of(e, "amount") / 100.0
-        return _contrast(r, k), _contrast(g, k), _contrast(b, k)
+        return _contrast(r, k), _contrast(g, k), _contrast(b, k), a
     }
     k = looks.look_of(e)
-    if k.n >= 0 { return _seen(k, e, r, g, b, u, v) }
+    if k.n >= 0 { x, y, z = _seen(k, e, r, g, b, u, v)  return x, y, z, a }
+    o = optics.optic_of(e)
+    if o.n >= 0 {
+        c = optics.drawn(o, optics.ready(o, lens.one_colour(lens.dot(r, g, b, a))), u, v)
+        if !o.shown { return c.r, c.g, c.b, c.a }
+        s = _amount(e)
+        return r + (to_light(c.r) - r) * s, g + (to_light(c.g) - g) * s, b + (to_light(c.b) - b) * s, c.a
+    }
     l = _levels_of(e)
-    if l.kind == Kind.None { return r, g, b }
+    if l.kind == Kind.None { return r, g, b, a }
     x, y, z = _levels(l, to_display(r), to_display(g), to_display(b), u, v)
-    return to_light(x), to_light(y), to_light(z)
+    return to_light(x), to_light(y), to_light(z), a
 }
 
 // A filter on a colour with nothing but its own like about it.
@@ -93,7 +104,7 @@ _seen(l: Look, e: Effect, r: float, g: float, b: float, u: float, v: float) -> (
     // The grain of the middle of the original's eight by eight.
     grain = noise.hash(math.floor(u * 8.0), math.floor(v * 8.0), 0.0) - 0.5
     o = looks.graded(l, c, Spot { soft: c, glow: rgb(c.r * lit, c.g * lit, c.b * lit), far: _far(u, v), grain: grain })
-    k = effects.value_of(e, effects.INTENSITY) / 100.0
+    k = _amount(e)
     return r + (to_light(o.r) - r) * k, g + (to_light(o.g) - g) * k, b + (to_light(o.b) - b) * k
 }
 _far(u: float, v: float) -> float { return math.sqrt((u - 0.5) * (u - 0.5) + (v - 0.5) * (v - 0.5)) * 1.4142 }
@@ -104,8 +115,8 @@ _filter(p: Picture, l: Look, amount: float, scale: float, time: float) {
     px = p.px
     int[] soft = []
     int[] glow = []
-    if l.soft > 0.0 { soft = picture.around(p, l.soft * 0.5 * scale, 0.0) }
-    if l.glow > 0.0 { glow = picture.around(p, l.glow * 0.5 * scale, l.lit) }
+    if l.soft > 0.0 { soft = picture.around(p, l.soft * 0.5 * scale, 0.0, false) }
+    if l.glow > 0.0 { glow = picture.around(p, l.glow * 0.5 * scale, l.lit, false) }
     q = Spot { soft: rgb(0.0, 0.0, 0.0), glow: rgb(0.0, 0.0, 0.0), far: 0.0, grain: 0.0 }
     seed = noise.grain_seed(time)
     cols = make([]long, p.w)
@@ -135,18 +146,52 @@ _filter(p: Picture, l: Look, amount: float, scale: float, time: float) {
         }
     }
 }
+// How much of it there is: a filter says, and an effect is all there.
+_amount(e: Effect) -> float {
+    for p in e.params { if p.key == effects.INTENSITY { return p.value / 100.0 } }
+    return 1.0
+}
+
+// What one of the optics makes of the picture as it was. `into` is how far into its clip.
+_through(p: Picture, o: Optic, amount: float, scale: float, time: float, into: float) {
+    if amount <= 0.0 { return }
+    was = picture.part(p, 0, 0, p.w, p.h)
+    l = optics.ready(o, lens.new_lens(was, scale, time, into))
+    px = p.px
+    i = 0
+    for (y = 0; y < p.h; y++) {
+        v = (y + 0.5) / p.h
+        for (x = 0; x < p.w; x++) {
+            c = optics.drawn(o, l, (x + 0.5) / p.w, v)
+            if o.shown {
+                px[i] = _some(px[i] as int, _byte(c.r), amount)
+                px[i + 1] = _some(px[i + 1] as int, _byte(c.g), amount)
+                px[i + 2] = _some(px[i + 2] as int, _byte(c.b), amount)
+            } else {
+                px[i] = light.level_of(c.r) as byte
+                px[i + 1] = light.level_of(c.g) as byte
+                px[i + 2] = light.level_of(c.b) as byte
+            }
+            px[i + 3] = _byte(c.a)
+            i = i + 4
+        }
+    }
+}
 // `to` in place of `from` by so much, as light is mixed.
 _some(from: int, to: byte, amount: float) -> byte {
     if amount >= 1.0 { return to }
     return light.level_of(light.LIGHT[from] + (light.LIGHT[to as int] - light.LIGHT[from]) * amount) as byte
 }
 
-// The effect over the whole picture, `time` seconds into the timeline. `scale` is how many of its pixels there
+// The effect over the whole picture, `time` seconds into the timeline and `into` into
+// its clip. `scale` is how many of its pixels there
 // are to one of the timeline's, so a blur looks the same in a small preview.
-apply(p: Picture, e: Effect, scale: float, time: float) {
+apply(p: Picture, e: Effect, scale: float, time: float, into: float) {
     if !e.on { return }
     k = looks.look_of(e)
-    if k.n >= 0 { _filter(p, k, effects.value_of(e, effects.INTENSITY) / 100.0, scale, time)  return }
+    if k.n >= 0 { _filter(p, k, _amount(e), scale, time)  return }
+    o = optics.optic_of(e)
+    if o.n >= 0 { _through(p, o, _amount(e), scale, time, into)  return }
     if e.package == "concat.gaussian-blur" {
         picture.box_blur(p, (effects.value_of(e, "radius") * scale + 0.5) as int)
         return
@@ -156,7 +201,7 @@ apply(p: Picture, e: Effect, scale: float, time: float) {
     // Each channel by itself: worked out once for its 256 values.
     if e.package == "concat.exposure" || e.package == "concat.contrast" {
         table = make([]byte, 256)
-        for (i = 0; i < 256; i++) { v, _g, _b = shade(e, to_light(i / 255.0), 0.0, 0.0, 0.5, 0.5)  table[i] = _byte(to_display(v)) }
+        for (i = 0; i < 256; i++) { v, _g, _b, _a = shade(e, to_light(i / 255.0), 0.0, 0.0, 1.0, 0.5, 0.5)  table[i] = _byte(to_display(v)) }
         n = p.w * p.h * 4
         for (i = 0; i < n; i = i + 4) { px[i] = table[px[i] as int]  px[i + 1] = table[px[i + 1] as int]  px[i + 2] = table[px[i + 2] as int] }
         return

@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// lens.ae: a picture as an effect looks at it: its colour anywhere from (0, 0) to
+// (1, 1), in light or as a screen has it, and when in the film it is.
+
+exports ( Lens, Dot, dot, new_lens, one_colour, light_at, shown_at, alike )
+
+import engine.light
+import engine.picture (Picture)
+import engine.tones (Rgb)
+import std.math
+
+struct Dot { r: float  g: float  b: float  a: float }
+
+// `scale` is how many of its points there are to one of the timeline's. `time` is
+// in seconds into the timeline and `into` into the clip. One that is all of a
+// colour has no picture behind it: `all` is that colour, in light.
+// `near` is what is about each point, and `marks` what else an effect has worked out
+// for the whole of a frame; either may be empty.
+struct Lens { p: Picture  w: float  h: float  scale: float  time: float  into: float  flat: bool  all: Dot  near: int[]  marks: float[] }
+
+dot(r: float, g: float, b: float, a: float) -> Dot { return Dot { r: r, g: g, b: b, a: a } }
+alike(c: Rgb, a: float) -> Dot { return Dot { r: c.r, g: c.g, b: c.b, a: a } }
+
+new_lens(p: Picture, scale: float, time: float, into: float) -> Lens {
+    int[] near = []
+    float[] marks = []
+    return Lens { p: p, w: p.w * 1.0, h: p.h * 1.0, scale: scale, time: time, into: into, flat: false, all: dot(0.0, 0.0, 0.0, 0.0), near: near, marks: marks }
+}
+// Eight by eight of one colour, at the start of a film: what the original's probes are of.
+one_colour(c: Dot) -> Lens {
+    int[] near = []
+    float[] marks = []
+    return Lens { p: Picture { w: 8, h: 8, px: make([]byte, 0) }, w: 8.0, h: 8.0, scale: 1.0, time: 0.0, into: 0.0, flat: true, all: c, near: near, marks: marks }
+}
+
+_held(v: int, last: int) -> int { if v < 0 { return 0 } if v > last { return last } return v }
+_level(v: float) -> float { if v < 0.0 { return -math.pow(-v, 1.0 / 2.4) } return math.pow(v, 1.0 / 2.4) }
+
+light_at(l: Lens, u: float, v: float) -> Dot { if l.flat { return l.all } return _between(l, u, v, true) }
+shown_at(l: Lens, u: float, v: float) -> Dot {
+    if l.flat { return dot(_level(l.all.r), _level(l.all.g), _level(l.all.b), l.all.a) }
+    return _between(l, u, v, false)
+}
+
+// Some of each of the four points it lies among; past an edge, the edge.
+_between(l: Lens, u: float, v: float, lit: bool) -> Dot {
+    w = l.p.w
+    x = u * l.w - 0.5
+    y = v * l.h - 0.5
+    x0 = math.floor(x)
+    y0 = math.floor(y)
+    fx = x - x0
+    fy = y - y0
+    xa = _held(x0 as int, w - 1)
+    ya = _held(y0 as int, l.p.h - 1)
+    if fx < 0.002 && fy < 0.002 { return _point(l, (ya * w + xa) * 4, lit) }
+    xb = _held(x0 as int + 1, w - 1)
+    yb = _held(y0 as int + 1, l.p.h - 1)
+    a = _point(l, (ya * w + xa) * 4, lit)
+    b = _point(l, (ya * w + xb) * 4, lit)
+    c = _point(l, (yb * w + xa) * 4, lit)
+    d = _point(l, (yb * w + xb) * 4, lit)
+    ka = (1.0 - fx) * (1.0 - fy)
+    kb = fx * (1.0 - fy)
+    kc = (1.0 - fx) * fy
+    kd = fx * fy
+    return dot(a.r * ka + b.r * kb + c.r * kc + d.r * kd, a.g * ka + b.g * kb + c.g * kc + d.g * kd, a.b * ka + b.b * kb + c.b * kc + d.b * kd, a.a * ka + b.a * kb + c.a * kc + d.a * kd)
+}
+
+_point(l: Lens, i: int, lit: bool) -> Dot {
+    px = l.p.px
+    a = (px[i + 3] as int) / 255.0
+    if lit { return dot(light.LIGHT[px[i] as int], light.LIGHT[px[i + 1] as int], light.LIGHT[px[i + 2] as int], a) }
+    return dot((px[i] as int) / 255.0, (px[i + 1] as int) / 255.0, (px[i + 2] as int) / 255.0, a)
+}
