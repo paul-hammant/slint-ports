@@ -2412,6 +2412,37 @@ main() {
             spec.assert_eq(p.tracks[1].midi[0].composer.shapes.len, 0, "gone")
         }
     }
+    spec.describe(fw, "a track's height") {
+        spec.it("is pulled from its foot, is no step to undo, and is saved with the song") callback {
+            st = fresh()
+            t = show_timeline(st)
+            st.scroll_y = 0.0
+            document.mark_saved(st.doc)
+            was = studio.lane_height(st, 0)
+            next = studio.row_top(st, 1)
+            drag_to(t, "Height of track ${sound_track(st)}", 0.0, 40.0)
+            near(studio.lane_height(st, 0), was + 40.0, 0.01, "higher")
+            near(studio.lane_height(st, 1), was, 0.01, "by itself")
+            near(studio.row_top(st, 1), next + 40.0, 0.01, "and the next is under it")
+            spec.assert_true(document.is_dirty(st.doc) && !document.can_undo(st.doc), "to be saved, not undone")
+            q, err = persist.from_json(persist.to_json(st.doc.project))
+            spec.assert_str_eq(err, "", "read")
+            spec.assert_str_eq(persist.left_out(persist.to_json(st.doc.project)), "", "with nothing it does not know")
+            near(q.tracks[0].tall, st.doc.project.tracks[0].tall, 0.001, "as it was")
+            drag_to(t, "Height of track ${sound_track(st)}", 0.0, -400.0)
+            near(studio.lane_height(st, 0), studio.LEAST_ROW, 0.01, "no lower than its name")
+            press_double(t, "Height of track ${sound_track(st)}")
+            near(studio.lane_height(st, 0), was, 0.01, "and as the others")
+        }
+        spec.it("counts when all are fitted to the view") callback {
+            st = fresh()
+            _t = show_timeline(st)
+            studio.set_lane_height(st, 0, st.row_h * 2.0)
+            studio.fit_height(st)
+            near(studio.tracks_height(st), st.lanes_h, 1.0, "just as high")
+            near(studio.lane_height(st, 0), studio.lane_height(st, 1) * 2.0, 0.01, "in measure")
+        }
+    }
     spec.describe(fw, "Smart Fill") {
         spec.it("fills what is marked on a track with a part, in one step") callback {
             st = fresh()

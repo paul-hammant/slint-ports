@@ -240,9 +240,10 @@ _lane(_ctx: ptr, st: *Studio, i: int, w: float) {
     t = p.tracks[i]
     id = t.id
     kind = t.kind
-    element(_ctx, 0.0, y, w, st.row_h) {
-        if id == st.track { tint(0.0, 0.0, w, st.row_h, tokens.WHITE, 0.025) }
-        tint(0.0, st.row_h - 0.5, w, 0.5, tokens.SEPARATOR, 1.0)
+    h = studio.lane_height(st, i)
+    element(_ctx, 0.0, y, w, h) {
+        if id == st.track { tint(0.0, 0.0, w, h, tokens.WHITE, 0.025) }
+        tint(0.0, h - 0.5, w, 0.5, tokens.SEPARATOR, 1.0)
         if kind == TrackKind.Group { _in_brief(st, t, w) }
         mx, my = menu.window_xy(0.0, 0.0)
         touch_area("Lane ${id}") {
@@ -265,11 +266,12 @@ _in_brief(_ctx: ptr, st: *Studio, g: Track, w: float) {
     int[] those = []
     for (i = 0; i < p.tracks.len; i++) { if p.tracks[i].output == g.id && (p.tracks[i].clips.len > 0 || p.tracks[i].midi.len > 0) { those.push(i) } }
     if those.len == 0 { return }
+    high = height_of(_ctx)
     folded = studio.is_folded(st, g.id)
-    edge = math.min_float(1.7, st.row_h * 0.08)
-    pitch = math.min_float(8.5, (st.row_h - 2.0 * edge) / those.len)
+    edge = math.min_float(1.7, high * 0.08)
+    pitch = math.min_float(8.5, (high - 2.0 * edge) / those.len)
     tall = math.max_float(0.85, pitch - math.min_float(1.7, pitch * 0.25))
-    top = math.max_float(edge, (st.row_h - pitch * those.len) / 2.0)
+    top = math.max_float(edge, (high - pitch * those.len) / 2.0)
     for (k = 0; k < those.len; k++) {
         t = p.tracks[those[k]]
         ink = 0x9ea1ab
@@ -414,31 +416,32 @@ _clips(_ctx: ptr, st: *Studio, i: int, w: float) {
     p = st.doc.project
     t = p.tracks[i]
     y = studio.row_top(st, i) - st.scroll_y
-    if y > st.lanes_h || y + st.row_h < 0.0 { return }
+    high = studio.lane_height(st, i)
+    if y > st.lanes_h || y + high < 0.0 { return }
     hex = model.track_color(t.color)
     for c in t.clips {
         long len = model.clip_length(p, c)
         x = studio.tick_to_x(st, c.start)
         cw = len * st.px_per_tick
         if x < w && x + cw > 0.0 {
-            _clip_box(_ctx, st, x, y, cw, c.id, c.name, hex, c.disabled, c.start, t.id) {
+            _clip_box(_ctx, st, x, y, cw, high, c.id, c.name, hex, c.disabled, c.start, t.id) {
                 _wave(st, c, cw, hex)
                 _turns(st, c.rounds, model.content_length(p, c), len)
                 _fades(st, c, x, cw)
             }
-            _audio_edges(_ctx, st, x, y, cw, c)
-            _fade_handles(_ctx, st, x, y, cw, c, hex)
+            _audio_edges(_ctx, st, x, y, cw, high, c)
+            _fade_handles(_ctx, st, x, y, cw, high, c, hex)
         }
     }
     for m in t.midi {
         x = studio.tick_to_x(st, m.start)
         cw = m.length * st.px_per_tick
         if x < w && x + cw > 0.0 {
-            _clip_box(_ctx, st, x, y, cw, m.id, m.name, hex, m.disabled, m.start, t.id) {
+            _clip_box(_ctx, st, x, y, cw, high, m.id, m.name, hex, m.disabled, m.start, t.id) {
                 _dots(st, m, cw, hex)
                 _turns(st, m.rounds, m.length, m.length)
             }
-            _midi_edges(_ctx, st, x, y, cw, m)
+            _midi_edges(_ctx, st, x, y, cw, high, m)
         }
     }
 }
@@ -450,12 +453,12 @@ _turns(_ctx: ptr, st: *Studio, r: Rounds, content: long, length: long) {
     if content < end { end = content }
     long turn = end - r.start
     if turn <= 0 || turn * st.px_per_tick < 3.0 { return }
-    for (long t = end; t < length; t = t + turn) { tint(_ctx, t * st.px_per_tick - 0.5, 1.0, 1.0, st.row_h - 3.0, 0x000000, 0.35) }
+    for (long t = end; t < length; t = t + turn) { tint(_ctx, t * st.px_per_tick - 0.5, 1.0, 1.0, height_of(_ctx) - 2.0, 0x000000, 0.35) }
 }
 
 // The box, its name and its handle; the block draws what is in it.
-_clip_box(_ctx: ptr, st: *Studio, x: float, y: float, w: float, id: long, name: string, hex: int, disabled: bool, start: long, track: long) -> ptr {
-    h = st.row_h - 1.0
+_clip_box(_ctx: ptr, st: *Studio, x: float, y: float, w: float, high: float, id: long, name: string, hex: int, disabled: bool, start: long, track: long) -> ptr {
+    h = high - 1.0
     chosen = studio.is_chosen(st, id)
     fill = hex
     if chosen { fill = paint.mix(hex, 0xffffff, 0.45) }
@@ -524,8 +527,8 @@ _ghosts(_ctx: ptr, st: *Studio) {
         x = studio.tick_to_x(st, clips.start_of(a))
         cw = (clips.end_of(p, a) - clips.start_of(a)) * st.px_per_tick
         y = studio.row_top(st, i) - st.scroll_y
-        wash(_ctx, x, y, cw, st.row_h - 1.0, 2.5, model.track_color(p.tracks[i].color), 0.45)
-        bordered(_ctx, x, y, cw, st.row_h - 1.0, 2.5, 1.0, tokens.WHITE, 0.8)
+        wash(_ctx, x, y, cw, studio.lane_height(st, i) - 1.0, 2.5, model.track_color(p.tracks[i].color), 0.45)
+        bordered(_ctx, x, y, cw, studio.lane_height(st, i) - 1.0, 2.5, 1.0, tokens.WHITE, 0.8)
     }
 }
 
@@ -571,7 +574,7 @@ _in_box(st: *Studio) -> long[] {
     long[] out = []
     for (i = 0; i < p.tracks.len; i++) {
         y = studio.row_top(st, i) - st.scroll_y
-        if !studio.row_shown(st, i) || y + st.row_h <= y0 || y >= y1 { continue }
+        if !studio.row_shown(st, i) || y + studio.lane_height(st, i) <= y0 || y >= y1 { continue }
         for c in p.tracks[i].clips { if _meets(st, c.start, model.clip_length(p, c), x0, x1) { out.push(c.id) } }
         for m in p.tracks[i].midi { if _meets(st, m.start, m.length, x0, x1) { out.push(m.id) } }
     }
@@ -592,14 +595,14 @@ _box(_ctx: ptr, st: *Studio) {
     bordered(_ctx, x, y, w, h, 1.5, 0.8, tokens.ACCENT, 1.0)
 }
 
-_audio_edges(_ctx: ptr, st: *Studio, x: float, y: float, w: float, c: Clip) {
+_audio_edges(_ctx: ptr, st: *Studio, x: float, y: float, w: float, high: float, c: Clip) {
     if w < EDGE * 3.0 { return }
-    _edge(_ctx, x, y, st.row_h, "Start of clip ${c.id}") callback |phase: int, dx: float| {
+    _edge(_ctx, x, y, high, "Start of clip ${c.id}") callback |phase: int, dx: float| {
         long by = studio.snap_to(st, c.start + (dx / st.px_per_tick) as long) - c.start
         _trim(st, c, by, 0, phase)
     }
     _corner(_ctx, st, x + w, y, c.id)
-    _edge(_ctx, x + w - EDGE, y + CORNER, st.row_h - CORNER, "End of clip ${c.id}") callback |phase: int, dx: float| {
+    _edge(_ctx, x + w - EDGE, y + CORNER, high - CORNER, "End of clip ${c.id}") callback |phase: int, dx: float| {
         if phase == scene.DRAG_START { st.stretching = (studio.modifiers(st) & 1) != 0 && !c.rounds.on && warp.may_stretch(c.warp) }
         if c.rounds.on { _extend(st, c.id, c.start, phase, dx)  return }
         long len = model.clip_length(st.doc.project, c)
@@ -637,9 +640,9 @@ _trim(st: *Studio, c: Clip, head: long, tail: long, phase: int) {
     if phase == scene.DRAG_END { studio.end_gesture(st) }
 }
 
-_midi_edges(_ctx: ptr, st: *Studio, x: float, y: float, w: float, m: MidiClip) {
+_midi_edges(_ctx: ptr, st: *Studio, x: float, y: float, w: float, high: float, m: MidiClip) {
     if w < EDGE * 3.0 { return }
-    _edge(_ctx, x, y, st.row_h, "Start of clip ${m.id}") callback |phase: int, dx: float| {
+    _edge(_ctx, x, y, high, "Start of clip ${m.id}") callback |phase: int, dx: float| {
         if phase == scene.DRAG_START { studio.end_gesture(st)  return }
         long to = studio.snap_to(st, m.start + (dx / st.px_per_tick) as long)
         if to > m.start + m.length - 240 { to = m.start + m.length - 240 }
@@ -648,7 +651,7 @@ _midi_edges(_ctx: ptr, st: *Studio, x: float, y: float, w: float, m: MidiClip) {
         if phase == scene.DRAG_END { studio.end_gesture(st) }
     }
     if m.grid.steps == 0 { _corner(_ctx, st, x + w, y, m.id) }
-    _edge(_ctx, x + w - EDGE, y + CORNER, st.row_h - CORNER, "End of clip ${m.id}") callback |phase: int, dx: float| {
+    _edge(_ctx, x + w - EDGE, y + CORNER, high - CORNER, "End of clip ${m.id}") callback |phase: int, dx: float| {
         if phase == scene.DRAG_START { return }
         long end = studio.snap_to(st, m.start + m.length + (dx / st.px_per_tick) as long)
         if end - m.start >= command.MIN_CLIP { studio.run(st, ResizeMidiClip { clip: m.id, start: m.start, length: end - m.start }) }
@@ -702,7 +705,7 @@ _fades(_ctx: ptr, st: *Studio, c: Clip, x: float, w: float) {
 }
 _fade(_ctx: ptr, st: *Studio, x: float, a: float, b: float, rises: bool) {
     top = CLIP_HEAD + 1.0
-    foot = st.row_h - 1.0
+    foot = height_of(_ctx)
     if b - a < 1.0 || foot - top < 4.0 { return }
     from = a
     to = b
@@ -723,8 +726,8 @@ _fade(_ctx: ptr, st: *Studio, x: float, a: float, b: float, rises: bool) {
 
 // The two squares under a clip's name that pull its fades, while it is chosen or
 // the pointer is on it.
-_fade_handles(_ctx: ptr, st: *Studio, x: float, y: float, w: float, c: Clip, hex: int) {
-    if w < EDGE * 3.0 || st.row_h < CLIP_HEAD + 12.0 { return }
+_fade_handles(_ctx: ptr, st: *Studio, x: float, y: float, w: float, high: float, c: Clip, hex: int) {
+    if w < EDGE * 3.0 || high < CLIP_HEAD + 12.0 { return }
     a = "Fade in of clip ${c.id}"
     b = "Fade out of clip ${c.id}"
     on = c.id == st.clip || hovering(_ctx, "Clip ${c.name} ${c.id}") || hovering(_ctx, a) || hovering(_ctx, b) ||
@@ -777,7 +780,7 @@ _set_fades(st: *Studio, id: long, a: long, b: long) {
 _wave(_ctx: ptr, st: *Studio, c: Clip, w: float, hex: int) {
     s = studio.asset_sound(st, c.asset)
     top = CLIP_HEAD + 1.0
-    h = st.row_h - top - 3.0
+    h = height_of(_ctx) - top - 2.0
     if s.frames == 0 || h < 6.0 { return }
     n = w as int
     if n < 1 { return }
@@ -802,7 +805,7 @@ _wave(_ctx: ptr, st: *Studio, c: Clip, w: float, hex: int) {
 // A MIDI clip's notes in miniature.
 _dots(_ctx: ptr, st: *Studio, m: MidiClip, w: float, hex: int) {
     top = CLIP_HEAD + 2.0
-    h = st.row_h - top - 4.0
+    h = height_of(_ctx) - top - 3.0
     if m.notes.len == 0 || h < 5.0 { return }
     lo = 127
     hi = 0
@@ -880,7 +883,7 @@ _growing(_ctx: ptr, st: *Studio, i: int, w: float) {
     if !g.on || g.end <= g.start { return }
     x = studio.tick_to_x(st, g.start)
     cw = (g.end - g.start) * st.px_per_tick
-    h = st.row_h - 1.0
+    h = studio.lane_height(st, i) - 1.0
     if x > w || x + cw < 0.0 { return }
     element(_ctx, x, studio.row_top(st, i) - st.scroll_y, cw, h) {
         wash(0.0, 0.0, cw, h, 2.5, tokens.RECORD_RED, 0.85)
@@ -920,8 +923,27 @@ _headers(_ctx: ptr, st: *Studio) {
         name = "${i + 1}"
         if p.tracks[i].kind == TrackKind.Return { name = paint.letter(letter)  letter = letter + 1 }
         if studio.row_shown(st, i) {
-            element(_ctx, 0.0, studio.row_top(st, i) - st.scroll_y, tokens.LANE_X - 0.5, st.row_h) { _header(st, i, name) }
-            lanes.extra_headers(_ctx, st, i, studio.row_top(st, i) - st.scroll_y + st.row_h)
+            y = studio.row_top(st, i) - st.scroll_y
+            high = studio.lane_height(st, i)
+            element(_ctx, 0.0, y, tokens.LANE_X - 0.5, high) { _header(st, i, name) }
+            lanes.extra_headers(_ctx, st, i, y + high)
+            _foot(_ctx, st, i, y + high)
+        }
+    }
+}
+
+// The foot of a track's own row, that is dragged for it to be higher or lower.
+const FOOT: float = 5.0
+_foot(_ctx: ptr, st: *Studio, i: int, y: float) {
+    label = "Height of track ${st.doc.project.tracks[i].id}"
+    element(_ctx, 0.0, y - 3.0, tokens.LANE_X - 0.5, FOOT) {
+        if hovering(label) { tint(0.0, 2.0, tokens.LANE_X - 0.5, 1.0, tokens.ACCENT, 1.0) }
+        touch_area(label) {
+            dragged() callback |phase: int, _x: float, py: float| {
+                if phase == scene.DRAG_START { st.grab_y = py  st.grab_x = studio.lane_height(st, i)  return }
+                studio.set_lane_height(st, i, st.grab_x + py - st.grab_y)
+            }
+            double_clicked() callback { studio.set_lane_height(st, i, st.row_h) }
         }
     }
 }
@@ -929,7 +951,7 @@ _headers(_ctx: ptr, st: *Studio) {
 _header(_ctx: ptr, st: *Studio, i: int, number: string) {
     t = studio.track_now(st, i)
     id = t.id
-    h = st.row_h
+    h = height_of(_ctx)
     hex = model.track_color(t.color)
     if id == st.track { tint(_ctx, 0.0, 0.0, tokens.LANE_X, h, tokens.HEADER_SELECTED, 1.0) }
     tint(_ctx, 0.0, h - 0.5, tokens.LANE_X, 0.5, tokens.SEPARATOR, 1.0)

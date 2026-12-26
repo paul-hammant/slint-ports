@@ -18,7 +18,7 @@ exports (
     new_song, open_song, open_from, open_last, keep_prefs, open_live, save_song, save_as, import_audio, import_at, export_mix, export_stems, export_live, wav_of, mp3_of, export_midi, adopt, title,
     track_now, master_now, bpm_now,  is_automated, put_lane, automate, power_lane, toggle_arm_lanes, toggle_lanes, keep_writing, master_h, open_extras, EXTRA_H,
     snap_ticks, snap_text, snap_to, SNAP_COUNT, tick_to_x, x_to_tick, zoom_by, set_hzoom, set_vzoom, fit_song, fit_height, toggle_bottom, zoom_window,
-    row_height, row_top, tracks_height, row_at, scroll_rows, asset_sound, hold_sound, renderer, set_notes, song_folder, now, follow
+    row_height, lane_height, set_lane_height, LEAST_ROW, row_top, tracks_height, row_at, scroll_rows, asset_sound, hold_sound, renderer, set_notes, song_folder, now, follow
 )
 
 import core.automation
@@ -455,6 +455,7 @@ const SELECTOR: int = 0
 const MARQUEE: int = 1
 const SCISSORS: int = 2
 const START_ROW: float = 58.0
+const LEAST_ROW: float = 17.0
 const SNAP_COUNT: int = 6
 const SNAPS[] = [3840, 1920, 960, 480, 240, 0]
 const SNAP_NAMES[] = ["Bar", "1/2", "1/4", "1/8", "1/16", "Off"]
@@ -1299,11 +1300,13 @@ fit_song(st: *Studio) {
 
 // Every track's row as high as fills the lanes, from the top.
 fit_height(st: *Studio) {
-    n = 0
-    for (i = 0; i < st.doc.project.tracks.len; i++) { if row_shown(st, i) { n = n + 1 } }
-    if n == 0 { return }
+    // Each in its own measure, less what of them is no taller for it.
+    n = 0.0
+    lanes = 0.0
+    for (i = 0; i < st.doc.project.tracks.len; i++) { if row_shown(st, i) { n = n + model.tall_of(st.doc.project.tracks[i])  lanes = lanes + lane_height(st, i) } }
+    if n == 0.0 { return }
     st.scroll_y = 0.0
-    set_vzoom(st, math.max_float(0.0, math.min_float(1.0, ((st.lanes_h - (tracks_height(st) - n * st.row_h)) / n - 17.0) / 133.0)))
+    set_vzoom(st, math.max_float(0.0, math.min_float(1.0, ((st.lanes_h - (tracks_height(st) - lanes)) / n - 17.0) / 133.0)))
 }
 zoom_window(st: *Studio, percent: int) { st.prefs.zoom = prefs.zoomed(percent)  keep_prefs(st)  changed(st) }
 toggle_bottom(st: *Studio) { st.collapsed = !st.collapsed  changed(st) }
@@ -1318,10 +1321,17 @@ open_extras(st: *Studio, i: int) -> Target[] {
     if !st.auto.shown || !auto.is_open(st.auto, id) { return none_ }
     return auto.extras_of(st.auto, st.doc.project, id)
 }
+// A track's own lane, and with the lanes that are open under it.
+lane_height(st: *Studio, i: int) -> float { return math.max_float(LEAST_ROW, st.row_h * model.tall_of(st.doc.project.tracks[i])) }
+// So many units, for as long as it is dragged: how it is seen, and no step to undo.
+set_lane_height(st: *Studio, i: int, h: float) {
+    document.set_tall(st.doc, i, math.max_float(h, LEAST_ROW) / st.row_h)
+    changed(st)
+}
 row_height(st: *Studio, i: int) -> float {
-    if !st.auto.shown { return st.row_h }
+    if !st.auto.shown { return lane_height(st, i) }
     under = open_extras(st, i)
-    return st.row_h + under.len * (EXTRA_H + 0.5)
+    return lane_height(st, i) + under.len * (EXTRA_H + 0.5)
 }
 master_h(st: *Studio) -> float { if st.auto.shown { return MASTER_AUTO_H } return tokens.MASTER_H }
 
