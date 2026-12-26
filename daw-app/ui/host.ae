@@ -5,7 +5,7 @@
 // host.ae: the world outside the window: the file system, the platform's
 // dialogs and its clock. The only place this app touches any of them.
 
-exports ( apps_file, backups_folder, desktop, tape_recorder, sound_files )
+exports ( apps_file, backups_folder, desktop, tape_recorder, sound_files, Shelf, new_shelf, on_shelf )
 
 import core.model (Project)
 import core.packed
@@ -127,6 +127,7 @@ desktop(rate: int) -> Host {
     return Host {
         now: || { return os.now_monotonic_ms() },
         choose_folder: |title: string, from: string| { return ui.pick_folder(title, from) },
+        songs: |folder: string| { return _songs(folder) },
         find_files: |folder: string, names: string[]| { return _find(folder, names) },
         choose_file: |title: string, from: string| { return ui.open_file(title, from) },
         choose_save: |title: string, name: string| { return ui.save_file(title, name) },
@@ -180,6 +181,40 @@ desktop(rate: int) -> Host {
 }
 
 // The folders and the sound files in `dir`, folders first, and the way back up.
+// The songs in a folder, by name.
+_songs(dir: string) -> string[] {
+    string[] out = []
+    names, err = fs.list_dir(dir)
+    if err != "" { return out }
+    for (i = 0; i < fs.dir_list_count(names); i++) {
+        name = string.copy(fs.dir_list_get(names, i))
+        if string.ends_with(name, persist.EXTENSION) == 0 || fs.file_exists("${dir}/${name}/${persist.PROJECT_FILE}") == 0 { continue }
+        out.push("${dir}/${name}")
+        k = out.len - 1
+        while k > 0 {
+            if string.compare(string.to_lower(out[k - 1]), string.to_lower(out[k])) <= 0 { break }
+            s = out[k]
+            out[k] = out[k - 1]
+            out[k - 1] = s
+            k = k - 1
+        }
+    }
+    fs.dir_list_free(names)
+    return out
+}
+
+// What was last read of a folder, for as long as a picture or two takes: it is asked for at
+// every one.
+struct Shelf { dir: string  rows: FileRow[]  at: long }
+const FRESH_MS: long = 1000
+new_shelf() -> *Shelf { s = heap.new(Shelf)  s.dir = ""  return s }
+on_shelf(s: *Shelf, dir: string) -> FileRow[] {
+    now = os.now_monotonic_ms()
+    if s.dir != dir || now - s.at > FRESH_MS { s.rows = sound_files(dir)  s.dir = dir  s.at = now }
+    FileRow[] out = []
+    for r in s.rows { out.push(r) }
+    return out
+}
 sound_files(dir: string) -> FileRow[] {
     FileRow[] out = []
     up = path.dirname(dir)

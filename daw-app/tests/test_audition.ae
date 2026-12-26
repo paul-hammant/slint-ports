@@ -3,6 +3,7 @@
 // test_audition.ae: a file heard by itself: what is added to the song, and from the browser.
 
 import core.model
+import core.persist
 import engine.audition
 import engine.desk
 import scenekit.scene
@@ -123,6 +124,25 @@ main() {
             spec.assert_true(st.prefs.preview < 1.0 && string.contains(w.kept, "preview=") == 1, "kept")
             press(s, "Solo preview")
             spec.assert_true(st.hearing.solo, "alone")
+        }
+        spec.it("are beside the songs of the projects folder, which are opened there") callback {
+            w = world()
+            st = studio_with(model.default_project(), w)
+            s = show_files(st)
+            press(s, "Browse projects")
+            spec.assert_true(shows(s, "No projects here") && string.contains(w.asked, "songs:") == 0, "nowhere to look")
+            w.folder = "/songs"
+            w.found.push("/songs/Dawn.dsproj")
+            w.found.push("/songs/Dusk.dsproj")
+            press(s, "Choose a projects folder")
+            spec.assert_contains(w.kept, "songs=/songs", "kept")
+            spec.assert_true(shows(s, "Dawn") && shows(s, "Dusk"), "by name")
+            st.search = "du"
+            refresh(s)
+            spec.assert_true(!shows(s, "Dawn"), "or what is typed")
+            w.text = persist.to_json(model.default_project())
+            press_double(s, "Project Dusk")
+            spec.assert_str_eq(st.folder, "/songs/Dusk.dsproj", "opened")
         }
         spec.it("that cannot be read are said to be so") callback {
             w = world()
