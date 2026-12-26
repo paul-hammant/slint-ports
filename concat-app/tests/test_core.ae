@@ -161,11 +161,23 @@ main() {
             edits.duplicate_clips(p, one(v))
             spec.assert_eq_long(model.timeline_end(p.timelines[0]), S * 30, "one after another")
         }
-        spec.it("dissolves only where two clips meet") callback {
+        spec.it("has a transition only where two clips meet") callback {
             p, v, _t = cut()
-            spec.assert_contains(edits.set_dissolve(p, v, S), "where one clip meets", "nothing before it")
+            spec.assert_contains(edits.set_cut(p, v, "concat.push", S), "where one clip meets", "nothing before it")
             w = edits.place_media(p, p.media[0].id, 0, S * 10)
-            spec.assert_str_eq(edits.set_dissolve(p, w, S), "", "a cut")
+            spec.assert_str_eq(edits.set_cut(p, w, "concat.push", S), "", "a cut")
+            n, b, from, len = model.cut_at(p.timelines[0].lanes[0], S * 10)
+            spec.assert_true(n == 1 && b == 0 && from == S * 19 / 2 && len == S, "half of it either side")
+            none_, _b, _f, _l = model.cut_at(p.timelines[0].lanes[0], S * 21 / 2)
+            spec.assert_eq(none_, -1, "and over by then")
+            edits.change_clips(p, one(w), |c: Clip| { k = c  k.cut.params[0].value = 3.0  return k })
+            edits.set_cut(p, w, "concat.push", S / 2)
+            spec.assert_true(clip(p, w).cut.params[0].value == 3.0, "as long as told, set as it was")
+            edits.set_cut(p, w, "concat.slide", S)
+            spec.assert_true(clip(p, w).cut.params[0].value == 0.0, "another starts afresh")
+            spec.assert_contains(edits.set_cut(p, w, "concat.mono", S), "no such transition", "a filter is none")
+            edits.trim_end(p, v, S)
+            spec.assert_true(edits.set_cut(p, w, "concat.push", S) != "", "they no longer meet")
         }
     }
     spec.describe(fw, "a document") {
@@ -207,7 +219,7 @@ main() {
             edits.add_effect(p, v, "concat.vignette")
             edits.set_speed(p, v, 1.5)
             w = edits.place_media(p, p.media[0].id, 0, model.clip_end(clip(p, v)))
-            edits.set_dissolve(p, w, S / 2)
+            edits.set_cut(p, w, "concat.blinds", S / 2)
             edits.change_clips(p, one(t), |c: Clip| {
                 k = c
                 k.title.text = "Two \"lines\"\nof it"

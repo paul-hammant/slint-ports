@@ -22,6 +22,9 @@ keyframes, and a film at the end of it. It is a port of
 ![The Effects page, and an effect's settings](screenshots/effects.png)
 *A light leak over that, its settings at the right.*
 
+![The Transitions page, and a page curl in the preview](screenshots/transitions.png)
+*Night turned over like a page, to dawn.*
+
 ![A film seen through a round mask](screenshots/mask.png)
 *A film with a circle for a mask, and the grips that move, size, turn and soften it.*
 

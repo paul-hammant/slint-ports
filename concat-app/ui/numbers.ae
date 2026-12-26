@@ -9,6 +9,7 @@ exports ( Number, Named, plotted, shown, from_shown, percent, fine, named, share
 
 import core.animate (Row, Owner)
 import core.effects
+import core.model
 import core.model (Clip, Mask, MaskShape)
 import std.math
 import ui.widgets (unit)
@@ -88,18 +89,24 @@ named(c: Clip, r: Row) -> Named {
 }
 
 _setting(c: Clip, r: Row) -> Named {
-    for e in c.effects {
-        d = effects.find(e.package)
-        if e.id == r.id && d >= 0 {
-            for (i = 0; i < effects.param_count(d); i++) {
-                q = effects.param_at(d, i)
-                if q.key == r.name {
-                    places = 0
-                    if q.step < 1.0 { places = 2 }
-                    return Named { label: q.label, n: Number { scale: 1.0, step: (q.hi - q.lo) / 200.0, lo: q.lo, hi: q.hi, places: places, mark: q.unit } }
-                }
+    if r.id == model.cut_id(c) { return _told(c.cut.package, r.name) }
+    for e in c.effects { if e.id == r.id { return _told(e.package, r.name) } }
+    return Named { label: r.name, n: percent(0.0, 100.0) }
+}
+
+// What the table of effects says of that setting of that one.
+_told(package: string, key: string) -> Named {
+    d = effects.find(package)
+    if d >= 0 {
+        for (i = 0; i < effects.param_count(d); i++) {
+            q = effects.param_at(d, i)
+            string k = q.key
+            if k == key {
+                places = 0
+                if q.step < 1.0 { places = 2 }
+                return Named { label: q.label, n: Number { scale: 1.0, step: (q.hi - q.lo) / 200.0, lo: q.lo, hi: q.hi, places: places, mark: q.unit } }
             }
         }
     }
-    return Named { label: r.name, n: percent(0.0, 100.0) }
+    return Named { label: key, n: percent(0.0, 100.0) }
 }

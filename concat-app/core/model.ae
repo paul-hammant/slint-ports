@@ -11,7 +11,7 @@
 exports (
     SECOND, MediaKind, Content, ShapeKind, Align, LaneSize, Media, Title, Shape, Effect, Param, Key, Track, Mask, MaskShape, MaskMode, Blend, Crop, Clip, Lane, Timeline, Project,
     new_project, new_clip, new_title, new_shape, new_mask, new_lane, new_timeline, mint, copy_project, copy_lane, copy_clip, copy_tracks, current,
-    media_index, timeline_index, find_clip, clip_end, lane_end, timeline_end, overlaps, source_at, first_free,
+    media_index, timeline_index, find_clip, clip_end, lane_end, timeline_end, overlaps, source_at, first_free, before_of, cut_at, cut_id, CUT_IDS,
     seconds, ticks, frame_len, to_frame, timecode, from_timecode, has_picture, has_sound, clip_name, check, lanes_of, MIN_LEN, MAX_SPEED, MIN_SPEED
 )
 
@@ -146,7 +146,8 @@ struct Clip {
     effects: Effect[]
     masks: Mask[]            // the top one first
     tracks: Track[]
-    dissolve: long           // how long it melts in from the clip before it
+    cut: Effect              // the transition into it from the clip before it,
+    cut_len: long            // and how long that takes, half of it either side; 0 for none
 }
 
 struct Lane { id: int  visible: bool  muted: bool  locked: bool  size: LaneSize  clips: Clip[] }
@@ -171,11 +172,12 @@ new_clip(id: int, content: Content, start: long, len: long) -> Clip {
     Effect[] none_ = []
     Mask[] no_masks = []
     Track[] no_keys = []
+    Param[] no_params = []
     return Clip {
         id: id, name: "", start: start, len: len, offset: 0, content: content, media: 0, sound_only: false, speed: 1.0,
         title: new_title(), shape: new_shape(ShapeKind.Square), x: 0.0, y: 0.0, scale: 1.0, stretch_x: 1.0, stretch_y: 1.0, rotation: 0.0, opacity: 1.0,
         blend: Blend.Normal, crop: Crop { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 },
-        flip_h: false, flip_v: false, volume: 1.0, fade_in: 0, fade_out: 0, muted: false, effects: none_, masks: no_masks, tracks: no_keys, dissolve: 0
+        flip_h: false, flip_v: false, volume: 1.0, fade_in: 0, fade_out: 0, muted: false, effects: none_, masks: no_masks, tracks: no_keys, cut: Effect { id: 0, package: "concat.dissolve", on: true, params: no_params, tracks: no_keys }, cut_len: 0
     }
 }
 
@@ -234,13 +236,15 @@ copy_clip(c: Clip) -> Clip {
     for m in c.masks { n = m  n.tracks = copy_tracks(m.tracks)  ms.push(n) }
     k.masks = ms
     Effect[] es = []
-    for e in c.effects {
-        Param[] ps = []
-        for v in e.params { ps.push(v) }
-        es.push(Effect { id: e.id, package: e.package, on: e.on, params: ps, tracks: copy_tracks(e.tracks) })
-    }
+    for e in c.effects { es.push(_copy_effect(e)) }
     k.effects = es
+    k.cut = _copy_effect(c.cut)
     return k
+}
+_copy_effect(e: Effect) -> Effect {
+    Param[] ps = []
+    for v in e.params { ps.push(v) }
+    return Effect { id: e.id, package: e.package, on: e.on, params: ps, tracks: copy_tracks(e.tracks) }
 }
 
 copy_lane(l: Lane) -> Lane {
@@ -294,6 +298,31 @@ find_clip(p: *Project, id: int) -> (int, int) {
 }
 
 clip_end(c: Clip) -> long { return c.start + c.len }
+
+// The place on its lane of the clip that ends where `c` starts, -1 for none.
+before_of(l: Lane, c: Clip) -> int {
+    for (i = 0; i < l.clips.len; i++) { if clip_end(l.clips[i]) == c.start { return i } }
+    return -1
+}
+// The clip whose transition is under way on a lane at `t`, the one before it, and from
+// when it takes how long: (-1, -1, 0, 0) for none. It is no longer than either clip.
+cut_at(l: Lane, t: long) -> (int, int, long, long) {
+    for (j = 0; j < l.clips.len; j++) {
+        c = l.clips[j]
+        if c.cut_len <= 0 { continue }
+        i = before_of(l, c)
+        if i < 0 { continue }
+        long len = c.cut_len
+        if c.len < len { len = c.len }
+        if l.clips[i].len < len { len = l.clips[i].len }
+        long from = c.start - len / 2
+        if t >= from && t < from + len { return j, i, from, len }
+    }
+    return -1, -1, 0, 0
+}
+// What a clip's transition goes by among the effects.
+const CUT_IDS: int = 1000000000
+cut_id(c: Clip) -> int { return CUT_IDS + c.id }
 
 lane_end(l: Lane) -> long {
     long end = 0

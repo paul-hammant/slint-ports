@@ -236,21 +236,17 @@ _clip(lane: int, c: Clip) -> ptr {
         for m in c.masks { json.push(ms, _mask(m)) }
         json.set(o, "masks", ms)
     }
-    if c.dissolve > 0 {
+    if c.cut_len > 0 {
         cut = json.obj()
-        fx = json.obj()
-        json.set(fx, "id", json.str("e${DISSOLVE_IDS + c.id}"))
-        json.set(fx, "package", json.str("concat.dissolve"))
-        json.set(cut, "effect", fx)
-        json.set(cut, "len", json.from_int(c.dissolve))
+        fx = c.cut
+        fx.id = model.cut_id(c)
+        json.set(cut, "effect", _effect(fx))
+        json.set(cut, "len", json.from_int(c.cut_len))
         json.set(o, "cut_in", cut)
     }
     return o
 }
 
-// A transition's effect has an id in the file and none here: the clip's own,
-// from a range the count never reaches in a sitting.
-const DISSOLVE_IDS: int = 1000000000
 
 _line(sb: ptr, id: string, o: ptr, more: bool) {
     text = json.encode(o) or "{}"
@@ -268,7 +264,7 @@ _order(i: int) -> string {
 
 to_text(p: *Project) -> string {
     sb = strbuilder.new(4096)
-    strbuilder.append(sb, "{\"concat-project\":${EDITION},\n\"mint\":{\"0\":${DISSOLVE_IDS + p.next}},\n")
+    strbuilder.append(sb, "{\"concat-project\":${EDITION},\n\"mint\":{\"0\":${model.CUT_IDS + p.next}},\n")
     strbuilder.append(sb, "\"view\":{\"showing\":\"tl${p.showing}\",\"tabs\":[")
     for (i = 0; i < p.timelines.len; i++) {
         if i > 0 { strbuilder.append(sb, ",") }
@@ -436,6 +432,22 @@ _read_shape(o: ptr) -> Shape {
     return s
 }
 
+// An effect as it was, and whether it is one there is here.
+_read_effect(e: ptr, shift: long) -> (Effect, bool) {
+    d = effects.find(_str(e, "package", ""))
+    if d < 0 { return effects.new_effect(0, 0), false }
+    k = effects.new_effect(_id(_str(e, "id", "")), d)
+    k.on = _true(e, "enabled", true)
+    ps = _get(e, "params")
+    if ps != null {
+        for (n = 0; n < k.params.len; n++) {
+            k.params[n].value = _float(ps, k.params[n].key, k.params[n].value)
+            k.tracks = _read_keys(ps, k.params[n].key, shift, k.tracks)
+        }
+    }
+    return k, true
+}
+
 // The clip, and "" or why there is none.
 _read_clip(id: int, o: ptr) -> Clip! {
     body = _get(o, "content")
@@ -491,19 +503,8 @@ _read_clip(id: int, o: ptr) -> Clip! {
     if es != null {
         for (i = 0; i < json.array_size(es); i++) {
             e, _e = json.array_get(es, i)
-            d = effects.find(_str(e, "package", ""))
-            if d >= 0 {
-                k = effects.new_effect(_id(_str(e, "id", "")), d)
-                k.on = _true(e, "enabled", true)
-                ps = _get(e, "params")
-                if ps != null {
-                    for (n = 0; n < k.params.len; n++) {
-                        k.params[n].value = _float(ps, k.params[n].key, k.params[n].value)
-                        k.tracks = _read_keys(ps, k.params[n].key, shift, k.tracks)
-                    }
-                }
-                c.effects.push(k)
-            }
+            k, known_ = _read_effect(e, shift)
+            if known_ { c.effects.push(k) }
         }
     }
     ms = _get(o, "masks")
@@ -515,7 +516,12 @@ _read_clip(id: int, o: ptr) -> Clip! {
         }
     }
     cut = _get(o, "cut_in")
-    if cut != null { c.dissolve = _long(cut, "len", 0) }
+    if cut != null {
+        c.cut_len = _long(cut, "len", 0)
+        // One that is not known here is a dissolve.
+        k, known_ = _read_effect(_get(cut, "effect"), 0)
+        if known_ { if effects.is_transition(effects.find(k.package)) { c.cut = k } }
+    }
     return c
 }
 
@@ -707,7 +713,7 @@ left_out(text: string) -> string {
             }
         }
         cut = _get(o, "cut_in")
-        if cut != null { pk = _str(_get(cut, "effect"), "package", "")  if pk != "concat.dissolve" { out = _note(out, "the transition ${pk} (kept as a dissolve)") } }
+        if cut != null { pk = _str(_get(cut, "effect"), "package", "")  if effects.find(pk) < 0 { out = _note(out, "the transition ${pk} (kept as a dissolve)") } }
     }
     return out
 }

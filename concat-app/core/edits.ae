@@ -8,7 +8,7 @@
 exports (
     add_media, remove_media, place_media, place_title, place_shape, place_layer, remove_clips, move_clips, trim_start, trim_end,
     split_clips, duplicate_clips, set_speed, detach_sound, ripple_close, add_lane, remove_lane, move_lane, add_timeline, remove_timeline,
-    rename_timeline, add_effect, remove_effect, set_param, add_mask, remove_mask, move_mask, change_mask, reshape_mask, toggle_effect, change_clips, set_dissolve, STILL_LEN, holds
+    rename_timeline, add_effect, remove_effect, set_param, add_mask, remove_mask, move_mask, change_mask, reshape_mask, toggle_effect, change_clips, set_cut, STILL_LEN, holds
 )
 
 import core.model
@@ -232,7 +232,7 @@ split_clips(p: *Project, ids: int[], at: long) -> string {
                 right.len = model.clip_end(c) - at
                 right.offset = c.offset + at - c.start
                 right.fade_in = 0
-                right.dissolve = 0
+                right.cut_len = 0
                 p.timelines[t].lanes[i].clips[j].len = at - c.start
                 p.timelines[t].lanes[i].clips[j].fade_out = 0
                 _put(p, i, right)
@@ -252,6 +252,7 @@ duplicate_clips(p: *Project, ids: int[]) -> string {
         if i >= 0 {
             c = model.copy_clip(p.timelines[t].lanes[i].clips[j])
             c.id = model.mint(p)
+            c.cut_len = 0
             _own_ids(p, c)
             c.start = model.first_free(p.timelines[t].lanes[i], model.clip_end(c), c.len)
             _put(p, i, c)
@@ -335,18 +336,22 @@ change_clips(p: *Project, ids: int[], change: fn) -> string {
     return ""
 }
 
-// Melt into this clip from the one that ends where it starts. 0 takes it away.
-set_dissolve(p: *Project, id: int, len: long) -> string {
+// Into this clip from the one that ends where it starts, by that transition. The one
+// that is there already keeps its settings. 0 long takes it away.
+set_cut(p: *Project, id: int, package: string, len: long) -> string {
     i, j = model.find_clip(p, id)
     if i < 0 { return "no such clip" }
     t = model.current(p)
     c = p.timelines[t].lanes[i].clips[j]
-    before = false
-    for k in p.timelines[t].lanes[i].clips { if model.clip_end(k) == c.start { before = true } }
-    if len > 0 && !before { return "a transition goes where one clip meets the next" }
+    b = model.before_of(p.timelines[t].lanes[i], c)
+    if len > 0 && b < 0 { return "a transition goes where one clip meets the next" }
+    def = effects.find(package)
+    if def < 0 || !effects.is_transition(def) { return "no such transition" }
     long most = c.len
+    if b >= 0 && p.timelines[t].lanes[i].clips[b].len < most { most = p.timelines[t].lanes[i].clips[b].len }
     if len < most { most = len }
-    p.timelines[t].lanes[i].clips[j].dissolve = most
+    p.timelines[t].lanes[i].clips[j].cut_len = most
+    if c.cut_len <= 0 || c.cut.package != package { p.timelines[t].lanes[i].clips[j].cut = effects.new_effect(0, def) }
     return ""
 }
 

@@ -305,14 +305,18 @@ main() {
             near(red(shot(p, 0), 80, 45) * 1.0, 78.0, 1.0, "darker")
             spec.assert_eq(red(shot(p, 0), 5, 5), 100, "and nothing round it")
         }
-        spec.it("dissolves from the clip before") callback {
+        spec.it("goes from the clip before into the next, half of it either side of the cut") callback {
             p, v = scene()
             edits.trim_end(p, v, S * 4)
             w = edits.place_media(p, p.media[0].id, 0, S * 4)
-            edits.set_dissolve(p, w, S)
-            near(red(shot(p, S * 4), 80, 45) * 1.0, 130.0, 1.0, "all of the last frame")
-            near(red(shot(p, S * 4 + S / 2), 80, 45) * 1.0, 116.0, 1.5, "half and half")
-            spec.assert_eq(red(shot(p, S * 5), 80, 45), 110, "and then its own")
+            edits.set_cut(p, w, "concat.dissolve", S)
+            spec.assert_eq(red(shot(p, S * 7 / 2), 80, 45), 130, "all of the one still")
+            near(red(shot(p, S * 4), 80, 45) * 1.0, 122.0, 1.5, "half and half at the cut, the first having run on")
+            spec.assert_eq(red(shot(p, S * 9 / 2), 80, 45), 100, "and then its own")
+            // Two seconds into its file at the cut, it is on its way there before it.
+            change(p, w, |c: Clip| { k = c  k.offset = S * 2  return k })
+            near(red(shot(p, S * 15 / 4), 80, 45) * 1.0, 125.0, 1.5, "a quarter of the way")
+            spec.assert_eq(red(shot(p, S * 9 / 2), 80, 45), 120, "and then its own")
         }
         spec.it("puts an adjustment on what is under it only") callback {
             p, _v = scene()

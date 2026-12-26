@@ -198,9 +198,16 @@ _look(_ctx: ptr, ed: *Editor, c: Clip) {
     }
     if c.content == Content.Media { _crop(_ctx, ed, c)  _masks(_ctx, ed, c) }
     if _timed(ed, c) { _speed(_ctx, ed, c) }
-    if c.dissolve > 0 {
+    if c.cut_len > 0 {
         _section(_ctx, "Transition")
-        _number(_ctx, ed, "Dissolve", model.seconds(c.dissolve), Number { scale: 1.0, step: 0.02, lo: 0.0, hi: 10.0, places: 2, mark: "s" }) callback |v: float| { editor.set_dissolve(ed, c.id, model.ticks(v)) }
+        d = effects.find(c.cut.package)
+        r = stacked(_ctx, ROW)
+        text_at(r, 0.0, ROW / 2.0, effects.name_of(d), tokens.FS, paint.BOLD, tokens.FG)
+        icon_button(r, width_of(r) - 26.0, 4.0, 26.0, 26.0, icons.TRASH, 13.0, false, true, "Remove transition") callback { editor.set_cut_len(ed, c, 0) }
+        fx = c.cut
+        fx.id = model.cut_id(c)
+        for (i = 0; i < effects.param_count(d); i++) { _param(_ctx, ed, c, fx, effects.param_at(d, i)) }
+        _number(_ctx, ed, "Length", model.seconds(c.cut_len), Number { scale: 1.0, step: 0.02, lo: 0.0, hi: 10.0, places: 2, mark: "s" }) callback |v: float| { editor.set_cut_len(ed, c, model.ticks(v)) }
     }
 }
 
@@ -445,7 +452,7 @@ _param(_ctx: ptr, ed: *Editor, c: Clip, e: Effect, d: Setting) {
     w = width_of(r)
     text_at(r, 0.0, 10.0, d.label, tokens.FS, paint.REGULAR, tokens.MUTED)
     element(r, 0.0, 0.0, w - KEY_W - 5.0, 20.0) { text_in("${effects.value_text(d, v)} ${d.unit}", tokens.FS, paint.REGULAR, paint.RIGHT, tokens.FG) }
-    if d.key != effects.INTENSITY { _cluster(r, ed, c, q, w - KEY_W, 1.5, d.label) }
+    if d.key != effects.INTENSITY && e.id != model.cut_id(c) { _cluster(r, ed, c, q, w - KEY_W, 1.5, d.label) }
     set = |to: float| { keying.drag_number(ed, d.label, q, to) }
     rail(r, 0.0, 19.0, w, (v - d.lo) / (d.hi - d.lo), d.label, |pos: float, phase: int| {
         if phase == scene.DRAG_START { editor.begin_drag(ed) }

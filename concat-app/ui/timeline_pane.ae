@@ -319,10 +319,19 @@ _clip(_ctx: ptr, ed: *Editor, c: Clip, lane: int, locked: bool, x: float, y: flo
             wash(cw - 24.0, (bar - 14.0) / 2.0, 20.0, 14.0, tokens.R_XS, 0x000000, 0.25)
             element(cw - 24.0, 0.0, 20.0, bar) { text_in("fx", 9.0, paint.BOLD, paint.CENTER, tokens.WHITE) }
         }
-        if c.dissolve > 0 {
-            dw = model.seconds(c.dissolve) * ed.px
-            wash(0.0, 0.0, dw, h, tokens.R_SM, tokens.SEAM, 0.45)
-            line_at(0.0, h, dw, 0.0, 1.2, tokens.WHITE, 0.8)
+        // Its half of the transition into it, and of the one into the next.
+        l = editor.timeline(ed).lanes[lane]
+        n, b, _from, len = model.cut_at(l, c.start)
+        half = model.seconds(len) * ed.px / 2.0
+        if n >= 0 && b >= 0 {
+            wash(0.0, 0.0, half, h, tokens.R_SM, tokens.SEAM, 0.45)
+            line_at(0.0, h / 2.0, half, 0.0, 1.2, tokens.WHITE, 0.8)
+        }
+        n2, _b2, _from2, len2 = model.cut_at(l, model.clip_end(c))
+        if n2 >= 0 {
+            half2 = model.seconds(len2) * ed.px / 2.0
+            wash(cw - half2, 0.0, half2, h, tokens.R_SM, tokens.SEAM, 0.45)
+            line_at(cw - half2, h, cw, h / 2.0, 1.2, tokens.WHITE, 0.8)
         }
         if editor.is_selected(ed, id) { bordered(0.0, 0.0, cw, h, tokens.R_SM, 2.0, tokens.ACCENT, 1.0) } else { bordered(0.0, 0.0, cw, h, tokens.R_SM, 1.0, mark, 1.0) }
         if locked { wash(0.0, 0.0, cw, h, tokens.R_SM, tokens.LANE, 0.45)  return }
@@ -375,7 +384,7 @@ _clip_menu(ed: *Editor, c: Clip, x: float, y: float) {
     m.push(menu.item(0, "Split at playhead", "S", false))
     m.push(menu.item(1, "Duplicate", "Ctrl+D", false))
     if model.has_sound(p, c) && model.has_picture(p, c) { m.push(menu.item(2, "Detach audio", "", false)) }
-    m.push(menu.item(3, "Dissolve from the clip before", "", c.dissolve > 0))
+    m.push(menu.item(3, "Transition from the clip before", "", c.cut_len > 0))
     m.push(menu.rule())
     m.push(menu.item(4, "Delete", "Del", false))
     editor.open_menu(ed, m, x, y) callback |i: int| {

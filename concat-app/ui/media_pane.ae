@@ -8,6 +8,7 @@
 
 exports ( media_pane )
 
+import core.effect_table (Sort)
 import core.effects
 import core.model
 import core.model (Clip, Media, MediaKind, ShapeKind)
@@ -58,11 +59,13 @@ media_pane(_ctx: ptr, ed: @keep *Editor) {
         left = SIDE
         _kinds(_ctx, ed)
     }
-    if ed.page == Page.Filters || ed.page == Page.Effects {
+    if ed.page == Page.Filters || ed.page == Page.Effects || ed.page == Page.Transitions {
         left = SIDE
-        names, counts = _shelves(ed.page == Page.Filters)
+        kind = Sort.Effect
         title = "Effects"
-        if ed.page == Page.Filters { title = "Filters" }
+        if ed.page == Page.Filters { kind = Sort.Filter  title = "Filters" }
+        if ed.page == Page.Transitions { kind = Sort.Transition  title = "Transitions" }
+        names, counts = _shelves(kind)
         _side(_ctx, title, names, counts, ed.shelf) callback |i: int| { ed.shelf = i  ed.bin_y = 0.0  editor.changed(ed) }
     }
     if left > 0.0 { tint(_ctx, SIDE, TABS, 1.0, h - TABS, tokens.WHITE, tokens.LINE) }
@@ -79,10 +82,10 @@ media_pane(_ctx: ptr, ed: @keep *Editor) {
             if ed.page == Page.Media { _files(ed, inner - 16.0) }
             if ed.page == Page.Text { _titles(ed) }
             if ed.page == Page.Shapes { _shapes(ed, inner - 16.0) }
-            if ed.page == Page.Effects { _looks(ed, inner - 16.0, false) }
-            if ed.page == Page.Filters { _looks(ed, inner - 16.0, true) }
+            if ed.page == Page.Effects { _looks(ed, inner - 16.0, Sort.Effect) }
+            if ed.page == Page.Filters { _looks(ed, inner - 16.0, Sort.Filter) }
             if ed.page == Page.Layers { _layers(ed, inner - 16.0) }
-            if ed.page == Page.Transitions { _transitions(ed, inner - 16.0) }
+            if ed.page == Page.Transitions { _looks(ed, inner - 16.0, Sort.Transition) }
         }
     }
 }
@@ -278,14 +281,14 @@ _shapes(_ctx: ptr, ed: *Editor, w: float) {
 }
 
 const ALL: string = "All"
-// The shelves the filters or the effects are on, all of them first, and how many are on each.
-_shelves(filters: bool) -> (string[], int[]) {
+// The shelves those of a kind are on, all of them first, and how many are on each.
+_shelves(kind: Sort) -> (string[], int[]) {
     string[] names = []
     int[] counts = []
     names.push(ALL)
     counts.push(0)
     for (i = 0; i < effects.count(); i++) {
-        if effects.is_filter(i) != filters { continue }
+        if effects.sort_of(i) != kind { continue }
         counts[0] = counts[0] + 1
         string shelf = effects.group_of(i)
         at = -1
@@ -296,14 +299,20 @@ _shelves(filters: bool) -> (string[], int[]) {
 }
 
 // Each on a view of its own. A filter goes on a layer over the lanes, at the playhead;
-// an effect on the clip that is chosen, or on a layer when none is.
-_looks(_ctx: ptr, ed: *Editor, w: float, filters: bool) {
-    names, _counts = _shelves(filters)
+// an effect on the clip that is chosen, or on a layer when none is; and a transition
+// into the clip that `cut_for` says.
+_looks(_ctx: ptr, ed: *Editor, w: float, kind: Sort) {
+    names, _counts = _shelves(kind)
     top = 0.0
-    if !filters {
+    if kind != Sort.Filter {
         c, one = editor.one_selected(ed)
         said = "Goes on a layer of its own, over everything beneath."
         if one { said = "Goes on ${model.clip_name(editor.project(ed), c)}." }
+        if kind == Sort.Transition {
+            said = "Goes where one clip meets the next."
+            to, any = editor.cut_for(ed)
+            if any { said = "Goes into ${model.clip_name(editor.project(ed), to)}." }
+        }
         text_elided(_ctx, 2.0, 8.0, w, said, tokens.FS_SM, paint.REGULAR, tokens.DIM)
         top = 22.0
     }
@@ -312,7 +321,7 @@ _looks(_ctx: ptr, ed: *Editor, w: float, filters: bool) {
     n = 0
     for (i = 0; i < effects.count(); i++) {
         string shelf = effects.group_of(i)
-        if effects.is_filter(i) == filters && (ed.shelf == 0 || names[ed.shelf] == shelf) {
+        if effects.sort_of(i) == kind && (ed.shelf == 0 || names[ed.shelf] == shelf) {
             element(_ctx, (n % across) * CELL_W, top + (n / across) * CELL_H, TILE_W, CELL_H - 6.0) { _look(ed, i) }
             n = n + 1
         }
@@ -331,7 +340,14 @@ _look(_ctx: ptr, ed: *Editor, d: int) {
     ink = tokens.MUTED
     if hovering(_ctx, "Add ${name}") { ink = tokens.FG  bordered(_ctx, 0.0, 0.0, TILE_W, TILE_H, tokens.R_SM, 2.0, tokens.ACCENT, 1.0) }
     text_elided(_ctx, 0.0, TILE_H + 10.0, TILE_W, name, tokens.FS_SM, paint.REGULAR, ink)
-    touch_area(_ctx, "Add ${name}") { clicked() callback { if effects.is_filter(d) { editor.add_layer(ed, package) } else { editor.add_effect_or_layer(ed, package) } } }
+    touch_area(_ctx, "Add ${name}") { clicked() callback { _add(ed, d) } }
+}
+
+_add(ed: *Editor, d: int) {
+    string package = effects.package_of(d)
+    if effects.is_filter(d) { editor.add_layer(ed, package) }
+    if effects.is_effect(d) { editor.add_effect_or_layer(ed, package) }
+    if effects.is_transition(d) { editor.add_transition(ed, package) }
 }
 
 _layers(_ctx: ptr, ed: *Editor, w: float) {
@@ -341,15 +357,5 @@ _layers(_ctx: ptr, ed: *Editor, w: float) {
         text_at(78.0, 20.0, "Adjustment layer", tokens.FS, paint.BOLD, tokens.FG)
         text_elided(78.0, 37.0, w - 88.0, "Grades everything beneath it for as long as it runs.", tokens.FS_SM, paint.REGULAR, tokens.MUTED)
         text_elided(78.0, 51.0, w - 88.0, "Place it, add effects to it, and trim it to its span.", tokens.FS_SM, paint.REGULAR, tokens.MUTED)
-    }
-}
-
-_transitions(_ctx: ptr, ed: *Editor, w: float) {
-    within(_card(_ctx, 0.0, 0.0, w, 66.0, "Add Dissolve", || { editor.toggle_dissolve(ed) })) {
-        wash(10.0, 12.0, 34.0, 42.0, tokens.R_SM, tokens.VIDEO, 1.0)
-        wash(32.0, 12.0, 34.0, 42.0, tokens.R_SM, tokens.SEAM, 0.7)
-        text_at(78.0, 20.0, "Dissolve", tokens.FS, paint.BOLD, tokens.FG)
-        text_elided(78.0, 37.0, w - 88.0, "The clip chosen melts in from the one it meets.", tokens.FS_SM, paint.REGULAR, tokens.MUTED)
-        text_elided(78.0, 51.0, w - 88.0, "Press again to take it out.", tokens.FS_SM, paint.REGULAR, tokens.MUTED)
     }
 }
