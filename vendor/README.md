@@ -2,14 +2,14 @@
 
 | Directory | From | Commit | Licence |
 |---|---|---|---|
-| `aether/` | https://github.com/aether-lang-dev/aether | `5ee11d532edb74737715a67d8383071310abb9e9` (0.1029.0) | MIT, `aether/LICENSE` |
-| `aether-ui/` | https://github.com/aether-lang-dev/aether-ui | `6ab7fbe0f04a6b9641c8a06aef290039371014b5` | MIT, stated in `aether-ui/README.md` |
+| `aether/` | https://github.com/aether-lang-dev/aether | `824c19dd4060c63f447021283878bb95148ea978` (0.1034.0) | MIT, `aether/LICENSE` |
+| `aether-ui/` | https://github.com/aether-lang-dev/aether-ui | `eb17c472c8680e879b54eaba24b4ae1c7647957e` | MIT, stated in `aether-ui/README.md` |
 
 The first commit of each, and of each later version, is upstream's files, unchanged. What was left out is
 whole directories a build does not read: Aether's `tests`, `docs` (but for
 `closures-and-builder-dsl.md`), `examples`, `benchmarks`, `editor` and `contrib`
-(but for `avcodec` and `midi`); aether-ui's `apps`, `examples`, `docs/design`, `vg/test` and
-`tests` (but for `tests/lib`).
+(but for `avcodec` and `midi`); aether-ui's `apps`, `examples`, `docs/design`, `vg/test`,
+`vgcore/test` and `tests` (but for `tests/lib`).
 
 A change made here is a commit of its own after that one, so `git log -p -- vendor/aether`
 back to the last "unchanged" shows what differs from upstream and can be sent back.
@@ -32,7 +32,7 @@ the mutex of `std.sync`, `contrib.midi`, `seek` in `contrib.avcodec`, and three 
 compiler.
 
 - **aether-ui, `backend/aether_ui_gtk4.c`**: a textarea may be lower than the 80 it opens at,
-  where a height is asked for; and `focus` of one goes to its text, where it went nowhere.
+  where a height is asked for.
 
 What else was changed in aether-ui here before, it has taken in.
 
