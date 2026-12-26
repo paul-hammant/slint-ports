@@ -37,6 +37,10 @@ The in-block words and their handle forms are tabled in
 |---|---|
 | A list whose rows are built by a callback, and its selection | `examples/listbox_demo`; `apps/font_picker` for `listbox` with `on_select` |
 | A large virtualised grid configured in its own block | `examples/datagrid_demo`: `datagrid(…) { cells() callback …; headers() callback … }` |
+| A file list's icon beside each name, in a grid | `examples/datagrid_demo`, "Icons": `cell_icon(16) callback \|r: int, c: int\| { return png_base64 }`, "" for a cell with none |
+| The system's own icon for each file, or a small picture of it, in a grid or on a canvas | `examples/fileicon_demo`: `file_icon_rgba(path, 32)`, `image_thumbnail(path, 128)`; `png_base64(pix, w, h)` for `cell_icon` |
+| A label with some words bold, coloured or a link | `examples/richtext_demo`: `richtext(300) { span("Copied ", ""); span("12 files", "bold"); span_link("the log", url) }`, `richtext_on_link` |
+| Files dragged out of a grid, several at once; zooming with two fingers | `examples/dragout_demo`: `drag_files(paths)` inside `on_drag(datagrid_widget(g))`; `on_pinch(canvas_widget(cv)) callback \|scale: float, x: float, y: float\| { … }` |
 | A results grid that fills its region and takes a new result of any size | `examples/gridfill_demo`: `datagrid(0, 0, 0, 0, 0) { … }` (0 shown rows and columns: as many as fit), `datagrid_set_rows`, `datagrid_set_cols` |
 | A grid's row double-click | `examples/dblclick_demo` |
 | A multi-line editor with key handling | `examples/textarea_demo`: `text_editor(…) { onkey() callback … }`; `apps/maerkdown` for a whole editor |
@@ -55,14 +59,25 @@ The in-block words and their handle forms are tabled in
 |---|---|
 | Work off the UI thread, the result back on it | `apps/LisMusic`, `lis_net.ae`: `worker.run(|| { … }, |r| { … })`; the done closure runs on the UI thread |
 | A lookup at each keystroke, where only the latest answer may be shown | `background_keyed("search", results, work, done, dropped)`: starting work under a key cancels the work in flight under it; `tests/background_keyed` |
+| Tabs the user opens, closes, renames and moves | `examples/tabs_demo`: `tab(tv as int, "Notes") { … }`, `tab_remove`, `tab_set_title`, `tab_move` |
+| Three panes side by side | a `splitview` as the second pane of a `splitview` |
+| Which bookmark or folder dropped files were let go over | `examples/filedrop_demo`: `on_file_drop(…)`, then `drop_position()` against `widget_shown_rect(h)` |
+| A sidebar row: a button with its words at the left | `examples/button_content_demo`: `text_anchor(row, "start")` |
 | Keep the display on, look at the battery, tap the hand, know a copy was made | `examples/device_demo`: `keep_screen_on(1)`, `battery_level()`, `plugged_in()`, `haptic("tap")`, `clipboard_write(text)` |
 | Draw an SVG icon in any colour inside a scene; turn or mirror a picture | `examples/vgicon_demo`: `icon_open(svg)`, `icon(doc, x, y, w, h) { fill(…) }`, `image(…) { transform("rotate(…)") }` |
 | Know when a window closes or changes size; a least size, maximised, full screen, minimised, kept on top | `examples/windowstate_demo`: `window_on_close(win, cb)`, `window_on_resize`, `window_min_size`, `window_maximize`, `window_state` |
 | Open and save dialogs, for some kinds of file or for several at once, answerable from a test | `examples/prompt_demo`: `open_file`, `open_files`, `save_file_types`, and the driver's queued answers |
 | Keyboard shortcuts, chords, shortcuts in a scope | `examples/shortcut_demo` |
 | A context menu | `examples/context_menu` |
+| Copy and paste files, show one in Finder or Explorer | `examples/clipboard`: `clipboard_write_files`, `clipboard_read_files`, `reveal` |
+| A middle click, a mouse's back and forward buttons | `examples/secondary_demo`: `on_middle_click`, `window_on_nav` |
+| A question before a window closes | `examples/windowstate_demo`: `window_may_close` |
+| A menu inside a menu, a check mark on an item, a menu at a place in a widget | `examples/submenu_demo`: `submenu(label) { … }`, `menu_add_menu`, `menu_item_set_checked`, `command_bind_checked`, `menu_popup_at` |
 | A command palette over every command | `examples/palette_demo`: `command_palette("Primary+Shift+P")` |
 | A popover beside its button: below it, above it near the bottom, kept in the window | `examples/popover_demo`: `overlay_beside(0, card, anchor, "bottom", "center")`; `overlay_beside_rect` beside a caret or a point |
+| A scroll bar of your own, or a log that stays at its end | `examples/drawnbar_demo`: `scrollview_on_scroll(h) callback \|pos, range\|`, `scrollview_scroll_to(h, y)`, `scrollview_bar(h, 0)` |
+| Text up the side of a drawing | `examples/drawnbar_demo`: `canvas_fill_text_turned(cv, -90.0, …)` |
+| An app that is light or dark by its own choice, whatever the system's | `examples/appearance_demo`: `set_appearance("light" \| "dark" \| "system")`, for every window and sheet; `is_dark_mode()` and `use_styles_pair` go by it |
 | Motion that stops when the person asked their OS for less | `reduced_motion()`; `transition` and overlay tweens already do |
 | A row of actions the keyboard reaches as one Tab stop, arrows across it | `examples/toolbar_demo`: `toolbar("Format") { btn(…); btn(…) }` (`toolbar_vertical` for a column); `toolbar_active(tb)` is the Tab stop |
 | A shortcut shown as keycaps ("press Ctrl+K") | `examples/toolbar_demo`: `kbd("Primary+K")`, spelt as `shortcut` takes it and shown as the platform's menus show it |

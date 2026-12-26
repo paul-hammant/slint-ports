@@ -242,6 +242,11 @@ typedef struct {
     int disclosure;            // button: 1 = a tree row's chevron, 2 = expanded
     int tab_active;            // a tab strip's selected button: bold, accent underline
     int scroll_y;              // scrollview: how far its document is scrolled up
+    int scroll_range;          //   ... how far it can be
+    int scroll_no_bar;         //   ... its bar taken away
+    AeClosure* on_scrolled;    //   ... on_scroll(pos, range)
+    int told_pos, told_range;  //   ... and what it was last told
+    int tell_due;              //   ... a WM_AEUI_SCROLLED on its way
     int hover_set;             // interaction states (0=hover, 1=active)
     COLORREF hover_bg;
     int active_set;
@@ -307,7 +312,8 @@ typedef struct {
     AeClosure* reorder;   // reorderable(): a stack's cb(from, gap, n)
     AeClosure* on_scroll; // vlist native scroll: on_scroll(dy rows)
     int text_wrap;        // WK_TEXT: multi-line wrapping label
-    int text_anchor;      // WK_TEXT: 0=start 1=middle 2=end
+    int text_middle;      // WK_TEXT: half way down its box (text_set_middle)
+    int text_anchor;      // WK_TEXT, WK_BUTTON: 0=start 1=middle 2=end
     int text_truncate;    // WK_TEXT: EFFECTIVE ellipsis 0=none 2=middle 3=tail
     int image_fill;       // WK_IMAGE: EFFECTIVE fill 0=original 3=stretch
     int image_fit_w, image_fit_h;   // WK_IMAGE: the box its scaled bitmap was made for, 0 none
@@ -417,6 +423,8 @@ typedef struct {
     // A textarea's editor state (selection, colour runs, key filter, gutter):
     // see "a textarea as an editor's text view". NULL for every other kind.
     struct W32Textarea* ta;
+    int rich;             // a richtext: a RichEdit, read only, its own size
+    COLORREF rich_ground, rich_ink;   // it is drawn with
 } Widget;
 static int w32_paint_decor_ground(HWND child, Widget* cw, HDC hdc, COLORREF ground);
 
@@ -438,6 +446,8 @@ typedef struct {
 static W32Window* w32_windows = NULL;
 static int w32_window_count = 0, w32_window_capacity = 0;
 
+static void w32_files_dropped(HDROP drop);   // beside the clipboard's files
+
 static int w32_window_register(HWND hwnd, const char* title) {
     if (w32_window_count >= w32_window_capacity) {
         w32_window_capacity = w32_window_capacity == 0 ? 4 : w32_window_capacity * 2;
@@ -448,6 +458,7 @@ static int w32_window_register(HWND hwnd, const char* title) {
     e->title = _strdup(title ? title : "");
     e->live = 1;
     e->full = 0;
+    if (w32_window_count == 1 && aether_ui_window_file_drop_deliver(NULL)) DragAcceptFiles(hwnd, TRUE);
     return w32_window_count;  // 1-based
 }
 // The live window's handle, 0 for one that is not (Windows uses HWNDs again).
@@ -526,6 +537,12 @@ static void widget_hash_insert(HWND h, int handle) {
 
 static void mark_subtree_dead(HWND hwnd);
 static void w32_drain_graveyard(void);
+// The bar attached before any application exists, which is where a
+// window { } block runs: attach_menu_bar(0, bar) means "the application's",
+// as it does on GTK4 and AppKit, which have one application and ignore the
+// handle. Shown when the first application's window is made.
+static HMENU w32_pending_bar = NULL;
+
 static HWND w32_primary_app_hwnd(void);
 static void w32_split_paint_sash(HWND hwnd, const Widget* w, HDC hdc, COLORREF ground);
 static RECT w32_split_band(HWND hwnd, const Widget* w);
@@ -540,6 +557,9 @@ static COLORREF w32_system_ground(void);
 static void w32_field_frame(HWND hwnd);
 static void w32_draw_chevron(HDC hdc, const RECT* rc, COLORREF ink, int expanded);
 static void w32_retheme_tree(HWND top);
+static void apply_window_theme(HWND hwnd);
+static LRESULT CALLBACK w32_typo_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
+                                      UINT_PTR id, DWORD_PTR ref);
 static void w32_apply_theme_family(HWND hwnd, int family, int dark);
 // The window property naming a native control's theme family (see
 // w32_apply_theme_family).
@@ -556,6 +576,8 @@ static int w32_focus_cues = 0;
 static void w32_show_focus_cues(void);
 static int  w32_px(HWND hwnd, int at96);
 static UINT w32_dpi_for(HWND hwnd);
+static int w32_shutting_down = 0;
+static int w32_other_button(const MSG* m);
 static void w32_refont_tree(HWND top, UINT dpi);
 static void w32_make_layered(HWND h);
 static void w32_settle_owed_opacity(HWND top);
@@ -563,6 +585,7 @@ static void w32_forget_system_dark(void);
 static int  w32_own_visible(HWND hwnd);
 static void w32_request_layout(HWND stack_hwnd);
 static HWND w32_child_at(HWND parent, POINT at);
+static int w32_pinch_wheel(HWND under, WPARAM wp, POINT screen); /* fwd; on_pinch */
 static void w32_static_set_bitmap(HWND hwnd, HBITMAP bmp);
 static void w32_image_apply_fill(int handle);
 static void w32_image_release(int handle);
@@ -968,6 +991,14 @@ static int w32_text_spans_cross(const Widget* w) {
 // nested row spans its column's width, as on GTK) — only leaf widgets
 // shrink to their measured size for alignment.
 static void w32_note_layout(HWND hwnd, int w, int h);    // fwd (on_layout)
+// A scrollview's on_scroll is told from a message of its own: its place
+// changes inside a layout, and what hears it may ask for another.
+#define WM_AEUI_SCROLLED (WM_APP + 0x3A3)
+static void w32_scrolled_soon(Widget* sv) {
+    if (!sv->on_scrolled || sv->tell_due) return;
+    if (sv->scroll_y == sv->told_pos && sv->scroll_range == sv->told_range) return;
+    sv->tell_due = PostMessageW(sv->hwnd, WM_AEUI_SCROLLED, 0, 0) ? 1 : 0;
+}
 static void measure_widget_intrinsic(Widget* w, int* out_w, int* out_h);
 
 // A FLOOR, not a pin (#136): min_width/min_height raise what a widget
@@ -1014,6 +1045,7 @@ static int w32_fills_cross(int kind) {
 // CURRENT rect, which is 0 until laid out — so nested stacks never grew,
 // every descendant inherited zero heights, and driver geometry (and real
 // rendering) was flat. Bottom-up natural sizing is how GTK/AppKit behave.
+static int  w32_rich_height(Widget* w, int width); /* fwd; beside aether_ui_richtext_create */
 static int  w32_measure_grid_natural(HWND grid_hwnd, int* out_w, int* out_h); /* fwd; grids live below */
 static int  w32_grid_next_cell(HWND grid_hwnd, int* out_row, int* out_col);     /* fwd; grids live below */
 static void measure_stack_natural(Widget* sw, int* out_w, int* out_h) {
@@ -1263,6 +1295,11 @@ static void measure_widget_intrinsic(Widget* w, int* out_w, int* out_h) {
         int cur_h = r.bottom - r.top;
         // Ask the control for its natural size via GetTextExtentPoint where it
         // makes sense, else fall back to current size.
+        if (w->kind == WK_TEXT && w->rich) {
+            *out_w = w->pref_width;
+            *out_h = w->pref_height > 0 ? w->pref_height : w32_rich_height(w, w->pref_width);
+            return;
+        }
         if (w->kind == WK_TEXT || w->kind == WK_BUTTON) {
             HDC hdc = GetDC(w->hwnd);
             HFONT font = w->custom_font ? w->custom_font
@@ -1658,6 +1695,8 @@ static void stack_do_layout(HWND stack_hwnd) {
             sw->scroll_y = 0;
         }
         if (sw->scroll_y < 0) sw->scroll_y = 0;
+        sw->scroll_range = doc_h > avail_h ? doc_h - avail_h : 0;
+        w32_scrolled_soon(sw);
         memset(&si, 0, sizeof(si));
         si.cbSize = sizeof(si);
         si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
@@ -1666,7 +1705,7 @@ static void stack_do_layout(HWND stack_hwnd) {
         si.nPage = (UINT)(avail_h > 0 ? avail_h : 0);
         si.nPos = sw->scroll_y;
         SetScrollInfo(stack_hwnd, SB_VERT, &si, TRUE);
-        ShowScrollBar(stack_hwnd, SB_VERT, doc_h > avail_h);
+        ShowScrollBar(stack_hwnd, SB_VERT, doc_h > avail_h && !sw->scroll_no_bar);
         // The bar takes its width from the client area once shown, so the
         // document is laid out against the client as it is now.
         GetClientRect(stack_hwnd, &client);
@@ -2336,8 +2375,47 @@ static Widget* w32_scrollview_under(POINT screen) {
     return NULL;
 }
 
+int aether_ui_scrollview_pos_impl(int handle) {
+    Widget* w = widget_at(handle);
+    return w && w->kind == WK_SCROLLVIEW ? w->scroll_y : -1;
+}
+int aether_ui_scrollview_range_impl(int handle) {
+    Widget* w = widget_at(handle);
+    return w && w->kind == WK_SCROLLVIEW ? w->scroll_range : -1;
+}
+void aether_ui_scrollview_scroll_to_impl(int handle, int y) {
+    // Clamped in the layout it asks for, which measures the content afresh.
+    w32_scrollview_to(widget_at(handle), y);
+}
+void aether_ui_scrollview_bar_impl(int handle, int shown) {
+    Widget* w = widget_at(handle);
+    if (!w || w->kind != WK_SCROLLVIEW || w->scroll_no_bar == !shown) return;
+    w->scroll_no_bar = !shown;
+    stack_do_layout(w->hwnd);
+}
+void aether_ui_scrollview_on_scroll_impl(int handle, void* boxed) {
+    Widget* w = widget_at(handle);
+    AeClosure* c = (AeClosure*)boxed;
+    if (!w || w->kind != WK_SCROLLVIEW) { w32_release_box(&c); return; }
+    w32_release_box(&w->on_scrolled);
+    w->on_scrolled = c;
+    w->told_pos = w->told_range = -1;
+    w32_scrolled_soon(w);
+}
+
 static LRESULT CALLBACK stack_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+        case WM_AEUI_SCROLLED: {
+            Widget* sv = widget_at(handle_for_hwnd(hwnd));
+            if (!sv) return 0;
+            sv->tell_due = 0;
+            AeClosure* c = sv->on_scrolled;
+            if (!c || !c->fn || (sv->scroll_y == sv->told_pos && sv->scroll_range == sv->told_range)) return 0;
+            sv->told_pos = sv->scroll_y;
+            sv->told_range = sv->scroll_range;
+            ((void (*)(void*, intptr_t, intptr_t))c->fn)(c->env, sv->told_pos, sv->told_range);
+            return 0;
+        }
         case WM_NCHITTEST:
             if (w32_click_through(hwnd)) return HTTRANSPARENT;
             break;
@@ -2411,11 +2489,13 @@ static LRESULT CALLBACK stack_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             g_press_target = 0;
             int target = w32_click_target_at(hwnd, lp);
             Widget* t = widget_at(target);
-            if (t && t->on_double_click && t->on_double_click->fn) {
-                invoke_closure(t->on_double_click);
-                return 0;
-            }
-            return DefWindowProcW(hwnd, msg, wp, lp);
+            int heard = t && t->on_double_click && t->on_double_click->fn;
+            if (heard) invoke_closure(t->on_double_click);
+            // Still held, it may be a drag, soon after a click: the press of
+            // one all the same. After the closure, which may have opened a
+            // dialog and seen the button go up in it.
+            if (IsWindow(hwnd) && (GetKeyState(VK_LBUTTON) & 0x8000)) w32_drag_begin(hwnd, lp);
+            return heard ? 0 : DefWindowProcW(hwnd, msg, wp, lp);
         }
         case WM_MOUSEMOVE: {
             if (g_drag_target && hwnd == g_drag_hwnd) {
@@ -2629,6 +2709,10 @@ static LRESULT CALLBACK stack_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
                     w32_ta_sync(cw, 1);
                 } else if ((cw->kind == WK_TEXTFIELD || cw->kind == WK_SECUREFIELD
                             || cw->kind == WK_TEXTAREA) && code == EN_CHANGE) {
+                    // The hint comes with the last letter gone and goes with
+                    // the first; the control repaints only that letter.
+                    if (cw->placeholder_u8 && GetWindowTextLengthW(cw->hwnd) <= 1)
+                        InvalidateRect(cw->hwnd, NULL, TRUE);
                     // Nothing the app wrote itself, only what was typed.
                     if (w32_text_set_depth > 0) return 0;
                     w32_cache_text_from_window(cw);
@@ -3067,7 +3151,8 @@ static LRESULT CALLBACK app_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             // appearance callback, already on the UI thread.
             if (lp && wcscmp((const wchar_t*)lp, L"ImmersiveColorSet") == 0) {
                 w32_forget_system_dark();
-                aether_ui_appearance_invoke(aether_ui_dark_mode_check());
+                aether_ui_appearance_os_changed();
+                apply_window_theme(hwnd);
                 // Every default ground in the tree just changed colour,
                 // every field's edge with it, and every native control's
                 // theme (w32_retheme_tree).
@@ -3135,7 +3220,12 @@ static LRESULT CALLBACK app_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             w32_refont_tree(hwnd, HIWORD(wp));
             return 0;
         }
+        case WM_DROPFILES:
+            w32_files_dropped((HDROP)wp);
+            return 0;
         case WM_CLOSE:
+            // The driver's /shutdown is not a person's closing: no question.
+            if (!w32_shutting_down && !aether_ui_window_may_close(w32_window_id(hwnd))) return 0;
             DestroyWindow(hwnd);
             return 0;
         case WM_DESTROY:
@@ -3619,25 +3709,14 @@ static COLORREF w32_accent_color(void) {
     return RGB(0x00, 0x78, 0xD4);
 }
 
-// Apply immersive dark mode to a window if the system is in dark mode.
+// The title bar, dark or light with the rest (the system's, or the app's own
+// choice).
 static void apply_window_theme(HWND hwnd) {
-    BOOL dark = FALSE;
-    HKEY key;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER,
-        L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
-        0, KEY_READ, &key) == ERROR_SUCCESS) {
-        DWORD val = 0, sz = sizeof(val);
-        if (RegQueryValueExW(key, L"AppsUseLightTheme", NULL, NULL,
-            (LPBYTE)&val, &sz) == ERROR_SUCCESS) {
-            dark = (val == 0);
-        }
-        RegCloseKey(key);
-    }
-    if (dark) {
-        BOOL v = TRUE;
-        DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */,
-                              &v, sizeof(v));
-    }
+    BOOL v = aether_ui_dark_mode_check() ? TRUE : FALSE;
+    // A light window that never was dark needs nothing said.
+    if (!v && !GetPropW(hwnd, L"AeuiDarkTitle")) return;
+    SetPropW(hwnd, L"AeuiDarkTitle", (HANDLE)(intptr_t)1);
+    DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &v, sizeof(v));
 }
 
 // Defined further down with the shortcut registry they belong to; the message
@@ -3714,6 +3793,10 @@ void aether_ui_app_run_raw(int app_handle) {
 
     // Attach the menu bar (if one was registered via aether_ui_menu_bar_attach).
     // We defer this until here so the window exists.
+    if (!e->pending_menu && w32_pending_bar) {
+        e->pending_menu = w32_pending_bar;   // attached with no application yet
+        w32_pending_bar = NULL;
+    }
     if (e->pending_menu) {
         SetMenu(e->hwnd, e->pending_menu);
     }
@@ -3775,6 +3858,7 @@ void aether_ui_app_run_raw(int app_handle) {
             HWND under = WindowFromPoint(at);
             if (under && GetWindowThreadProcessId(under, NULL) == GetCurrentThreadId())
                 msg.hwnd = under;
+            if (msg.message == WM_MOUSEWHEEL && w32_pinch_wheel(msg.hwnd, msg.wParam, at)) continue;
         }
         if (w32_hover_used && (msg.message == WM_MOUSEMOVE || msg.message == WM_MOUSELEAVE))
             w32_hover_follow(msg.message == WM_MOUSEMOVE ? msg.hwnd : NULL);
@@ -3790,6 +3874,7 @@ void aether_ui_app_run_raw(int app_handle) {
         // typed into whatever has focus. This is the piece #47 was about, and
         // it deliberately reuses the registry the driver route already fires,
         // so a real key and POST /window/key end in the same closure.
+        if (w32_other_button(&msg)) continue;
         // A menu item's accelerator: the accelerator table turns the key
         // into the item's WM_COMMAND, as a click on it sends.
         if (w32_haccel && (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN)
@@ -3988,8 +4073,37 @@ int aether_ui_text_wrapped_create(const char* text, int wrap_width_px) {
     return handle;
 }
 
+// Half way down: the STATIC's own style for one line; several lines it cannot
+// place, so then the label draws itself (w32_typo_proc).
+static void w32_text_middle_style(Widget* w) {
+    if (!w->text_middle) return;
+    LONG_PTR st = GetWindowLongPtrW(w->hwnd, GWL_STYLE);
+    LONG_PTR want = w->text_wrap ? (st & ~SS_CENTERIMAGE) : (st | SS_CENTERIMAGE);
+    if (want != st) SetWindowLongPtrW(w->hwnd, GWL_STYLE, want);
+    if (w->text_wrap && !w->typo_subclassed && SetWindowSubclass(w->hwnd, w32_typo_proc, 9, 0))
+        w->typo_subclassed = 1;
+}
+
+void aether_ui_text_set_middle_impl(int handle) {
+    Widget* w = widget_at(handle);
+    if (!w || w->kind != WK_TEXT || !w->hwnd) return;
+    w->text_middle = 1;
+    w32_text_middle_style(w);
+    InvalidateRect(w->hwnd, NULL, TRUE);
+}
+
 void aether_ui_text_set_anchor(int handle, int anchor) {
     Widget* w = widget_at(handle);
+    if (w && w->kind == WK_BUTTON && w->hwnd) {
+        // The themed button places its words by its style; the styled painter
+        // reads the anchor.
+        w->text_anchor = anchor;
+        LONG_PTR bs = GetWindowLongPtrW(w->hwnd, GWL_STYLE) & ~(LONG_PTR)BS_CENTER;
+        bs |= anchor == 1 ? BS_CENTER : anchor == 2 ? BS_RIGHT : BS_LEFT;
+        SetWindowLongPtrW(w->hwnd, GWL_STYLE, bs);
+        InvalidateRect(w->hwnd, NULL, TRUE);
+        return;
+    }
     if (!w || w->kind != WK_TEXT || !w->hwnd) return;
     w->text_anchor = anchor;
     LONG_PTR st = GetWindowLongPtrW(w->hwnd, GWL_STYLE);
@@ -4039,6 +4153,7 @@ void aether_ui_text_set_lines(int handle, int lines) {
         else if (w->text_truncate == 3) st |= SS_ENDELLIPSIS;
     }
     SetWindowLongPtrW(w->hwnd, GWL_STYLE, st);
+    w32_text_middle_style(w);
     InvalidateRect(w->hwnd, NULL, TRUE);
 }
 
@@ -4048,7 +4163,7 @@ int aether_ui_text_get_truncate(int handle) {
 }
 int aether_ui_text_get_anchor(int handle) {
     Widget* w = widget_at(handle);
-    return (w && w->kind == WK_TEXT) ? w->text_anchor : 0;
+    return (w && (w->kind == WK_TEXT || w->kind == WK_BUTTON)) ? w->text_anchor : 0;
 }
 
 // A label sized to its first string kept that size: a status line that
@@ -4266,9 +4381,9 @@ static int w32_drag_paths_len = 0;
 // DoDragDrop runs its own message loop, so app code can execute while a drag
 // is in flight: a timer callback calling draggable(handle, other) frees the
 // registry's string, and a pointer into it would dangle inside GetData. One
-// copy avoids the whole question. MAX_PATH*4 covers a UTF-8 path comfortably.
-static char w32_drag_active_path[MAX_PATH * 4];
-static int  w32_drag_active = 0;
+// copy avoids the whole question. Several paths are one a line.
+static char* w32_drag_active = NULL;
+static HGLOBAL w32_hdrop_for(const char* joined);   // with the clipboard's files
 
 // --- IDropSource ---------------------------------------------------------
 static HRESULT STDMETHODCALLTYPE w32_ds_QueryInterface(IDropSource* self,
@@ -4306,29 +4421,6 @@ static IDropSourceVtbl w32_drop_source_vtbl = {
 static IDropSource w32_drop_source = { &w32_drop_source_vtbl };
 
 // --- IDataObject (CF_HDROP only) -----------------------------------------
-//
-// CF_HDROP is a DROPFILES header followed by a DOUBLE-null-terminated list of
-// wide paths. The second terminator is what tells the receiver the list ended;
-// omitting it is the classic way a drop arrives as one path plus garbage.
-static HGLOBAL w32_hdrop_for(const char* utf8_path) {
-    if (!utf8_path || !*utf8_path) return NULL;
-    wchar_t* wide = utf8_to_wide(utf8_path);
-    if (!wide) return NULL;
-    size_t chars = wcslen(wide) + 2;          // path NUL + list NUL
-    size_t bytes = sizeof(DROPFILES) + chars * sizeof(wchar_t);
-    HGLOBAL mem = GlobalAlloc(GHND, bytes);
-    if (!mem) return NULL;
-    DROPFILES* df = (DROPFILES*)GlobalLock(mem);
-    if (!df) { GlobalFree(mem); return NULL; }
-    df->pFiles = sizeof(DROPFILES);
-    df->fWide  = TRUE;
-    wchar_t* dst = (wchar_t*)((char*)df + sizeof(DROPFILES));
-    wcscpy(dst, wide);
-    dst[wcslen(wide) + 1] = L'\0';           // the list terminator
-    GlobalUnlock(mem);
-    return mem;
-}
-
 static HRESULT STDMETHODCALLTYPE w32_do_QueryInterface(IDataObject* self,
                                                        REFIID riid, void** out) {
     if (!out) return E_POINTER;
@@ -4352,7 +4444,7 @@ static HRESULT STDMETHODCALLTYPE w32_do_GetData(IDataObject* self,
     if (fmt->cfFormat != CF_HDROP || !(fmt->tymed & TYMED_HGLOBAL)) {
         return DV_E_FORMATETC;
     }
-    HGLOBAL mem = w32_drag_active ? w32_hdrop_for(w32_drag_active_path) : NULL;
+    HGLOBAL mem = w32_drag_active ? w32_hdrop_for(w32_drag_active) : NULL;
     if (!mem) return E_OUTOFMEMORY;
     memset(med, 0, sizeof(*med));
     med->tymed = TYMED_HGLOBAL;
@@ -4423,6 +4515,20 @@ static IDataObjectVtbl w32_data_object_vtbl = {
 };
 static IDataObject w32_data_object = { &w32_data_object_vtbl };
 
+// Synchronous: returns on drop or cancel, which is what makes the static
+// singletons above safe.
+static int w32_drag_out(const char* joined) {
+    if (w32_drag_active) return 0;
+    w32_drag_active = _strdup(joined);
+    if (!w32_drag_active) return 0;
+    OleInitialize(NULL);
+    DWORD effect = 0;
+    HRESULT hr = DoDragDrop(&w32_data_object, &w32_drop_source, DROPEFFECT_COPY, &effect);
+    free(w32_drag_active);
+    w32_drag_active = NULL;
+    return hr == DRAGDROP_S_DROP || hr == DRAGDROP_S_CANCEL;
+}
+
 // The gesture. A drag starts on a mouse MOVE with the button held, not on the
 // press: starting on the press would swallow ordinary clicks on the widget,
 // so a draggable row could never simply be clicked.
@@ -4447,15 +4553,7 @@ static LRESULT CALLBACK w32_drag_src_proc(HWND hwnd, UINT msg, WPARAM wp,
         const char* path = aether_ui_widget_drag_payload_impl(handle);
         if (path && *path) {
             pressed_handle = 0;   // one drag per press
-            snprintf(w32_drag_active_path, sizeof(w32_drag_active_path),
-                     "%s", path);
-            w32_drag_active = 1;
-            DWORD effect = 0;
-            // Synchronous: returns on drop or cancel, which is what makes the
-            // static singletons above safe.
-            DoDragDrop(&w32_data_object, &w32_drop_source,
-                       DROPEFFECT_COPY, &effect);
-            w32_drag_active = 0;
+            w32_drag_out(path);
             return 0;
         }
     }
@@ -4497,8 +4595,8 @@ const char* aether_ui_widget_drag_payload_impl(int handle) {
 void aether_ui_window_on_file_drop_impl(void* boxed_closure) {
     w32_file_drop_closure = (AeClosure*)boxed_closure;
     // Window 1 is the primary in the multi-window registry. A handler set
-    // before the window exists still takes effect: app_create calls this
-    // again once there is an HWND to accept drops on.
+    // before the window exists still takes effect: w32_window_register
+    // accepts drops for it then.
     if (w32_window_count > 0 && w32_windows[0].hwnd) {
         DragAcceptFiles(w32_windows[0].hwnd, TRUE);
     }
@@ -4787,7 +4885,10 @@ int aether_ui_button_create_plain(const char* label) {
     if (!h) return 0;
     SendMessageW(h, WM_SETFONT, (WPARAM)w32_ui_font(h), TRUE);
     w32_system_dark_control(h);
-    return register_widget_typed(h, WK_BUTTON);
+    int handle = register_widget_typed(h, WK_BUTTON);
+    Widget* w = widget_at(handle);
+    if (w) w->text_anchor = 1;
+    return handle;
 }
 
 int aether_ui_button_create(const char* label, void* boxed_closure) {
@@ -5008,11 +5109,9 @@ int aether_ui_textfield_create(const char* placeholder, void* boxed_closure) {
     SendMessageW(h, WM_SETFONT, (WPARAM)w32_ui_font(h), TRUE);
     w32_system_dark_edit(h);
     w32_field_frame(h);
-    // Windows has no native placeholder on EDIT — use EM_SETCUEBANNER (comctl32 6+)
-    if (placeholder && *placeholder) {
-        SendMessageW(h, 0x1501 /* EM_SETCUEBANNER */, TRUE,
-                     (LPARAM)utf8_to_wide(placeholder));
-    }
+    // The hint is drawn over the empty field from placeholder_u8
+    // (w32_field_paint_hint). EM_SETCUEBANNER's is the system's one grey,
+    // which on a dark field was dark on dark.
     int handle = register_widget_typed(h, WK_TEXTFIELD);
     if (placeholder && *placeholder) {
         Widget* pw = widget_at(handle);
@@ -5035,9 +5134,6 @@ int aether_ui_securefield_create(const char* placeholder, void* boxed_closure) {
     // the client edge, which neither theme touches: w32_field_frame does.
     w32_system_dark_control(h);
     w32_field_frame(h);
-    if (placeholder && *placeholder) {
-        SendMessageW(h, 0x1501, TRUE, (LPARAM)utf8_to_wide(placeholder));
-    }
     int handle = register_widget_typed(h, WK_SECUREFIELD);
     if (placeholder && *placeholder) {
         Widget* pw = widget_at(handle);
@@ -5253,6 +5349,25 @@ static void w32_accel_table_rebuild(void);   // fwd (menu_clear)
 // turns a right click (or the menu key) into WM_CONTEXTMENU for its parent,
 // which stack_wnd_proc walks up from the control under the pointer.
 static void aeui_secondary_attach(int handle) { (void)handle; }
+static void aeui_middle_attach(int handle) { (void)handle; }
+
+// A middle click, or a mouse's back or forward button, seen in the message
+// loop: a control may keep its own mouse messages. 1 if something took it.
+static int w32_other_button(const MSG* m) {
+    if (m->message == WM_XBUTTONUP)
+        return aether_ui_window_nav(w32_window_id(GetAncestor(m->hwnd, GA_ROOT)),
+                                    HIWORD(m->wParam) == XBUTTON2 ? 1 : -1);
+    if (m->message != WM_MBUTTONUP) return 0;
+    for (HWND h = m->hwnd; h; h = GetParent(h)) {
+        int id = handle_for_hwnd(h);
+        if (!id || !aeui_middle_of(id)) continue;
+        POINT pt = { GET_X_LPARAM(m->lParam), GET_Y_LPARAM(m->lParam) };
+        MapWindowPoints(m->hwnd, h, &pt, 1);
+        aeui_middle_fire(id, (double)pt.x, (double)pt.y);
+        return 1;
+    }
+    return 0;
+}
 
 // Scrollbar -- a windowing slider: the SCROLLBAR control, its range in
 // AEUI_SB_UNITS so a fractional range keeps its precision, its thumb
@@ -6241,7 +6356,7 @@ int aether_ui_textarea_create(const char* placeholder, void* boxed_closure) {
     w32_field_frame(h);
     // No cue banner: EM_SETCUEBANNER is single-line only. The hint is
     // drawn by the field painter while the text is empty
-    // (w32_textarea_paint_hint), from placeholder_u8.
+    // (w32_field_paint_hint), from placeholder_u8.
     int handle = register_widget_typed(h, WK_TEXTAREA);
     if (placeholder && *placeholder) {
         Widget* pw = widget_at(handle);
@@ -6267,6 +6382,170 @@ int aether_ui_textarea_create(const char* placeholder, void* boxed_closure) {
     SendMessageW(h, EM_SETEVENTMASK, 0, ENM_CHANGE);
     SetWindowSubclass(h, w32_ta_proc, 7, (DWORD_PTR)handle);
     return handle;
+}
+
+/* A richtext is a RichEdit too: read only, no frame, no scrolling, as tall as
+   its lines come out at the width it wraps at. */
+static int w32_rich_height(Widget* w, int width) {
+    HDC dc = GetDC(w->hwnd);
+    int dpi = GetDeviceCaps(dc, LOGPIXELSX);
+    FORMATRANGE fr;
+    memset(&fr, 0, sizeof(fr));
+    fr.hdc = fr.hdcTarget = dc;
+    fr.rc.right = MulDiv(width, 1440, dpi);
+    fr.rc.bottom = 0x7FFFFFF;
+    fr.rcPage = fr.rc;
+    fr.chrg.cpMax = -1;
+    SendMessageW(w->hwnd, EM_FORMATRANGE, FALSE, (LPARAM)&fr);
+    SendMessageW(w->hwnd, EM_FORMATRANGE, FALSE, 0);
+    ReleaseDC(w->hwnd, dc);
+    return MulDiv(fr.rc.bottom, dpi, 1440) + 2;
+}
+
+// The span with a link at a point of the control, or -1.
+static int w32_rich_link_at(int handle, HWND hwnd, int x, int y) {
+    POINTL p = { x, y }, at, next;
+    LONG c = (LONG)SendMessageW(hwnd, EM_CHARFROMPOS, 0, (LPARAM)&p);
+    SendMessageW(hwnd, EM_POSFROMCHAR, (WPARAM)&at, c);
+    // It answers with the nearest: past a line's end there is nothing.
+    SendMessageW(hwnd, EM_POSFROMCHAR, (WPARAM)&next, c + 1);
+    if (x < at.x && c > 0) { c--; next = at; SendMessageW(hwnd, EM_POSFROMCHAR, (WPARAM)&at, c); }
+    if (x < at.x || (next.y == at.y ? x > next.x : x > at.x + 12)) return -1;
+    LONG from = 0;
+    for (int i = 0; i < aether_ui_richtext_count(handle); i++) {
+        from += MultiByteToWideChar(CP_UTF8, 0, aether_ui_richtext_text(handle, i), -1, NULL, 0) - 1;
+        if (c < from) return aether_ui_richtext_link(handle, i)[0] ? i : -1;
+    }
+    return -1;
+}
+
+static void w32_rich_colors(Widget* w, COLORREF* ground, COLORREF* ink) {
+    if (w->bg.has_value) *ground = w->bg.color;
+    else if (!w32_ground_behind(w->hwnd, ground)) *ground = w32_system_ground();
+    *ink = w->fg.has_value ? w->fg.color : w32_legible_text(*ground);
+}
+
+static LRESULT CALLBACK w32_rich_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
+                                      UINT_PTR id, DWORD_PTR ref) {
+    int handle = (int)ref;
+    switch (msg) {
+        case WM_NCDESTROY:
+            RemoveWindowSubclass(hwnd, w32_rich_proc, id);
+            break;
+        case WM_PAINT: {
+            Widget* w = widget_at(handle);
+            COLORREF ground, ink;
+            if (w) {
+                w32_rich_colors(w, &ground, &ink);
+                if (ground != w->rich_ground || ink != w->rich_ink) aether_ui_richtext_render_impl(handle);
+            }
+            break;
+        }
+        case WM_SETFONT: {
+            LRESULT r = DefSubclassProc(hwnd, msg, wp, lp);
+            aether_ui_richtext_render_impl(handle);
+            return r;
+        }
+        case WM_SETFOCUS: {
+            LRESULT r = DefSubclassProc(hwnd, msg, wp, lp);
+            HideCaret(hwnd);
+            return r;
+        }
+        case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL:
+            return SendMessageW(GetParent(hwnd), msg, wp, lp);
+        case WM_SETCURSOR: {
+            POINT p;
+            GetCursorPos(&p);
+            ScreenToClient(hwnd, &p);
+            if (LOWORD(lp) == HTCLIENT && w32_rich_link_at(handle, hwnd, p.x, p.y) >= 0) {
+                SetCursor(LoadCursorW(NULL, (LPCWSTR)IDC_HAND));
+                return TRUE;
+            }
+            break;
+        }
+        case WM_LBUTTONUP: {
+            LRESULT r = DefSubclassProc(hwnd, msg, wp, lp);
+            CHARRANGE sel;
+            SendMessageW(hwnd, EM_EXGETSEL, 0, (LPARAM)&sel);
+            // Words dragged over are being selected, not followed.
+            int link = sel.cpMin == sel.cpMax ? w32_rich_link_at(handle, hwnd, GET_X_LPARAM(lp), GET_Y_LPARAM(lp)) : -1;
+            if (link >= 0) aether_ui_richtext_follow(handle, link);
+            return r;
+        }
+    }
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
+int aether_ui_richtext_create(int wrap_px) {
+    ensure_win_init();
+    const wchar_t* cls = w32_richedit_class();
+    if (!cls) return aether_ui_text_wrapped_create("", wrap_px);
+    HWND h = CreateWindowExW(0, cls, L"", WS_CHILD | WS_VISIBLE | ES_LEFT | ES_MULTILINE | ES_READONLY,
+                             0, 0, 0, 0, widget_holder, NULL, GetModuleHandleW(NULL), NULL);
+    if (!h) return 0;
+    SendMessageW(h, WM_SETFONT, (WPARAM)w32_ui_font(h), TRUE);
+    SendMessageW(h, EM_SETTARGETDEVICE, 0, 0);
+    int handle = register_widget_typed(h, WK_TEXT);
+    Widget* w = widget_at(handle);
+    if (!w) return handle;
+    w->rich = 1;
+    w->text_wrap = 1;
+    w->pref_width = wrap_px;
+    SetWindowSubclass(h, w32_rich_proc, 21, (DWORD_PTR)handle);
+    return handle;
+}
+
+void aether_ui_richtext_render_impl(int handle) {
+    Widget* w = widget_at(handle);
+    if (!w || w->kind != WK_TEXT || !w->hwnd) return;
+    size_t len = 1;
+    int n = aether_ui_richtext_count(handle);
+    for (int i = 0; i < n; i++) len += strlen(aether_ui_richtext_text(handle, i));
+    char* all = (char*)calloc(len, 1);
+    if (!all) return;
+    for (int i = 0; i < n; i++) strcat(all, aether_ui_richtext_text(handle, i));
+    if (!w->rich) { w32_set_text(w, all); free(all); return; }   // no RichEdit: the words
+    w32_cache_text(w, all);
+    free(all);
+    HWND h = w->hwnd;
+    w32_rich_colors(w, &w->rich_ground, &w->rich_ink);
+    SendMessageW(h, WM_SETREDRAW, FALSE, 0);
+    SendMessageW(h, EM_SETBKGNDCOLOR, 0, (LPARAM)w->rich_ground);
+    SETTEXTEX st = { ST_DEFAULT, 1200 };
+    SendMessageW(h, EM_SETTEXTEX, (WPARAM)&st, (LPARAM)L"");
+    CHARFORMAT2W plain;
+    memset(&plain, 0, sizeof(plain));
+    plain.cbSize = sizeof(plain);
+    SendMessageW(h, EM_GETCHARFORMAT, SCF_DEFAULT, (LPARAM)&plain);
+    for (int i = 0; i < n; i++) {
+        int style = aether_ui_richtext_style(handle, i), rgb = aether_ui_richtext_rgb(handle, i);
+        int link = aether_ui_richtext_link(handle, i)[0] != 0;
+        CHARFORMAT2W cf = plain;
+        cf.cbSize = sizeof(cf);
+        cf.dwMask = CFM_BOLD | CFM_ITALIC | CFM_STRIKEOUT | CFM_UNDERLINE | CFM_COLOR | CFM_FACE | CFM_SIZE;
+        cf.dwEffects &= ~(DWORD)CFE_AUTOCOLOR;
+        if (style & AETHER_UI_SPAN_BOLD) cf.dwEffects |= CFE_BOLD;
+        if (style & AETHER_UI_SPAN_ITALIC) cf.dwEffects |= CFE_ITALIC;
+        if (style & AETHER_UI_SPAN_STRUCK) cf.dwEffects |= CFE_STRIKEOUT;
+        if (link || (style & AETHER_UI_SPAN_UNDER)) cf.dwEffects |= CFE_UNDERLINE;
+        if (style & AETHER_UI_SPAN_MONO) wcscpy(cf.szFaceName, L"Consolas");
+        int dark = GetRValue(w->rich_ground) + GetGValue(w->rich_ground) + GetBValue(w->rich_ground) < 384;
+        cf.crTextColor = rgb >= 0 ? RGB((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255)
+                       : link ? (dark ? RGB(0x60, 0xCD, 0xFF) : RGB(0x00, 0x5F, 0xB8)) : w->rich_ink;
+        LONG units = 0;
+        wchar_t* t = w32_wide_heap(aether_ui_richtext_text(handle, i), &units);
+        if (!t) continue;
+        CHARRANGE end = { 0x7FFFFFFE, 0x7FFFFFFE };
+        SendMessageW(h, EM_EXSETSEL, 0, (LPARAM)&end);
+        SendMessageW(h, EM_SETCHARFORMAT, SCF_SELECTION, (LPARAM)&cf);
+        SendMessageW(h, EM_REPLACESEL, FALSE, (LPARAM)t);
+        free(t);
+    }
+    CHARRANGE top = { 0, 0 };
+    SendMessageW(h, EM_EXSETSEL, 0, (LPARAM)&top);
+    SendMessageW(h, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(h, NULL, TRUE);
+    w32_refit_text(w);
 }
 
 static void w32_ta_set_text(Widget* w, const char* text) {
@@ -7065,6 +7344,62 @@ int aether_ui_tabs_count(int tabs_handle) {
 void aether_ui_tabs_select(int tabs_handle, int index) {
     tabs_do_select(tabs_state_for_handle(tabs_handle), index, 1);
 }
+void aether_ui_tabs_remove(int tabs_handle, int index) {
+    TabsState* ts = tabs_state_for_handle(tabs_handle);
+    if (!ts || index < 0 || index >= ts->page_count) return;
+    int btn = ts->btn_handles[index], page = ts->page_handles[index];
+    int header = ts->header_handle, content = ts->content_handle;
+    int now = ts->selected;
+    for (int p = index + 1; p < ts->page_count; p++) {
+        ts->btn_handles[p - 1] = ts->btn_handles[p];
+        ts->page_handles[p - 1] = ts->page_handles[p];
+    }
+    ts->page_count--;
+    if (now > index || now >= ts->page_count) now--;
+    if (now < 0) now = 0;
+    ts->selected = now;
+    if (ts->page_count) tabs_do_select(ts, now, 0);   // shown before the other goes
+    aether_ui_remove_child_impl(header, btn);
+    aether_ui_remove_child_impl(content, page);
+}
+
+void aether_ui_tabs_move(int tabs_handle, int from, int to) {
+    TabsState* ts = tabs_state_for_handle(tabs_handle);
+    if (!ts || from == to || from < 0 || to < 0 || from >= ts->page_count || to >= ts->page_count) return;
+    int btn = ts->btn_handles[from], page = ts->page_handles[from];
+    int showing = ts->page_handles[ts->selected];
+    int step = from < to ? 1 : -1;
+    for (int p = from; p != to; p += step) {
+        ts->btn_handles[p] = ts->btn_handles[p + step];
+        ts->page_handles[p] = ts->page_handles[p + step];
+    }
+    ts->btn_handles[to] = btn;
+    ts->page_handles[to] = page;
+    // A stack lays its children out in their Z-order, first on top.
+    for (int p = 0; p < ts->page_count; p++) {
+        if (ts->page_handles[p] == showing) ts->selected = p;
+        Widget* bw = widget_at(ts->btn_handles[p]);
+        if (bw && bw->hwnd)
+            SetWindowPos(bw->hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+    Widget* header = widget_at(ts->header_handle);
+    if (header) w32_request_layout(header->hwnd);
+}
+
+void aether_ui_tabs_set_title(int tabs_handle, int index, const char* title) {
+    TabsState* ts = tabs_state_for_handle(tabs_handle);
+    if (!ts || index < 0 || index >= ts->page_count) return;
+    aether_ui_button_set_label(ts->btn_handles[index], title ? title : "");
+    Widget* header = widget_at(ts->header_handle);
+    if (header) w32_request_layout(header->hwnd);
+}
+
+const char* aether_ui_tabs_title(int tabs_handle, int index) {
+    TabsState* ts = tabs_state_for_handle(tabs_handle);
+    Widget* bw = ts && index >= 0 && index < ts->page_count ? widget_at(ts->btn_handles[index]) : NULL;
+    return bw && bw->text_cache ? bw->text_cache : "";
+}
+
 void aether_ui_tabs_set_on_change(int tabs_handle, void* boxed_closure) {
     TabsState* ts = tabs_state_for_handle(tabs_handle);
     if (ts) ts->on_change = (AeClosure*)boxed_closure;
@@ -7548,12 +7883,33 @@ static void w32_typo_paint(HWND hwnd, Widget* w, const AeuiTypo* t, HDC hdc) {
         // The line's box: the label's font's height; a STATIC puts it at the top.
         int lh = line_h > 0 ? (int)line_h : ts.cy;
         if (lh < ts.cy) lh = ts.cy;
-        int ly = t->valign == 2 ? (bh - lh) / 2 : t->valign == 3 ? bh - lh : 0;
+        // Wrapped, or cut with "…", as the STATIC would have (text_wrap,
+        // text_truncate): DrawText's work.
+        UINT fmt = DT_NOPREFIX | (w->text_anchor == 1 ? DT_CENTER : w->text_anchor == 2 ? DT_RIGHT : DT_LEFT);
+        int by_rect = w->text_wrap || (w->text_truncate && ts.cx > room);
+        RECT tr = { ind, 0, bw, bh };
+        if (w->text_wrap) {
+            fmt |= DT_WORDBREAK;
+            RECT cr = tr;
+            DrawTextW(hdc, text, n, &cr, fmt | DT_CALCRECT);
+            lh = cr.bottom - cr.top;
+        } else {
+            fmt |= DT_SINGLELINE | (w->text_truncate == 2 ? DT_PATH_ELLIPSIS : DT_END_ELLIPSIS);
+        }
+        int place = t->valign ? t->valign : w->text_middle ? 2 : 1;
+        int ly = place == 2 ? (bh - lh) / 2 : place == 3 ? bh - lh : 0;
+        if (ly < 0 && w->text_wrap) ly = 0;   // more lines than fit: the first ones
         // A superscript at the top of the line; a subscript at its foot, a
         // fifth of the line below it, as the other backends drop it.
         int y = t->script == 2 ? ly + lh - ts.cy + lh / 5 : t->script == 1 ? ly : ly + (lh - ts.cy) / 2;
-        TextOutW(hdc, x, y, text, n);
-        if (t->underline == 2 && n > 0) {
+        if (by_rect) {
+            tr.top = w->text_wrap ? ly : y;
+            if (tr.right > tr.left) DrawTextW(hdc, text, n, &tr, fmt);
+            if (!w->text_wrap) { x = ind; ts.cx = room; }   // what the lines below go under
+        } else {
+            TextOutW(hdc, x, y, text, n);
+        }
+        if (t->underline == 2 && n > 0 && !w->text_wrap) {
             TEXTMETRICW tm;
             GetTextMetricsW(hdc, &tm);
             int u = w32_px(hwnd, 1);
@@ -7582,8 +7938,11 @@ static LRESULT CALLBACK w32_typo_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
     if (msg != WM_PAINT && msg != WM_PRINTCLIENT) return DefSubclassProc(hwnd, msg, wp, lp);
     int h = handle_for_hwnd(hwnd);
     Widget* w = widget_at(h);
-    AeuiTypo* t = aeui_typo_of(h);
-    if (!w || !t || (t->underline == 0 && t->script == 0 && t->valign == 0 && t->indent == 0 && t->rotation == 0.0))
+    static const AeuiTypo plain;
+    const AeuiTypo* t = aeui_typo_of(h);
+    if (!t) t = &plain;
+    if (!w || (!(w->text_middle && w->text_wrap) && t->underline == 0 && t->script == 0
+               && t->valign == 0 && t->indent == 0 && t->rotation == 0.0))
         return DefSubclassProc(hwnd, msg, wp, lp);
     if (msg == WM_PRINTCLIENT) { w32_typo_paint(hwnd, w, t, (HDC)wp); return 0; }
     PAINTSTRUCT ps;
@@ -7826,14 +8185,12 @@ static void w32_field_paint_edge(HWND hwnd, Widget* w, HDC hdc) {
     }
 }
 
-// A text area's hint, drawn while it holds no text: where the first line
+// A field's hint, drawn while it holds no text: where the first line
 // of typing will go (the control's formatting rectangle), in its font,
-// halfway between the ground and the ink -- the grey the cue banner on a
-// single-line field wears. EM_SETCUEBANNER is single-line only; on a
-// multi-line edit it is accepted and shows nothing, so the hint the other
-// backends draw themselves (GTK4 an overlay label, AppKit in drawRect:)
-// is drawn here too, after the control's own paint.
-static void w32_textarea_paint_hint(HWND hwnd, const Widget* w, HDC hdc) {
+// halfway between the ground and the ink, so it can be read on any ground a
+// sheet or a dark appearance gives. Not EM_SETCUEBANNER: that shows nothing on
+// a multi-line edit, and one grey whatever the ground on the others.
+static void w32_field_paint_hint(HWND hwnd, const Widget* w, HDC hdc) {
     if (!w->placeholder_u8 || !*w->placeholder_u8) return;
     if (GetWindowTextLengthW(hwnd) != 0) return;
     RECT fr;
@@ -7850,7 +8207,8 @@ static void w32_textarea_paint_hint(HWND hwnd, const Widget* w, HDC hdc) {
     HGDIOBJ old = SelectObject(hdc, font ? font : w32_ui_font(hwnd));
     SetBkMode(hdc, TRANSPARENT);
     SetTextColor(hdc, hint);
-    DrawTextW(hdc, text, -1, &fr, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
+    DrawTextW(hdc, text, -1, &fr, DT_LEFT | DT_TOP | DT_NOPREFIX
+        | (w->kind == WK_TEXTAREA ? DT_WORDBREAK : DT_SINGLELINE | DT_END_ELLIPSIS));
     SelectObject(hdc, old);
 }
 
@@ -7860,14 +8218,13 @@ static LRESULT CALLBACK styled_field_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
     if (msg == WM_PAINT || msg == WM_PRINTCLIENT) {
         LRESULT r = DefSubclassProc(hwnd, msg, wp, lp);
         Widget* w = widget_at(handle_for_hwnd(hwnd));
-        if (w && w->kind == WK_TEXTAREA && w->placeholder_u8
-            && GetWindowTextLengthW(hwnd) == 0) {
+        if (w && w->placeholder_u8 && GetWindowTextLengthW(hwnd) == 0) {
             int printing = (msg == WM_PRINTCLIENT);
             HDC hdc = printing ? (HDC)wp : GetDC(hwnd);
             // The caret sits where the hint starts; drawn over, it would
             // leave its inverse behind on its next blink.
             if (!printing) HideCaret(hwnd);
-            w32_textarea_paint_hint(hwnd, w, hdc);
+            w32_field_paint_hint(hwnd, w, hdc);
             if (!printing) { ShowCaret(hwnd); ReleaseDC(hwnd, hdc); }
         }
         return r;
@@ -8110,8 +8467,13 @@ static LRESULT CALLBACK styled_btn_proc(HWND hwnd, UINT msg, WPARAM wp,
                 // Legible on whatever the face is: white on a green Submit,
                 // dark on a light chip, light on the dark theme's face.
                 SetTextColor(hdc, w->fg.has_value ? w->fg.color : w32_legible_text(bg));
-                DrawTextW(hdc, text, tlen, &rc,
-                          DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                RECT tr = rc;
+                UINT across = DT_CENTER;
+                if (w->kind == WK_BUTTON && w->text_anchor != 1) {
+                    InflateRect(&tr, -w32_px(hwnd, 6), 0);
+                    across = w->text_anchor == 2 ? DT_RIGHT : DT_LEFT;
+                }
+                DrawTextW(hdc, text, tlen, &tr, across | DT_VCENTER | DT_SINGLELINE);
                 if (oldf) SelectObject(hdc, oldf);
             }
             if (w->tab_active) {
@@ -8999,15 +9361,77 @@ static int w32_drag_track(HWND hwnd, POINT screen, int phase) {
     return 1;
 }
 
+// From on_drag's closure: OLE takes the mouse, so ours ends first (phase 2),
+// and this returns once the files are dropped or the drag is given up.
+int aether_ui_drag_files_impl(const char* joined) {
+    if (!g_drag_target || !(GetKeyState(VK_LBUTTON) & 0x8000)) return 0;
+    POINT s;
+    GetCursorPos(&s);
+    w32_drag_track(g_drag_hwnd, s, 2);
+    return w32_drag_out(joined);
+}
+
+// on_pinch. A touchpad's pinch comes as the wheel with Ctrl, as a mouse's own
+// Ctrl and wheel does (w32_pinch_wheel, from the message loop, before what
+// scrolls); a touch screen's comes as WM_GESTURE.
+static int w32_pinch_at(HWND under, POINT screen, double by) {
+    for (HWND h = under; h; h = GetAncestor(h, GA_PARENT)) {
+        int handle = handle_for_hwnd(h);
+        if (handle < 1 || !aether_ui_pinch_wants(handle)) continue;
+        ScreenToClient(h, &screen);
+        return aether_ui_pinch_tell(handle, by, screen.x, screen.y);
+    }
+    return 0;
+}
+
+static int w32_pinch_wheel(HWND under, WPARAM wp, POINT screen) {
+    if (!under || !(GET_KEYSTATE_WPARAM(wp) & MK_CONTROL)) return 0;
+    // A label or a stack is not the window hit: down to the deepest first.
+    POINT local = screen;
+    ScreenToClient(under, &local);
+    for (HWND child; (child = w32_child_at(under, local)) != NULL; under = child)
+        MapWindowPoints(under, child, &local, 1);
+    return w32_pinch_at(under, screen, pow(1.1, (double)GET_WHEEL_DELTA_WPARAM(wp) / WHEEL_DELTA));
+}
+
+static LRESULT CALLBACK w32_pinch_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
+                                       UINT_PTR id, DWORD_PTR ref) {
+    static ULONGLONG last = 0;
+    if (msg == WM_NCDESTROY) RemoveWindowSubclass(hwnd, w32_pinch_proc, id);
+    if (msg == WM_GESTURE) {
+        GESTUREINFO gi;
+        memset(&gi, 0, sizeof(gi));
+        gi.cbSize = sizeof(gi);
+        if (GetGestureInfo((HGESTUREINFO)lp, &gi) && gi.dwID == GID_ZOOM) {
+            ULONGLONG now = gi.ullArguments;   // how far apart the fingers are
+            if (!(gi.dwFlags & GF_BEGIN) && last > 0 && now > 0) {
+                POINT at = { gi.ptsLocation.x, gi.ptsLocation.y };
+                ScreenToClient(hwnd, &at);
+                aether_ui_pinch_tell((int)ref, (double)now / (double)last, at.x, at.y);
+            }
+            last = now;
+            CloseGestureInfoHandle((HGESTUREINFO)lp);
+            return 0;
+        }
+    }
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
+void aether_ui_pinch_arm_impl(int handle) {
+    Widget* w = widget_at(handle);
+    if (w && w->hwnd) SetWindowSubclass(w->hwnd, w32_pinch_proc, 22, (DWORD_PTR)handle);
+}
+
 // A control that takes its own mouse (a button, a field): the same drag,
 // tracked on the control's window.
 static LRESULT CALLBACK w32_wdrag_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
                                        UINT_PTR id, DWORD_PTR ref) {
     (void)id; (void)ref;
     switch (msg) {
-        case WM_LBUTTONDOWN: {
+        case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: {   // a second, soon after a click
             LRESULT r = DefSubclassProc(hwnd, msg, wp, lp);
-            if (!g_drag_target) w32_drag_begin(hwnd, lp);
+            if (!g_drag_target && (msg == WM_LBUTTONDOWN || (IsWindow(hwnd) && (GetKeyState(VK_LBUTTON) & 0x8000))))
+                w32_drag_begin(hwnd, lp);
             return r;
         }
         case WM_MOUSEMOVE:
@@ -9750,6 +10174,137 @@ char* aether_ui_clipboard_read_impl(void) {
     }
     CloseClipboard();
     return out ? out : _strdup("");
+}
+
+// The files, as Explorer's Copy leaves them (CF_HDROP): a DROPFILES, then the
+// full paths, each with its NUL, and one more NUL to end the list.
+static HGLOBAL w32_hdrop_for(const char* joined) {
+    HGLOBAL mem = NULL;
+    size_t used = 0;   // wide characters, the last NUL left out
+    for (const char* p = joined; *p; ) {
+        size_t n = strcspn(p, "\n");
+        char* one = (char*)calloc(1, n + 1);
+        if (!one) break;
+        memcpy(one, p, n);
+        wchar_t full[4096];
+        DWORD len = n ? GetFullPathNameW(utf8_to_wide(one), 4096, full, NULL) : 0;
+        free(one);
+        p += n + (p[n] == '\n');
+        if (len == 0 || len >= 4096) continue;
+        size_t bytes = sizeof(DROPFILES) + (used + len + 2) * sizeof(wchar_t);
+        HGLOBAL grown = mem ? GlobalReAlloc(mem, bytes, GMEM_MOVEABLE | GMEM_ZEROINIT) : GlobalAlloc(GHND, bytes);
+        if (!grown) break;
+        mem = grown;
+        DROPFILES* df = (DROPFILES*)GlobalLock(mem);
+        df->pFiles = sizeof(DROPFILES);
+        df->fWide = TRUE;
+        wchar_t* list = (wchar_t*)((char*)df + sizeof(DROPFILES));
+        memcpy(list + used, full, (len + 1) * sizeof(wchar_t));
+        used += len + 1;
+        list[used] = 0;
+        GlobalUnlock(mem);
+    }
+    return mem;
+}
+
+// Explorer's own mark on them: a DWORD drop effect, move for a Cut.
+static UINT w32_drop_effect_format(void) { return RegisterClipboardFormatW(L"Preferred DropEffect"); }
+
+int aether_ui_clipboard_write_files_impl(const char* joined, int cut) {
+    HGLOBAL mem = w32_hdrop_for(joined);
+    if (!mem) return 0;
+    HGLOBAL how = GlobalAlloc(GHND, sizeof(DWORD));
+    if (how) {
+        DWORD* d = (DWORD*)GlobalLock(how);
+        *d = cut ? DROPEFFECT_MOVE : DROPEFFECT_COPY;
+        GlobalUnlock(how);
+    }
+    int open = 0, taken = 0;
+    for (int i = 0; i < 10 && !(open = OpenClipboard(NULL)); i++) Sleep(10);
+    if (open) {
+        EmptyClipboard();
+        taken = SetClipboardData(CF_HDROP, mem) != NULL;
+        if (taken && how && SetClipboardData(w32_drop_effect_format(), how)) how = NULL;   // the clipboard's now
+        CloseClipboard();
+    }
+    if (!taken) GlobalFree(mem);
+    if (how) GlobalFree(how);
+    return taken;
+}
+
+int aether_ui_clipboard_files_cut_impl(void) {
+    int cut = 0;
+    if (!IsClipboardFormatAvailable(CF_HDROP) || !OpenClipboard(NULL)) return 0;
+    HANDLE how = GetClipboardData(w32_drop_effect_format());
+    if (how && GlobalSize(how) >= sizeof(DWORD)) {
+        DWORD* d = (DWORD*)GlobalLock(how);
+        if (d) { cut = (*d & DROPEFFECT_MOVE) && !(*d & DROPEFFECT_COPY); GlobalUnlock(how); }
+    }
+    CloseClipboard();
+    return cut;
+}
+
+// The files a CF_HDROP names, one a line. A newline cannot be in a name here.
+static char* w32_drop_paths(HDROP drop) {
+    char* out = _strdup("");
+    UINT n = drop ? DragQueryFileW(drop, 0xFFFFFFFF, NULL, 0) : 0;
+    size_t used = 0;
+    for (UINT i = 0; out && i < n; i++) {
+        wchar_t one[4096];
+        if (!DragQueryFileW(drop, i, one, 4096)) continue;
+        const char* u = wide_to_utf8(one);
+        char* grown = (char*)realloc(out, used + strlen(u) + 2);
+        if (!grown) break;
+        out = grown;
+        used += (size_t)sprintf(out + used, "%s%s", used ? "\n" : "", u);
+    }
+    return out;
+}
+
+char* aether_ui_clipboard_read_files_impl(void) {
+    if (!OpenClipboard(NULL)) return _strdup("");
+    char* out = w32_drop_paths((HDROP)GetClipboardData(CF_HDROP));
+    CloseClipboard();
+    return out;
+}
+
+// WM_DROPFILES: files let go over the window or anything in it.
+static void w32_files_dropped(HDROP drop) {
+    POINT at = { -1, -1 };
+    DragQueryPoint(drop, &at);   // in the window's client area, or -1, -1 stays
+    char* paths = w32_drop_paths(drop);
+    DragFinish(drop);
+    if (paths && *paths) {
+        aeui_drop_note(at.x, at.y);
+        aether_ui_window_file_drop_deliver(paths);
+        aeui_drop_note(-1, -1);
+    }
+    free(paths);
+}
+
+// An Explorer window on its folder, with it selected.
+int aether_ui_reveal_impl(const char* path) {
+    wchar_t full[4096];
+    DWORD len = GetFullPathNameW(utf8_to_wide(path), 4096, full, NULL);
+    if (len == 0 || len >= 4096) return 0;
+    HRESULT com = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    PIDLIST_ABSOLUTE item = NULL;
+    int ok = SUCCEEDED(SHParseDisplayName(full, NULL, &item, 0, NULL)) && item
+             && SUCCEEDED(SHOpenFolderAndSelectItems(item, 0, NULL, 0));
+    if (item) CoTaskMemFree(item);
+    if (SUCCEEDED(com)) CoUninitialize();
+    return ok;
+}
+
+// A program by its path or its name, as Start > Run finds it ("notepad").
+int aether_ui_open_with_impl(const char* path, const char* app) {
+    wchar_t full[4096], args[4100];
+    DWORD len = GetFullPathNameW(utf8_to_wide(path), 4096, full, NULL);
+    if (len == 0 || len >= 4096 || GetFileAttributesW(full) == INVALID_FILE_ATTRIBUTES) return 0;
+    _snwprintf(args, 4100, L"\"%ls\"", full);
+    args[4099] = 0;
+    HINSTANCE r = ShellExecuteW(NULL, L"open", utf8_to_wide(app), args, NULL, SW_SHOWNORMAL);
+    return (INT_PTR)r > 32 ? 1 : 0;
 }
 
 /* ui.timer on a high-resolution clock.
@@ -10945,6 +11500,19 @@ int aether_ui_styled_opacity_impl(int handle) {
 // app_wnd_proc; nothing extra to hook up.
 void aether_ui_watch_appearance_impl(void) { }
 
+// ui.set_appearance: every window's title bar and controls. The holder has the
+// widgets built before there was a window for them.
+void aether_ui_appearance_apply_impl(int mode) {
+    (void)mode;   // dark_mode_check answers it already
+    ensure_win_init();
+    w32_retheme_tree(widget_holder);
+    for (int i = 0; i < w32_window_count; i++) {
+        if (!w32_windows[i].live || !IsWindow(w32_windows[i].hwnd)) continue;
+        apply_window_theme(w32_windows[i].hwnd);
+        w32_retheme_tree(w32_windows[i].hwnd);
+    }
+}
+
 // Undo/redo driver fire — direct from the HTTP thread (the /drop
 // precedent: cross-thread SendMessages tolerate it on win32).
 int aether_ui_fire_undo(void) { return aether_ui_undo_step_impl(); }
@@ -11085,12 +11653,53 @@ void aether_ui_sheet_set_body_impl(int handle, int root_handle) {
     aether_ui_window_set_body_impl(handle, root_handle);
 }
 
+// The sheet that is up when no window is shown to say so: headless, a sheet
+// is made and not shown, but it is still where the keyboard is, and the
+// window behind it must not hear a key meant for it.
+static HWND w32_sheet_headless = NULL;
+
+// What had the focus when a sheet went up, and which sheet: it has it again
+// when that sheet goes. A sheet here is a window of its own, so Windows
+// gives the focus to nothing when it is destroyed, and the next key a person
+// types goes nowhere (AppKit and GTK put it back themselves).
+static HWND w32_sheet_was_focus = NULL;
+static HWND w32_sheet_of_focus = NULL;
+
 void aether_ui_sheet_present_impl(int handle) {
+    Widget* w = widget_at(handle);
+    if (w && aeui_is_headless()) w32_sheet_headless = w->hwnd;
+    if (w) {
+        HWND f = GetFocus();
+        if (f && f != w->hwnd && !IsChild(w->hwnd, f)) {
+            w32_sheet_was_focus = f;
+            w32_sheet_of_focus = w->hwnd;
+        }
+    }
     aether_ui_window_show_impl(handle);
 }
 
 void aether_ui_sheet_dismiss_impl(int handle) {
+    Widget* w = widget_at(handle);
+    if (w && w->hwnd == w32_sheet_headless) w32_sheet_headless = NULL;
+    HWND back = NULL;
+    if (w && w->hwnd == w32_sheet_of_focus) {
+        back = w32_sheet_was_focus;
+        w32_sheet_was_focus = NULL;
+        w32_sheet_of_focus = NULL;
+    }
     aether_ui_window_close_impl(handle);
+    // (only where the sheet's going left the focus on nothing, or on
+    // something that went with it: a focus moved elsewhere since stays)
+    if (back && IsWindow(back)) {
+        // (Windows makes the window behind active as the sheet goes, and
+        // an active window with nothing said has the focus itself)
+        HWND now = GetFocus();
+        HWND top = GetAncestor(back, GA_ROOT);
+        if (!now || !IsWindow(now) || now == top) {
+            if (!aeui_is_headless() && GetActiveWindow() != top) SetActiveWindow(top);
+            SetFocus(back);
+        }
+    }
 }
 
 // GDI+ flat-API image loaders — used to pick up PNG/JPEG/GIF/BMP/TIFF at
@@ -11205,6 +11814,129 @@ int aether_ui_file_icon_create(const char* path) {
     return register_widget_typed(h, WK_IMAGE);
 }
 
+
+static HBITMAP w32_dib(HDC dc, int w, int h, unsigned char** px) {
+    BITMAPINFO bi;
+    memset(&bi, 0, sizeof(bi));
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    return CreateDIBSection(dc, &bi, DIB_RGB_COLORS, (void**)px, NULL, 0);
+}
+
+// Drawn on black and on white: how much of the ground shows is what an old
+// icon's mask and a new one's alpha both say.
+unsigned char* aether_ui_file_icon_rgba_impl(const char* path, int px, int* out_w, int* out_h) {
+    *out_w = *out_h = 0;
+    if (!path || !*path || px <= 0 || px > 1024) return NULL;
+    HRESULT com = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    SHFILEINFOW sfi;
+    memset(&sfi, 0, sizeof(sfi));
+    DWORD real = GetFileAttributesW(utf8_to_wide(path));
+    DWORD attrs = real != INVALID_FILE_ATTRIBUTES ? real : FILE_ATTRIBUTE_NORMAL;
+    unsigned char* out = NULL;
+    if (SHGetFileInfoW(utf8_to_wide(path), attrs, &sfi, sizeof(sfi), SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES)) {
+        // The shell's lists: 16, 32, 48 and 256 px.
+        static const IID iid = {0x46EB5926,0x582E,0x4017,{0x9F,0xDF,0xE8,0x99,0x8D,0xAA,0x09,0x50}};   // IImageList
+        int list = px <= 16 ? 1 : px <= 32 ? 0 : px <= 48 ? 2 : 4;
+        void* il = NULL;
+        HICON icon = NULL;
+        if (SUCCEEDED(SHGetImageList(list, &iid, &il)) && il)
+            icon = ImageList_GetIcon((HIMAGELIST)il, sfi.iIcon, ILD_TRANSPARENT);
+        HDC dc = icon ? CreateCompatibleDC(NULL) : NULL;
+        unsigned char *black = NULL, *white = NULL;
+        HBITMAP b = dc ? w32_dib(dc, px, px, &black) : NULL;
+        HBITMAP w = dc ? w32_dib(dc, px, px, &white) : NULL;
+        size_t n = (size_t)px * (size_t)px;
+        if (b && w && (out = (unsigned char*)malloc(n * 4))) {
+            memset(white, 255, n * 4);
+            HGDIOBJ was = SelectObject(dc, b);
+            DrawIconEx(dc, 0, 0, icon, px, px, 0, NULL, DI_NORMAL);
+            SelectObject(dc, w);
+            DrawIconEx(dc, 0, 0, icon, px, px, 0, NULL, DI_NORMAL);
+            SelectObject(dc, was);
+            GdiFlush();
+            for (size_t i = 0; i < n; i++) {
+                int a = 255 - (white[i * 4 + 1] - black[i * 4 + 1]);
+                a = a < 0 ? 0 : a > 255 ? 255 : a;
+                for (int c = 0; c < 3; c++) {
+                    int v = a ? (black[i * 4 + 2 - c] * 255 + a / 2) / a : 0;
+                    out[i * 4 + (size_t)c] = (unsigned char)(v > 255 ? 255 : v);
+                }
+                out[i * 4 + 3] = (unsigned char)a;
+            }
+            *out_w = *out_h = px;
+        }
+        if (b) DeleteObject(b);
+        if (w) DeleteObject(w);
+        if (dc) DeleteDC(dc);
+        if (icon) DestroyIcon(icon);
+        if (il) ((IUnknown*)il)->lpVtbl->Release((IUnknown*)il);
+    }
+    if (SUCCEEDED(com)) CoUninitialize();
+    return out;
+}
+
+// Explorer's thumbnail, made and kept by the shell. No static buffer here:
+// this is called off the UI thread.
+unsigned char* aether_ui_image_thumbnail_impl(const char* path, int max_px, int* out_w, int* out_h) {
+    *out_w = *out_h = 0;
+    if (!path || !*path || max_px <= 0) return NULL;
+    wchar_t* wide = (wchar_t*)malloc(sizeof(wchar_t) * 2 * 4096);
+    if (!wide) return NULL;
+    wchar_t* full = wide + 4096;
+    DWORD len = MultiByteToWideChar(CP_UTF8, 0, path, -1, wide, 4096) > 0 ? GetFullPathNameW(wide, 4096, full, NULL) : 0;
+    DWORD attrs = len && len < 4096 ? GetFileAttributesW(full) : INVALID_FILE_ATTRIBUTES;
+    unsigned char* out = NULL;
+    if (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+        HRESULT com = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+        static const IID iid = {0xBCC18B79,0xBA16,0x442F,{0x80,0xC4,0x8A,0x59,0xC3,0x0C,0x46,0x3B}};   // IShellItemImageFactory
+        IShellItemImageFactory* make = NULL;
+        HBITMAP bmp = NULL;
+        // 0x400000 recall on data access, 0x1000 offline: contents not here,
+        // so only a thumbnail the shell has already.
+        SIIGBF how = SIIGBF_THUMBNAILONLY | ((attrs & (0x400000 | FILE_ATTRIBUTE_OFFLINE)) ? SIIGBF_INCACHEONLY : 0);
+        SIZE box = { max_px, max_px };
+        if (SUCCEEDED(SHCreateItemFromParsingName(full, NULL, &iid, (void**)&make)) && make) {
+            if (FAILED(make->lpVtbl->GetImage(make, box, how, &bmp))) bmp = NULL;
+            make->lpVtbl->Release(make);
+        }
+        BITMAP bm;
+        if (bmp && GetObjectW(bmp, sizeof(bm), &bm) && bm.bmWidth > 0 && bm.bmHeight != 0) {
+            int w = bm.bmWidth, h = bm.bmHeight < 0 ? -bm.bmHeight : bm.bmHeight;
+            size_t n = (size_t)w * (size_t)h;
+            HDC dc = CreateCompatibleDC(NULL);
+            BITMAPINFO bi;
+            memset(&bi, 0, sizeof(bi));
+            bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bi.bmiHeader.biWidth = w;
+            bi.bmiHeader.biHeight = -h;
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            out = (unsigned char*)malloc(n * 4);
+            if (out && dc && GetDIBits(dc, bmp, 0, (UINT)h, out, &bi, DIB_RGB_COLORS) == h) {
+                int any = 0;
+                for (size_t i = 0; i < n; i++) {
+                    unsigned char t = out[i * 4];
+                    out[i * 4] = out[i * 4 + 2];
+                    out[i * 4 + 2] = t;
+                    any |= out[i * 4 + 3];
+                }
+                if (any) aether_ui_rgba_unpremultiply(out, n);
+                else for (size_t i = 0; i < n; i++) out[i * 4 + 3] = 255;   // a picture with no alpha
+                *out_w = w;
+                *out_h = h;
+            } else { free(out); out = NULL; }
+            if (dc) DeleteDC(dc);
+        }
+        if (bmp) DeleteObject(bmp);
+        if (SUCCEEDED(com)) CoUninitialize();
+    }
+    free(wide);
+    return out;
+}
 
 int aether_ui_image_has_content(int handle) {
     Widget* w = widget_at(handle);
@@ -11588,6 +12320,47 @@ void aether_ui_menu_item_set_label(int menu_handle, const char* old_label,
     }
 }
 
+// The place of the first item titled `label` in the menu, or -1.
+static int w32_menu_pos(HMENU hmenu, const char* label) {
+    wchar_t want[256], have[256];
+    if (!label || !MultiByteToWideChar(CP_UTF8, 0, label, -1, want, 256)) return -1;
+    int n = GetMenuItemCount(hmenu);
+    for (int pos = 0; pos < n; pos++) {
+        if (GetMenuStringW(hmenu, (UINT)pos, have, 256, MF_BYPOSITION) <= 0) continue;
+        // An item's text has its accelerator after a tab.
+        wchar_t* tab = wcschr(have, L'\t');
+        if (wcscmp(have, want) == 0) return pos;
+        if (tab) { *tab = 0; if (wcscmp(have, want) == 0) return pos; }
+    }
+    return -1;
+}
+
+void aether_ui_menu_add_submenu(int parent_menu, int child_menu) {
+    MenuEntry* p = menu_at(parent_menu);
+    MenuEntry* c = menu_at(child_menu);
+    if (!p || !c || aether_ui_menu_within(child_menu, parent_menu)) return;
+    const wchar_t* label = c->label ? c->label : L"Menu";
+    AppendMenuW(p->hmenu, MF_POPUP, (UINT_PTR)c->hmenu, label);
+    c->attached = 1;
+    char name[256];
+    WideCharToMultiByte(CP_UTF8, 0, label, -1, name, sizeof(name), NULL, NULL);
+    aether_ui_menu_submenu_record(parent_menu, name, child_menu);
+}
+
+void aether_ui_menu_item_set_checked(int menu_handle, const char* label, int checked) {
+    MenuEntry* m = menu_at(menu_handle);
+    int pos = m ? w32_menu_pos(m->hmenu, label) : -1;
+    if (pos < 0) return;
+    CheckMenuItem(m->hmenu, (UINT)pos, MF_BYPOSITION | (checked ? MF_CHECKED : MF_UNCHECKED));
+    // Recorded as the item has it, for GET /menus.
+    MENUITEMINFOW mi;
+    memset(&mi, 0, sizeof(mi));
+    mi.cbSize = sizeof(mi);
+    mi.fMask = MIIM_STATE;
+    GetMenuItemInfoW(m->hmenu, (UINT)pos, TRUE, &mi);
+    aether_ui_menu_item_mark(menu_handle, label, (mi.fState & MFS_CHECKED) != 0);
+}
+
 // What a click on the item does: the menu posts WM_COMMAND carrying the
 // item's command id, which menu_dispatch_command maps to its closure.
 // Returns 0 fired, 2 no such item, 4 the id has no closure.
@@ -11622,6 +12395,8 @@ void aether_ui_menu_clear(int menu_handle) {
     if (!m) return;
     int n = GetMenuItemCount(m->hmenu);
     for (int i = n - 1; i >= 0; i--) {
+        // A menu inside it is only taken off: DeleteMenu would destroy it.
+        if (GetSubMenu(m->hmenu, i)) { RemoveMenu(m->hmenu, (UINT)i, MF_BYPOSITION); continue; }
         UINT id = GetMenuItemID(m->hmenu, i);
         if (id != (UINT)-1 && id != 0) {
             for (int k = 0; k < menu_command_count; k++) {
@@ -11741,13 +12516,18 @@ void aether_ui_menu_bar_add_menu(int bar_handle, int menu_handle) {
 }
 
 void aether_ui_menu_bar_attach(int app_handle, int bar_handle) {
-    if (app_handle < 1 || app_handle > app_count) return;
     MenuEntry* bar = menu_at(bar_handle);
     if (!bar) return;
+    if (app_handle < 1 || app_handle > app_count) {
+        if (app_count < 1) { w32_pending_bar = bar->hmenu; return; }
+        app_handle = 1;
+    }
     AppEntry* e = &apps[app_handle - 1];
     // aether_ui_app_run_raw hasn't created the window yet in the common flow,
-    // so stash the menu bar and attach it at show-time.
+    // so stash the menu bar and attach it at show-time. With the window up
+    // it goes on at once.
     e->pending_menu = bar->hmenu;
+    if (e->hwnd) { SetMenu(e->hwnd, bar->hmenu); DrawMenuBar(e->hwnd); }
 }
 
 // Per-window menu bar: SetMenu on the target window's HWND (native, per-window).
@@ -11759,7 +12539,55 @@ void aether_ui_menu_bar_attach_window(int win_handle, int bar_handle) {
     if (hwnd) { SetMenu(hwnd, bar->hmenu); DrawMenuBar(hwnd); }
 }
 
+void aether_ui_menu_bar_detach_window(int win_handle) {
+    if (win_handle == 1) {
+        // window 1 is the application's: nothing left to put on at show-time
+        w32_pending_bar = NULL;
+        if (app_count > 0) apps[0].pending_menu = NULL;
+    }
+    if (win_handle < 1 || win_handle > w32_window_count) return;
+    HWND hwnd = w32_windows[win_handle - 1].hwnd;
+    // SetMenu(NULL) takes the bar off and leaves the HMENU alive, so the
+    // same bar can be attached again.
+    if (hwnd && GetMenu(hwnd)) { SetMenu(hwnd, NULL); DrawMenuBar(hwnd); }
+}
+
+void aether_ui_menu_bar_detach(int app_handle) {
+    (void)app_handle;
+    aether_ui_menu_bar_detach_window(1);
+    HWND hwnd = w32_primary_app_hwnd();   // should window 1 not be registered yet
+    if (hwnd && GetMenu(hwnd)) { SetMenu(hwnd, NULL); DrawMenuBar(hwnd); }
+}
+
+int aether_ui_menu_bar_shown(int win_handle) {
+    HWND hwnd = NULL;
+    if (win_handle >= 1 && win_handle <= w32_window_count) hwnd = w32_windows[win_handle - 1].hwnd;
+    if (!hwnd && win_handle == 1) hwnd = w32_primary_app_hwnd();
+    HMENU m = hwnd ? GetMenu(hwnd) : NULL;
+    if (!m) return 0;
+    for (int i = 0; i < menu_count; i++)
+        if (menus[i].is_menu_bar && menus[i].hmenu == m) return i + 1;
+    return 0;
+}
+
+static void w32_menu_track(int menu_handle, int anchor_widget, const POINT* at);
+
+void aether_ui_menu_popup_at(int menu_handle, int anchor_widget, double x, double y) {
+    if (aeui_popup_note_at(menu_handle, anchor_widget, x, y)) return;   // the driver's: recorded
+    Widget* w = widget_at(anchor_widget);
+    if (!w || !w->hwnd) return;
+    POINT pt = { (LONG)x, (LONG)y };
+    ClientToScreen(w->hwnd, &pt);
+    w32_menu_track(menu_handle, anchor_widget, &pt);
+}
+
 void aether_ui_menu_popup(int menu_handle, int anchor_widget) {
+    if (aeui_popup_note(menu_handle, anchor_widget)) return;   // the driver's: recorded
+    w32_menu_track(menu_handle, anchor_widget, NULL);
+}
+
+// The menu shown at `at` (screen px), or at the pointer.
+static void w32_menu_track(int menu_handle, int anchor_widget, const POINT* at) {
     // TrackPopupMenu runs its own modal message loop and only returns
     // when the menu is dismissed by a click or Escape. In headless
     // contexts (widget smoke tests, CI without a window server) the
@@ -11767,7 +12595,6 @@ void aether_ui_menu_popup(int menu_handle, int anchor_widget) {
     // pump to dismiss. Respect AETHER_UI_HEADLESS and also require a
     // visible ancestor window as a second guard for programming errors
     // that pop a menu from an unmounted widget.
-    if (aeui_popup_note(menu_handle, anchor_widget)) return;   // the driver's: recorded
     if (aeui_is_headless()) return;
     MenuEntry* m = menu_at(menu_handle);
     Widget* w = widget_at(anchor_widget);
@@ -11775,7 +12602,7 @@ void aether_ui_menu_popup(int menu_handle, int anchor_widget) {
     HWND owner = GetParent(w->hwnd);
     if (!owner || !IsWindowVisible(owner)) return;
     POINT pt;
-    GetCursorPos(&pt);
+    if (at) pt = *at; else GetCursorPos(&pt);
     TrackPopupMenu(m->hmenu, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_LEFTBUTTON,
                    pt.x, pt.y, 0, owner, NULL);
 }
@@ -12841,6 +13668,15 @@ void aether_ui_canvas_stroke_text_impl(int canvas_id, const char* text,
     canvas_add_cmd(canvas_id, c);
 }
 
+// Turns the text command just added: its angle rides in a0, unused by text.
+void aether_ui_canvas_turn_text_impl(int canvas_id, double degrees) {
+    if (canvas_id < 1 || canvas_id > canvas_count) return;
+    Canvas* cv = &canvases[canvas_id - 1];
+    if (cv->cmd_count < 1) return;
+    CanvasCmd* c = &cv->cmds[cv->cmd_count - 1];
+    if (c->k == CV_FILL_TEXT || c->k == CV_STROKE_TEXT) c->a0 = (float)degrees;
+}
+
 // Text metrics — REAL via GDI (2026-07-20). A screen-DC scratch font at the
 // requested pixel size (negative lfHeight = character height, matching the
 // px semantics GTK4's cairo path uses); width via GetTextExtentPoint32W,
@@ -13431,7 +14267,8 @@ static void canvas_replay_to_dc_gdi(Canvas* cv, HDC mem, int width, int height, 
                 if (cmd->text) {
                     int ri = (int)(cmd->cr * 255), gi = (int)(cmd->cg * 255),
                         bi = (int)(cmd->cb * 255);
-                    HFONT font = CreateFontA((int)cmd->p2, 0, 0, 0, FW_NORMAL,
+                    int tenths = (int)lround(-cmd->a0 * 10.0);   // GDI turns the other way
+                    HFONT font = CreateFontA((int)cmd->p2, 0, tenths, tenths, FW_NORMAL,
                         FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
                         CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY, DEFAULT_PITCH, NULL);
                     HFONT oldfont = (HFONT)SelectObject(mem, font);
@@ -13439,7 +14276,8 @@ static void canvas_replay_to_dc_gdi(Canvas* cv, HDC mem, int width, int height, 
                     SetBkMode(mem, TRANSPARENT);
                     // cairo origin is baseline; GDI TextOut is top-left.
                     // Offset up by ~font ascent (≈0.8 of size) for parity.
-                    TextOutA(mem, (int)cmd->p0, (int)(cmd->p1 - cmd->p2 * 0.8f),
+                    double turn = cmd->a0 * 3.14159265358979 / 180.0, up = cmd->p2 * 0.8;
+                    TextOutA(mem, (int)(cmd->p0 + up * sin(turn)), (int)(cmd->p1 - up * cos(turn)),
                              cmd->text, (int)strlen(cmd->text));
                     SelectObject(mem, oldfont);
                     DeleteObject(font);
@@ -13830,6 +14668,50 @@ static void w32_image_release(int handle) {
     }
 }
 
+// Each STATIC owns its picture, so this is a copy of the undrawn one.
+int aether_ui_image_copy_impl(int dst, int src) {
+    Widget* d = widget_at(dst);
+    Widget* s = widget_at(src);
+    if (dst == src || !d || !s || d->kind != WK_IMAGE || s->kind != WK_IMAGE || !d->hwnd || !s->hwnd) return 0;
+    if ((GetWindowLongPtrW(s->hwnd, GWL_STYLE) & SS_TYPEMASK) != SS_BITMAP
+        || (GetWindowLongPtrW(d->hwnd, GWL_STYLE) & SS_TYPEMASK) != SS_BITMAP) return 0;
+    HBITMAP from = src <= w32_imgfill_len ? w32_imgfill_orig[src - 1] : NULL;
+    if (!from) from = (HBITMAP)SendMessageW(s->hwnd, STM_GETIMAGE, IMAGE_BITMAP, 0);
+    HBITMAP own = from ? (HBITMAP)CopyImage(from, IMAGE_BITMAP, 0, 0, LR_CREATEDIBSECTION) : NULL;
+    if (!own) return 0;
+    // A STATIC paints at once for each picture it is given, none included, and
+    // all that is under it: once is enough, when the rest of the change is.
+    int seen = (GetWindowLongPtrW(d->hwnd, GWL_STYLE) & WS_VISIBLE) != 0;
+    if (seen) SendMessageW(d->hwnd, WM_SETREDRAW, FALSE, 0);
+    w32_image_release(dst);
+    w32_imgfill_slots(dst);
+    w32_imgfill_orig[dst - 1] = own;
+    // Drawn at the size and fill this one has: that drawing is copied too.
+    HBITMAP shown = (HBITMAP)SendMessageW(s->hwnd, STM_GETIMAGE, IMAGE_BITMAP, 0);
+    HBITMAP fit = NULL;
+    if (shown && shown != from && s->image_fit_w > 0 && s->image_fill == d->image_fill
+        && s->image_fit_w == d->pref_width && s->image_fit_h == d->pref_height)
+        fit = (HBITMAP)CopyImage(shown, IMAGE_BITMAP, 0, 0, LR_CREATEDIBSECTION);
+    if (fit) {
+        SetWindowLongPtrW(d->hwnd, GWL_STYLE, GetWindowLongPtrW(d->hwnd, GWL_STYLE) & ~(LONG_PTR)SS_REALSIZECONTROL);
+        w32_image_shape(d, fit);
+        w32_static_set_bitmap(d->hwnd, fit);   // it holds none since the release above
+        d->image_fit_w = d->pref_width;
+        d->image_fit_h = d->pref_height;
+    } else {
+        w32_image_apply_fill(dst);
+    }
+    if (!seen) return 1;
+    SendMessageW(d->hwnd, WM_SETREDRAW, TRUE, 0);
+    // The last picture's shape may have been the larger: what was under it too.
+    HWND parent = GetParent(d->hwnd);
+    RECT at;
+    GetWindowRect(d->hwnd, &at);
+    MapWindowPoints(NULL, parent, (POINT*)&at, 2);
+    RedrawWindow(parent, &at, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+    return 1;
+}
+
 static void w32_image_apply_fill(int handle) {
     Widget* w = widget_at(handle);
     if (!w || w->kind != WK_IMAGE || !w->hwnd) return;
@@ -13982,6 +14864,27 @@ __declspec(dllimport) int __stdcall GdipGetWorldTransform(GpGraphics* g,
 __declspec(dllimport) int __stdcall GdipSetWorldTransform(GpGraphics* g,
     GpMatrix* matrix);
 #define GDIP_MATRIX_PREPEND 0
+// The graphics turned clockwise about (x, y); what it was, for w32_turn_back
+// (NULL and nothing done for no turn).
+static GpMatrix* w32_turn_about(GpGraphics* g, float x, float y, float degrees) {
+    GpMatrix *was = NULL, *now = NULL;
+    if (degrees == 0.0f || GdipCreateMatrix(&was) != 0) return NULL;
+    GdipGetWorldTransform(g, was);
+    if (GdipCreateMatrix(&now) == 0) {
+        GdipGetWorldTransform(g, now);
+        GdipTranslateMatrix(now, x, y, GDIP_MATRIX_PREPEND);
+        GdipRotateMatrix(now, degrees, GDIP_MATRIX_PREPEND);
+        GdipTranslateMatrix(now, -x, -y, GDIP_MATRIX_PREPEND);
+        GdipSetWorldTransform(g, now);
+        GdipDeleteMatrix(now);
+    }
+    return was;
+}
+static void w32_turn_back(GpGraphics* g, GpMatrix* was) {
+    if (!was) return;
+    GdipSetWorldTransform(g, was);
+    GdipDeleteMatrix(was);
+}
 /* Stroke a path with a pen -- the gradient-stroke case. Declared here rather
    than with the other pen functions because GpPath is only typedef'd above. */
 __declspec(dllimport) int __stdcall GdipDrawPath(GpGraphics* g, GpPen* pen,
@@ -15346,8 +16249,10 @@ static void canvas_replay_gdiplus(Canvas* cv, GpGraphics* base, int start, int e
                            too far right. GenericTypographic has no padding. */
                         GpStringFormat* fmt = NULL;
                         GdipStringFormatGetGenericTypographic(&fmt);
+                        GpMatrix* level = w32_turn_about(g, cmd->p0, cmd->p1, cmd->a0);
                         GdipDrawString(g, (const unsigned short*)w, -1, font,
                                        &layout, fmt, br);
+                        w32_turn_back(g, level);
                         GdipDeleteBrush(br);
                     }
                     GdipDeleteFont(font);
@@ -15408,7 +16313,9 @@ static void canvas_replay_gdiplus(Canvas* cv, GpGraphics* base, int start, int e
                         if (GdipCreatePen1(gdip_argb(cmd), lw,
                                            GDIP_UNIT_PIXEL, &tpen) == 0 && tpen) {
                             GdipSetSmoothingMode(g, GDIP_SMOOTHING_AA);
+                            GpMatrix* level = w32_turn_about(g, cmd->p0, cmd->p1, cmd->a0);
                             GdipDrawPath(g, tpen, tp);
+                            w32_turn_back(g, level);
                             GdipDeletePen(tpen);
                         }
                     }
@@ -15818,6 +16725,23 @@ static LRESULT CALLBACK canvas_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
             }
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
+        case WM_MOUSEHWHEEL: {
+            /* The sideways wheel (a tilt wheel, a two-finger swipe across a
+               precision touchpad) is its own message. Its delta is already the
+               DSL's way round: positive is to the right, as dx > 0 is. */
+            int cid = canvas_id_for_hwnd(hwnd);
+            if (cid >= 1) {
+                Canvas* cv = &canvases[cid - 1];
+                if (cv->on_canvas_scroll && cv->on_canvas_scroll->fn) {
+                    double notches =
+                        (double)GET_WHEEL_DELTA_WPARAM(wp) / (double)WHEEL_DELTA;
+                    ((void(*)(void*, double, double))cv->on_canvas_scroll->fn)(
+                        cv->on_canvas_scroll->env, notches, 0.0);
+                    return 0;
+                }
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
         case WM_MOUSELEAVE: {
             int cid = canvas_id_for_hwnd(hwnd);
             if (cid >= 1) {
@@ -16084,6 +17008,7 @@ static void w32_drain_graveyard(void) {
 // rows. A tinted list that repopulates often would eventually stop drawing.
 static void w32_release_handle_state(int h) {
     if (h < 1) return;
+    aether_ui_richtext_forget(h); aether_ui_pinch_forget(h);
     w32_image_release(h);
     if (h <= w32_tint_len) {
         if (w32_tint_base[h - 1]) { DeleteObject(w32_tint_base[h - 1]);
@@ -16115,6 +17040,7 @@ static void w32_release_handle_state(int h) {
         w32_release_box(&w->on_submit);
         w32_release_box(&w->on_drop);
         w32_release_box(&w->on_scroll);
+        w32_release_box(&w->on_scrolled);
         w32_release_box(&w->on_layout);
         // A context menu's items each carry a box, and a row that has one is
         // rebuilt with the rest of the list, so these accumulated per rebuild.
@@ -16462,6 +17388,15 @@ static int hook_widget_rect(int handle, int* x, int* y, int* wd, int* hgt) {
     return 0;
 }
 
+// The window's key handlers come before a field here: on_key serves.
+int aether_ui_textfield_on_key_impl(int handle, void* boxed_closure) {
+    (void)handle; (void)boxed_closure;
+    return 0;
+}
+
+// Widths and canvas coordinates are pixels here already, whatever the DPI.
+double aether_ui_pixel_scale_impl(int handle) { (void)handle; return 1.0; }
+
 int aether_ui_widget_rect_impl(int handle, int part) {
     Widget* w = widget_at(handle);
     if (!w || !w->hwnd || part < 0 || part > 7) return 0;
@@ -16653,6 +17588,11 @@ static LRESULT CALLBACK driver_host_proc(HWND hwnd, UINT msg,
             int shift = kmods & 1, ctrl = (kmods >> 1) & 1, alt = (kmods >> 2) & 1, super = (kmods >> 3) & 1;
             HWND target = GetFocus();
             if (!target && app_count > 0) target = apps[0].hwnd;
+            // To the sheet while one is up (headless, where it is not shown
+            // and so took no focus): the window behind hears nothing typed.
+            if (w32_sheet_headless && !IsWindow(w32_sheet_headless)) w32_sheet_headless = NULL;
+            if (w32_sheet_headless && target != w32_sheet_headless && !IsChild(w32_sheet_headless, target))
+                target = w32_sheet_headless;
             ctx->retval = 0;
             if (vk && target) {
                 UINT sc = MapVirtualKeyW((UINT)vk, MAPVK_VK_TO_VSC);
@@ -16696,7 +17636,9 @@ static LRESULT CALLBACK driver_host_proc(HWND hwnd, UINT msg,
                        it, but the DRIVER route stopped at shortcut-miss.
                        The name is a real keystroke's: "Ctrl+K" is how an app
                        writes a shortcut, and the handler hears "k". */
+                    aether_ui_key_claim_take();
                     ctx->retval = aether_ui_window_key_deliver(kname, kmods);
+                    int used = aether_ui_key_claim_take();   // claimed: it stops here
                     // Then on to the focused control, as a real key goes on
                     // through IsDialogMessage: an arrow reaches a control
                     // that asks for arrows (WM_GETDLGCODE) -- a tab strip
@@ -16711,7 +17653,7 @@ static LRESULT CALLBACK driver_host_proc(HWND hwnd, UINT msg,
                     else if (strcmp(kname, "Home")  == 0) vk = VK_HOME;
                     else if (strcmp(kname, "End")   == 0) vk = VK_END;
                     HWND f = GetFocus();
-                    if (vk && kmods == 0 && f) {
+                    if (vk && kmods == 0 && f && !used) {
                         if (vk != VK_HOME && vk != VK_END) w32_show_focus_cues();
                         LRESULT code = SendMessageW(f, WM_GETDLGCODE, (WPARAM)vk, 0);
                         if (code & (DLGC_WANTARROWS | DLGC_WANTALLKEYS)) {
@@ -16786,6 +17728,7 @@ static LRESULT CALLBACK driver_host_proc(HWND hwnd, UINT msg,
         if (ctx->action == AETHER_DRV_SHUTDOWN) {
             // Same exit path a user-close takes, so the port is released and
             // the next spec in the matrix doesn't interrogate this app.
+            w32_shutting_down = 1;
             if (app_count > 0 && apps[0].hwnd) {
                 PostMessageW(apps[0].hwnd, WM_CLOSE, 0, 0);
             } else {
@@ -16927,8 +17870,15 @@ static LRESULT CALLBACK driver_host_proc(HWND hwnd, UINT msg,
                     ClientToScreen(ch, &pt);
                     /* the DSL's dy < 0 is a push away, WM_MOUSEWHEEL's > 0 */
                     short delta = (short)(-ctx->dval2 * WHEEL_DELTA);
-                    SendMessageW(ch, WM_MOUSEWHEEL, MAKEWPARAM(0, (WORD)delta),
-                                 MAKELPARAM((WORD)pt.x, (WORD)pt.y));
+                    short side = (short)(ctx->dval * WHEEL_DELTA);
+                    /* a turn with no movement at all is still a message: a
+                       canvas with no handler has to survive one (#213) */
+                    if (delta != 0 || side == 0)
+                        SendMessageW(ch, WM_MOUSEWHEEL, MAKEWPARAM(0, (WORD)delta),
+                                     MAKELPARAM((WORD)pt.x, (WORD)pt.y));
+                    if (side != 0)
+                        SendMessageW(ch, WM_MOUSEHWHEEL, MAKEWPARAM(0, (WORD)side),
+                                     MAKELPARAM((WORD)pt.x, (WORD)pt.y));
                     ctx->result = wired ? 0 : 3;
                 } else if (ctx->action == AETHER_DRV_CANVAS_TEXT) {
                     int wired = cv->on_text && cv->on_text->fn;
@@ -17222,7 +18172,7 @@ static LRESULT CALLBACK driver_host_proc(HWND hwnd, UINT msg,
                 ctx->retval = 1;
                 break;
             case AETHER_DRV_SECONDARY:
-                ctx->retval = aether_ui_secondary_drive(ctx->handle, ctx->dval, ctx->dval2);
+                ctx->retval = aether_ui_secondary_drive(ctx->ival, ctx->handle, ctx->dval, ctx->dval2);
                 break;
             case AETHER_DRV_SET_VALUE:
                 if (w->kind == WK_SLIDER) {

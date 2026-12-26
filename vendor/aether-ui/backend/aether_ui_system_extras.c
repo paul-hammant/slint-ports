@@ -302,6 +302,8 @@ typedef struct {
     int   in_use;
     int   menu_handle;
     int   sep;          // a separator: no label, not an item
+    int   submenu;      // the menu it opens, or 0
+    int   checked;
     char  label[128];
     void* boxed;        // NULL: a disabled item
 } MenuItemRec;
@@ -323,9 +325,23 @@ void aether_ui_menu_item_record(int menu_handle, const char* label,
     if (!m) return;
     m->in_use = 1;
     m->sep = 0;
+    m->submenu = 0;
+    m->checked = 0;
     m->menu_handle = menu_handle;
     copy_str(m->label, sizeof(m->label), label);
     m->boxed = boxed_closure;
+}
+
+void aether_ui_menu_submenu_record(int menu_handle, const char* label, int child_menu) {
+    MenuItemRec* m = menu_item_slot();
+    if (!m) return;
+    m->in_use = 1;
+    m->sep = 0;
+    m->submenu = child_menu;
+    m->checked = 0;
+    m->menu_handle = menu_handle;
+    copy_str(m->label, sizeof(m->label), label);
+    m->boxed = NULL;
 }
 
 void aether_ui_menu_separator_record(int menu_handle) {
@@ -333,6 +349,8 @@ void aether_ui_menu_separator_record(int menu_handle) {
     if (!m) return;
     m->in_use = 1;
     m->sep = 1;
+    m->submenu = 0;
+    m->checked = 0;
     m->menu_handle = menu_handle;
     m->label[0] = 0;
     m->boxed = NULL;
@@ -425,7 +443,44 @@ const char* aether_ui_menu_item_label_at(int menu_handle, int index) {
 
 int aether_ui_menu_item_enabled_at(int menu_handle, int index) {
     MenuItemRec* m = menu_item_at(menu_handle, index);
-    return m && m->boxed ? 1 : 0;
+    return m && (m->boxed || m->submenu) ? 1 : 0;
+}
+
+int aether_ui_menu_item_submenu_at(int menu_handle, int index) {
+    MenuItemRec* m = menu_item_at(menu_handle, index);
+    return m ? m->submenu : 0;
+}
+
+int aether_ui_menu_item_checked_at(int menu_handle, int index) {
+    MenuItemRec* m = menu_item_at(menu_handle, index);
+    return m ? m->checked : 0;
+}
+
+int aether_ui_menu_item_mark(int menu_handle, const char* label, int checked) {
+    if (!label) return 0;
+    for (int i = 0; i < g_menu_item_count; i++) {
+        MenuItemRec* m = &g_menu_items[i];
+        if (!m->in_use || m->sep || m->menu_handle != menu_handle) continue;
+        if (strcmp(m->label, label) != 0) continue;
+        m->checked = checked ? 1 : 0;
+        return 1;
+    }
+    return 0;
+}
+
+static int menu_within(int root, int menu_handle, int depth) {
+    if (root == menu_handle) return 1;
+    if (depth > 16) return 0;
+    for (int i = 0; i < g_menu_item_count; i++) {
+        MenuItemRec* m = &g_menu_items[i];
+        if (m->in_use && m->menu_handle == root && m->submenu
+            && menu_within(m->submenu, menu_handle, depth + 1)) return 1;
+    }
+    return 0;
+}
+
+int aether_ui_menu_within(int root, int menu_handle) {
+    return menu_within(root, menu_handle, 0);
 }
 
 // The separators of a menu, each as the number of items before it.
@@ -594,6 +649,7 @@ int aether_ui_prompt_queue_answer(const char* kind_name, const char* value) {
 // --- headless clipboard (see the header) ---
 
 static char* g_headless_clip = NULL;
+static char* g_headless_clip_files = NULL;   // one or the other, as on a real clipboard
 
 int aether_ui_clipboard_is_headless(void) {
     const char* v = getenv("AETHER_UI_HEADLESS");
@@ -605,9 +661,297 @@ void aether_ui_clipboard_headless_write(const char* text) {
     char* copy = prompt_dup(text ? text : "");
     PROMPT_LOCK();
     char* old = g_headless_clip;
+    char* files = g_headless_clip_files;
     g_headless_clip = copy;
+    g_headless_clip_files = NULL;
     PROMPT_UNLOCK();
     free(old);
+    free(files);
+}
+
+// The backend's (aether_ui_backend.h).
+int   aether_ui_clipboard_write_files_impl(const char* joined, int cut);
+char* aether_ui_clipboard_read_files_impl(void);
+int   aether_ui_clipboard_files_cut_impl(void);
+int   aether_ui_reveal_impl(const char* path);
+int   aether_ui_open_with_impl(const char* path, const char* app);
+
+static int g_headless_clip_cut = 0;
+
+static int clip_put_files(const char* joined, int cut) {
+    if (!joined || !joined[0]) return 0;
+    if (!aether_ui_clipboard_is_headless()) return aether_ui_clipboard_write_files_impl(joined, cut);
+    aether_ui_clipboard_headless_write("");
+    char* copy = prompt_dup(joined);
+    PROMPT_LOCK();
+    char* old = g_headless_clip_files;
+    g_headless_clip_files = copy;
+    g_headless_clip_cut = cut;
+    PROMPT_UNLOCK();
+    free(old);
+    return 1;
+}
+int aether_ui_clipboard_write_files(const char* joined) { return clip_put_files(joined, 0); }
+int aether_ui_clipboard_cut_files(const char* joined) { return clip_put_files(joined, 1); }
+
+int aether_ui_clipboard_files_cut(void) {
+    if (!aether_ui_clipboard_is_headless()) return aether_ui_clipboard_files_cut_impl();
+    PROMPT_LOCK();
+    int cut = g_headless_clip_files && g_headless_clip_files[0] && g_headless_clip_cut;
+    PROMPT_UNLOCK();
+    return cut;
+}
+
+char* aether_ui_clipboard_read_files(void) {
+    if (!aether_ui_clipboard_is_headless()) return aether_ui_clipboard_read_files_impl();
+    PROMPT_LOCK();
+    char* out = prompt_dup(g_headless_clip_files);
+    PROMPT_UNLOCK();
+    return out;
+}
+
+int aether_ui_reveal(const char* path) {
+    if (!path || !path[0]) return 0;
+    const char* v = getenv("AETHER_UI_HEADLESS");
+    if (!v || !v[0] || v[0] == '0') return aether_ui_reveal_impl(path);
+    size_t n = strlen(path) + 8;
+    char* rec = (char*)malloc(n);
+    if (!rec) return 0;
+    snprintf(rec, n, "reveal:%s", path);
+    aether_ui_opened_url_record(rec);
+    free(rec);
+    return 1;
+}
+
+// on_pinch's closures.
+typedef struct { int handle; void* closure; } AeuiPinch;
+static AeuiPinch* g_pinch = NULL;
+static int g_pinch_n = 0, g_pinch_cap = 0;
+void aether_ui_pinch_arm_impl(int handle);
+
+static AeuiPinch* pinch_of(int handle) {
+    for (int i = 0; i < g_pinch_n; i++) if (g_pinch[i].handle == handle) return &g_pinch[i];
+    return NULL;
+}
+
+void aether_ui_on_pinch(int handle, void* boxed) {
+    if (handle < 1 || !boxed) return;
+    AeuiPinch* p = pinch_of(handle);
+    if (p) { p->closure = boxed; return; }
+    if (g_pinch_n == g_pinch_cap) {
+        int cap = g_pinch_cap ? g_pinch_cap * 2 : 4;
+        AeuiPinch* grown = (AeuiPinch*)realloc(g_pinch, sizeof(AeuiPinch) * (size_t)cap);
+        if (!grown) return;
+        g_pinch = grown;
+        g_pinch_cap = cap;
+    }
+    g_pinch[g_pinch_n].handle = handle;
+    g_pinch[g_pinch_n++].closure = boxed;
+    aether_ui_pinch_arm_impl(handle);
+}
+
+int aether_ui_pinch_wants(int handle) { return pinch_of(handle) != NULL; }
+
+int aether_ui_pinch_tell(int handle, double scale, double x, double y) {
+    AeuiPinch* p = pinch_of(handle);
+    AeClosureLocal* c = p ? (AeClosureLocal*)p->closure : NULL;
+    if (!c || !c->fn || !(scale > 0.0)) return 0;
+    if (scale != 1.0) ((void(*)(void*, double, double, double))c->fn)(c->env, scale, x, y);
+    return 1;
+}
+
+void aether_ui_pinch_forget(int handle) {
+    AeuiPinch* p = pinch_of(handle);
+    if (p) *p = g_pinch[--g_pinch_n];
+}
+
+int aether_ui_driver_dragging = 0;
+int aether_ui_drag_files_impl(const char* joined);
+int aether_ui_drag_files(const char* joined) {
+    if (!joined || !joined[0]) return 0;
+    const char* h = getenv("AETHER_UI_HEADLESS");
+    if (!aether_ui_driver_dragging && !(h && h[0] && strcmp(h, "0") != 0)) return aether_ui_drag_files_impl(joined);
+    size_t n = strlen(joined) + 8;
+    char* rec = (char*)malloc(n);
+    if (!rec) return 0;
+    snprintf(rec, n, "drag:%s", joined);
+    aether_ui_opened_url_record(rec);
+    free(rec);
+    return 1;
+}
+
+// The spans of each rich label, in the order they are read. A label with none
+// yet has no entry until its first span or on_link.
+typedef struct { char* text; char* link; int style, rgb; } AeuiSpan;
+typedef struct { int handle; AeuiSpan* spans; int n; void* on_link; } AeuiRich;
+static AeuiRich* g_rich = NULL;
+static int g_rich_n = 0, g_rich_cap = 0;
+void aether_ui_richtext_render_impl(int handle);
+void aether_ui_open_url_impl(const char* url);
+
+static AeuiRich* rich_of(int handle, int make) {
+    for (int i = 0; i < g_rich_n; i++) if (g_rich[i].handle == handle) return &g_rich[i];
+    if (!make || handle < 1) return NULL;
+    if (g_rich_n == g_rich_cap) {
+        int cap = g_rich_cap ? g_rich_cap * 2 : 8;
+        AeuiRich* grown = (AeuiRich*)realloc(g_rich, sizeof(AeuiRich) * (size_t)cap);
+        if (!grown) return NULL;
+        g_rich = grown;
+        g_rich_cap = cap;
+    }
+    AeuiRich* r = &g_rich[g_rich_n++];
+    memset(r, 0, sizeof(*r));
+    r->handle = handle;
+    return r;
+}
+
+static void rich_empty(AeuiRich* r) {
+    for (int i = 0; i < r->n; i++) { free(r->spans[i].text); free(r->spans[i].link); }
+    free(r->spans);
+    r->spans = NULL;
+    r->n = 0;
+}
+
+void aether_ui_richtext_add(int handle, const char* text, int style, int rgb, const char* link) {
+    AeuiRich* r = text && text[0] ? rich_of(handle, 1) : NULL;
+    AeuiSpan* grown = r ? (AeuiSpan*)realloc(r->spans, sizeof(AeuiSpan) * (size_t)(r->n + 1)) : NULL;
+    if (!grown) return;
+    r->spans = grown;
+    AeuiSpan* s = &r->spans[r->n++];
+    s->text = prompt_dup(text);
+    s->link = prompt_dup(link);
+    s->style = style;
+    s->rgb = rgb;
+    aether_ui_richtext_render_impl(handle);
+}
+
+void aether_ui_richtext_clear(int handle) {
+    AeuiRich* r = rich_of(handle, 0);
+    if (!r) return;
+    rich_empty(r);
+    aether_ui_richtext_render_impl(handle);
+}
+
+void aether_ui_richtext_on_link(int handle, void* boxed) {
+    AeuiRich* r = rich_of(handle, 1);
+    if (r) r->on_link = boxed;
+}
+
+int aether_ui_richtext_follow(int handle, int span) {
+    AeuiRich* r = rich_of(handle, 0);
+    if (!r || span < 0 || span >= r->n || !r->spans[span].link || !r->spans[span].link[0]) return 0;
+    char* to = prompt_dup(r->spans[span].link);   // the closure may write the label anew
+    AeClosureLocal* c = (AeClosureLocal*)r->on_link;
+    if (c && c->fn) ((void(*)(void*, const char*))c->fn)(c->env, to);
+    else aether_ui_open_url_impl(to);
+    free(to);
+    return 1;
+}
+
+static AeuiSpan* rich_span(int handle, int span) {
+    AeuiRich* r = rich_of(handle, 0);
+    return r && span >= 0 && span < r->n ? &r->spans[span] : NULL;
+}
+int aether_ui_richtext_count(int handle) { AeuiRich* r = rich_of(handle, 0); return r ? r->n : -1; }
+const char* aether_ui_richtext_text(int handle, int span) { AeuiSpan* s = rich_span(handle, span); return s && s->text ? s->text : ""; }
+const char* aether_ui_richtext_link(int handle, int span) { AeuiSpan* s = rich_span(handle, span); return s && s->link ? s->link : ""; }
+int aether_ui_richtext_style(int handle, int span) { AeuiSpan* s = rich_span(handle, span); return s ? s->style : 0; }
+int aether_ui_richtext_rgb(int handle, int span) { AeuiSpan* s = rich_span(handle, span); return s ? s->rgb : -1; }
+
+void aether_ui_richtext_forget(int handle) {
+    AeuiRich* r = rich_of(handle, 0);
+    if (!r) return;
+    rich_empty(r);
+    *r = g_rich[--g_rich_n];
+}
+
+// A PNG whose data is stored, not compressed: these are icons and thumbnails,
+// decoded again at once, and the build needs no zlib.
+typedef struct { unsigned char* p; size_t n; } AeuiPng;
+static void png_u32(AeuiPng* o, uint32_t v) {
+    for (int s = 24; s >= 0; s -= 8) o->p[o->n++] = (unsigned char)(v >> s);
+}
+static void png_end_chunk(AeuiPng* o, size_t type_at) {
+    uint32_t c = 0xFFFFFFFFu;
+    for (size_t i = type_at; i < o->n; i++) {
+        c ^= o->p[i];
+        for (int k = 0; k < 8; k++) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u)));
+    }
+    png_u32(o, ~c);
+}
+
+char* aether_ui_png_base64(const void* rgba, int w, int h) {
+    if (!rgba || w <= 0 || h <= 0 || w > 16384 || h > 16384) return prompt_dup("");
+    size_t row = (size_t)w * 4 + 1, raw = row * (size_t)h;
+    size_t blocks = (raw + 65534) / 65535;
+    size_t idat = 2 + blocks * 5 + raw + 4;
+    AeuiPng o = { (unsigned char*)malloc(idat + 128), 0 };
+    if (!o.p) return prompt_dup("");
+    memcpy(o.p, "\x89PNG\r\n\x1a\n", 8);
+    o.n = 8;
+    png_u32(&o, 13);
+    size_t at = o.n;
+    memcpy(o.p + o.n, "IHDR", 4); o.n += 4;
+    png_u32(&o, (uint32_t)w);
+    png_u32(&o, (uint32_t)h);
+    memcpy(o.p + o.n, "\x08\x06\0\0\0", 5); o.n += 5;
+    png_end_chunk(&o, at);
+    png_u32(&o, (uint32_t)idat);
+    at = o.n;
+    memcpy(o.p + o.n, "IDAT\x78\x01", 6); o.n += 6;
+    uint32_t a = 1, b = 0;
+    size_t left = raw, in_block = 0;
+    const unsigned char* px = (const unsigned char*)rgba;
+    for (size_t i = 0; i < raw; i++) {
+        if (in_block == 0) {
+            in_block = left > 65535 ? 65535 : left;
+            o.p[o.n++] = left == in_block;
+            o.p[o.n++] = (unsigned char)in_block;
+            o.p[o.n++] = (unsigned char)(in_block >> 8);
+            o.p[o.n++] = (unsigned char)~in_block;
+            o.p[o.n++] = (unsigned char)(~in_block >> 8);
+        }
+        unsigned char v = i % row == 0 ? 0 : *px++;   // each row begins with its filter, none
+        o.p[o.n++] = v;
+        a = (a + v) % 65521;
+        b = (b + a) % 65521;
+        in_block--; left--;
+    }
+    png_u32(&o, (b << 16) | a);
+    png_end_chunk(&o, at);
+    png_u32(&o, 0);
+    at = o.n;
+    memcpy(o.p + o.n, "IEND", 4); o.n += 4;
+    png_end_chunk(&o, at);
+
+    static const char d[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    char* out = (char*)malloc((o.n + 2) / 3 * 4 + 1);
+    size_t n = 0;
+    for (size_t i = 0; out && i < o.n; i += 3) {
+        uint32_t v = (uint32_t)o.p[i] << 16;
+        if (i + 1 < o.n) v |= (uint32_t)o.p[i + 1] << 8;
+        if (i + 2 < o.n) v |= o.p[i + 2];
+        out[n++] = d[v >> 18];
+        out[n++] = d[(v >> 12) & 63];
+        out[n++] = i + 1 < o.n ? d[(v >> 6) & 63] : '=';
+        out[n++] = i + 2 < o.n ? d[v & 63] : '=';
+    }
+    if (out) out[n] = 0;
+    free(o.p);
+    return out ? out : prompt_dup("");
+}
+
+int aether_ui_open_with(const char* path, const char* app) {
+    if (!path || !path[0] || !app || !app[0]) return 0;
+    const char* v = getenv("AETHER_UI_HEADLESS");
+    if (!v || !v[0] || v[0] == '0') return aether_ui_open_with_impl(path, app);
+    size_t n = strlen(path) + strlen(app) + 12;
+    char* rec = (char*)malloc(n);
+    if (!rec) return 0;
+    snprintf(rec, n, "open_with:%s:%s", app, path);
+    aether_ui_opened_url_record(rec);
+    free(rec);
+    return 1;
 }
 
 char* aether_ui_clipboard_headless_read(void) {
@@ -881,11 +1225,16 @@ void aether_ui_state_notify(int state_handle) {
 int aether_ui_ctx_to_handle_impl(void* ctx) { return (int)(intptr_t)ctx; }
 
 // Single-slot appearance callback (|dark: int| closure) + the driver's
-// override (-1 = follow the OS; 0/1 forced via POST /appearance).
+// override (-1 = follow the OS; 0/1 forced via POST /appearance), and the
+// app's own choice (ui.set_appearance), which wins over both.
 static void* appearance_boxed = NULL;
 static int appearance_override = -1;
+static int appearance_choice = -1;
 void aether_ui_appearance_register_impl(void* boxed) { appearance_boxed = boxed; }
-int aether_ui_appearance_override_get(void) { return appearance_override; }
+int aether_ui_appearance_override_get(void) {
+    return appearance_choice >= 0 ? appearance_choice : appearance_override;
+}
+int aether_ui_appearance_choice_impl(void) { return appearance_choice; }
 void aether_ui_appearance_override_set(int dark) { appearance_override = dark; }
 
 // Reduced motion (toolkit-envy T2): see aether_ui_backend.h for the order.
@@ -1033,11 +1382,16 @@ int aether_ui_overlay_beside_impl(int win_handle, int content_handle,
 // Invoke the registered callback with the new mode. Backends call this from
 // their OS event ON THE UI THREAD; the driver's fire goes through the
 // per-backend aether_ui_fire_appearance, which owns thread marshalling.
+void aether_ui_bg_by_mode_refresh_impl(int force);
 int aether_ui_appearance_invoke(int dark) {
     AeClosureLocal* c = (AeClosureLocal*)appearance_boxed;
-    if (!c || !c->fn) return 0;
-    ((void (*)(void*, long long))c->fn)(c->env, (long long)dark);
-    return 1;
+    int ran = 0;
+    if (c && c->fn) {
+        ((void (*)(void*, long long))c->fn)(c->env, (long long)dark);
+        ran = 1;
+    }
+    aether_ui_bg_by_mode_refresh_impl(1);   // after it: it may have changed the sheet
+    return ran;
 }
 
 // ---------------------------------------------------------------------------
@@ -1315,6 +1669,259 @@ static double aeui_mono_ms(void) {
 #endif
 }
 
+// ─── The clock ───────────────────────────────────────────────────────────
+// Timers (timer, timer_once) and frames (on_frame) read one clock. It is the
+// machine's monotonic clock, or, with AETHER_UI_CLOCK=manual in the
+// environment, one that stands still until it is advanced
+// (aether_ui_clock_advance; the driver's POST /clock/advance?ms=N). Advanced,
+// it runs every timer that falls due and a frame each 60th of a second, in
+// the order of their times, the clock reading each one's own time as it runs.
+// So a spec waits for nothing: it says how much time passes.
+//
+// Manual, no native timer and no display clock is started at all: what a
+// timer does is decided by the advance alone.
+//
+// What does not read this clock, and so is not held by it: the toolkits' own
+// transitions (AETHER_UI_NO_ANIMATION removes those), the two-key chord's
+// window (kept by each backend), and anything a backend times for itself
+// (a tooltip's delay, a caret's blink).
+static int g_clock_mode = -1;             // -1 not read yet, 0 real, 1 manual
+static double g_clock_ms = 0.0;           // manual: the time it is
+typedef struct { int id; int interval; double due; void* box; int alive; int firing; } AeuiVTimer;
+static AeuiVTimer* g_vt = NULL;
+static int g_vt_n = 0, g_vt_cap = 0, g_vt_next_id = 1;
+static int g_clock_advancing = 0;
+// Manual: the frames since a first subscriber came, 60 to the second. Each
+// one's time is worked out from its number, not added up frame on frame: 300
+// of them are five seconds exactly, where a sum of 300 sixtieths is not.
+static double g_vframe_base = 0.0;
+static long long g_vframe_k = 1;
+static double aeui_vframe_next(void) { return g_vframe_base + ((double)g_vframe_k * 1000.0) / 60.0; }
+
+int aether_ui_clock_is_manual(void) {
+    if (g_clock_mode < 0) {
+        const char* e = getenv("AETHER_UI_CLOCK");
+        g_clock_mode = (e && strcmp(e, "manual") == 0) ? 1 : 0;
+    }
+    return g_clock_mode;
+}
+
+double aether_ui_clock_now_ms(void) {
+    return aether_ui_clock_is_manual() ? g_clock_ms : aeui_mono_ms();
+}
+
+static int aeui_vt_find(int id) {
+    for (int i = 0; i < g_vt_n; i++) if (g_vt[i].id == id) return i;
+    return -1;
+}
+
+static void aeui_vt_drop(int i) {
+    aeui_box_release(g_vt[i].box);
+    g_vt[i] = g_vt[--g_vt_n];
+}
+
+// A repeating timer on the clock: the backend's own when the clock is real.
+int aether_ui_clock_timer_create(int interval_ms, void* boxed_closure) {
+    if (!aether_ui_clock_is_manual()) return aether_ui_timer_create_impl(interval_ms, boxed_closure);
+    if (!boxed_closure) return 0;
+    if (interval_ms < 1) interval_ms = 1;
+    if (g_vt_n >= g_vt_cap) {
+        int cap = g_vt_cap ? g_vt_cap * 2 : 16;
+        AeuiVTimer* nt = (AeuiVTimer*)realloc(g_vt, sizeof(AeuiVTimer) * (size_t)cap);
+        if (!nt) { aeui_box_release(boxed_closure); return 0; }
+        g_vt = nt;
+        g_vt_cap = cap;
+    }
+    AeuiVTimer* t = &g_vt[g_vt_n++];
+    t->id = g_vt_next_id++;
+    t->interval = interval_ms;
+    t->due = g_clock_ms + (double)interval_ms;
+    t->box = boxed_closure;
+    t->alive = 1;
+    t->firing = 0;
+    return t->id;
+}
+
+// Cancelled from inside its own tick, a timer's box is released only after
+// that tick has returned, as every backend does it.
+void aether_ui_clock_timer_cancel(int timer_id) {
+    if (!aether_ui_clock_is_manual()) { aether_ui_timer_cancel_impl(timer_id); return; }
+    int i = aeui_vt_find(timer_id);
+    if (i < 0 || !g_vt[i].alive) return;
+    g_vt[i].alive = 0;
+    if (!g_vt[i].firing) aeui_vt_drop(i);
+}
+
+// Timers and frame subscribers the manual clock holds (0 when it is real).
+int aether_ui_clock_pending(void);
+
+static void aeui_frame_deliver(double ts, const char* source);
+static int aeui_frame_live(void);
+
+// Move the manual clock on by ms, running what falls due on the way. The
+// number of timer ticks and frames run; -1 when the clock is the machine's,
+// which nothing advances. Called from inside a tick or a frame it runs
+// nothing and answers 0: time does not pass twice at once.
+int aether_ui_clock_advance(int ms) {
+    if (!aether_ui_clock_is_manual()) return -1;
+    if (g_clock_advancing) return 0;
+    if (ms < 0) ms = 0;
+    double target = g_clock_ms + (double)ms;
+    int ran = 0;
+    g_clock_advancing = 1;
+    while (ran < 1000000) {
+        int best = -1;
+        for (int i = 0; i < g_vt_n; i++) {
+            if (!g_vt[i].alive || g_vt[i].due > target) continue;
+            // the earliest; of two due together, the one made first
+            if (best < 0 || g_vt[i].due < g_vt[best].due
+                || (g_vt[i].due == g_vt[best].due && g_vt[i].id < g_vt[best].id)) best = i;
+        }
+        double fnext = aeui_vframe_next();
+        int frame = aeui_frame_live() > 0 && fnext <= target
+                    && (best < 0 || fnext <= g_vt[best].due);
+        if (frame) {
+            g_clock_ms = fnext;
+            g_vframe_k++;
+            aeui_frame_deliver(g_clock_ms, "manual");
+            ran++;
+            continue;
+        }
+        if (best < 0) break;
+        int id = g_vt[best].id;
+        void* box = g_vt[best].box;
+        g_clock_ms = g_vt[best].due;
+        g_vt[best].due += (double)g_vt[best].interval;
+        g_vt[best].firing = 1;
+        invoke_closure(box);
+        // (the tick may have made timers, which moves the table)
+        int at = aeui_vt_find(id);
+        if (at >= 0) {
+            g_vt[at].firing = 0;
+            if (!g_vt[at].alive) aeui_vt_drop(at);
+        }
+        ran++;
+    }
+    g_clock_ms = target;
+    g_clock_advancing = 0;
+    return ran;
+}
+
+// ─── The stall journal ───────────────────────────────────────────────────
+// What kept the UI thread, and for how long. Off until it is asked for
+// (aether_ui_stall_watch; AETHER_UI_STALLS=<ms> in the environment when the
+// driver starts): then a bounded ring of the pieces of work that took at
+// least that many milliseconds.
+//
+// Two ways a piece gets into it:
+//   - Work this layer starts itself is timed exactly and named: a timer_once
+//     block ("timer_once"), a frame's subscribers ("frame"), a driver request
+//     ("driver POST /widget/7/click": the click's handler ran inside it).
+//   - Everything else (a person's click, a layout, a draw: work the toolkit
+//     starts) is seen from outside. A 20 ms timer beats on the UI thread; a
+//     beat that comes late by the threshold or more is a stall of that
+//     length, less whatever was named in it, recorded as "ui thread". It
+//     says how long, not what.
+// A late beat is also what the system holding the app back looks like (App
+// Nap, a hidden window's throttled timers, a sleeping display): a "ui
+// thread" stall in an app nobody is looking at may be that.
+//
+// The beat is a real timer whatever ui's clock is: a stall is wall time.
+#define AEUI_STALL_RING 64
+#define AEUI_STALL_BEAT_MS 20
+typedef struct { double at_ms; double ms; char what[96]; } AeuiStall;
+static AeuiStall g_stalls[AEUI_STALL_RING];
+static int g_stall_n = 0;                 // recorded since the watch began
+static int g_stall_over = 0;              // the threshold; 0: not watching
+static int g_stall_timer = 0;
+static double g_stall_beat = 0.0;         // when the last beat came
+static double g_stall_named = 0.0;        // ms of named work since that beat
+static double g_stall_t0 = 0.0;           // when the watch began
+
+static void aeui_stall_record(const char* what, double at, double ms) {
+    AeuiStall* e = &g_stalls[g_stall_n % AEUI_STALL_RING];
+    e->at_ms = at - g_stall_t0;
+    e->ms = ms;
+    snprintf(e->what, sizeof(e->what), "%s", what ? what : "");
+    g_stall_n++;
+}
+
+static void aeui_stall_beat(void* env) {
+    (void)env;
+    double now = aeui_mono_ms();
+    double gap = now - g_stall_beat - AEUI_STALL_BEAT_MS - g_stall_named;
+    if (g_stall_over > 0 && gap >= (double)g_stall_over) aeui_stall_record("ui thread", g_stall_beat, gap);
+    g_stall_beat = now;
+    g_stall_named = 0.0;
+}
+
+// Watch for work of over_ms or more (at least 1). 0 stops, and keeps what
+// was recorded.
+void aether_ui_stall_watch(int over_ms) {
+    if (over_ms <= 0) {
+        if (g_stall_timer) { aether_ui_timer_cancel_impl(g_stall_timer); g_stall_timer = 0; }
+        g_stall_over = 0;
+        return;
+    }
+    if (!g_stall_timer) {
+        void* box = aeui_c_box((void*)aeui_stall_beat, NULL);
+        if (!box) return;
+        g_stall_timer = aether_ui_timer_create_impl(AEUI_STALL_BEAT_MS, box);
+        if (g_stall_timer <= 0) { g_stall_timer = 0; aeui_box_release(box); return; }
+        g_stall_beat = aeui_mono_ms();
+        g_stall_named = 0.0;
+        g_stall_t0 = g_stall_beat;
+        g_stall_n = 0;
+    }
+    g_stall_over = over_ms;
+}
+
+int aether_ui_stall_watching(void) { return g_stall_over; }
+int aether_ui_stall_count(void) { return g_stall_n; }
+
+// A piece of work this layer runs: begin gives the time, end records it if
+// it was long enough, under `what`.
+double aether_ui_stall_begin(void) { return g_stall_over > 0 ? aeui_mono_ms() : 0.0; }
+void aether_ui_stall_end(const char* what, double t0) {
+    if (g_stall_over <= 0 || t0 <= 0.0) return;
+    double ms = aeui_mono_ms() - t0;
+    g_stall_named += ms;
+    if (ms >= (double)g_stall_over) aeui_stall_record(what, t0, ms);
+}
+
+// The journal's entries of over_ms or more, oldest first, as JSON:
+// {"watching":50,"recorded":3,"stalls":[{"at_ms":812.4,"ms":301.2,"what":"ui thread"},…]}
+// at_ms is from when the watch began. A buffer of this layer's, good until
+// the next call.
+const char* aether_ui_stalls_json(int over_ms) {
+    static char* buf = NULL;
+    static size_t cap = 0;
+    size_t need = 128 + (size_t)AEUI_STALL_RING * 200;
+    if (cap < need) {
+        char* nb = (char*)realloc(buf, need);
+        if (!nb) return "{}";
+        buf = nb;
+        cap = need;
+    }
+    int kept = g_stall_n < AEUI_STALL_RING ? g_stall_n : AEUI_STALL_RING;
+    int first = g_stall_n - kept;
+    size_t o = (size_t)snprintf(buf, cap, "{\"watching\":%d,\"recorded\":%d,\"stalls\":[", g_stall_over, g_stall_n);
+    int any = 0;
+    for (int i = 0; i < kept; i++) {
+        AeuiStall* e = &g_stalls[(first + i) % AEUI_STALL_RING];
+        if (e->ms < (double)over_ms) continue;
+        o += (size_t)snprintf(buf + o, cap - o, "%s{\"at_ms\":%.1f,\"ms\":%.1f,\"what\":\"", any ? "," : "", e->at_ms, e->ms);
+        for (const char* c = e->what; *c && o + 8 < cap; c++) {
+            if (*c == '"' || *c == '\\') buf[o++] = '\\';
+            if ((unsigned char)*c >= 0x20) buf[o++] = *c;
+        }
+        o += (size_t)snprintf(buf + o, cap - o, "\"}");
+        any = 1;
+    }
+    snprintf(buf + o, cap - o, "]}");
+    return buf;
+}
+
 // timer_once(ms, fn). The env owns the caller's box; the backend releases the
 // wrapper box (and so, through the destructor, the env and the caller's box)
 // when the timer is cancelled -- which the first tick does, before it calls
@@ -1338,8 +1945,10 @@ static void aeui_after_tick(void* env) {
     AeuiAfterEnv* a = (AeuiAfterEnv*)env;
     if (!a || a->fired) return;
     a->fired = 1;
-    aether_ui_timer_cancel_impl(a->timer_id);   // before fn: exactly once
+    aether_ui_clock_timer_cancel(a->timer_id);  // before fn: exactly once
+    double st = aether_ui_stall_begin();
     invoke_closure(a->user_box);
+    aether_ui_stall_end("timer_once", st);
 }
 
 int aether_ui_timer_once_impl(int delay_ms, void* boxed_closure) {
@@ -1351,7 +1960,7 @@ int aether_ui_timer_once_impl(int delay_ms, void* boxed_closure) {
     a->user_box = boxed_closure;
     void* box = aeui_c_box((void*)aeui_after_tick, a);
     if (!box) { aeui_after_env_free(a); return 0; }
-    int id = aether_ui_timer_create_impl(delay_ms, box);
+    int id = aether_ui_clock_timer_create(delay_ms, box);
     if (id <= 0) { aeui_box_release(box); return 0; }
     a->timer_id = id;
     return id;
@@ -1401,11 +2010,13 @@ static void aeui_frame_deliver(double ts, const char* source) {
     g_frame_count++;
     g_frame_dispatching++;
     int n = g_frame_n;   // one added during this frame waits for the next
+    double st = aether_ui_stall_begin();
     for (int i = 0; i < n; i++) {
         if (!g_frame_subs[i].alive) continue;
         AeClosureLocal* c = (AeClosureLocal*)g_frame_subs[i].box;
         if (c && c->fn) ((void (*)(void*, double))c->fn)(c->env, ts);
     }
+    aether_ui_stall_end("frame", st);
     g_frame_dispatching--;
     if (g_frame_dispatching == 0) {
         aeui_frame_sweep();
@@ -1413,7 +2024,17 @@ static void aeui_frame_deliver(double ts, const char* source) {
     }
 }
 
+static int aeui_frame_live(void) { return g_frame_live; }
+
+int aether_ui_clock_pending(void) {
+    if (!aether_ui_clock_is_manual()) return 0;
+    int n = g_frame_live;
+    for (int i = 0; i < g_vt_n; i++) if (g_vt[i].alive) n++;
+    return n;
+}
+
 void aether_ui_frame_dispatch(double native_ts_ms, double native_now_ms) {
+    if (aether_ui_clock_is_manual()) return;   // frames are the advance's
     double now = aeui_mono_ms();
     g_frame_native_seen = now;
     if (g_frame_live == 0) return;
@@ -1487,6 +2108,12 @@ int aether_ui_frame_add_impl(void* boxed_closure) {
     g_frame_subs[g_frame_n].alive = 1;
     g_frame_n++;
     g_frame_live++;
+    if (aether_ui_clock_is_manual()) {
+        // No display clock and no fallback timer: the advance delivers. The
+        // first frame is a frame's time after the first subscriber came.
+        if (g_frame_live == 1) { g_vframe_base = g_clock_ms; g_vframe_k = 1; }
+        return id;
+    }
     if (g_frame_live == 1 && !g_frame_dispatching) {
         g_frame_native = aether_ui_frame_clock_start_impl();
         g_frame_native_seen = aeui_mono_ms();   // give it one stall window
@@ -1516,13 +2143,113 @@ void aether_ui_frame_cancel_impl(int frame_id) {
 const char* aether_ui_frame_source_impl(void) { return g_frame_source; }
 int aether_ui_frame_count_impl(void) { return g_frame_count; }
 int aether_ui_frame_subscribers_impl(void) { return g_frame_live; }
-int aether_ui_frame_running_impl(void) { return (g_frame_native || g_frame_timer) ? 1 : 0; }
+int aether_ui_frame_running_impl(void) {
+    if (aether_ui_clock_is_manual()) return g_frame_live > 0 ? 1 : 0;
+    return (g_frame_native || g_frame_timer) ? 1 : 0;
+}
 
 // ---------------------------------------------------------------------------
 // Readback of italic, text decoration and cell decorations, for the driver.
 // Emitted only when set, so a widget that never had them reads as before.
 // ---------------------------------------------------------------------------
 #include "aether_ui_backend.h"
+
+// The app's own appearance (the registry it works on is further up).
+int aether_ui_appearance_os_changed(void) {
+    if (appearance_choice >= 0) return 0;
+    return aether_ui_appearance_invoke(aether_ui_dark_mode_check());
+}
+
+void aether_ui_appearance_choose_impl(int mode) {
+    if (mode < 0) mode = -1;
+    if (mode > 1) mode = 1;
+    int was = aether_ui_dark_mode_check();
+    appearance_choice = mode;
+    // Back to the system's is back to what the driver says that is, if it does.
+    aether_ui_appearance_apply_impl(aether_ui_appearance_override_get());
+    int now = aether_ui_dark_mode_check();
+    if (now != was) aether_ui_appearance_invoke(now);
+}
+
+// Default grounds that follow light and dark (aether_ui_backend.h).
+typedef struct { int handle, like, light, dark, now; } AeuiModeBg;
+static AeuiModeBg* mode_bgs = NULL;
+static int mode_bg_count = 0, mode_bg_cap = 0;
+static int mode_bg_seen = -1;
+
+static int aeui_mode_bg_pick(const AeuiModeBg* e, int dark) {
+    int fg = aether_ui_styled_fg_impl(e->like > 0 ? e->like : e->handle);
+    if (fg >= 0) {
+        int lum = (((fg >> 16) & 255) * 299 + ((fg >> 8) & 255) * 587 + (fg & 255) * 114) / 1000;
+        dark = lum >= 128;
+    }
+    return dark ? e->dark : e->light;
+}
+
+static void aeui_mode_bg_set(AeuiModeBg* e, int rgb) {
+    e->now = rgb;
+    aether_ui_set_bg_color(e->handle, ((rgb >> 16) & 255) / 255.0,
+                           ((rgb >> 8) & 255) / 255.0, (rgb & 255) / 255.0, 1.0);
+}
+
+void aether_ui_bg_by_mode_impl(int handle, int like, int light, int dark) {
+    if (handle < 1) return;
+    if (mode_bg_count == mode_bg_cap) {
+        int cap = mode_bg_cap ? mode_bg_cap * 2 : 32;
+        AeuiModeBg* grown = (AeuiModeBg*)realloc(mode_bgs, sizeof(AeuiModeBg) * (size_t)cap);
+        if (!grown) return;
+        mode_bgs = grown;
+        mode_bg_cap = cap;
+    }
+    AeuiModeBg* e = &mode_bgs[mode_bg_count++];
+    e->handle = handle; e->like = like; e->light = light; e->dark = dark;
+    aeui_mode_bg_set(e, aeui_mode_bg_pick(e, aether_ui_dark_mode_check()));
+}
+
+static void** look_boxed = NULL;
+static int look_count = 0, look_cap = 0;
+
+void aether_ui_on_look_change_impl(void* boxed_closure) {
+    if (!boxed_closure) return;
+    if (look_count == look_cap) {
+        int cap = look_cap ? look_cap * 2 : 8;
+        void** grown = (void**)realloc(look_boxed, sizeof(void*) * (size_t)cap);
+        if (!grown) return;
+        look_boxed = grown;
+        look_cap = cap;
+    }
+    look_boxed[look_count++] = boxed_closure;
+}
+
+static void aeui_mode_bg_refresh(int force);
+void aether_ui_bg_by_mode_refresh_impl(int force) {
+    aeui_mode_bg_refresh(force);
+    if (!force) return;
+    for (int i = 0; i < look_count; i++) {
+        AeClosureLocal* c = (AeClosureLocal*)look_boxed[i];
+        if (c && c->fn) ((void (*)(void*))c->fn)(c->env);
+    }
+}
+
+static void aeui_mode_bg_refresh(int force) {
+    if (mode_bg_count == 0) return;
+    int dark = aether_ui_dark_mode_check();
+    if (!force && dark == mode_bg_seen) return;
+    mode_bg_seen = dark;
+    int kept = 0;
+    for (int i = 0; i < mode_bg_count; i++) {
+        AeuiModeBg e = mode_bgs[i];
+        int bg = aether_ui_styled_bg_impl(e.handle);
+        if (bg < 0) continue;                    // the widget is gone
+        // Another colour than ours is a sheet's or the app's: left alone.
+        if (bg == e.now) {
+            int want = aeui_mode_bg_pick(&e, dark);
+            if (want != e.now) aeui_mode_bg_set(&e, want);
+        }
+        mode_bgs[kept++] = e;
+    }
+    mode_bg_count = kept;
+}
 
 // Each widget's tooltip, as its backend's set_tooltip last gave it to the
 // platform (aeui_tooltip_note), for the driver. Indexed by handle; a copy
@@ -1619,6 +2346,11 @@ static volatile int g_mod_override = -1;
 void aether_ui_modifiers_override_set(int mods) { g_mod_override = mods; }
 int aether_ui_modifiers_override(void) { return g_mod_override; }
 
+static volatile int g_drop_x = -1, g_drop_y = -1;
+void aeui_drop_note(int x, int y) { g_drop_x = x; g_drop_y = y; }
+int aether_ui_drop_x_impl(void) { return g_drop_x; }
+int aether_ui_drop_y_impl(void) { return g_drop_y; }
+
 /* The scroll being delivered (see the header), read inside its callback. */
 static volatile int g_scroll_points = 0, g_scroll_natural = 0;
 void aeui_scroll_note(int points, int natural) { g_scroll_points = points; g_scroll_natural = natural; }
@@ -1645,6 +2377,9 @@ typedef struct {
     int w, h;
     void* on_close;
     void* on_resize;
+    void* ask_close;
+    void* on_nav;
+    int asking;
 } WindowWants;
 static WindowWants* g_wins = NULL;
 static int g_wins_n = 0;
@@ -1680,6 +2415,33 @@ void aether_ui_window_on_close_impl(int id, void* boxed) {
     WindowWants* w = window_wants(id);
     if (!w) { aeui_box_release(boxed); return; }
     w->on_close = boxed;
+}
+void aether_ui_window_ask_close_impl(int id, void* boxed) {
+    WindowWants* w = window_wants(id);
+    if (!w) { aeui_box_release(boxed); return; }
+    w->ask_close = boxed;
+}
+int aether_ui_window_may_close(int id) {
+    if (id < 1 || id > g_wins_n) return 1;
+    AeClosureLocal* c = (AeClosureLocal*)g_wins[id - 1].ask_close;
+    if (!c || !c->fn) return 1;
+    if (g_wins[id - 1].asking) return 0;
+    g_wins[id - 1].asking = 1;
+    int may = (int)((intptr_t (*)(void*))c->fn)(c->env);
+    g_wins[id - 1].asking = 0;   // by id: g_wins may have grown meanwhile
+    return may != 0;
+}
+void aether_ui_window_on_nav_impl(int id, void* boxed) {
+    WindowWants* w = window_wants(id);
+    if (!w) { aeui_box_release(boxed); return; }
+    w->on_nav = boxed;
+}
+int aether_ui_window_nav(int id, int dir) {
+    if (id < 1 || id > g_wins_n) return 0;
+    AeClosureLocal* c = (AeClosureLocal*)g_wins[id - 1].on_nav;
+    if (!c || !c->fn) return 0;
+    ((void (*)(void*, intptr_t))c->fn)(c->env, dir < 0 ? -1 : 1);
+    return 1;
 }
 void aether_ui_window_on_resize_impl(int id, void* boxed) {
     WindowWants* w = window_wants(id);
@@ -1727,6 +2489,8 @@ void aether_ui_window_closed(int id) {
     if (id < 1 || id > g_wins_n) return;
     void* box = g_wins[id - 1].on_close;
     void* sized = g_wins[id - 1].on_resize;
+    // Not the question's own closure: it may be what closed the window.
+    g_wins[id - 1].ask_close = NULL;
     g_wins[id - 1].on_close = g_wins[id - 1].on_resize = NULL;   // it closes once
     aeui_box_release(sized);
     AeClosureLocal* c = (AeClosureLocal*)box;

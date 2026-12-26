@@ -129,6 +129,15 @@ void         aether_ui_menu_separator_record(int menu_handle);
 int          aether_ui_menu_separators(int menu_handle, int* out, int max);
 // 1 if the index-th item has a closure; an item added with none is disabled.
 int          aether_ui_menu_item_enabled_at(int menu_handle, int index);
+// A menu inside a menu (each backend's menu_add_submenu): an item with no
+// closure that opens `child_menu`. 0 from _submenu_at: a plain item.
+void         aether_ui_menu_submenu_record(int menu_handle, const char* label, int child_menu);
+int          aether_ui_menu_item_submenu_at(int menu_handle, int index);
+// Is `menu_handle` `root`, or a menu somewhere inside it?
+int          aether_ui_menu_within(int root, int menu_handle);
+// The check mark of the first item labelled `label`. 1 if there is one.
+int          aether_ui_menu_item_mark(int menu_handle, const char* label, int checked);
+int          aether_ui_menu_item_checked_at(int menu_handle, int index);
 // menu_clear: forget a menu's records; their closures are freed at the next
 // clear (an item's own closure may be the one clearing its menu).
 void         aether_ui_menu_items_forget(int menu_handle);
@@ -263,12 +272,36 @@ void aeui_tooltip_note(int handle, const char* text);
 void aether_ui_modifiers_override_set(int mods);
 int aether_ui_modifiers_override(void);
 
+/* The place of the file drop being delivered (drop_position): set before
+ * aether_ui_window_file_drop_deliver, and back to -1, -1 after it. */
+void aeui_drop_note(int x, int y);
+
 /* The scroll being delivered (scroll_in_points, scroll_natural): a backend
  * says what it knows around its canvas scroll callback, and clears it after.
  * points: the delta is in points, a trackpad's, not wheel steps. natural: the
  * user has "natural" scrolling on and the platform had turned the delta round
  * for it, which canvas_on_scroll's delta is not. */
 void aeui_scroll_note(int points, int natural);
+
+/* The stall journal (aether_ui_system_extras.c, "The stall journal"): what
+ * kept the UI thread for over_ms or more, since it was asked to watch. */
+void   aether_ui_stall_watch(int over_ms);      /* 0 stops */
+int    aether_ui_stall_watching(void);          /* the threshold, 0: not watching */
+int    aether_ui_stall_count(void);
+const char* aether_ui_stalls_json(int over_ms);
+double aether_ui_stall_begin(void);
+void   aether_ui_stall_end(const char* what, double t0);
+
+/* The clock timers and frames read (aether_ui_system_extras.c, "The clock"):
+ * the machine's, or with AETHER_UI_CLOCK=manual one that only an advance
+ * moves. A timer made through these is the backend's own when the clock is
+ * real. */
+int    aether_ui_clock_is_manual(void);
+double aether_ui_clock_now_ms(void);
+int    aether_ui_clock_advance(int ms);     /* ticks and frames run; -1: real */
+int    aether_ui_clock_pending(void);       /* manual: live timers + frame subscribers */
+int    aether_ui_clock_timer_create(int interval_ms, void* boxed_closure);
+void   aether_ui_clock_timer_cancel(int timer_id);
 
 // key_claim: a handler that used a key says so; the backend consumes the
 // event (see aether_ui_system_extras.c). take returns the claim and resets it.

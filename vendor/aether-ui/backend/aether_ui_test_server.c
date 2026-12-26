@@ -381,12 +381,18 @@ static int widget_to_json(const AetherDriverHooks* h, int handle,
     int sealed    = aether_ui_test_server_is_sealed(handle);
     int is_banner = (handle == banner_handle) ? 1 : 0;
     int parent    = h->widget_parent(handle);
+    // "visible" is the widget's own; "shown" is that and every box it is in
+    // (a label in a hidden box is visible and not shown).
+    int shown = visible;
+    for (int p = parent, d = 0; shown && p > 0 && d < 256; p = h->widget_parent(p), d++)
+        shown = h->widget_visible(p);
 
     int n = snprintf(buf, bufsize,
-        "{\"id\":%d,\"type\":\"%s\",\"text\":\"%s\",\"visible\":%s,"
+        "{\"id\":%d,\"type\":\"%s\",\"text\":\"%s\",\"visible\":%s,\"shown\":%s,"
         "\"sealed\":%s,\"banner\":%s,\"parent\":%d,\"window\":%d",
         handle, type, esc,
         visible ? "true" : "false",
+        shown ? "true" : "false",
         sealed  ? "true" : "false",
         is_banner ? "true" : "false",
         parent,
@@ -543,6 +549,10 @@ static int widget_to_json(const AetherDriverHooks* h, int handle,
             (fl & AETHER_UI_TEXTAREA_LINE_NUMBERS) ? "true" : "false",
             (fl & AETHER_UI_TEXTAREA_HOST_UNDO) ? "true" : "false",
             fe, aether_ui_textarea_font_size_impl(handle));
+    } else if (strcmp(type, "button") == 0) {
+        static const char* an[] = {"start", "middle", "end"};
+        int a = aether_ui_text_get_anchor(handle);
+        n += snprintf(buf + n, bufsize - n, ",\"anchor\":\"%s\"", an[a < 0 || a > 2 ? 1 : a]);
     } else if (strcmp(type, "text") == 0) {
         static const char* an[] = {"start", "middle", "end"};
         static const char* tr[] = {"none", "head", "middle", "tail"};
@@ -589,6 +599,10 @@ static int widget_to_json(const AetherDriverHooks* h, int handle,
                       aether_ui_scrollbar_info(handle, 0), aether_ui_scrollbar_info(handle, 1),
                       aether_ui_scrollbar_info(handle, 2), aether_ui_scrollbar_info(handle, 3),
                       aether_ui_scrollbar_info(handle, 4), aether_ui_scrollbar_info(handle, 5));
+    } else if (strcmp(type, "scrollview") == 0) {
+        // How far down its content it is, and how far it can go, in points.
+        n += snprintf(buf + n, bufsize - n, ",\"value\":%d,\"max\":%d",
+                      aether_ui_scrollview_pos_impl(handle), aether_ui_scrollview_range_impl(handle));
     } else if (strcmp(type, "numberfield") == 0) {
         // The committed value (the buffer is "text"), the range, the step,
         // the digits shown, and how many commits the program has heard.
@@ -615,6 +629,33 @@ static int widget_to_json(const AetherDriverHooks* h, int handle,
                       ",\"tabSelected\":%d,\"tabCount\":%d",
                       aether_ui_tabs_selected(handle),
                       aether_ui_tabs_count(handle));
+        n += snprintf(buf + n, bufsize - n, ",\"tabTitles\":[");
+        for (int i = 0; i < aether_ui_tabs_count(handle); i++) {
+            const char* title = aether_ui_tabs_title(handle, i);
+            if ((size_t)(bufsize - n) < strlen(title) * 6 + 512) break;
+            if (i) buf[n++] = ',';
+            n = (int)json_put_str(buf, (size_t)n, title);
+        }
+        n += snprintf(buf + n, bufsize - n, "]");
+    }
+    if (aether_ui_richtext_count(handle) >= 0) {
+        n += snprintf(buf + n, bufsize - n, ",\"spans\":[");
+        for (int i = 0; i < aether_ui_richtext_count(handle); i++) {
+            const char* t = aether_ui_richtext_text(handle, i);
+            const char* to = aether_ui_richtext_link(handle, i);
+            if ((size_t)(bufsize - n) < (strlen(t) + strlen(to)) * 6 + 640) break;
+            n += snprintf(buf + n, bufsize - n, "%s{\"text\":", i ? "," : "");
+            n = (int)json_put_str(buf, (size_t)n, t);
+            n += snprintf(buf + n, bufsize - n, ",\"style\":%d", aether_ui_richtext_style(handle, i));
+            if (aether_ui_richtext_rgb(handle, i) >= 0)
+                n += snprintf(buf + n, bufsize - n, ",\"color\":\"#%06x\"", aether_ui_richtext_rgb(handle, i) & 0xFFFFFF);
+            if (to[0]) {
+                n += snprintf(buf + n, bufsize - n, ",\"link\":");
+                n = (int)json_put_str(buf, (size_t)n, to);
+            }
+            buf[n++] = '}';
+        }
+        n += snprintf(buf + n, bufsize - n, "]");
     }
     // Drag payload is reported after the per-type chain, because ANY widget
     // can be a drag source. Absent means not draggable, which is the default,
@@ -780,7 +821,15 @@ static void handle_request_trampoline(void* arg) {
        not whenever the main run loop next turns (spec_driver_rss). */
     void* pool = objc_autoreleasePoolPush();
 #endif
+    /* The stall journal names the request: what a click's handler took is
+       what its POST took (the journal's own route is not journalled). */
+    double st = strncmp(c->path, "/debug/stalls", 13) == 0 ? 0.0 : aether_ui_stall_begin();
     handle_request_with_mods(c->out, c->h, c->method, c->path);
+    if (st > 0.0) {
+        char what[96];
+        snprintf(what, sizeof(what), "driver %s %.80s", c->method == 1 ? "POST" : "GET", c->path);
+        aether_ui_stall_end(what, st);
+    }
 #ifdef __APPLE__
     objc_autoreleasePoolPop(pool);
 #endif
@@ -1267,11 +1316,14 @@ static void handle_request_inner(AeuiReply* out,
         // GET /appearance — what the app is acting on, and what the OS says
         // underneath: dark mode, and reduced motion (toolkit-envy T2) both
         // as the toolkit applies it and as the person's OS setting reads.
-        char body[128];
+        // "chosen" is the app's own choice (ui.set_appearance).
+        char body[160];
+        int chosen = aether_ui_appearance_choice_impl();
         snprintf(body, sizeof(body),
-                 "{\"dark\":%d,\"reduced_motion\":%d,\"os_reduced_motion\":%d}",
-                 aether_ui_dark_mode_check(), aether_ui_reduced_motion_impl(),
-                 aether_ui_os_reduced_motion_check());
+                 "{\"dark\":%d,\"chosen\":\"%s\",\"reduced_motion\":%d,\"os_reduced_motion\":%d}",
+                 aether_ui_dark_mode_check(),
+                 chosen < 0 ? "system" : chosen ? "dark" : "light",
+                 aether_ui_reduced_motion_impl(), aether_ui_os_reduced_motion_check());
         send_http(out, 200, "OK", "application/json", body);
     } else if (method == 1 && strncmp(path, "/appearance", 11) == 0) {
         // POST /appearance?dark=N — steer the OS-appearance override
@@ -1281,7 +1333,21 @@ static void handle_request_inner(AeuiReply* out,
         const char* rm = extract_query_param(path, "reduced_motion");
         if (rm) aether_ui_reduced_motion_override_set(atoi(rm));
         const char* v = extract_query_param(path, "dark");
-        int fired = (v || !rm) ? aether_ui_fire_appearance(v ? atoi(v) : 0) : 1;
+        int fired = 1;
+        if (v || !rm) {
+            int dark = v ? atoi(v) : 0;
+            // An app that chose its appearance does not follow the OS, which
+            // is what this stands for: remembered for when it does again.
+            if (aether_ui_appearance_choice_impl() >= 0) {
+                aether_ui_appearance_override_set(dark ? 1 : 0);
+                fired = 0;
+            } else {
+                // The native controls too, as they would for the OS's flip.
+                aether_ui_appearance_override_set(dark ? 1 : 0);
+                aether_ui_appearance_apply_impl(dark ? 1 : 0);
+                fired = aether_ui_fire_appearance(dark);
+            }
+        }
         char body[64];
         snprintf(body, sizeof(body), "{\"fired\":%s}", fired ? "true" : "false");
         send_http(out, 200, "OK", "application/json", body);
@@ -1371,7 +1437,10 @@ static void handle_request_inner(AeuiReply* out,
                      + (room > 0 ? d / room * (top - min) : 0.0);
         }
         // ?mods=N: the modifier keys the handler reads, as a click's.
+        // The driver's pointer is not a real one: files it drags are recorded.
+        aether_ui_driver_dragging = 1;
         dispatch_and_reply(out, h, &ctx, "dragged");
+        aether_ui_driver_dragging = 0;
     } else if (method == 1 && strncmp(path, "/widget/", 8) == 0
                && strstr(path, "/text_click")) {
         // POST /widget/{id}/text_click?at=N[&count=K][&button=B] -- a press
@@ -1402,14 +1471,17 @@ static void handle_request_inner(AeuiReply* out,
             }
         }
     } else if (method == 1 && strncmp(path, "/widget/", 8) == 0
-               && strstr(path, "/secondary_click")) {
+               && (strstr(path, "/secondary_click") || strstr(path, "/middle_click"))) {
+        // (/middle_click: the same for the middle button, on_middle_click.)
         // POST /widget/{id}/secondary_click[?x=&y=] -- a right click (a long
         // press on touch) at widget-local (x, y), the centre by default:
         // the widget's on_secondary_click. A menu it pops is recorded, not
+        // (&mods=1 with Shift held, as every POST takes it: modifiers() says so.)
         // shown: {"fired":true,"popup":<menu handle or 0>}, the menu then
         // listed by GET /menus and picked by /menu/{h}/activate?label=.
         AetherDriverActionCtx ctx = {0};
         ctx.action = AETHER_DRV_SECONDARY;
+        ctx.ival = strstr(path, "/middle_click") ? 1 : 0;
         ctx.handle = extract_id_from_path(path, "/widget/");
         const char* xs = extract_query_param(path, "x");
         const char* ys = extract_query_param(path, "y");
@@ -1426,6 +1498,19 @@ static void handle_request_inner(AeuiReply* out,
                      ctx.retval ? "true" : "false", ctx.retval ? aether_ui_last_popup_menu : 0);
             send_http(out, ctx.retval ? 200 : 404, ctx.retval ? "OK" : "Not Found", "application/json", body);
         }
+    } else if (method == 1 && strncmp(path, "/window/nav", 11) == 0) {
+        // POST /window/nav?dir=back|forward[&window=N] -- a mouse's back or
+        // forward button: the window's window_on_nav. 404 if it has none.
+        AetherDriverActionCtx ctx = {0};
+        const char* win = extract_query_param(path, "window");
+        ctx.handle = win ? atoi(win) : 1;
+        const char* dir = extract_query_param(path, "dir");
+        ctx.action = AETHER_DRV_SECONDARY;
+        ctx.ival = 2;
+        ctx.dval = dir && strncmp(dir, "forward", 7) == 0 ? 1 : -1;
+        if (h->dispatch_action) h->dispatch_action(&ctx);
+        send_http(out, ctx.retval ? 200 : 404, ctx.retval ? "OK" : "Not Found", "application/json",
+                  ctx.retval ? "{\"fired\":true}" : "{\"fired\":false}");
     } else if (method == 1 && strcmp(path, "/window/front") == 0) {
         // POST /window/front -- the app's window brought to the front and
         // made key, as a person clicking it does: what a key window does
@@ -1438,9 +1523,14 @@ static void handle_request_inner(AeuiReply* out,
         send_http(out, 200, "OK", "application/json", body);
     } else if (method == 0 && strcmp(path, "/popup") == 0) {
         // GET /popup -- the last menu menu_popup popped, and for which widget.
-        char body[96];
-        snprintf(body, sizeof(body), "{\"menu\":%d,\"anchor\":%d}",
-                 aether_ui_last_popup_menu, aether_ui_last_popup_anchor);
+        // With "x" and "y" when menu_popup_at gave it a place in the widget.
+        char body[160];
+        int n = snprintf(body, sizeof(body), "{\"menu\":%d,\"anchor\":%d",
+                         aether_ui_last_popup_menu, aether_ui_last_popup_anchor);
+        if (aether_ui_last_popup_placed)
+            n += snprintf(body + n, sizeof(body) - (size_t)n, ",\"x\":%.0f,\"y\":%.0f",
+                          aether_ui_last_popup_x, aether_ui_last_popup_y);
+        snprintf(body + n, sizeof(body) - (size_t)n, "}");
         send_http(out, 200, "OK", "application/json", body);
     } else if (method == 1 && strncmp(path, "/widget/", 8) == 0
                && strstr(path, "/submit")) {
@@ -1477,7 +1567,7 @@ static void handle_request_inner(AeuiReply* out,
         if (v) ctx.dval = atof(v);
         // A scrollbar's value is set as a person moves it (on_change told).
         const char* ty = ctx.handle > 0 ? h->widget_type(ctx.handle) : "";
-        if (ty && strcmp(ty, "scrollbar") == 0) ctx.action = AETHER_DRV_SCROLLBAR_SET;
+        if (ty && (strcmp(ty, "scrollbar") == 0 || strcmp(ty, "scrollview") == 0)) ctx.action = AETHER_DRV_SCROLLBAR_SET;
         // A number field's value is committed as a person's.
         if (ty && strcmp(ty, "numberfield") == 0) { ctx.action = AETHER_DRV_NUMBERFIELD; ctx.ival = 3; }
         dispatch_and_reply(out, h, &ctx, "set");
@@ -1561,6 +1651,27 @@ static void handle_request_inner(AeuiReply* out,
         char body[64];
         snprintf(body, sizeof(body), "{\"ok\":true,\"position\":%d}", ctx.retval);
         send_http(out, 200, "OK", "application/json", body);
+    } else if (method == 1 && strncmp(path, "/widget/", 8) == 0
+               && strstr(path, "/pinch")) {
+        // POST /widget/{id}/pinch?scale=1.5[&x=&y=] — two fingers spread to
+        // 1.5 times (or closed, under 1) at (x, y) in the widget: on_pinch.
+        const char* sc = extract_query_param(path, "scale");
+        double scale = sc ? atof(sc) : 1.0;
+        const char* xs = extract_query_param(path, "x");
+        double x = xs ? atof(xs) : 0.0;
+        const char* ys = extract_query_param(path, "y");
+        double y = ys ? atof(ys) : 0.0;
+        int ok = aether_ui_pinch_tell(extract_id_from_path(path, "/widget/"), scale, x, y);
+        send_http(out, ok ? 200 : 404, ok ? "OK" : "Not Found", "application/json",
+                  ok ? "{\"ok\":true}" : "{\"error\":\"nobody there hears a pinch\"}");
+    } else if (method == 1 && strncmp(path, "/widget/", 8) == 0
+               && strstr(path, "/follow")) {
+        // POST /widget/{id}/follow?i=N — follow the link of a richtext's span
+        // N, as a click on it does. Requests run on the UI thread.
+        const char* i = extract_query_param(path, "i");
+        int ok = aether_ui_richtext_follow(extract_id_from_path(path, "/widget/"), i ? atoi(i) : -1);
+        send_http(out, ok ? 200 : 404, ok ? "OK" : "Not Found", "application/json",
+                  ok ? "{\"ok\":true}" : "{\"error\":\"no link there\"}");
     } else if (method == 1 && strncmp(path, "/widget/", 8) == 0
                && strstr(path, "/tab_select")) {
         // POST /widget/{id}/tab_select?i=N — switch the active tab. Marshaled
@@ -1737,7 +1848,13 @@ static void handle_request_inner(AeuiReply* out,
         // single file with a strange name.
         char decoded[2048];
         query_param_decoded(path, "paths", decoded, sizeof(decoded), 0);
+        // x= and y= are where it is let go (drop_position), -1 when left out.
+        const char* dx = extract_query_param(path, "x");
+        int drop_x = dx ? atoi(dx) : -1;
+        const char* dy = extract_query_param(path, "y");
+        aeui_drop_note(drop_x, dy ? atoi(dy) : -1);
         int fired = aether_ui_window_file_drop_deliver(decoded);
+        aeui_drop_note(-1, -1);
         char body[64];
         snprintf(body, sizeof(body), "{\"fired\":%s}", fired ? "true" : "false");
         send_http(out, 200, "OK", "application/json", body);
@@ -1791,10 +1908,10 @@ static void handle_request_inner(AeuiReply* out,
         } else if (strstr(path, "/delta")) {
             ctx.action = AETHER_DRV_CANVAS_DELTA;
             what = "no canvas pointer-delta handler";
-        } else if (strstr(path, "/rightclick")) {
+        } else if (strstr(path, "/rightclick") || strstr(path, "/secondary_click")) {   // as a widget's is called
             ctx.action = AETHER_DRV_CANVAS_RIGHT_CLICK;
             what = "no canvas right-click handler";
-        } else if (strstr(path, "/dblclick")) {
+        } else if (strstr(path, "/dblclick") || strstr(path, "/double_click")) {
             ctx.action = AETHER_DRV_CANVAS_DOUBLE_CLICK;
             what = "no canvas double-click handler";
         } else if (strstr(path, "/click")) {
@@ -1986,10 +2103,21 @@ static void handle_request_inner(AeuiReply* out,
         int id = extract_id_from_path(path, "/window/");
         aether_ui_close_window_by_handle_impl(id);
         send_http(out, 200, "OK", "application/json", "{\"ok\":true}");
+    } else if (method == 0 && strncmp(path, "/menubar", 8) == 0
+               && (path[8] == 0 || path[8] == '?')) {
+        // GET /menubar?window=N: the bar window N shows now (its handle, 0
+        // for none), from the toolkit and not from what was asked for.
+        const char* wq = extract_query_param(path, "window");
+        int win = wq ? atoi(wq) : 1;
+        char body[64];
+        snprintf(body, sizeof(body), "{\"window\":%d,\"bar\":%d}", win, aether_ui_menu_bar_shown(win));
+        send_http(out, 200, "OK", "application/json", body);
     } else if (method == 0 && strcmp(path, "/menus") == 0) {
         int handles[64];
         int nh = aether_ui_menu_handles(handles, 64);
-        char* body = (char*)malloc(64 + nh * 4096);
+        size_t room = 64;
+        for (int i = 0; i < nh; i++) room += 1024 + (size_t)aether_ui_menu_item_count_for(handles[i]) * 1024;
+        char* body = (char*)malloc(room);
         int pos = sprintf(body, "[");
         for (int i = 0; i < nh; i++) {
             if (i > 0) pos += sprintf(body + pos, ",");
@@ -2018,6 +2146,21 @@ static void handle_request_inner(AeuiReply* out,
             int nd = 0;
             for (int k = 0; k < ic; k++) {
                 if (aether_ui_menu_item_enabled_at(h, k)) continue;
+                pos += snprintf(body + pos, 256, "%s\"%s\"", nd++ ? "," : "", aether_ui_menu_item_label_at(h, k));
+            }
+            // The items that open a menu of their own, each with its handle,
+            // and the ones with a check mark.
+            pos += sprintf(body + pos, "],\"submenus\":[");
+            nd = 0;
+            for (int k = 0; k < ic; k++) {
+                int sub = aether_ui_menu_item_submenu_at(h, k);
+                if (sub) pos += snprintf(body + pos, 256, "%s{\"label\":\"%s\",\"menu\":%d}", nd++ ? "," : "",
+                                         aether_ui_menu_item_label_at(h, k), sub);
+            }
+            pos += sprintf(body + pos, "],\"checked\":[");
+            nd = 0;
+            for (int k = 0; k < ic; k++) {
+                if (!aether_ui_menu_item_checked_at(h, k)) continue;
                 pos += snprintf(body + pos, 256, "%s\"%s\"", nd++ ? "," : "", aether_ui_menu_item_label_at(h, k));
             }
             pos += sprintf(body + pos, "]}");
@@ -2163,6 +2306,52 @@ static void handle_request_inner(AeuiReply* out,
                  aether_ui_frame_subscribers_impl(), aether_ui_frame_running_impl());
         send_http(out, 200, "OK", "application/json", body);
 
+    // --- /debug/stalls ---
+    // GET /debug/stalls[?over=N] -> the stall journal: work that kept the UI
+    // thread N ms or more (default: the watch's own threshold) since the
+    // watch began. POST /debug/stalls/watch?over=N starts watching (0 stops).
+    // AETHER_UI_STALLS=N in the environment starts it with the driver.
+    } else if (method == 0 && strncmp(path, "/debug/stalls", 13) == 0) {
+        const char* v = extract_query_param(path, "over");
+        int over = v ? atoi(v) : aether_ui_stall_watching();
+        send_http(out, 200, "OK", "application/json", aether_ui_stalls_json(over));
+    } else if (method == 1 && strncmp(path, "/debug/stalls/watch", 19) == 0) {
+        const char* v = extract_query_param(path, "over");
+        aether_ui_stall_watch(v ? atoi(v) : 100);
+        send_http(out, 200, "OK", "application/json", aether_ui_stalls_json(aether_ui_stall_watching()));
+
+    // --- /clock ---
+    // GET /clock -> {"mode":"manual"|"real","now_ms":N,"pending":K}: which
+    // clock timers and frames read, the time on it, and (manual) how many
+    // timers and frame subscribers it holds.
+    // POST /clock/advance?ms=N -> {"ran":R,"now_ms":N}: move the manual clock
+    // on by N ms, running every timer that falls due and a frame each 60th of
+    // a second on the way, before answering. 409 when the clock is the
+    // machine's (start the app with AETHER_UI_CLOCK=manual).
+    } else if (method == 0 && strcmp(path, "/clock") == 0) {
+        char body[160];
+        snprintf(body, sizeof(body), "{\"mode\":\"%s\",\"now_ms\":%.3f,\"pending\":%d}",
+                 aether_ui_clock_is_manual() ? "manual" : "real",
+                 aether_ui_clock_now_ms(), aether_ui_clock_pending());
+        send_http(out, 200, "OK", "application/json", body);
+    } else if (method == 1 && strncmp(path, "/clock/advance", 14) == 0) {
+        if (!aether_ui_clock_is_manual()) {
+            send_http(out, 409, "Conflict", "application/json",
+                      "{\"error\":\"the clock is the machine's: start the app with AETHER_UI_CLOCK=manual\"}");
+        } else {
+            const char* v = extract_query_param(path, "ms");
+            int ms = v ? atoi(v) : 0;
+            if (ms < 0 || ms > 86400000) {
+                send_http(out, 400, "Bad Request", "application/json",
+                          "{\"error\":\"ms: 0 to 86400000\"}");
+            } else {
+                int ran = aether_ui_clock_advance(ms);
+                char body[128];
+                snprintf(body, sizeof(body), "{\"ran\":%d,\"now_ms\":%.3f}", ran, aether_ui_clock_now_ms());
+                send_http(out, 200, "OK", "application/json", body);
+            }
+        }
+
     // --- /style_loads ---
     // GET /style_loads -> {"loads":N}: how many times the sheets holding the
     // widgets' style rules have been loaded (aether_ui_style_loads_impl; 0
@@ -2195,6 +2384,30 @@ static void handle_request_inner(AeuiReply* out,
             aether_ui_clipboard_headless_write(text);
             free(text);
             send_http(out, 200, "OK", "text/plain", "set");
+        }
+
+    // GET /clipboard/files → the paths of the files on it, one a line;
+    // POST /clipboard/files?paths=P (%0A between them) → put files on it, as a
+    // file manager's Copy does (&cut=1: as its Cut). GET /clipboard/files/cut →
+    // 1 when they were cut. The same buffer's rules.
+    } else if (method == 0 && strcmp(path, "/clipboard/files/cut") == 0) {
+        if (!aether_ui_clipboard_is_headless())
+            send_http(out, 409, "Conflict", "text/plain", "the clipboard is the system's unless AETHER_UI_HEADLESS or AETHER_UI_TEST_CLIPBOARD is set");
+        else send_http(out, 200, "OK", "text/plain", aether_ui_clipboard_files_cut() ? "1" : "0");
+    } else if (strcmp(path, "/clipboard/files") == 0 || strncmp(path, "/clipboard/files?", 17) == 0) {
+        if (!aether_ui_clipboard_is_headless()) {
+            send_http(out, 409, "Conflict", "text/plain", "the clipboard is the system's unless AETHER_UI_HEADLESS or AETHER_UI_TEST_CLIPBOARD is set");
+        } else if (method == 0) {
+            char* t = aether_ui_clipboard_read_files();
+            send_http(out, 200, "OK", "text/plain", t);
+            free(t);
+        } else {
+            char* paths = (char*)calloc(1, 65536);
+            query_param_decoded(path, "paths", paths, 65536, 1);
+            const char* cut = extract_query_param(path, "cut");
+            int r = cut && atoi(cut) ? aether_ui_clipboard_cut_files(paths) : aether_ui_clipboard_write_files(paths);
+            free(paths);
+            send_http(out, r ? 200 : 400, r ? "OK" : "Bad Request", "text/plain", r ? "set" : "need paths");
         }
 
     // --- /system ---
@@ -2232,7 +2445,8 @@ static void handle_request_inner(AeuiReply* out,
     // --- /opened_urls ---
     // GET /opened_urls → every URL the app passed to open_url while headless,
     // in order. Headless open_url records instead of launching a browser
-    // (toolkit-envy G6), so a spec can assert a link was followed.
+    // (toolkit-envy G6), so a spec can assert a link was followed. A file
+    // shown in the file manager (reveal) is there as "reveal:PATH".
     } else if (method == 0 && strcmp(path, "/printed") == 0) {
         // What the app asked to print, under the test: [{title, path}, ...].
         int n = aether_ui_printed_count();
@@ -2483,6 +2697,9 @@ void aether_ui_test_server_start(int port, const AetherDriverHooks* hooks) {
         if (p > 0 && p < 65536) port = p;
     }
     g_server_running = 1;
+    // AETHER_UI_STALLS=<ms>: keep the stall journal from the start.
+    const char* env_stalls = getenv("AETHER_UI_STALLS");
+    if (env_stalls && atoi(env_stalls) > 0) aether_ui_stall_watch(atoi(env_stalls));
     ServerArgs* args = (ServerArgs*)malloc(sizeof(ServerArgs));
     args->port = port;
     args->hooks = hooks;

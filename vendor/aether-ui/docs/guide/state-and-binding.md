@@ -84,6 +84,7 @@ UI thread, as every ui call is made: from a callback, or from a
 | `bind_text_fmt(w, st, 1)` | a label's text, a float to that many decimals |
 | `bind_enabled(w, st, invert)` | enabled while `st` is truthy; `invert = 1` greys it while truthy |
 | `bind_hidden(w, st, invert)` | hidden while `st` is truthy; `invert = 1` shows it only while truthy |
+| `command_bind_checked(cmd, st)` | a check mark on the command's menu items while `st` is 1 |
 | `bind_value(field, st)` | a textfield's text, both ways: typing sets the state |
 | `textfield_bound("…", st)`, `textarea_bound("…", st)` | the same two-way link, made with the field |
 | `text_bound(st, "prefix ", " suffix")` | a new label showing a float state between two strings |
@@ -100,6 +101,12 @@ one line.
 changes, and once straight away; `recompute` reads its inputs and sets a
 derived cell, which widgets bind to like any other. Watching one input,
 pass it twice.
+
+A `computed_s` lives as long as the program. For an observer with an end,
+`token = state_observe(a, b) callback { … }` runs its block whenever `a` or `b`
+is set (once for a `ui_batch` that sets both) until `state_unobserve(token)`:
+a panel that follows a cell while it is open stops when it closes. Unlike
+`computed_s` it does not run once at the start.
 
 `ui_batch() callback { ... }` makes several sets one change: derived state
 recomputes once when the batch closes, not after each set. Bindings still
