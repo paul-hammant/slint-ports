@@ -19,7 +19,7 @@ exports (
     detach, set_volume, set_fade, set_dissolve, toggle_dissolve, change, drag_change, run_change, set_speed, add_effect, add_effect_or_layer,
     import_media, add_file, add_to_timeline, drop_media, drop_done, drop_at, add_title, add_shape, add_layer, remove_media,
     lane_flag, lane_size, add_lane, remove_lane, move_lane, new_timeline, show_timeline, rename_timeline, remove_timeline,
-    open_menu, close_menu, ask, ask_colour, answer, cancel_ask, pick, new_project, adopt, open_project, open_named, save_project, save_as, title, is_dirty, leave,
+    open_menu, close_menu, ask, ask_colour, answer, cancel_ask, pick, new_project, adopt, open_project, open_named, save_project, save_as, title, is_dirty, leave, before_leaving,
     open_export, close_export, pick_export_path, export_frame, is_exporting, start_export, export_step, cancel_export, set_frame, set_rate, set_ground, source_of, peaks,
     HEAD_W, RULER_H, RATE, FRAME_COUNT, frame_size, frame_name, frame_note, RATE_COUNT, rate_of, rate_name
 )
@@ -827,10 +827,17 @@ new_project(ed: *Editor) {
     adopt(ed, model.new_project(w, h, num, den), "")
 }
 
+// `go`, || { }, now, or once what is not saved has been, or been given up; or never.
+before_leaving(ed: *Editor, go: @keep fn) {
+    if !ed.started || !is_dirty(ed) { call(go)  return }
+    question.unsaved(ed.asking, || { save_project(ed)  return !is_dirty(ed) }, go)
+    changed(ed)
+}
 // Back to the start screen.
-leave(ed: *Editor) { _stop(ed)  ed.started = false  changed(ed) }
+leave(ed: *Editor) { before_leaving(ed, || { _stop(ed)  ed.started = false  changed(ed) }) }
 
-open_project(ed: *Editor) {
+open_project(ed: *Editor) { before_leaving(ed, || { _choose_project(ed) }) }
+_choose_project(ed: *Editor) {
     f = ed.host.choose_file
     string file = call(f, "Open project")
     if file != "" { open_named(ed, file) }

@@ -4,7 +4,7 @@
 // The app asks and is told the answer; what is asked is plain state, so a test
 // answers it with no window. `show_asked` puts it in one.
 
-exports ( Question, new_question, ask, confirm, choose, pick, answer, cancel, is_asking, show_asked, watch_typing )
+exports ( Question, new_question, ask, confirm, choose, pick, unsaved, answer, cancel, is_asking, show_asked, watch_typing )
 
 import std.string
 import ui
@@ -52,6 +52,16 @@ choose(q: *Question, title: string, text: string, buttons: string[], chosen: @ke
     _no_buttons(q)
     for b in buttons { q.buttons.push(string.copy(b)) }
     q.chosen = chosen
+}
+// Whether to save what would be lost. `save` is || -> bool, whether it was: it may not have
+// been, with no place chosen or the disk full, and then it is not lost. `go` is || { }.
+unsaved(q: *Question, save: @keep fn, go: @keep fn) {
+    choose(q, "Unsaved changes", "Your current project has unsaved changes. Would you like to save your changes?", ["Cancel", "Don't Save", "Save"], |i: int| {
+        if i == 0 { return }
+        bool may = true
+        if i == 2 { bool kept = call(save)  may = kept }
+        if may { call(go) }
+    })
 }
 // Button `i` of a choice.
 pick(q: *Question, i: int) -> bool {

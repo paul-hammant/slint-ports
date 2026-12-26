@@ -12,19 +12,11 @@ import ui.session
 import ui.studio
 import ui.studio (Studio)
 
-const CANCEL: int = 0
-const SAVE: int = 2
-
 // `go`, || { }, now, or once what there is has been saved or given up; or never.
 leave(st: *Studio, go: @keep fn) {
     // A take that is going on is part of it.
     if session.is_recording(st) { session.toggle_record(st) }
     if !document.is_dirty(st.doc) { call(go)  return }
-    question.choose(st.asking, "Unsaved changes", "Your current project has unsaved changes. Would you like to save your changes?", ["Cancel", "Don't Save", "Save"], |i: int| {
-        if i == CANCEL { return }
-        // It may not have been: no place was chosen, or the disk is full.
-        if i == SAVE { studio.save_song(st)  if document.is_dirty(st.doc) { return } }
-        call(go)
-    })
+    question.unsaved(st.asking, || { studio.save_song(st)  return !document.is_dirty(st.doc) }, go)
     studio.changed(st)
 }
