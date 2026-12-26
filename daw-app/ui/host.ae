@@ -93,10 +93,41 @@ _chain_files() -> string[] {
     return out
 }
 
+const MOST_LOOKED_AT: int = 200000   // a whole disk may have been picked by mistake
+const DEEPEST: int = 8
+
+// By folder, the nearest first, and none that is hidden.
+_find(folder: string, names: string[]) -> string[] {
+    string[] out = []
+    string[] dirs = []
+    int[] deep = []
+    dirs.push(string.copy(folder))
+    deep.push(0)
+    seen = 0
+    for (at = 0; at < dirs.len && seen < MOST_LOOKED_AT; at++) {
+        entries, bad = fs.list_dir(dirs[at])
+        if bad != "" { continue }
+        for (i = 0; i < fs.dir_list_count(entries); i++) {
+            seen = seen + 1
+            name = string.copy(fs.dir_list_get(entries, i))
+            whole = "${dirs[at]}/${name}"
+            if string.starts_with(name, ".") == 1 { continue }
+            wanted = false
+            for n in names { if string.equals(string.to_lower(n), string.to_lower(name)) == 1 { wanted = true } }
+            if wanted && fs.file_exists(whole) == 1 { out.push(whole)  continue }
+            // What a link leads to may be over it.
+            if deep[at] < DEEPEST && fs.dir_exists(whole) == 1 && fs.is_symlink(whole) == 0 { dirs.push(whole)  deep.push(deep[at] + 1) }
+        }
+        fs.dir_list_free(entries)
+    }
+    return out
+}
+
 desktop(rate: int) -> Host {
     return Host {
         now: || { return os.now_monotonic_ms() },
         choose_folder: |title: string, from: string| { return ui.pick_folder(title, from) },
+        find_files: |folder: string, names: string[]| { return _find(folder, names) },
         choose_file: |title: string, from: string| { return ui.open_file(title, from) },
         choose_save: |title: string, name: string| { return ui.save_file(title, name) },
         read_sound: |from: string| { s, _e = coded.read(from)  return s },

@@ -1,6 +1,6 @@
 # Gaps met in Aether and aether-ui
 
-Any that is met goes in this file, and comes out of it when it is fixed. There are two in
+Any that is met goes in this file, and comes out of it when it is fixed. There are three in
 Aether at 0.1034.0 and one in aether-ui at `eb17c47`, which is mended here: [the changes made
 to each](vendor/README.md):
 
@@ -57,6 +57,29 @@ strings is not affected.
 
 Until it is fixed, let the module that has the table do the looking up. `run-tests.sh` looks for
 such a comparison in the C made of each app.
+
+## An array literal handed to a closure that a struct holds is no slice
+
+`call` of a closure that is in sight takes one. Of one that is a field's, a `fn` with nothing
+said of what it takes, an array that was written out goes as its address alone, and the closure
+reads its length from whatever is next. Nothing is said:
+
+```
+struct Host { find: fn }
+main() {
+    h = Host { find: |names: string[]| { println("${names.len}") } }
+    g = h.find
+    w = ["a", "b"]
+    call(g, w)
+}
+```
+
+> panic: slice: a length past 2^31 elements does not fit .len's int
+
+With the array in the call itself, `call(g, ["a", "b"])`, the C compiler refuses it. One that
+was pushed to, or that a function gave, is handed over whole.
+
+Until it is fixed, push to one.
 
 ## A textarea cannot be lower than 80 on GTK
 

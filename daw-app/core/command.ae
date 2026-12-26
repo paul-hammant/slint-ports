@@ -9,7 +9,7 @@
 exports (
     Command, AddTrack, RemoveTrack, ReplaceTrack, RenameTrack, MoveTrack, SetTrackColor,
     SetTrackGain, SetTrackPan, SetTrackTrim, SetTrackWidth, SetTrackMono, SetTrackFlag, SetTrackInput, SetTrackOutput,
-    SetMasterGain, SetMasterMute, AddSection, RemoveSection, SetSection, MoveSection, AddAsset, RemoveAsset,
+    SetMasterGain, SetMasterMute, AddSection, RemoveSection, SetSection, MoveSection, AddAsset, RemoveAsset, RelinkAssets,
     AddClip, RemoveClip, MoveClip, TrimClip, SetClipEnabled, SetClipGain, SetClipTake, SetClipFades, SetClipWarp,
     AddMidiClip, RemoveMidiClip, MoveMidiClip, ResizeMidiClip, SetMidiNotes, SetComposer, SetGrid, SetMidiContent, SetClipScale, SetRounds,
     SetTempo, SetTempoMap, SetTimeSignature, SetLoop, SetProjectKey, SetSynth,
@@ -59,6 +59,7 @@ struct RemoveSection { section: long }
 struct SetSection { section: long  name: string  color: int  length: long }
 struct MoveSection { section: long  index: int }          // its place among the others
 struct AddAsset { asset: Asset }
+struct RelinkAssets { assets: long[]  paths: string[] }   // where each of those is now
 struct RemoveAsset { asset: long }
 struct AddClip { track: long  clip: Clip }
 struct RemoveClip { clip: long }
@@ -117,7 +118,7 @@ struct Batch { label: string  commands: Command[] }
 
 type Command = AddTrack | RemoveTrack | ReplaceTrack | RenameTrack | MoveTrack | SetTrackColor
     | SetTrackGain | SetTrackPan | SetTrackTrim | SetTrackWidth | SetTrackMono | SetTrackFlag | SetTrackInput | SetTrackOutput | SetMasterGain | SetMasterMute
-    | AddSection | RemoveSection | SetSection | MoveSection | AddAsset | RemoveAsset
+    | AddSection | RemoveSection | SetSection | MoveSection | AddAsset | RemoveAsset | RelinkAssets
     | AddClip | RemoveClip | MoveClip | TrimClip | SetClipEnabled | SetClipGain | SetClipTake | SetClipFades | SetClipWarp
     | AddMidiClip | RemoveMidiClip | MoveMidiClip | ResizeMidiClip | SetMidiNotes | SetComposer | SetGrid | SetMidiContent | SetClipScale | SetRounds
     | SetTempo | SetTempoMap | SetTimeSignature | SetLoop | SetProjectKey | SetSynth
@@ -148,6 +149,7 @@ label(c: Command) -> string {
         SetSection -> "Edit Marker"
         MoveSection -> "Move Marker"
         AddAsset -> "Import Audio"
+        RelinkAssets -> "Relink Media"
         RemoveAsset -> "Remove Audio"
         AddClip -> "Insert Clip"
         RemoveClip -> "Delete Clip"
@@ -290,6 +292,7 @@ apply(p: *Project, c: Command) -> Command! {
         MoveSection -> { return _move_section(p, c) }
         AddAsset -> { return _add_asset(p, c) }
         RemoveAsset -> { return _remove_asset(p, c) }
+        RelinkAssets -> { return _relink(p, c) }
         AddClip -> { return _add_clip(p, c) }
         RemoveClip -> { return _remove_clip(p, c) }
         MoveClip -> { return _move_clip(p, c) }
@@ -565,6 +568,20 @@ _add_asset(p: *Project, c: AddAsset) -> Command! {
     return _done(RemoveAsset { asset: c.asset.id })
 }
 
+_relink(p: *Project, c: RelinkAssets) -> Command! {
+    for id in c.assets { if model.asset_of(p, id) < 0 { return _refused("no audio file ${id}") } }
+    string[] was = []
+    long[] ids = []
+    for (k = 0; k < c.assets.len; k++) {
+        i = model.asset_of(p, c.assets[k])
+        ids.push(c.assets[k])
+        was.push(p.assets[i].path)
+        p.assets[i].path = c.paths[k]
+        // Said again when the song is saved, by where that is.
+        p.assets[i].relative = ""
+    }
+    return _done(RelinkAssets { assets: ids, paths: was })
+}
 _remove_asset(p: *Project, c: RemoveAsset) -> Command! {
     i = model.asset_of(p, c.asset)
     if i < 0 { return _refused("no file ${c.asset}") }

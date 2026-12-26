@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// test_relinking.ae: a song whose files have moved, and the folder that they are looked for in.
+
+import core.document
+import core.model
+import core.model (Asset, Project)
+import core.persist
+import core.relink
+import scenekit.question
+import std.fs
+import std.os
+import std.spec
+import std.string
+import tests.stage (World, world, studio_with)
+import ui.host
+import ui.relinking
+import ui.studio
+import ui.studio (Studio, Host)
+
+file(id: long, path_: string, frames: long) -> Asset { return Asset { id: id, path: path_, relative: "", rate: 48000.0, channels: 1, frames: frames } }
+// Two files, of which neither is there: what can be read is so long.
+lacking(w: @keep *World) -> *Studio {
+    p = model.default_project()
+    p.assets.push(file(50, "/old/kit/Kick.wav", 48000))
+    p.assets.push(file(51, "/old/keys/Pad.wav", 48000))
+    p.next_id = 60
+    w.text = persist.to_json(p)
+    w.frames = 0
+    st = studio_with(model.default_project(), w)
+    studio.open_from(st, "/songs/Mine.dsproj")
+    w.frames = 48000
+    relinking.look(st)
+    return st
+}
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "a file that has moved") {
+        spec.it("may be one of its name, from a folder of the same name first, that is as long") callback {
+            a = file(1, "/old/kit/Kick.wav", 1000)
+            those = relink.tried(a, ["/new/a/kick.WAV", "/new/Kit/Kick.wav", "/new/kit/Snare.wav"])
+            spec.assert_true(those.len == 2 && those[0] == "/new/Kit/Kick.wav" && those[1] == "/new/a/kick.WAV", "in that order")
+            spec.assert_true(relink.is_it(a, 1000) && relink.is_it(a, 1001) && relink.is_it(a, 999), "but for rounding")
+            spec.assert_true(!relink.is_it(a, 1002) && !relink.is_it(a, 0), "no other take")
+        }
+    }
+    spec.describe(fw, "a song that lacks files") {
+        spec.it("says which, and finds them all as one step to undo") callback {
+            w = world()
+            st = lacking(w)
+            spec.assert_true(question.is_asking(st.asking), "asked")
+            spec.assert_contains(st.asking.text, "Kick.wav, in /old/kit", "which, and where it was")
+            w.folder = "/new"
+            w.found.push("/new/Kick.wav")
+            w.found.push("/new/keys/Pad.wav")
+            studio.pick(st, 1)
+            spec.assert_contains(w.asked, "find:/new/Kick.wav find:/new/Pad.wav", "looked for")
+            spec.assert_str_eq(st.status, "Found 2 files", "said")
+            spec.assert_true(relinking.missing(st).len == 0 && st.doc.project.assets[1].path == "/new/keys/Pad.wav", "there")
+            spec.assert_str_eq(document.undo_label(st.doc), "Relink Media", "one step")
+            studio.undo(st)
+            spec.assert_true(st.doc.project.assets[0].path == "/old/kit/Kick.wav" && st.doc.project.assets[1].path == "/old/keys/Pad.wav", "as they were")
+        }
+        spec.it("asks again about those that are not found, and takes none that is another length") callback {
+            w = world()
+            st = lacking(w)
+            w.folder = "/new"
+            w.found.push("/new/Kick.wav")
+            studio.pick(st, 1)
+            spec.assert_contains(st.asking.text, "Found 1 file.", "one")
+            spec.assert_true(string.contains(st.asking.text, "Kick.wav") == 0 && string.contains(st.asking.text, "Pad.wav") == 1, "and not the other")
+            string[] none_ = []
+            w.found = none_
+            w.found.push("/new/Pad.wav")
+            w.frames = 5
+            studio.pick(st, 1)
+            spec.assert_contains(st.asking.text, "None of them, at the same length, is in new.", "too short")
+            studio.pick(st, 0)
+            spec.assert_true(!question.is_asking(st.asking) && relinking.missing(st).len == 1, "left")
+        }
+        spec.it("is not asked about when it lacks none") callback {
+            st = studio_with(model.default_project(), world())
+            relinking.look(st)
+            spec.assert_true(!question.is_asking(st.asking), "not at all")
+            relinking.ask_missing(st, "")
+            spec.assert_str_eq(st.status, "No audio files are missing", "or said so")
+        }
+    }
+    spec.describe(fw, "a folder") {
+        spec.it("is looked through with those in it, but for what is hidden") callback {
+            dir = "/tmp/device-relink-${os.getpid()}"
+            for d in ["a/b", ".hidden"] { _m = fs.mkdir_p("${dir}/${d}") }
+            for f in ["a/b/Kick.wav", "PAD.wav", ".hidden/Kick.wav", "a/Other.wav"] { _w = fs.write("${dir}/${f}", "x") }
+            h = host.desktop(48000)
+            g = h.find_files
+            string[] wanted = []
+            wanted.push("kick.wav")
+            wanted.push("Pad.wav")
+            string[] got = call(g, dir, wanted)
+            all = ""
+            for one in got { all = "${all}${one} " }
+            spec.assert_str_eq(all, "${dir}/PAD.wav ${dir}/a/b/Kick.wav ", "the nearest first")
+            for f in ["a/b/Kick.wav", "PAD.wav", ".hidden/Kick.wav", "a/Other.wav"] { _x = fs.delete("${dir}/${f}") }
+            for d in ["/a/b", "/a", "/.hidden", ""] { _y = fs.delete_dir("${dir}${d}") }
+        }
+    }
+    return spec.run_summary(fw)
+}

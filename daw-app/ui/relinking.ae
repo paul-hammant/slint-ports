@@ -1,0 +1,77 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// relinking.ae: a song whose files have moved: which they are, and a folder to look for them
+// in, and in those in it. All that are found are one step to undo.
+
+exports ( look, missing, ask_missing, locate )
+
+import core.command (RelinkAssets)
+import core.model (Asset)
+import core.relink
+import scenekit.question
+import soundkit.wav (Sound)
+import std.path
+import ui.studio
+import ui.studio (Studio)
+
+const LISTED: int = 6
+
+missing(st: *Studio) -> Asset[] {
+    Asset[] out = []
+    for a in st.doc.project.assets { if studio.asset_sound(st, a.id).frames == 0 { out.push(a) } }
+    return out
+}
+
+// Now and then: a song has been opened that lacks some.
+look(st: *Studio) { if st.lost_files && !question.is_asking(st.asking) { st.lost_files = false  if missing(st).len > 0 { ask_missing(st, "") } } }
+
+// `note` is what the last search did.
+ask_missing(st: *Studio, note: string) {
+    those = missing(st)
+    if those.len == 0 { studio.say(st, "No audio files are missing")  studio.changed(st)  return }
+    text = "These audio files are not where they were:"
+    if those.len == 1 { text = "This audio file is not where it was:" }
+    for (i = 0; i < those.len && i < LISTED; i++) { text = "${text}\n${path.basename(those[i].path)}, in ${path.dirname(those[i].path)}" }
+    if those.len > LISTED { text = "${text}\nand ${those.len - LISTED} more" }
+    if note != "" { text = "${note}\n\n${text}" }
+    question.choose(st.asking, "Missing media", text, ["Skip", "Locate…"], |i: int| { if i == 1 { locate(st) } })
+    studio.changed(st)
+}
+
+locate(st: *Studio) {
+    f = st.host.choose_folder
+    string dir = call(f, "Look for missing media in", st.prefs.songs)
+    if dir == "" { ask_missing(st, "")  return }
+    those = missing(st)
+    g = st.host.find_files
+    string[] found = call(g, dir, relink.names(those))
+    read = st.host.read_sound
+    string[] used = []
+    long[] ids = []
+    string[] paths = []
+    for a in those {
+        for file in relink.tried(a, found) {
+            had = false
+            for u in used { if u == file { had = true } }
+            if had { continue }
+            Sound s = call(read, file)
+            if !relink.is_it(a, s.frames) { continue }
+            used.push(file)
+            ids.push(a.id)
+            paths.push(file)
+            studio.hold_sound(st, a.id, s)
+            break
+        }
+    }
+    n = ids.len
+    if n > 0 {
+        studio.run(st, RelinkAssets { assets: ids, paths: paths })
+        studio.make_halves(st)
+    }
+    word = "files"
+    if n == 1 { word = "file" }
+    if missing(st).len == 0 { studio.say(st, "Found ${n} ${word}")  studio.changed(st)  return }
+    if n == 0 { ask_missing(st, "None of them, at the same length, is in ${path.basename(dir)}.") } else { ask_missing(st, "Found ${n} ${word}.") }
+}
