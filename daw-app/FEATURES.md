@@ -69,6 +69,8 @@ And how, where it is not plain from the window. Back to [the README](README.md).
   does, the next start opens it as it was. A take that was being recorded is on the disk.
 - Audio files that are not where they were: a song that lacks some asks for a folder to look in,
   and takes those of the same name and length, as one step to undo; also in the File menu.
+- The browser's files are heard when they are pressed, beside the song or instead of it, with a
+  bar to stop, step through them and set how loud; twice puts one on a track.
 - A new key for the song, with the notes of its clips moved to it if you like.
 - Piano roll: draw, move, resize, velocity, quantise.
 - Mixer: faders, pan, sends, mute, solo, meters.
@@ -179,7 +181,7 @@ And how, where it is not plain from the window. Back to [the README](README.md).
 - MIDI on other than Linux.
 - AU, VST3 and CLAP plugins.
 - Talking to the assistant.
-- Hearing a file or an instrument's sound from the browser, and its list of projects.
+- Hearing an instrument's sounds from the browser, and its list of projects.
 - The settings' pages for plugins, downloads and privacy.
 - What goes to the original's own servers, crash reports, feedback and its check for updates:
   left out on purpose, since a port has no business there.

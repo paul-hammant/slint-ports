@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// hearing.ae: a file of the browser's heard before it is used: played when it is pressed, with
+// a bar under the list to stop it, go to the next, and say how loud.
+
+exports ( hear, toggle, step, hear_bar, look, BAR_H )
+
+import core.taper
+import engine.desk
+import scenekit.paint
+import scenekit.scene
+import scenekit.scene (element, rectangle, tint, wash, text_in, path_icon, touch_area, clicked)
+import soundkit.wav (Sound)
+import std.path
+import ui.icons
+import ui.studio
+import ui.studio (Studio)
+import ui.tokens
+import ui.widgets (icon_button, volume_slider)
+
+const BAR_H: float = 33.0
+
+_gain(st: *Studio) -> float { return st.prefs.preview }
+
+// Pressed again, from its beginning.
+hear(st: *Studio, file: string) {
+    h = st.hearing
+    if h.file != file || h.sound.frames == 0 {
+        f = st.host.read_sound
+        Sound s = call(f, file)
+        if s.frames == 0 { studio.say(st, "Can't preview ${path.basename(file)}")  studio.changed(st)  return }
+        h.file = file
+        h.sound = s
+    }
+    _play(st, 0)
+}
+_play(st: *Studio, from: long) {
+    h = st.hearing
+    desk.set_audition(st.desk, _gain(st), h.solo)
+    desk.audition(st.desk, h.sound, from)
+    h.playing = true
+    h.at = from
+    studio.changed(st)
+}
+// Stopped where it is, and on from there.
+toggle(st: *Studio) {
+    h = st.hearing
+    if h.sound.frames == 0 { return }
+    if !h.playing { _play(st, h.at)  return }
+    _on, h.at, _l, _r = desk.auditioned(st.desk)
+    desk.end_audition(st.desk)
+    h.playing = false
+    studio.changed(st)
+}
+// The one before or after it in the list.
+step(st: *Studio, by: int) {
+    h = st.hearing
+    at = -1
+    for (i = 0; i < h.listed.len; i++) { if h.listed[i] == h.file { at = i } }
+    if at < 0 && by < 0 { at = h.listed.len }
+    if at + by >= 0 && at + by < h.listed.len { hear(st, h.listed[at + by]) }
+}
+_set(st: *Studio) { desk.set_audition(st.desk, _gain(st), st.hearing.solo)  studio.changed(st) }
+
+// Now and then: how far it has got, and whether it is over.
+look(st: *Studio) {
+    h = st.hearing
+    if !h.playing { if h.left > 0.0 || h.right > 0.0 { h.left = 0.0  h.right = 0.0  studio.moved(st) }  return }
+    on, at, l, r = desk.auditioned(st.desk)
+    h.left = l
+    h.right = r
+    h.at = at
+    if !on { h.playing = false  h.at = 0  studio.changed(st) } else { studio.moved(st) }
+}
+
+hear_bar(_ctx: ptr, st: *Studio, y: float, w: float) {
+    h = st.hearing
+    element(_ctx, 0.0, y, w, BAR_H) {
+        tint(0.0, 0.0, w, BAR_H, tokens.PANEL, 1.0)
+        tint(0.0, 0.0, w, 0.5, tokens.SEPARATOR, 1.0)
+        if h.sound.frames > 0 {
+            tint(0.0, 0.0, w, 1.7, tokens.WHITE, 0.06)
+            tint(0.0, 0.0, w * h.at / h.sound.frames, 1.7, tokens.ACCENT, 1.0)
+        }
+        path_icon(icons.WAVE, 8.0, 8.5, 17.0, 1.2, 0x6a6b6f)
+        icon_button(36.0, 6.5, 20.0, icons.SKIP_BACK, 13.0, 1.6, 0x8e8f93, false, "Previous file") callback { step(st, -1) }
+        face = icons.PLAY
+        words = "Play preview"
+        if h.playing { face = icons.PAUSE  words = "Pause preview" }
+        icon_button(56.0, 6.5, 20.0, face, 13.0, 0.0, 0xb4b5b8, false, words) callback { toggle(st) }
+        icon_button(76.0, 6.5, 20.0, icons.SKIP_FWD, 13.0, 1.6, 0x8e8f93, false, "Next file") callback { step(st, 1) }
+        volume_slider(104.0, 11.5, w - 136.0, taper.slider_from_gain(_gain(st)), taper.header_meter(h.left), taper.header_meter(h.right), 0xabfcb6, tokens.HANDLE, "Preview volume",
+            |v: float, phase: int| {
+                st.prefs.preview = taper.gain_from_slider(v)
+                if phase == scene.DRAG_END { studio.keep_prefs(st) }
+                _set(st)
+            },
+            || { st.prefs.preview = 1.0  studio.keep_prefs(st)  _set(st) })
+        element(w - 22.0, 11.0, 12.0, 12.0) {
+            fill = 0x2f3032
+            ink = 0xacacad
+            if h.solo { fill = 0xf5950a  ink = 0x1a1a1a }
+            wash(0.0, 0.0, 12.0, 12.0, 2.0, fill, 1.0)
+            text_in("S", 7.0, paint.BOLD, paint.CENTER, ink)
+            touch_area("Solo preview") { clicked() callback { h.solo = !h.solo  _set(st) } }
+        }
+    }
+}

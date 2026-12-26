@@ -17,6 +17,7 @@ exports (
     score, play, stop, toggle, locate, count_from, is_playing, playhead, heard, listening,
     frames_of, ticks_of, level_of, gauge, readings, click, set_click, let_go, press, load_sound, forget_sounds, load_halves, load_transients,
     ports, listen, has_microphone, set_microphone, close_microphone, channels,
+    audition, end_audition, set_audition, auditioned,
     is_recording, records_notes, record, put_on_tape, stop_recording, growth
 )
 
@@ -24,6 +25,7 @@ import core.model
 import core.model (Project)
 import core.warp (Transient)
 import core.takes (Played, Pass)
+import engine.audition as aside
 import engine.player
 import engine.player (Player)
 import engine.recorder
@@ -78,7 +80,7 @@ turn(d: *Desk, ns: long) -> int { _in(d)  n = _turn(d, ns)  _out(d)  return n }
 _turn(d: *Desk, ns: long) -> int {
     player.pump(d.pl, d.song, ns)
     if player.listening(d.pl, d.song) || recorder.is_on(d.pl.rec) { return LIVE_WAIT }
-    if player.is_playing(d.pl) || d.pl.r.voices.len > 0 || d.pl.r.ringing { return PLAY_WAIT }
+    if player.is_playing(d.pl) || d.pl.r.voices.len > 0 || d.pl.r.ringing || aside.sounds(d.pl.aside) { return PLAY_WAIT }
     return IDLE_WAIT
 }
 
@@ -130,6 +132,30 @@ load_halves(d: *Desk, asset: long, hs: @keep Sound[]) {
     _in(d)
     render.load_halves(d.pl.r, asset, hs)
     _out(d)
+}
+
+// ── A file by itself ───────────────────────────────────────────────────────
+
+audition(d: *Desk, s: @keep Sound, from: long) {
+    _shared(|| { return s.frames })
+    _in(d)
+    aside.begin(d.pl.aside, s, from)
+    _out(d)
+}
+end_audition(d: *Desk) { _in(d)  aside.end(d.pl.aside)  _out(d) }
+set_audition(d: *Desk, gain: float, solo: bool) { _in(d)  aside.set(d.pl.aside, gain, solo)  _out(d) }
+// Whether it goes on, at which of its frames, and its loudest on each side since the last time.
+auditioned(d: *Desk) -> (bool, long, float, float) {
+    _in(d)
+    a = d.pl.aside
+    on = a.on
+    long at = a.at as long
+    l = a.left
+    r = a.right
+    a.left = 0.0
+    a.right = 0.0
+    _out(d)
+    return on, at, l, r
 }
 
 // ── The transport ──────────────────────────────────────────────────────────

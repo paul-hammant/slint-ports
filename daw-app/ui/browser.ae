@@ -17,6 +17,8 @@ import core.model (TrackKind)
 import std.math
 import std.string
 import ui.chaining
+import ui.hearing
+import ui.hearing (hear_bar, BAR_H)
 import ui.icons
 import ui.sampling
 import ui.studio
@@ -157,6 +159,20 @@ _effects(_ctx: ptr, st: *Studio, w: float) {
 _nothing(_ctx: ptr, w: float) { element(_ctx, 0.0, 110.0, w, 16.0) { text_in("Nothing by that name", 9.35, paint.BOLD, paint.CENTER, 0x81838a) } }
 
 // A double click puts it in the song.
+// One that does something else when it is only pressed.
+_row_heard(_ctx: ptr, st: *Studio, w: float, y: float, f: FileRow, use: @keep fn) {
+    label = "File ${f.name}"
+    element(_ctx, 4.0, y, w - 8.0, 19.0) {
+        if st.hearing.file == f.path { wash(0.0, 0.0, w - 8.0, 19.0, 4.0, 0x363739, 1.0) } else if hovering(label) { wash(0.0, 0.0, w - 8.0, 19.0, 4.0, 0x2a2b30, 1.0) }
+        path_icon(icons.WAVE, 8.0, 3.5, 12.0, 1.2, tokens.TERTIARY)
+        text_elided(26.0, 9.5, w - 42.0, f.name, 9.5, paint.BOLD, tokens.TEXT)
+        file = f.path
+        touch_area(label) {
+            clicked() callback { hearing.hear(st, file) }
+            double_clicked() callback { call(use) }
+        }
+    }
+}
 _row(_ctx: ptr, w: float, y: float, name: string, icon: string, depth: int, label: string, use: @keep fn) {
     element(_ctx, 4.0, y, w - 8.0, 19.0) {
         if hovering(label) { wash(0.0, 0.0, w - 8.0, 19.0, 4.0, 0x2a2b30, 1.0) }
@@ -171,7 +187,12 @@ _files(_ctx: ptr, st: *Studio, w: float, h: float, list: @keep fn) {
     text_elided(_ctx, 10.0, 74.0, w - 20.0, st.files_dir, 8.5, paint.REGULAR, 0x81838a)
     tint(_ctx, 0.0, 84.0, w, 0.5, tokens.SEPARATOR, 1.0)
     FileRow[] rows = call(list)
-    clipped(_ctx, 0.0, 85.0, w, h - 86.0) callback |box: ptr| {
+    // As they are shown, for the bar to step through.
+    string[] listed = []
+    for f in rows { if !f.folder && _matches(st, f.name) { listed.push(f.path) } }
+    st.hearing.listed = listed
+    hear_bar(_ctx, st, h - BAR_H, w)
+    clipped(_ctx, 0.0, 85.0, w, h - 86.0 - BAR_H) callback |box: ptr| {
         within(box) {
             touch_area("File list") {
                 scrolled() callback |_dx: float, dy: float| {
@@ -185,12 +206,9 @@ _files(_ctx: ptr, st: *Studio, w: float, h: float, list: @keep fn) {
             for f in rows {
                 if f.folder || _matches(st, f.name) {
                     if y > -20.0 && y < h {
-                        icon = icons.WAVE
-                        if f.folder { icon = icons.FOLDER }
-                        _row(w, y, f.name, icon, 0, "File ${f.name}") callback {
-                            if f.folder { st.files_dir = f.path  st.files_y = 0.0  studio.changed(st) }
-                            else { sampling.use_file(st, f.path) }
-                        }
+                        if f.folder {
+                            _row(w, y, f.name, icons.FOLDER, 0, "File ${f.name}") callback { st.files_dir = f.path  st.files_y = 0.0  studio.changed(st) }
+                        } else { _row_heard(st, w, y, f) callback { sampling.use_file(st, f.path) } }
                     }
                     y = y + 20.0
                     n = n + 1

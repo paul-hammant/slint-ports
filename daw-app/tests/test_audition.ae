@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// test_audition.ae: a file heard by itself: what is added to the song, and from the browser.
+
+import core.model
+import engine.audition
+import engine.desk
+import scenekit.scene
+import scenekit.scene (Surface, headless, press, press_double, shows, has_touch, refresh)
+import soundkit.wav (Sound)
+import std.spec
+import std.string
+import tests.bench (near)
+import tests.stage (World, world, studio_with, pass_)
+import ui.browser (browser, FileRow)
+import ui.hearing
+import ui.studio
+import ui.studio (Studio)
+
+const RATE: int = 48000
+// As much on the left as on the right the other way, `n` frames.
+steady(rate: int, n: int) -> Sound {
+    xs = make([]float, n * 2)
+    for (i = 0; i < n; i++) { xs[i * 2] = 0.5  xs[i * 2 + 1] = -0.25 }
+    return Sound { rate: rate, channels: 2, frames: n, samples: xs }
+}
+level(n: int, v: float) -> float[] { xs = make([]float, n)  for (i = 0; i < n; i++) { xs[i] = v }  return xs }
+
+show_files(st: @keep *Studio) -> *Surface {
+    st.section = 1
+    s = headless(222, 420) callback |root: ptr| { browser(root, st, || {
+        FileRow[] out = []
+        out.push(FileRow { name: "Loops", path: "/s/Loops", folder: true })
+        for n in ["Kick.wav", "Snare.wav", "Hat.wav"] { out.push(FileRow { name: n, path: "/s/${n}", folder: false }) }
+        return out
+    }) }
+    studio.watch(st, || { refresh(s) }, false)
+    return s
+}
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "a file by itself") {
+        spec.it("is added to the song, comes in without a click, and ends") callback {
+            a = audition.new_audition()
+            l = level(1000, 0.1)
+            r = level(1000, 0.1)
+            audition.mix(a, RATE, l, r, 1000)
+            spec.assert_true(l[500] == 0.1 && !audition.sounds(a), "nothing yet")
+            audition.begin(a, steady(RATE, 900), 0)
+            audition.mix(a, RATE, l, r, 1000)
+            spec.assert_true(l[0] < 0.11 && l[1] - l[0] < 0.01, "from silence")
+            near(l[500], 0.6, 0.0001, "left")
+            near(r[500], -0.15, 0.0001, "right")
+            near(l[950], 0.1, 0.0001, "and the song alone after it")
+            spec.assert_true(!audition.sounds(a) && a.at == 0.0, "over")
+            near(a.left, 0.5, 0.001, "how loud it was")
+        }
+        spec.it("is as long as it should be, whatever its rate") callback {
+            a = audition.new_audition()
+            audition.begin(a, steady(24000, 400), 0)
+            l = level(1000, 0.0)
+            r = level(1000, 0.0)
+            audition.mix(a, RATE, l, r, 1000)
+            near(l[790], 0.5, 0.001, "still")
+            near(l[805], 0.0, 0.001, "no more")
+        }
+        spec.it("takes the song's place while it is alone, and goes without a click") callback {
+            a = audition.new_audition()
+            audition.set(a, 0.5, true)
+            audition.begin(a, steady(RATE, 5000), 0)
+            l = level(1000, 0.1)
+            r = level(1000, 0.1)
+            audition.mix(a, RATE, l, r, 1000)
+            near(l[900], 0.25, 0.0001, "it alone, at half")
+            audition.end(a)
+            l = level(1000, 0.1)
+            r = level(1000, 0.1)
+            audition.mix(a, RATE, l, r, 1000)
+            spec.assert_true(l[0] > 0.24 && l[0] - l[1] < 0.01, "from where it was")
+            near(l[999], 0.1, 0.0001, "and the song is back")
+        }
+    }
+    spec.describe(fw, "the browser's files") {
+        spec.it("are heard when they are pressed, and are in no song for that") callback {
+            w = world()
+            st = studio_with(model.default_project(), w)
+            s = show_files(st)
+            press(s, "File Kick.wav")
+            spec.assert_contains(w.asked, "read:/s/Kick.wav", "read")
+            spec.assert_true(st.hearing.playing && has_touch(s, "Pause preview"), "heard")
+            pushed = w.pushed
+            pass_(st, w, 200)
+            hearing.look(st)
+            spec.assert_true(w.pushed > pushed && !desk.is_playing(st.desk), "with the song standing still")
+            spec.assert_true(st.hearing.at > 0 && st.doc.project.assets.len == 0, "part of it")
+            pass_(st, w, 1500)
+            hearing.look(st)
+            spec.assert_true(!st.hearing.playing && st.hearing.at == 0, "over")
+            press_double(s, "File Kick.wav")
+            spec.assert_eq(st.doc.project.assets.len, 1, "and used, when it is pressed twice")
+        }
+        spec.it("are stopped and gone on with, stepped through, and set in loudness") callback {
+            w = world()
+            st = studio_with(model.default_project(), w)
+            s = show_files(st)
+            press(s, "File Snare.wav")
+            pass_(st, w, 300)
+            press(s, "Pause preview")
+            at = st.hearing.at
+            spec.assert_true(at > 0 && !st.hearing.playing, "stopped there")
+            pass_(st, w, 100)
+            press(s, "Play preview")
+            spec.assert_true(st.hearing.playing && st.hearing.at == at, "and on")
+            press(s, "Next file")
+            spec.assert_str_eq(st.hearing.file, "/s/Hat.wav", "the next")
+            press(s, "Next file")
+            spec.assert_str_eq(st.hearing.file, "/s/Hat.wav", "which is the last")
+            press(s, "Previous file")
+            press(s, "Previous file")
+            spec.assert_str_eq(st.hearing.file, "/s/Kick.wav", "and back, past no folder")
+            scene.drag_to(s, "Preview volume", -20.0, 0.0)
+            spec.assert_true(st.prefs.preview < 1.0 && string.contains(w.kept, "preview=") == 1, "kept")
+            press(s, "Solo preview")
+            spec.assert_true(st.hearing.solo, "alone")
+        }
+        spec.it("that cannot be read are said to be so") callback {
+            w = world()
+            w.frames = 0
+            st = studio_with(model.default_project(), w)
+            hearing.hear(st, "/s/Notes.wav")
+            spec.assert_true(!st.hearing.playing && st.status == "Can't preview Notes.wav", "said")
+        }
+    }
+    return spec.run_summary(fw)
+}

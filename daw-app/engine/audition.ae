@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// audition.ae: a file heard by itself, beside the song or instead of it, before it is in any.
+// It is of no track, and in no export.
+
+exports ( Audition, new_audition, begin, end, set, mix, sounds )
+
+import soundkit.wav (Sound)
+import std.math
+
+const EASE: float = 0.005            // seconds that it takes to come and to go, for no click
+
+struct Audition {
+    sound: Sound
+    at: float            // frames of its own
+    on: bool
+    level: float         // from 0 to 1 as it comes and goes
+    gain: float
+    solo: bool           // the song is silent under it
+    left: float          // the loudest since it was last asked
+    right: float
+}
+
+new_audition() -> *Audition { a = heap.new(Audition)  a.gain = 1.0  return a }
+
+begin(a: *Audition, s: @keep Sound, from: long) {
+    a.sound = s
+    a.at = from * 1.0
+    a.on = s.frames > 0
+    a.level = 0.0
+}
+end(a: *Audition) { a.on = false }
+set(a: *Audition, gain: float, solo: bool) { a.gain = gain  a.solo = solo }
+
+// Whether there is anything of it still to be heard.
+sounds(a: *Audition) -> bool { return a.on || a.level > 0.0 }
+
+// Added to what there is, at `rate`.
+mix(a: *Audition, rate: int, l: float[], r: float[], n: int) {
+    if !sounds(a) || a.sound.frames == 0 { a.level = 0.0  return }
+    s = a.sound
+    ch = s.channels
+    step = s.rate * 1.0 / rate
+    ease = 1.0 / (EASE * rate)
+    for (i = 0; i < n; i++) {
+        if a.on { a.level = math.min_float(1.0, a.level + ease) } else { a.level = math.max_float(0.0, a.level - ease) }
+        k = a.at as int
+        if a.level <= 0.0 && !a.on { return }
+        if k >= s.frames { a.on = false  a.level = 0.0  a.at = 0.0  return }
+        next = k + 1
+        if next >= s.frames { next = k }
+        f = a.at - k
+        g = a.gain * a.level
+        x = (s.samples[k * ch] * (1.0 - f) + s.samples[next * ch] * f) * g
+        y = x
+        if ch > 1 { y = (s.samples[k * ch + 1] * (1.0 - f) + s.samples[next * ch + 1] * f) * g }
+        if a.solo { l[i] = l[i] * (1.0 - a.level)  r[i] = r[i] * (1.0 - a.level) }
+        l[i] = l[i] + x
+        r[i] = r[i] + y
+        a.left = math.max_float(a.left, math.abs_float(x))
+        a.right = math.max_float(a.right, math.abs_float(y))
+        a.at = a.at + step
+    }
+}

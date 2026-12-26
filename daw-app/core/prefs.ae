@@ -31,6 +31,7 @@ struct Prefs {
     instrument: string   // one of INSTRUMENTS
     ai_apps: bool        // AI apps may be let in: see ai_apps.ae
     ai_allowed: string[] // and those that were, by name
+    preview: float       // how loud a file of the browser's is heard, 1 as it is
     listens: bool        // what is selected is measured for the assistant: see assistant.ae
     tall: bool           // and its panel is as high as the window
     wide: float          // and that wide, 0 as it comes
@@ -42,7 +43,7 @@ struct Prefs {
     deaf: string[]       // the ids of the keyboards switched off
 }
 
-new_prefs() -> *Prefs { p = heap.new(Prefs)  p.microphone = ""  p.last = ""  p.songs = ""  p.instrument = ""  p.preset = "Device"  p.card = CARD  p.zoom = 100  return p }
+new_prefs() -> *Prefs { p = heap.new(Prefs)  p.microphone = ""  p.last = ""  p.songs = ""  p.instrument = ""  p.preset = "Device"  p.card = CARD  p.zoom = 100  p.preview = 1.0  return p }
 // By fives, from half to twice.
 zoomed(percent: int) -> int {
     if percent < 50 { return 50 }
@@ -71,6 +72,7 @@ read(s: string) -> *Prefs {
             if k == "ai-app" { p.ai_allowed.push(v) }
             if k == "assistant" { if v == "listens" { p.listens = true }  if v == "tall" { p.tall = true } }
             if k == "assistant-width" { f, bad = string.to_float(v)  if bad == "" && f > 0.0 { p.wide = f } }
+            if k == "preview" { f, bad = string.to_float(v)  if bad == "" && f >= 0.0 && f <= 2.0 { p.preview = f } }
             if k == "tour" { n, bad = string.to_int(v)  if bad == "" && n >= -1 && n < 4 { p.toured = n } }
             if k == "zoom" { n, bad = string.to_int(v)  if bad == "" { p.zoom = zoomed(n) } }
             if k == "markers" { p.follow = v == "move-clips" }
@@ -101,6 +103,7 @@ text(p: *Prefs) -> string {
     if p.listens { out = "${out}assistant=listens\n" }
     if p.tall { out = "${out}assistant=tall\n" }
     if p.wide > 0.0 { out = "${out}assistant-width=${taper.fixed(p.wide, 1)}\n" }
+    if p.preview != 1.0 { out = "${out}preview=${taper.fixed(p.preview, 3)}\n" }
     if p.toured != 0 { out = "${out}tour=${p.toured}\n" }
     if p.zoom != 100 { out = "${out}zoom=${p.zoom}\n" }
     if p.follow { out = "${out}markers=move-clips\n" }
