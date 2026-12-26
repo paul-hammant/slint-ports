@@ -2296,6 +2296,13 @@ void aether_ui_set_width_impl(int handle, int px) {
 
 static void aether_ui_apply_css(int handle, GtkWidget* widget, const char* property_css);
 
+// The 80 a textarea is created with is what it opens at, not a floor under a
+// height it is given.
+static void aeui_textarea_floor_off(int handle, GtkWidget* w, int height) {
+    if (height <= 0 || !GTK_IS_SCROLLED_WINDOW(w) || !aeui_textarea_view(handle)) return;
+    gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(w), height < 80 ? height : 80);
+}
+
 // The theme gives an entry a floor of its own (34px in Adwaita), which a size
 // request can't go below: one given a height has only that.
 static void aeui_entry_floor_off(int handle, GtkWidget* w, int height) {
@@ -2311,6 +2318,7 @@ void aether_ui_set_height_impl(int handle, int px) {
     gtk_widget_set_size_request(w, cur_w, px);
     aeui_drawing_area_pin_size(w);
     aeui_entry_floor_off(handle, w, px);
+    aeui_textarea_floor_off(handle, w, px);
     gtk_widget_set_vexpand(w, FALSE);
 }
 
@@ -5151,6 +5159,7 @@ void aether_ui_set_height(int handle, int height) {
     gtk_widget_set_size_request(w, keep_w, height);
     aeui_drawing_area_pin_size(w);
     aeui_entry_floor_off(handle, w, height);
+    aeui_textarea_floor_off(handle, w, height);
     // A pinned height means "this is exactly my size" — stop expanding.
     // valign FILL (not CENTER): a height()'d CONTAINER — e.g. a scrollview
     // holding a list — must fill the box it was just given, or it centres a
