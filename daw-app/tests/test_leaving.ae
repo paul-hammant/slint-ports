@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// test_leaving.ae: a song that is not saved is not left without a word.
+
+import core.command (SetTempo)
+import core.document
+import core.model
+import scenekit.question
+import std.spec
+import std.string
+import tests.stage (World, world, studio_with, pass_, press_key, key_track)
+import ui.key_press (pressed)
+import ui.leaving (leave)
+import ui.session
+import ui.studio
+import ui.studio (Studio)
+
+struct Gone { times: int }
+going(st: @keep *Studio) -> *Gone { g = heap.new(Gone)  leave(st, || { g.times = g.times + 1 })  return g }
+// With an edit that is not saved, of a song that is.
+edited(w: @keep *World) -> *Studio {
+    st = studio_with(model.default_project(), w)
+    st.folder = "/songs/Mine.dsproj"
+    document.mark_saved(st.doc)
+    studio.run(st, SetTempo { bpm: 90.0, at: 0 })
+    return st
+}
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "leaving a song") {
+        spec.it("is at once where nothing of it would be lost") callback {
+            st = edited(world())
+            document.mark_saved(st.doc)
+            g = going(st)
+            spec.assert_true(g.times == 1 && !question.is_asking(st.asking), "gone")
+        }
+        spec.it("waits to be told, and does not go on Cancel") callback {
+            w = world()
+            st = edited(w)
+            g = going(st)
+            spec.assert_true(g.times == 0 && question.is_asking(st.asking), "asked")
+            studio.cancel_ask(st)
+            spec.assert_true(g.times == 0 && document.is_dirty(st.doc), "still here")
+            spec.assert_true(string.contains(w.asked, "save:") == 0, "and not saved")
+        }
+        spec.it("goes without saving, or after it") callback {
+            w = world()
+            st = edited(w)
+            g = going(st)
+            studio.pick(st, 1)
+            spec.assert_true(g.times == 1 && string.contains(w.asked, "save:") == 0, "given up")
+            st = edited(w)
+            g = going(st)
+            studio.pick(st, 2)
+            spec.assert_true(g.times == 1, "gone")
+            spec.assert_contains(w.asked, "save:/songs/Mine.dsproj", "once it was saved")
+        }
+        spec.it("does not go where it could not be saved, or no place was chosen") callback {
+            w = world()
+            st = edited(w)
+            w.refuse = "the disk is full"
+            g = going(st)
+            studio.pick(st, 2)
+            spec.assert_true(g.times == 0 && st.status == "Not saved: the disk is full", "said")
+            w.refuse = ""
+            st.folder = ""
+            g = going(st)
+            studio.pick(st, 2)
+            spec.assert_true(g.times == 0 && document.is_dirty(st.doc), "nowhere to put it")
+        }
+        spec.it("ends a recording first, which is something to lose") callback {
+            w = world()
+            st = studio_with(model.default_project(), w)
+            session.arm(st, key_track(st))
+            pass_(st, w, 50)
+            session.toggle_record(st)
+            pass_(st, w, 300)
+            press_key(w, 64, 90)
+            pass_(st, w, 300)
+            g = going(st)
+            spec.assert_true(!session.is_recording(st) && g.times == 0 && question.is_asking(st.asking), "asked about the take")
+        }
+        spec.it("is what a new song by its key is") callback {
+            st = edited(world())
+            pressed(st, "n", 2, false)
+            spec.assert_true(question.is_asking(st.asking) && st.doc.project.bpm == 90.0, "asked")
+            studio.pick(st, 1)
+            spec.assert_true(st.doc.project.bpm == 120.0, "new")
+        }
+    }
+    return spec.run_summary(fw)
+}

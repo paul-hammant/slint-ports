@@ -4,8 +4,9 @@
 // The app asks and is told the answer; what is asked is plain state, so a test
 // answers it with no window. `show_asked` puts it in one.
 
-exports ( Question, new_question, ask, confirm,  answer, cancel, is_asking, show_asked, watch_typing )
+exports ( Question, new_question, ask, confirm, choose, pick, answer, cancel, is_asking, show_asked, watch_typing )
 
+import std.string
 import ui
 import ui (textfield, hstack, vstack, spacer, btn, margin, width, bg_color, corner_radius, text, text_color, font_bold)
 
@@ -13,9 +14,8 @@ struct Question {
     title: string        // "" while nothing is asked
     text: string
     done: fn             // |text: string| { }
-    yes: string          // a choice, not a text: what its two buttons say, "" for a text
-    no: string
-    chosen: fn           // |yes: bool| { }
+    buttons: string[]    // of a choice: what they say, the first of them to do nothing; none for a text
+    chosen: fn           // |i: int| { }
     typing: bool         // a native field has the keys
     shown: int           // the overlay it is in, 0 while there is none
 }
@@ -25,26 +25,42 @@ new_question() -> *Question {
     q.title = ""
     q.text = ""
     q.done = |_t: string| { return }
-    q.yes = ""
-    q.no = ""
-    q.chosen = |_y: bool| { return }
+    string[] none_ = []
+    q.buttons = none_
+    q.chosen = |_i: int| { return }
     return q
 }
 
 ask(q: *Question, title: string, text: string, done: @keep fn) {
-    q.yes = ""
+    _no_buttons(q)
     q.title = title
     q.text = text
     q.done = done
 }
 
+_no_buttons(q: *Question) { string[] none_ = []  q.buttons = none_ }
+
 // One of two, with `text` said under the title. Put away is no.
 confirm(q: *Question, title: string, text: string, yes: string, no: string, chosen: @keep fn) {
+    choose(q, title, text, [no, yes], |i: int| { call(chosen, i == 1) })
+}
+
+// One of several, told which. The first is what putting it away is, the last what Enter is.
+choose(q: *Question, title: string, text: string, buttons: string[], chosen: @keep fn) {
     q.title = title
     q.text = text
-    q.yes = yes
-    q.no = no
+    _no_buttons(q)
+    for b in buttons { q.buttons.push(string.copy(b)) }
     q.chosen = chosen
+}
+// Button `i` of a choice.
+pick(q: *Question, i: int) -> bool {
+    if q.title == "" || i < 0 || i >= q.buttons.len { return false }
+    g = q.chosen
+    q.title = ""
+    _no_buttons(q)
+    call(g, i)
+    return true
 }
 
 is_asking(q: *Question) -> bool { return q.title != "" }
@@ -52,21 +68,16 @@ is_asking(q: *Question) -> bool { return q.title != "" }
 // Away before `done` is told, so that the answer may lead to another question.
 answer(q: *Question, text: string) -> bool {
     if q.title == "" { return false }
+    if q.buttons.len > 0 { return pick(q, q.buttons.len - 1) }
     f = q.done
-    g = q.chosen
-    choice = q.yes != ""
     q.title = ""
-    q.yes = ""
-    if choice { call(g, true) } else { call(f, text) }
+    call(f, text)
     return true
 }
 
 cancel(q: *Question) {
-    choice = q.title != "" && q.yes != ""
-    g = q.chosen
+    if q.buttons.len > 0 && pick(q, 0) { return }
     q.title = ""
-    q.yes = ""
-    if choice { call(g, false) }
 }
 
 // Plain keys belong to the app except while a field has them.
@@ -74,15 +85,17 @@ watch_typing(q: *Question, field: Widget) {
     ui.on_focus_change(field) callback |on: int| { q.typing = on == 1 }
 }
 
-// Put the question up, or take it away. `answered` is |text: string|, and
-// `cancelled` || { }: the app's own, which redraw as well.
-show_asked(q: *Question, answered: @keep fn, cancelled: @keep fn) {
+_button(_ctx: ptr, text: string, i: int, picked: @keep fn) { btn(_ctx, text) callback { call(picked, i) } }
+
+// Put the question up, or take it away. `answered` is |text: string|, `cancelled` || { } and
+// `picked` |i: int|: the app's own, which redraw as well.
+show_asked(q: *Question, answered: @keep fn, cancelled: @keep fn, picked: @keep fn) {
     if q.title == "" {
         if q.shown > 0 { ui.dismiss_overlay(q.shown)  q.shown = 0  q.typing = false }
         return
     }
     if q.shown > 0 { return }
-    if q.yes != "" {
+    if q.buttons.len > 0 {
         both = ui.root_vstack(0) {
             width(340)
             bg_color(0.13, 0.133, 0.153, 1.0)
@@ -93,8 +106,7 @@ show_asked(q: *Question, answered: @keep fn, cancelled: @keep fn) {
                 text(q.text) { text_color(0.7, 0.71, 0.73) }
                 hstack(8) {
                     spacer()
-                    btn(q.no) callback { call(cancelled) }
-                    btn(q.yes) callback { call(answered, "") }
+                    for (i = 0; i < q.buttons.len; i++) { _button(q.buttons[i], i, picked) }
                 }
             }
         }

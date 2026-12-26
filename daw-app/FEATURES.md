@@ -64,6 +64,9 @@ And how, where it is not plain from the window. Back to [the README](README.md).
 - A track of its own height: drag the foot of its header. The bottom panel is pulled by its top
   edge, folds to its tabs (P, or a double click there), and has a height for the clip, the
   devices and the mixer each, kept with the song; the assistant is pulled by its left.
+- A song with changes is not left without being asked about, by New, Open or closing the window.
+  It is kept aside every two minutes while it changes, and if the program stops, however it
+  does, the next start opens it as it was. A take that was being recorded is on the disk.
 - A new key for the song, with the notes of its clips moved to it if you like.
 - Piano roll: draw, move, resize, velocity, quantise.
 - Mixer: faders, pan, sends, mute, solo, meters.
@@ -174,7 +177,6 @@ And how, where it is not plain from the window. Back to [the README](README.md).
 - MIDI on other than Linux.
 - AU, VST3 and CLAP plugins.
 - Talking to the assistant.
-- Autosave, and a song brought back after a crash.
 - Looking for audio files that have moved.
 - Hearing a file or an instrument's sound from the browser, and its list of projects.
 - The settings' pages for plugins, downloads and privacy.

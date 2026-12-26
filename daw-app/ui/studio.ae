@@ -9,13 +9,13 @@
 // Everything outside the window (files, dialogs, the clock) is behind Host.
 
 exports (
-    Kept, Studio, Line, Came, Vault, Helper, Said, Mark, Faces, ASKED, ANSWERED, FAILED, WAITING, SELECTOR, MARQUEE, SCISSORS, Host, Heard, Reeled, new_studio, watch, changed, moved,
+    Kept, Studio, Safe, Left, Line, Came, Vault, Helper, Said, Mark, Faces, ASKED, ANSWERED, FAILED, WAITING, SELECTOR, MARQUEE, SCISSORS, Host, Heard, Reeled, new_studio, watch, changed, moved,
     run, undo, redo, end_gesture, say,
     select_track, select_clip, chosen_clips, is_chosen, choose_clips, toggle_clip, focus_clip, clear_clips, show_notes, duplicate_track, selected_track, set_gain, set_flag, toggle_flag, add_track, add_instrument_track, delete_selected,
     split_at, split_at_playhead, add_midi_clip, has_rack, Stepping, Roll, Wire, Caller, Apps, Typing, Pressed, NO_DRAG, DRAWING, MARKING, TAKEN, PAINTING, set_send_level, add_return, group_selected, ungroup_selected, set_output, move_track, row_shown, is_folded, toggle_fold, add_device,
     set_param, set_param_norm, set_params, link, unlink, set_link, link_new, said_by, load_preset, step_preset, listen_to, may_listen, page_of, turn_page, band_of, turn_band, laid_out, Laid, layer_of, turn_layer, read_file, make_halves, transients_found, tempo_found, hunt_on, modifiers, Pull, Pulling, view_of, open_settings, open_device, move_window, measured, toggle_play, rewind, seek, playhead, tap_tempo, tempo_drag, toggle_loop, loop_over,
-    open_menu, close_menu, ask, answer, cancel_ask, rename_track, edit_tempo,
-    new_song, open_song, open_from, open_last, keep_prefs, open_live, save_song, save_as, import_audio, import_at, export_mix, export_stems, export_live, wav_of, mp3_of, export_midi, adopt, title,
+    open_menu, close_menu, ask, answer, cancel_ask, pick, rename_track, edit_tempo,
+    new_song, open_song, open_from, open_song_of, open_last, keep_prefs, open_live, save_song, save_as, import_audio, import_at, export_mix, export_stems, export_live, wav_of, mp3_of, export_midi, adopt, title,
     track_now, master_now, bpm_now,  is_automated, put_lane, automate, power_lane, toggle_arm_lanes, toggle_lanes, keep_writing, master_h, open_extras, EXTRA_H,
     snap_ticks, snap_text, snap_to, SNAP_COUNT, tick_to_x, x_to_tick, zoom_by, set_hzoom, set_vzoom, fit_song, fit_height, zoom_window,
     row_height, lane_height, set_lane_height, LEAST_ROW, row_top, tracks_height, row_at, scroll_rows, asset_sound, hold_sound, renderer, set_notes, song_folder, now, follow
@@ -39,6 +39,7 @@ import core.live_song (Found)
 import core.live_plan (Plan)
 import core.live_set
 import core.curves (Dot)
+import core.backup (Backup)
 import core.document
 import core.document (Document)
 import core.going_round (Going)
@@ -128,6 +129,18 @@ struct Host {
     keep_chain: fn       // |file, text| -> string, "" or why not
     drop_chain: fn       // |file| { }
 }
+
+// Where a song that is not saved is kept: see safe.ae, and autosave.ae.
+struct Safe {
+    keep: fn             // |song: string, folder| -> string, "" or why not: in place of what was kept before
+    drop: fn             // || { }: what this has kept
+    left: fn             // || -> Left: of what others left, the next that is newest, no name for none
+    let_go: fn           // |name| { }: of one of those
+    over: fn             // || { }: this is ending as it should
+}
+struct Left { name: string  backup: Backup  ms: long }
+// `has` something in it, as the song was at those marks; `since` it had changes, or was kept.
+struct Keeping { safe: Safe  has: bool  since: long  marks: int  mark: int }
 
 // How AI apps reach this: a door on this computer, a file that says where it is, and a
 // secret in that. See ai_apps.ae.
@@ -387,6 +400,7 @@ struct Studio {
     typing: *Typing
     apps: *Apps
     helper: *Helper
+    kept_safe: *Keeping
     shaping: *Shaping
     stepping: *Stepping
     effects_y: float
@@ -523,6 +537,8 @@ new_studio(p: @keep *Project, d: @keep *Desk, host: @keep Host) -> *Studio {
     st.apps.asking = ""
     st.apps.last = ""
     st.helper = _new_helper()
+    st.kept_safe = heap.new(Keeping)
+    st.kept_safe.safe = Safe { keep: |_s: string, _f: string| { return "nowhere" }, drop: || { return }, left: || { return Left { name: "" } }, let_go: |_n: string| { return }, over: || { return } }
     st.typing.octave = 3
     st.typing.loud = 0.7
     Pressed[] no_keys = []
@@ -1399,6 +1415,7 @@ close_menu(st: *Studio) { menu.put_away(st.menu)  changed(st) }
 
 ask(st: *Studio, title: string, text: string, done: @keep fn) { question.ask(st.asking, title, text, done)  changed(st) }
 answer(st: *Studio, text: string) { if question.answer(st.asking, text) { changed(st) } }
+pick(st: *Studio, i: int) { if question.pick(st.asking, i) { changed(st) } }
 cancel_ask(st: *Studio) { question.cancel(st.asking)  changed(st) }
 
 // ── Files ──────────────────────────────────────────────────────────────────
@@ -1473,12 +1490,21 @@ open_from(st: *Studio, dir: string) {
     if text == "" { say(st, "There is no project in ${dir}")  changed(st)  return }
     p, err = persist.from_json(text)
     if err != "" { say(st, err)  changed(st)  return }
+    missing = open_song_of(st, p, dir)
+    remember(st, dir)
+    lost = persist.left_out(text)
+    if missing > 0 { say(st, "${missing} audio files are missing") }
+    if lost != "" { say(st, "This port does not know, and would not save: ${lost}") }
+    changed(st)
+}
+// That song, which is saved in `dir` or nowhere yet, and how many of its files are not there.
+open_song_of(st: *Studio, p: @keep *Project, dir: string) -> int {
     missing = 0
     Held[] found = []
     read = st.host.read_sound
     for (i = 0; i < p.assets.len; i++) {
         a = p.assets[i]
-        if a.relative != "" {
+        if a.relative != "" && dir != "" {
             near = "${dir}/${a.relative}"
             Sound s = call(read, near)
             if s.frames > 0 { found.push(Held { asset: a.id, sound: s })  p.assets[i].path = near  continue }
@@ -1487,13 +1513,9 @@ open_from(st: *Studio, dir: string) {
         if far.frames > 0 { found.push(Held { asset: a.id, sound: far }) } else { missing = missing + 1 }
     }
     adopt(st, p, dir)
-    remember(st, dir)
     for h in found { hold_sound(st, h.asset, h.sound) }
     make_halves(st)
-    lost = persist.left_out(text)
-    if missing > 0 { say(st, "${missing} audio files are missing") }
-    if lost != "" { say(st, "This port does not know, and would not save: ${lost}") }
-    changed(st)
+    return missing
 }
 
 // A song made of an Ableton Live set. Each sound is looked for beside the set, and then

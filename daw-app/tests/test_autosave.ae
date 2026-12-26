@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// test_autosave.ae: when a song that is not saved is kept, and what is made of one that was
+// left; and the folder where they are, with its locks.
+
+import core.backup
+import core.backup (Backup)
+import core.command (SetTempo)
+import core.document
+import core.model
+import core.persist
+import std.fs
+import std.os
+import std.spec
+import std.string
+import tests.stage (World, world, studio_with, pass_, key_track)
+import ui.autosave
+import ui.safe
+import ui.session
+import ui.studio
+import ui.studio (Studio, Safe, Left)
+
+struct Shelf { kept: int  song: string  folder: string  dropped: int  gone: string  refuse: string  left: Left[]  at: int }
+shelf(st: @keep *Studio) -> *Shelf {
+    v = heap.new(Shelf)
+    v.song = ""
+    v.folder = ""
+    v.gone = ""
+    v.refuse = ""
+    st.kept_safe.safe = Safe {
+        keep: |song: string, folder: string| { v.kept = v.kept + 1  v.song = "${song}"  v.folder = "${folder}"  return v.refuse },
+        drop: || { v.dropped = v.dropped + 1 },
+        left: || { v.at = v.at + 1  if v.at > v.left.len { return Left { name: "" } }  return v.left[v.at - 1] },
+        let_go: |name: string| { v.gone = "${v.gone}${name} " },
+        over: || { return }
+    }
+    return v
+}
+tempo(st: *Studio, bpm: float) { studio.run(st, SetTempo { bpm: bpm, at: 0 }) }
+wait(st: *Studio, w: *World, ms: long) { w.clock = w.clock + ms  autosave.look(st) }
+song_at(bpm: float) -> string { p = model.default_project()  p.bpm = bpm  return persist.to_json(p) }
+left(v: *Shelf, name: string, song: string, folder: string) { v.left.push(Left { name: name, backup: Backup { song: song, folder: folder, written: 1 }, ms: 180000 }) }
+
+// The real one.
+keep_in(s: Safe, song: string, folder: string) -> string { f = s.keep  string e = call(f, song, folder)  return e }
+next_of(s: Safe) -> Left { f = s.left  Left l = call(f)  return l }
+let_go(s: Safe, name: string) { f = s.let_go  call(f, name) }
+over(s: Safe) { f = s.over  call(f) }
+files_in(dir: string) -> int { names, bad = fs.list_dir(dir)  if bad != "" { return 0 }  n = fs.dir_list_count(names)  fs.dir_list_free(names)  return n }
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "a song that is not saved") {
+        spec.it("is kept after two minutes, and again only as it changes") callback {
+            w = world()
+            w.clock = 1000
+            st = studio_with(model.default_project(), w)
+            st.folder = "/songs/Mine.dsproj"
+            document.mark_saved(st.doc)
+            v = shelf(st)
+            wait(st, w, 500000)
+            spec.assert_eq(v.kept, 0, "nothing to keep")
+            tempo(st, 90.0)
+            wait(st, w, 10)
+            wait(st, w, 119000)
+            spec.assert_eq(v.kept, 0, "not yet")
+            wait(st, w, 2000)
+            spec.assert_true(v.kept == 1 && v.folder == "/songs/Mine.dsproj", "kept, with where it is from")
+            q, bad = persist.from_json(v.song)
+            spec.assert_true(bad == "" && q.bpm == 90.0, "as it was")
+            wait(st, w, 500000)
+            spec.assert_eq(v.kept, 1, "once")
+            tempo(st, 80.0)
+            wait(st, w, 10)
+            spec.assert_eq(v.kept, 2, "again")
+            studio.undo(st)
+            wait(st, w, 121000)
+            spec.assert_eq(v.kept, 3, "undone is changed")
+            spec.assert_eq(v.dropped, 0, "all the while")
+            studio.save_song(st)
+            wait(st, w, 10)
+            wait(st, w, 10)
+            spec.assert_eq(v.dropped, 1, "and is not needed once it is saved")
+        }
+        spec.it("waits while a take is recorded") callback {
+            w = world()
+            w.clock = 1000
+            st = studio_with(model.default_project(), w)
+            v = shelf(st)
+            session.arm(st, key_track(st))
+            pass_(st, w, 50)
+            session.toggle_record(st)
+            wait(st, w, 10)
+            wait(st, w, 500000)
+            spec.assert_true(session.is_recording(st) && v.kept == 0, "not in the middle")
+        }
+        spec.it("that was left is opened as it was, still to be saved") callback {
+            w = world()
+            st = studio_with(model.default_project(), w)
+            v = shelf(st)
+            left(v, "bad", "not a song", "")
+            left(v, "good", song_at(90.0), "/songs/Mine.dsproj")
+            left(v, "older", song_at(70.0), "")
+            spec.assert_true(autosave.recover(st), "there was one")
+            spec.assert_true(st.doc.project.bpm == 90.0 && st.folder == "/songs/Mine.dsproj" && document.is_dirty(st.doc), "the first that can be")
+            spec.assert_contains(st.status, "Recovered your unsaved changes from 3 minutes ago", "said")
+            spec.assert_true(v.kept == 1 && v.gone == "good ", "this one's now, and the others are left alone")
+        }
+        spec.it("that cannot be kept again is not let go of where it was") callback {
+            st = studio_with(model.default_project(), world())
+            v = shelf(st)
+            v.refuse = "the disk is full"
+            left(v, "good", song_at(90.0), "")
+            spec.assert_true(autosave.recover(st) && v.gone == "", "still there")
+        }
+        spec.it("that cannot be opened is said to be where it is") callback {
+            st = studio_with(model.default_project(), world())
+            v = shelf(st)
+            spec.assert_true(!autosave.recover(st) && st.status == "", "none")
+            left(v, "/here/bad.json", "not a song", "")
+            v.at = 0
+            spec.assert_true(!autosave.recover(st), "none to open")
+            spec.assert_contains(st.status, "kept in /here/bad.json", "where")
+        }
+    }
+    spec.describe(fw, "the folder they are in") {
+        spec.it("gives what a run left once that has ended, the newest first, and not before") callback {
+            dir = "/tmp/device-autosave-${os.getpid()}"
+            a = safe.safe(dir)
+            spec.assert_str_eq(keep_in(a, "song a", ""), "", "kept")
+            sleep(5)
+            b = safe.safe(dir)
+            spec.assert_str_eq(keep_in(b, "song b", "/songs/b"), "", "and another's")
+            spec.assert_str_eq(next_of(safe.safe(dir)).name, "", "both go on")
+            // As when a run has died: its lock goes with it.
+            _u, _k, _e = fs.unlink("${dir}/none")
+            names, _bad = fs.list_dir(dir)
+            for (i = 0; i < fs.dir_list_count(names); i++) { n = string.copy(fs.dir_list_get(names, i))  if string.ends_with(n, ".lock") == 1 { _x = fs.delete("${dir}/${n}") } }
+            fs.dir_list_free(names)
+            c = safe.safe(dir)
+            l = next_of(c)
+            spec.assert_str_eq("${l.backup.song} of ${l.backup.folder}", "song b of /songs/b", "the newer")
+            d = safe.safe(dir)
+            spec.assert_str_eq(next_of(d).name, "", "which nobody else gets now")
+            m = next_of(c)
+            spec.assert_str_eq(m.backup.song, "song a", "then the older")
+            let_go(c, l.name)
+            let_go(c, m.name)
+            spec.assert_eq(files_in(dir), 0, "and then nothing")
+            _r = fs.delete_dir(dir)
+        }
+        spec.it("is as it was after a run that ends as it should, and has no use for what was saved since") callback {
+            dir = "/tmp/device-autosave-${os.getpid()}-b"
+            a = safe.safe(dir)
+            _k = keep_in(a, "song", "")
+            over(a)
+            spec.assert_eq(files_in(dir), 0, "nothing")
+            old = backup.text_of(Backup { song: "song", folder: dir, written: 5 })
+            _w = fs.write("${dir}/session-1.json", old)
+            _w = fs.write("${dir}/${persist.PROJECT_FILE}", "{}")
+            spec.assert_str_eq(next_of(safe.safe(dir)).name, "", "stale")
+            spec.assert_eq(fs.file_exists("${dir}/session-1.json"), 0, "and gone")
+            _x = fs.delete("${dir}/${persist.PROJECT_FILE}")
+            _r = fs.delete_dir(dir)
+        }
+        spec.it("says how long ago in words") callback {
+            spec.assert_str_eq("${backup.ago(1000)}, ${backup.ago(70000)}, ${backup.ago(7000000)}, ${backup.ago(7300000)}", "less than a minute ago, a minute ago, 116 minutes ago, 2 hours ago", "each")
+        }
+    }
+    return spec.run_summary(fw)
+}

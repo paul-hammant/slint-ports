@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// backup.ae: what is kept of a song that is not saved, as a file: the song, where it is to be
+// saved, and when this was written, in milliseconds since 1970.
+
+exports ( Backup, text_of, read, ago )
+
+import core.persist
+import std.json
+
+// `folder` "" for a song that was never saved.
+struct Backup { song: string  folder: string  written: long }
+
+text_of(b: Backup) -> string {
+    o = json.obj()
+    if b.folder != "" { json.set(o, "project_dir", json.str(b.folder)) }
+    json.set(o, "written", json.from_int(b.written))
+    json.set(o, "project", json.str(b.song))
+    s = json.encode(o) or ""
+    return s
+}
+read(text: string) -> Backup! {
+    none_ = Backup { song: "", folder: "", written: 0 }
+    o, bad = json.parse(text)
+    if bad != "" { return none_, bad }
+    b = Backup { song: persist.text_of(o, "project"), folder: persist.text_of(o, "project_dir"), written: persist.long_of(o, "written", 0) }
+    if b.song == "" { return none_, "there is no song in it" }
+    return b
+}
+
+ago(ms: long) -> string {
+    long n = ms / 60000
+    if n <= 0 { return "less than a minute ago" }
+    if n == 1 { return "a minute ago" }
+    if n < 120 { return "${n} minutes ago" }
+    return "${n / 60} hours ago"
+}

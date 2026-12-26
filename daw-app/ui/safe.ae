@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// safe.ae: where songs that are not saved are kept: a file to each run of this program, in a
+// folder of the user's own, and a lock beside it that is held for as long as that goes on.
+// One whose lock is free was left by a run that has ended, however it did.
+
+exports ( safe )
+
+import core.backup
+import core.backup (Backup)
+import core.persist
+import std.fs
+import std.io
+import std.os
+import std.string
+import ui.studio (Safe, Left)
+
+const ENDING: string = ".json"
+
+struct Shelf { dir: string  own: string  lock: int  found: Left[]  locks: int[]  looked: bool  at: int }
+
+_file(s: *Shelf, name: string) -> string { return "${s.dir}/${name}${ENDING}" }
+_lock_file(s: *Shelf, name: string) -> string { return "${s.dir}/${name}.lock" }
+_drop(file: string) { _u, _k, _e = fs.unlink(file) }
+
+// Its lock, or -1 where another run holds it. One that cannot be told is taken for free, for
+// what is there to be offered and not forgotten.
+_claim(s: *Shelf, name: string) -> int {
+    fd, _k, bad = fs.lock_open(_lock_file(s, name))
+    if bad != "" { return 0 }
+    got, _k2, why = fs.try_lock(fd, 1)
+    if got == 0 && why == "" { _c = io.fd_close(fd)  return -1 }
+    return fd
+}
+_mine(s: *Shelf) -> string {
+    if s.own != "" { return s.own }
+    if fs.mkdir_p(s.dir) != "" { return "" }
+    s.own = "session-${os.now_unix_ms()}-${os.getpid()}"
+    s.lock = _claim(s, s.own)
+    return s.own
+}
+
+// The song was saved after this was kept of it.
+_is_stale(b: Backup) -> bool {
+    if b.folder == "" { return false }
+    at, bad = fs.mtime("${b.folder}/${persist.PROJECT_FILE}")
+    if bad != "" { return false }
+    long ms = at
+    return ms * 1000 > b.written
+}
+
+// All that were left, the newest first; the locks of those that ended and left nothing go.
+_look(s: *Shelf) {
+    s.looked = true
+    names, bad = fs.list_dir(s.dir)
+    if bad != "" { return }
+    for (i = 0; i < fs.dir_list_count(names); i++) {
+        all = string.copy(fs.dir_list_get(names, i))
+        locks = string.ends_with(all, ".lock") == 1
+        if string.starts_with(all, "session-") == 0 || !locks && string.ends_with(all, ENDING) == 0 { continue }
+        name = string.substring(all, 0, string.length(all) - 5)
+        if name == s.own { continue }
+        file = _file(s, name)
+        if locks && fs.file_exists(file) == 1 { continue }
+        fd = _claim(s, name)
+        if fd < 0 { continue }
+        text, no = fs.read(file)
+        if no != "" { if fs.file_exists(file) == 0 { _drop(_lock_file(s, name)) }  continue }
+        b, why = backup.read(text)
+        if why == "" && _is_stale(b) { _drop(file)  _drop(_lock_file(s, name))  continue }
+        s.found.push(Left { name: file, backup: b, ms: os.now_unix_ms() - b.written })
+        s.locks.push(fd)
+        k = s.found.len - 1
+        while k > 0 {
+            if s.found[k - 1].backup.written >= s.found[k].backup.written { break }
+            l = s.found[k]
+            s.found[k] = s.found[k - 1]
+            s.found[k - 1] = l
+            k = k - 1
+        }
+    }
+    fs.dir_list_free(names)
+}
+
+safe(dir: string) -> Safe {
+    s = heap.new(Shelf)
+    s.dir = dir
+    s.own = ""
+    Left[] nothing = []
+    int[] no_locks = []
+    s.found = nothing
+    s.locks = no_locks
+    return Safe {
+        keep: |song: string, folder: string| {
+            name = _mine(s)
+            if name == "" { return "there is no folder for it" }
+            text = backup.text_of(Backup { song: song, folder: folder, written: os.now_unix_ms() })
+            return fs.write_atomic(_file(s, name), string.bytes(text))
+        },
+        drop: || { if s.own != "" { _drop(_file(s, s.own)) } },
+        left: || {
+            if !s.looked { _look(s) }
+            s.at = s.at + 1
+            if s.at > s.found.len { return Left { name: "" } }
+            return s.found[s.at - 1]
+        },
+        let_go: |file: string| {
+            _drop(file)
+            _drop("${string.substring(file, 0, string.length(file) - string.length(ENDING))}.lock")
+        },
+        over: || {
+            if s.own == "" { return }
+            _drop(_file(s, s.own))
+            _drop(_lock_file(s, s.own))
+            s.own = ""
+        }
+    }
+}

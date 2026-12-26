@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Chris Laupama and the Device DAW contributors
+// Ported to Aether from github.com/devicedaw/device at 2988be7.
+//
+// autosave.ae: a song with changes that are not saved is kept beside, every two minutes that
+// it goes on changing, till it is saved or left. One that is still there when this starts was
+// being worked on when the program stopped, and is opened as it was, to be saved or not.
+
+exports ( look, recover, INTERVAL_MS )
+
+import core.backup
+import core.document
+import core.persist
+import ui.session
+import ui.studio
+import ui.studio (Studio, Safe, Left)
+
+const INTERVAL_MS: long = 120000
+
+_keep(st: *Studio) -> bool {
+    k = st.kept_safe
+    f = k.safe.keep
+    string bad = call(f, persist.to_json(st.doc.project), st.folder)
+    k.has = bad == ""
+    k.marks = st.doc.marks
+    k.mark = st.doc.mark
+    return k.has
+}
+
+// Now and then. A take joins the song when it ends, and so waits for that.
+look(st: *Studio) {
+    k = st.kept_safe
+    if !document.is_dirty(st.doc) {
+        if k.has { k.has = false  f = k.safe.drop  call(f) }
+        k.since = 0
+        return
+    }
+    long now = studio.now(st)
+    if k.since == 0 { k.since = now }
+    if now - k.since < INTERVAL_MS || session.is_recording(st) { return }
+    if k.has && k.marks == st.doc.marks && k.mark == st.doc.mark { return }
+    k.since = now
+    _keep(st)
+}
+
+// The newest that can be opened, of those that were left. Whether there was one.
+recover(st: *Studio) -> bool {
+    k = st.kept_safe
+    next = k.safe.left
+    rid = k.safe.let_go
+    broken = ""
+    Left l = call(next)
+    while l.name != "" {
+        p, bad = persist.from_json(l.backup.song)
+        if bad == "" {
+            missing = studio.open_song_of(st, p, l.backup.folder)
+            document.mark_unsaved(st.doc)
+            // It is this one's from now on, and not lost if this one stops too.
+            if _keep(st) { call(rid, l.name) }
+            k.since = studio.now(st)
+            said = "Device quit unexpectedly. Recovered your unsaved changes from ${backup.ago(l.ms)}: save to keep them."
+            if missing > 0 { said = "${said} ${missing} audio files are missing." }
+            studio.say(st, said)
+            studio.changed(st)
+            return true
+        }
+        if broken == "" { broken = l.name }
+        Left more = call(next)
+        l = more
+    }
+    if broken != "" { studio.say(st, "Device quit unexpectedly. The backup of your unsaved changes can't be opened; it is kept in ${broken}")  studio.changed(st) }
+    return false
+}
