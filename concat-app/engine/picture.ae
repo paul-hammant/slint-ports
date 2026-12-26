@@ -7,7 +7,7 @@
 //
 // Pixels are RGBA, a byte each, the colour not multiplied by the opacity.
 
-exports ( Picture, Path, new_picture, part, fill, clear, pixel, over, blend_all, new_path, move_to, line_to, end_path, fill_path, box_blur )
+exports ( Picture, Path, new_picture, part, fill, clear, pixel, over, blend_all, new_path, move_to, line_to, end_path, fill_path, box_blur, around )
 
 import core.model (Blend)
 import engine.light
@@ -331,4 +331,72 @@ _mean(px: byte[], line: int[], start: int, step: int, n: int, radius: int) {
         a = a + line[in_ + 3] - line[out + 3]
         at = at + step
     }
+}
+
+// The mean of the five by five points about each, `step` pixels apart: four numbers
+// to a pixel, its red, green and blue as strong as it is opaque and how opaque it
+// is, each to 65025. With `lit` over nothing, of only what is brighter than that.
+around(p: Picture, step: float, lit: float) -> int[] {
+    n = p.w * p.h * 4
+    px = p.px
+    a = make([]int, n)
+    b = make([]int, n)
+    for (i = 0; i < n; i = i + 4) {
+        o = px[i + 3] as int
+        k = o * 1.0
+        if lit > 0.0 {
+            t = ((0.2126 * (px[i] as int) + 0.7152 * (px[i + 1] as int) + 0.0722 * (px[i + 2] as int)) / 255.0 - lit) / (1.0 - lit)
+            if t < 0.0 { t = 0.0 }
+            if t > 1.0 { t = 1.0 }
+            k = k * t * t * (3.0 - 2.0 * t)
+        }
+        a[i] = ((px[i] as int) * k + 0.5) as int
+        a[i + 1] = ((px[i + 1] as int) * k + 0.5) as int
+        a[i + 2] = ((px[i + 2] as int) * k + 0.5) as int
+        a[i + 3] = o * 255
+    }
+    // Where the five are, and for one that lies between two points how much of the
+    // second it is, to a 256th.
+    lows = make([]int, 5)
+    parts = make([]int, 5)
+    for (j = 0; j < 5; j++) {
+        at = (j - 2) * step
+        lows[j] = math.floor(at) as int
+        parts[j] = ((at - lows[j]) * 256.0 + 0.5) as int
+    }
+    us = make([]int, 5)
+    vs = make([]int, 5)
+    for (y = 0; y < p.h; y++) {
+        for (x = 0; x < p.w; x++) {
+            for (j = 0; j < 5; j++) { us[j] = _clip(x + lows[j], p.w - 1) * 4  vs[j] = _clip(x + lows[j] + 1, p.w - 1) * 4 }
+            row = y * p.w * 4
+            _five(a, b, row, row + x * 4, us, vs, parts)
+        }
+    }
+    for (y = 0; y < p.h; y++) {
+        for (j = 0; j < 5; j++) { us[j] = _clip(y + lows[j], p.h - 1) * p.w * 4  vs[j] = _clip(y + lows[j] + 1, p.h - 1) * p.w * 4 }
+        for (x = 0; x < p.w; x++) { _five(b, a, x * 4, (y * p.w + x) * 4, us, vs, parts) }
+    }
+    return a
+}
+
+_five(from: int[], to: int[], base: int, w: int, us: int[], vs: int[], parts: int[]) {
+    c0 = 0
+    c1 = 0
+    c2 = 0
+    c3 = 0
+    for (j = 0; j < 5; j++) {
+        u = base + us[j]
+        v = base + vs[j]
+        k = parts[j]
+        q = 256 - k
+        c0 = c0 + ((from[u] * q + from[v] * k) >> 8)
+        c1 = c1 + ((from[u + 1] * q + from[v + 1] * k) >> 8)
+        c2 = c2 + ((from[u + 2] * q + from[v + 2] * k) >> 8)
+        c3 = c3 + ((from[u + 3] * q + from[v + 3] * k) >> 8)
+    }
+    to[w] = c0 / 5
+    to[w + 1] = c1 / 5
+    to[w + 2] = c2 / 5
+    to[w + 3] = c3 / 5
 }

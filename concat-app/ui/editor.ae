@@ -20,7 +20,7 @@ exports (
     import_media, add_file, add_to_timeline, drop_media, drop_done, drop_at, add_title, add_shape, add_layer, remove_media,
     lane_flag, lane_size, add_lane, remove_lane, move_lane, new_timeline, show_timeline, rename_timeline, remove_timeline,
     open_menu, close_menu, ask, ask_colour, answer, cancel_ask, pick, new_project, adopt, open_project, open_named, save_project, save_as, title, is_dirty, leave, before_leaving,
-    open_export, close_export, pick_export_path, export_frame, is_exporting, start_export, export_step, cancel_export, set_frame, set_rate, set_ground, source_of, peaks,
+    open_export, close_export, pick_export_path, export_frame, is_exporting, start_export, export_step, cancel_export, set_frame, set_rate, set_ground, source_of, peaks, card_of,
     HEAD_W, RULER_H, RATE, FRAME_COUNT, frame_size, frame_name, frame_note, RATE_COUNT, rate_of, rate_name
 )
 
@@ -39,6 +39,7 @@ import engine.exporter (Encoder, Job, Settings)
 import engine.picture
 import engine.picture (Picture)
 import engine.sound
+import engine.sample
 import engine.thumbs
 import engine.thumbs (Thumbs)
 import scenekit.menu
@@ -72,7 +73,7 @@ struct Host {
     encoder: Encoder
 }
 
-enum Page { Media, Text, Shapes, Effects, Layers, Transitions }
+enum Page { Media, Text, Shapes, Effects, Filters, Layers, Transitions }
 
 const RATE: int = 48000
 const FRAME: long = 14700            // ticks to a frame of sound
@@ -99,6 +100,7 @@ struct Editor {
     page: Page
     filter: int          // 0 all media, then a MediaKind and one
     media: int           // the file chosen in the bin
+    shelf: int           // the filters on show: 0 all, then a shelf of them
     tab: int             // the inspector's
     mask: int            // the mask being worked on, by its id
     // The keyframes pane, in the bin's place
@@ -173,6 +175,7 @@ new_editor(p: @keep *Project, host: @keep Host, fonts: @keep Fonts, out: @keep O
     ed.menu = menu.new_menu()
     ed.asking = question.new_question()
     ed.thumbs = thumbs.new_thumbs() callback |file: string, ms: int, w: int, h: int| {
+        if string.starts_with(file, CARD) == 1 { return sample.seen_through(string.replace_all(file, CARD, ""), w, h) }
         f = ed.host.picture
         Picture pic = call(f, file, ms, w, h)
         return pic
@@ -606,6 +609,10 @@ add_effect_or_layer(ed: *Editor, package: string) {
     c, ok = one_selected(ed)
     if ok { add_effect(ed, c.id, package) } else { add_layer(ed, package) }
 }
+
+// A small view through that filter; 0 wide until there is one.
+card_of(ed: *Editor, package: string) -> Picture { return thumbs.thumb(ed.thumbs, "${CARD}${package}", 0, 16, 9) }
+const CARD: string = "card:"
 
 // ── The bin, and new clips ─────────────────────────────────────────────────
 

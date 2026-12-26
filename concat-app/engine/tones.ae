@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// tones.ae: what a look is made of: sums on a colour as a screen has it, 0 black
+// and 1 white, that hold for what is brighter than white too. They are the
+// original's own library for its display-space shaders, by its own names.
+
+exports ( Rgb, rgb, mix, luma, smoothstep, screened, saturation, vibrance, contrast, s_curve, fade, lift_gamma_gain, shadows, highlights, split_tone, tint_midtones, white_balance, vignette, mono, matte, film_curve, hsl_band, chroma_of, skin_mask, grain )
+
+import std.math
+
+struct Rgb { r: float  g: float  b: float }
+
+rgb(r: float, g: float, b: float) -> Rgb { return Rgb { r: r, g: g, b: b } }
+_unit(v: float) -> float { if v < 0.0 { return 0.0 } if v > 1.0 { return 1.0 } return v }
+_along(a: float, b: float, t: float) -> float { return a + (b - a) * t }
+mix(a: Rgb, b: Rgb, t: float) -> Rgb { return rgb(_along(a.r, b.r, t), _along(a.g, b.g, t), _along(a.b, b.b, t)) }
+luma(c: Rgb) -> float { return 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b }
+
+smoothstep(a: float, b: float, x: float) -> float {
+    t = _unit((x - a) / (b - a))
+    return t * t * (3.0 - 2.0 * t)
+}
+
+// `glow` times `tint` and `amount` on `c`, as two projectors add their light.
+screened(c: Rgb, glow: Rgb, tint: Rgb, amount: float) -> Rgb {
+    return rgb(_screen(c.r, glow.r * tint.r * amount), _screen(c.g, glow.g * tint.g * amount), _screen(c.b, glow.b * tint.b * amount))
+}
+_screen(base: float, over: float) -> float {
+    b = math.min_float(base, 1.0)
+    return 1.0 - (1.0 - b) * (1.0 - math.max_float(over, 0.0)) + (base - b)
+}
+
+// 1 as shot, 0 grey.
+saturation(c: Rgb, amount: float) -> Rgb { y = luma(c)  return rgb(_along(y, c.r, amount), _along(y, c.g, amount), _along(y, c.b, amount)) }
+// The dull colours more than the vivid. 0 as shot.
+vibrance(c: Rgb, amount: float) -> Rgb { return saturation(c, 1.0 + amount * math.max_float(1.0 - chroma_of(c), 0.0)) }
+// About middle grey. 1 as shot.
+contrast(c: Rgb, amount: float) -> Rgb { return rgb((c.r - 0.5) * amount + 0.5, (c.g - 0.5) * amount + 0.5, (c.b - 0.5) * amount + 0.5) }
+
+// Shadows down and highlights up. 0 as shot.
+s_curve(c: Rgb, amount: float) -> Rgb { return rgb(_s(c.r, amount), _s(c.g, amount), _s(c.b, amount)) }
+_s(v: float, amount: float) -> float { c = _unit(v)  return _along(c, c * c * (3.0 - 2.0 * c), amount) + (v - c) }
+
+fade(c: Rgb, lift: float) -> Rgb { return matte(c, lift, 1.0) }
+// Black up to `black` and white down to `white`.
+matte(c: Rgb, black: float, white: float) -> Rgb { k = white - black  return rgb(c.r * k + black, c.g * k + black, c.b * k + black) }
+
+// (0, 1, 1) in every channel is as shot.
+lift_gamma_gain(c: Rgb, lift: Rgb, gamma: Rgb, gain: Rgb) -> Rgb {
+    return rgb(_three(c.r, lift.r, gamma.r, gain.r), _three(c.g, lift.g, gamma.g, gain.g), _three(c.b, lift.b, gamma.b, gain.b))
+}
+_three(v: float, lift: float, gamma: float, gain: float) -> float {
+    to = math.max_float((v * (1.0 - lift) + lift) * gain, 0.0)
+    if gamma == 1.0 { return to }
+    return math.pow(to, 1.0 / math.max_float(gamma, 0.01))
+}
+
+shadows(c: Rgb) -> float { return 1.0 - smoothstep(0.0, 0.6, luma(c)) }
+highlights(c: Rgb) -> float { return smoothstep(0.4, 1.0, luma(c)) }
+_midtones(c: Rgb) -> float { return 1.0 - math.min_float(math.abs_float(luma(c) - 0.5) * 2.0, 1.0) }
+
+split_tone(c: Rgb, low: Rgb, high: Rgb, amount: float) -> Rgb {
+    a = shadows(c) * amount
+    b = highlights(c) * amount
+    return rgb(c.r + low.r * a + high.r * b, c.g + low.g * a + high.g * b, c.b + low.b * a + high.b * b)
+}
+tint_midtones(c: Rgb, tint: Rgb, amount: float) -> Rgb { k = _midtones(c) * amount  return rgb(c.r + tint.r * k, c.g + tint.g * k, c.b + tint.b * k) }
+
+// The colour of a body glowing at `k` kelvin.
+_kelvin(k: float) -> Rgb {
+    t = k / 100.0
+    if t <= 66.0 {
+        b = 0.0
+        if t > 19.0 { b = _unit((138.5177 * math.log(t - 10.0) - 305.0448) / 255.0) }
+        return rgb(1.0, _unit((99.4708 * math.log(t) - 161.1196) / 255.0), b)
+    }
+    return rgb(_unit(329.6987 * math.pow(t - 60.0, -0.1332) / 255.0), _unit(288.1222 * math.pow(t - 60.0, -0.0755) / 255.0), 1.0)
+}
+// As if lit at `k` kelvin with the camera set for daylight. 6500 is as shot.
+white_balance(c: Rgb, k: float) -> Rgb {
+    a = _kelvin(k)
+    day = _kelvin(6500.0)
+    t = rgb(a.r / day.r, a.g / day.g, a.b / day.b)
+    y = math.max_float(luma(t), 0.001)
+    return rgb(c.r * t.r / y, c.g * t.g / y, c.b * t.b / y)
+}
+
+// `far` is from the middle, 1 at a corner.
+vignette(c: Rgb, far: float, amount: float) -> Rgb { k = 1.0 - smoothstep(0.35, 1.1, far) * amount  return rgb(c.r * k, c.g * k, c.b * k) }
+
+mono(c: Rgb, w: Rgb) -> Rgb { y = (c.r * w.r + c.g * w.g + c.b * w.b) / math.max_float(w.r + w.g + w.b, 0.001)  return rgb(y, y, y) }
+
+// The shadows rolled into black by `toe` and the highlights into white by `shoulder`.
+film_curve(c: Rgb, toe: float, shoulder: float) -> Rgb { return rgb(_film(c.r, toe, shoulder), _film(c.g, toe, shoulder), _film(c.b, toe, shoulder)) }
+_film(v: float, toe: float, shoulder: float) -> float {
+    c = _unit(v)
+    t = _along(c, c * c, toe * (1.0 - c))
+    return _along(t, 1.0 - (1.0 - t) * (1.0 - t), shoulder * t) + (v - c)
+}
+
+// Every hue turned, brightness held.
+_hue_rotate(c: Rgb, degrees: float) -> Rgb {
+    a = degrees * 0.017453292519943295
+    co = math.cos(a)
+    si = math.sin(a)
+    y = c.r * 0.299 + c.g * 0.587 + c.b * 0.114
+    i = c.r * 0.596 - c.g * 0.274 - c.b * 0.322
+    q = c.r * 0.211 - c.g * 0.523 + c.b * 0.312
+    i2 = i * co - q * si
+    q2 = i * si + q * co
+    return rgb(y + 0.956 * i2 + 0.621 * q2, y - 0.272 * i2 - 0.647 * q2, y - 1.106 * i2 + 1.703 * q2)
+}
+
+// The hues within `width` degrees of `centre` turned, made richer and brighter.
+hsl_band(c: Rgb, centre: float, width: float, turn: float, sat: float, lum: float) -> Rgb {
+    w = _hue_mask(c, centre, width)
+    if w <= 0.0 { return c }
+    o = c
+    if turn != 0.0 { o = _hue_rotate(c, turn) }
+    o = saturation(o, sat)
+    return mix(c, rgb(o.r * lum, o.g * lum, o.b * lum), w)
+}
+
+_most(c: Rgb) -> float { return math.max_float(math.max_float(c.r, c.g), c.b) }
+_least(c: Rgb) -> float { return math.min_float(math.min_float(c.r, c.g), c.b) }
+chroma_of(c: Rgb) -> float { return _most(c) - _least(c) }
+
+_hue_of(c: Rgb) -> float {
+    mx = _most(c)
+    d = mx - _least(c)
+    if d < 0.0001 { return 0.0 }
+    h = 4.0 + (c.r - c.g) / d
+    if mx == c.r { h = (c.g - c.b) / d } else { if mx == c.g { h = 2.0 + (c.b - c.r) / d } }
+    if h < 0.0 { h = h + 6.0 }
+    return h * 60.0
+}
+// How much it is of those hues; a grey is of none.
+_hue_mask(c: Rgb, centre: float, width: float) -> float {
+    k = smoothstep(0.0, 0.25, chroma_of(c))
+    if k <= 0.0 { return 0.0 }
+    d = (_hue_of(c) - centre) / 360.0 + 0.5
+    return (1.0 - smoothstep(width * 0.5, width, math.abs_float((d - math.floor(d)) * 360.0 - 180.0))) * k
+}
+skin_mask(c: Rgb) -> float { return _hue_mask(c, 25.0, 40.0) }
+
+// `n` is a grain, from -0.5 to 0.5.
+grain(c: Rgb, n: float, amount: float) -> Rgb { return rgb(c.r + n * amount, c.g + n * amount, c.b + n * amount) }

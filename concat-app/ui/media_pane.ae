@@ -25,15 +25,15 @@ import ui.tokens
 import ui.widgets (icon, button)
 
 const TABS: float = 50.0
-const SIDE: float = 104.0
+const SIDE: float = 110.0
 const TILE_W: float = 96.0
 const TILE_H: float = 54.0
 const CELL_W: float = 104.0
 const CELL_H: float = 78.0
 
-const PAGES[] = ["Media", "Text", "Shapes", "Effects", "Adjust", "Transitions"]
-const PAGE_ICONS[] = [icons.FILM, icons.TEXT_MARK, icons.SHAPES, icons.SPARKLE, icons.SLIDERS, icons.TRANSITION]
-const PAGE_OF[] = [Page.Media, Page.Text, Page.Shapes, Page.Effects, Page.Layers, Page.Transitions]
+const PAGES[] = ["Media", "Text", "Shapes", "Effects", "Filters", "Adjust", "Transitions"]
+const PAGE_ICONS[] = [icons.FILM, icons.TEXT_MARK, icons.SHAPES, icons.SPARKLE, icons.TWO_DISCS, icons.SLIDERS, icons.TRANSITION]
+const PAGE_OF[] = [Page.Media, Page.Text, Page.Shapes, Page.Effects, Page.Filters, Page.Layers, Page.Transitions]
 
 media_pane(_ctx: ptr, ed: @keep *Editor) {
     w = width_of(_ctx)
@@ -56,9 +56,14 @@ media_pane(_ctx: ptr, ed: @keep *Editor) {
     left = 0.0
     if ed.page == Page.Media {
         left = SIDE
-        _filters(_ctx, ed, h)
-        tint(_ctx, SIDE, TABS, 1.0, h - TABS, tokens.WHITE, tokens.LINE)
+        _kinds(_ctx, ed)
     }
+    if ed.page == Page.Filters {
+        left = SIDE
+        names, counts = _shelves()
+        _side(_ctx, "Filters", names, counts, ed.shelf) callback |i: int| { ed.shelf = i  ed.bin_y = 0.0  editor.changed(ed) }
+    }
+    if left > 0.0 { tint(_ctx, SIDE, TABS, 1.0, h - TABS, tokens.WHITE, tokens.LINE) }
     clipped(_ctx, left + 1.0, TABS + 1.0, w - left - 1.0, h - TABS - 2.0) callback |root: ptr| {
         touch_area(root, "Bin") {
             scrolled() callback |_dx: float, dy: float| {
@@ -73,6 +78,7 @@ media_pane(_ctx: ptr, ed: @keep *Editor) {
             if ed.page == Page.Text { _titles(ed) }
             if ed.page == Page.Shapes { _shapes(ed, inner - 16.0) }
             if ed.page == Page.Effects { _effects(ed, inner - 16.0) }
+            if ed.page == Page.Filters { _looks(ed, inner - 16.0) }
             if ed.page == Page.Layers { _layers(ed, inner - 16.0) }
             if ed.page == Page.Transitions { _transitions(ed, inner - 16.0) }
         }
@@ -96,19 +102,26 @@ _count(ed: *Editor, filter: int) -> int {
     return n
 }
 
-_filters(_ctx: ptr, ed: *Editor, h: float) {
-    text_at(_ctx, 12.0, TABS + 18.0, "Media", tokens.FS_SM, paint.REGULAR, tokens.MUTED)
-    for (i = 0; i < FILTERS.len; i++) {
-        name = FILTERS[i]
+_kinds(_ctx: ptr, ed: *Editor) {
+    int[] counts = []
+    for (i = 0; i < FILTERS.len; i++) { counts.push(_count(ed, i)) }
+    _side(_ctx, "Media", FILTERS[..], counts, ed.filter) callback |i: int| { ed.filter = i  ed.bin_y = 0.0  editor.changed(ed) }
+}
+
+// Down the side of a page: what there is of it to show, and how many of each.
+_side(_ctx: ptr, title: string, names: @keep string[], counts: @keep int[], on: int, pick: @keep fn) {
+    text_at(_ctx, 12.0, TABS + 18.0, title, tokens.FS_SM, paint.REGULAR, tokens.MUTED)
+    for (i = 0; i < names.len; i++) {
+        name = names[i]
         k = i
         element(_ctx, 5.0, TABS + 31.0 + i * 25.0, SIDE - 10.0, 23.0) {
             ink = tokens.MUTED
             if hovering(name) { ink = tokens.FG }
-            if ed.filter == i { wash(0.0, 0.0, SIDE - 10.0, 23.0, tokens.R_SM, tokens.FIELD_ACTIVE, 1.0)  ink = tokens.FG }
-            text_at(16.0, 11.5, name, tokens.FS_SM, paint.REGULAR, ink)
-            n = _count(ed, i)
+            if on == i { wash(0.0, 0.0, SIDE - 10.0, 23.0, tokens.R_SM, tokens.FIELD_ACTIVE, 1.0)  ink = tokens.FG }
+            text_at(9.0, 11.5, name, tokens.FS_SM, paint.REGULAR, ink)
+            n = counts[i]
             if n > 0 { element(0.0, 0.0, SIDE - 17.0, 23.0) { text_in("${n}", tokens.FS_XS, paint.REGULAR, paint.RIGHT, tokens.DIM) } }
-            touch_area(name) { clicked() callback { ed.filter = k  ed.bin_y = 0.0  editor.changed(ed) } }
+            touch_area(name) { clicked() callback { call(pick, k) } }
         }
     }
 }
@@ -267,15 +280,67 @@ _effects(_ctx: ptr, ed: *Editor, w: float) {
     said = "Goes on a layer of its own, over everything beneath."
     if one { said = "Goes on ${model.clip_name(editor.project(ed), c)}." }
     text_elided(_ctx, 2.0, 8.0, w, said, tokens.FS_SM, paint.REGULAR, tokens.DIM)
-    for (i = 0; i < effects.EFFECT_COUNT; i++) {
+    n = 0
+    for (i = 0; i < effects.count(); i++) {
+        if effects.is_filter(i) { continue }
+        top = 22.0 + n * 46.0
+        n = n + 1
         package = effects.package_of(i)
         k = i
-        within(_card(_ctx, 0.0, 22.0 + i * 46.0, w, 41.0, "Add ${effects.name_of(i)}", || { editor.add_effect_or_layer(ed, package) })) {
+        within(_card(_ctx, 0.0, top, w, 41.0, "Add ${effects.name_of(i)}", || { editor.add_effect_or_layer(ed, package) })) {
             text_at(11.0, 14.0, effects.name_of(k), tokens.FS, paint.BOLD, tokens.FG)
             text_elided(11.0, 29.0, w - 90.0, effects.note_of(k), tokens.FS_SM, paint.REGULAR, tokens.MUTED)
             element(0.0, 0.0, w - 11.0, 41.0) { text_in(effects.group_of(k), tokens.FS_XS, paint.REGULAR, paint.RIGHT, tokens.DIM) }
         }
     }
+}
+
+const ALL: string = "All"
+// The shelves the filters are on, all of them first, and how many are on each.
+_shelves() -> (string[], int[]) {
+    string[] names = []
+    int[] counts = []
+    names.push(ALL)
+    counts.push(0)
+    for (i = 0; i < effects.count(); i++) {
+        if !effects.is_filter(i) { continue }
+        counts[0] = counts[0] + 1
+        string shelf = effects.group_of(i)
+        at = -1
+        for (k = 0; k < names.len; k++) { if names[k] == shelf { at = k } }
+        if at < 0 { names.push(shelf)  counts.push(1) } else { counts[at] = counts[at] + 1 }
+    }
+    return names, counts
+}
+
+// Each on a view of its own. One goes on a layer over the lanes, at the playhead.
+_looks(_ctx: ptr, ed: *Editor, w: float) {
+    names, _counts = _shelves()
+    across = (w / CELL_W) as int
+    if across < 1 { across = 1 }
+    n = 0
+    for (i = 0; i < effects.count(); i++) {
+        string shelf = effects.group_of(i)
+        if effects.is_filter(i) && (ed.shelf == 0 || names[ed.shelf] == shelf) {
+            element(_ctx, (n % across) * CELL_W, (n / across) * CELL_H, TILE_W, CELL_H - 6.0) { _look(ed, i) }
+            n = n + 1
+        }
+    }
+}
+
+_look(_ctx: ptr, ed: *Editor, d: int) {
+    string package = effects.package_of(d)
+    string name = effects.name_of(d)
+    wash(_ctx, 0.0, 0.0, TILE_W, TILE_H, tokens.R_SM, tokens.WELL, 1.0)
+    Picture pic = editor.card_of(ed, package)
+    if pic.w > 0 {
+        pw = TILE_H * pic.w / pic.h
+        clipped(_ctx, 0.0, 0.0, TILE_W, TILE_H) callback |root: ptr| { image_at(root, (TILE_W - pw) / 2.0, 0.0, pw, TILE_H, pic.w, pic.h, pic.px) }
+    }
+    ink = tokens.MUTED
+    if hovering(_ctx, "Add ${name}") { ink = tokens.FG  bordered(_ctx, 0.0, 0.0, TILE_W, TILE_H, tokens.R_SM, 2.0, tokens.ACCENT, 1.0) }
+    text_elided(_ctx, 0.0, TILE_H + 10.0, TILE_W, name, tokens.FS_SM, paint.REGULAR, ink)
+    touch_area(_ctx, "Add ${name}") { clicked() callback { editor.add_layer(ed, package) } }
 }
 
 _layers(_ctx: ptr, ed: *Editor, w: float) {

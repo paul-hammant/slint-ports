@@ -16,6 +16,9 @@ keyframes, and a film at the end of it. It is a port of
 
 [`FEATURES.md`](FEATURES.md) goes through what it does and what is not ported.
 
+![The Filters page, each filter on a small view](screenshots/filters.png)
+*The filters on the Retro shelf, and Vintage laid over the demo film.*
+
 ![A film seen through a round mask](screenshots/mask.png)
 *A film with a circle for a mask, and the grips that move, size, turn and soften it.*
 

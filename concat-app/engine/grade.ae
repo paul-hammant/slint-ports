@@ -9,8 +9,14 @@ exports ( shade, apply, to_light, to_display )
 
 import core.effects
 import core.model (Effect)
+import engine.light
+import engine.looks
+import engine.looks (Look, Spot)
+import engine.noise
 import engine.picture
 import engine.picture (Picture)
+import engine.tones
+import engine.tones (rgb)
 import std.math
 
 const MID_GREY: float = 0.18
@@ -27,56 +33,34 @@ _contrast(v: float, amount: float) -> float {
     return MID_GREY * math.pow(v / MID_GREY, amount)
 }
 
-_s_curve(v: float, amount: float) -> float {
-    c = v
-    if c < 0.0 { c = 0.0 }
-    if c > 1.0 { c = 1.0 }
-    return c + (c * c * (3.0 - 2.0 * c) - c) * amount + v - c
-}
-
-_smoothstep(a: float, b: float, x: float) -> float {
-    t = (x - a) / (b - a)
-    if t < 0.0 { t = 0.0 }
-    if t > 1.0 { t = 1.0 }
-    return t * t * (3.0 - 2.0 * t)
-}
-
 // The effects that work on a screen's levels and not in light, as the eye sees
 // them, with their settings read once for a whole picture.
-enum Kind { None, Saturation, Mono, Vignette }
-struct Look { kind: Kind  a: float  b: float  c: float }
+enum Kind { None, Saturation, Vignette }
+struct Levels { kind: Kind  a: float  b: float  c: float }
 
-_look(e: Effect) -> Look {
+_levels_of(e: Effect) -> Levels {
     if e.package == "concat.saturation" {
         s = effects.value_of(e, "amount") / 100.0
         k = (1.0 + s) * (1.0 + s)
         if s > 0.0 { k = 1.0 + 2.0 * s }
-        return Look { kind: Kind.Saturation, a: k, b: 0.0, c: 0.0 }
-    }
-    if e.package == "concat.mono" {
-        f = effects.value_of(e, "colour") / 100.0
-        return Look { kind: Kind.Mono, a: 0.3 + 0.35 * f, b: 0.11 - 0.05 * f, c: effects.value_of(e, "contrast") / 100.0 * 0.8 }
+        return Levels { kind: Kind.Saturation, a: k, b: 0.0, c: 0.0 }
     }
     if e.package == "concat.vignette" {
         s = effects.value_of(e, "strength") / 100.0
-        return Look { kind: Kind.Vignette, a: 1.4 - s * 0.9, b: 1.6 - s * 0.3, c: 0.4 + 0.6 * s }
+        return Levels { kind: Kind.Vignette, a: 1.4 - s * 0.9, b: 1.6 - s * 0.3, c: 0.4 + 0.6 * s }
     }
-    return Look { kind: Kind.None, a: 0.0, b: 0.0, c: 0.0 }
+    return Levels { kind: Kind.None, a: 0.0, b: 0.0, c: 0.0 }
 }
 
-_levels(l: Look, r: float, g: float, b: float, u: float, v: float) -> (float, float, float) {
+_levels(l: Levels, r: float, g: float, b: float, u: float, v: float) -> (float, float, float) {
     if l.kind == Kind.Saturation {
         y = _luma(r, g, b)
         return y + (r - y) * l.a, y + (g - y) * l.a, y + (b - y) * l.a
     }
-    if l.kind == Kind.Mono {
-        o = _s_curve(r * l.a + g * (1.0 - l.a - l.b) + b * l.b, l.c)
-        return o, o, o
-    }
     if l.kind == Kind.Vignette {
         dx = (u - 0.5) * 2.0
         dy = (v - 0.5) * 2.0
-        k = 1.0 - _smoothstep(l.a, l.b, math.sqrt(dx * dx + dy * dy)) * l.c
+        k = 1.0 - tones.smoothstep(l.a, l.b, math.sqrt(dx * dx + dy * dy)) * l.c
         return r * k, g * k, b * k
     }
     return r, g, b
@@ -93,16 +77,76 @@ shade(e: Effect, r: float, g: float, b: float, u: float, v: float) -> (float, fl
         k = 1.0 + effects.value_of(e, "amount") / 100.0
         return _contrast(r, k), _contrast(g, k), _contrast(b, k)
     }
-    l = _look(e)
+    k = looks.look_of(e)
+    if k.n >= 0 { return _seen(k, e, r, g, b, u, v) }
+    l = _levels_of(e)
     if l.kind == Kind.None { return r, g, b }
     x, y, z = _levels(l, to_display(r), to_display(g), to_display(b), u, v)
     return to_light(x), to_light(y), to_light(z)
 }
 
-// The effect over the whole picture. `scale` is how many of its pixels there
+// A filter on a colour with nothing but its own like about it.
+_seen(l: Look, e: Effect, r: float, g: float, b: float, u: float, v: float) -> (float, float, float) {
+    c = rgb(to_display(r), to_display(g), to_display(b))
+    lit = 0.0
+    if l.glow > 0.0 { lit = tones.smoothstep(l.lit, 1.0, tones.luma(c)) }
+    // The grain of the middle of the original's eight by eight.
+    grain = noise.hash(math.floor(u * 8.0), math.floor(v * 8.0), 0.0) - 0.5
+    o = looks.graded(l, c, Spot { soft: c, glow: rgb(c.r * lit, c.g * lit, c.b * lit), far: _far(u, v), grain: grain })
+    k = effects.value_of(e, effects.INTENSITY) / 100.0
+    return r + (to_light(o.r) - r) * k, g + (to_light(o.g) - g) * k, b + (to_light(o.b) - b) * k
+}
+_far(u: float, v: float) -> float { return math.sqrt((u - 0.5) * (u - 0.5) + (v - 0.5) * (v - 0.5)) * 1.4142 }
+
+// `scale` as in `apply`, `time` in seconds into the timeline.
+_filter(p: Picture, l: Look, amount: float, scale: float, time: float) {
+    if amount <= 0.0 { return }
+    px = p.px
+    int[] soft = []
+    int[] glow = []
+    if l.soft > 0.0 { soft = picture.around(p, l.soft * 0.5 * scale, 0.0) }
+    if l.glow > 0.0 { glow = picture.around(p, l.glow * 0.5 * scale, l.lit) }
+    q = Spot { soft: rgb(0.0, 0.0, 0.0), glow: rgb(0.0, 0.0, 0.0), far: 0.0, grain: 0.0 }
+    seed = noise.grain_seed(time)
+    cols = make([]long, p.w)
+    for (x = 0; x < p.w; x++) { cols[x] = noise.bits_of(x * 1.0) }
+    i = 0
+    for (y = 0; y < p.h; y++) {
+        row = noise.bits_of(y * 1.0)
+        for (x = 0; x < p.w; x++) {
+            if px[i + 3] as int > 0 {
+                r = px[i] as int
+                g = px[i + 1] as int
+                b = px[i + 2] as int
+                if l.soft > 0.0 {
+                    o = soft[i + 3] * 1.0
+                    if o < 1.0 { o = 1.0 }
+                    q.soft = rgb(soft[i] / o, soft[i + 1] / o, soft[i + 2] / o)
+                }
+                if l.glow > 0.0 { q.glow = rgb(glow[i] / 65025.0, glow[i + 1] / 65025.0, glow[i + 2] / 65025.0) }
+                q.far = _far((x + 0.5) / p.w, (y + 0.5) / p.h)
+                q.grain = noise.hash_bits(cols[x], row, seed) - 0.5
+                c = looks.graded(l, rgb(r / 255.0, g / 255.0, b / 255.0), q)
+                px[i] = _some(r, _byte(c.r), amount)
+                px[i + 1] = _some(g, _byte(c.g), amount)
+                px[i + 2] = _some(b, _byte(c.b), amount)
+            }
+            i = i + 4
+        }
+    }
+}
+// `to` in place of `from` by so much, as light is mixed.
+_some(from: int, to: byte, amount: float) -> byte {
+    if amount >= 1.0 { return to }
+    return light.level_of(light.LIGHT[from] + (light.LIGHT[to as int] - light.LIGHT[from]) * amount) as byte
+}
+
+// The effect over the whole picture, `time` seconds into the timeline. `scale` is how many of its pixels there
 // are to one of the timeline's, so a blur looks the same in a small preview.
-apply(p: Picture, e: Effect, scale: float) {
+apply(p: Picture, e: Effect, scale: float, time: float) {
     if !e.on { return }
+    k = looks.look_of(e)
+    if k.n >= 0 { _filter(p, k, effects.value_of(e, effects.INTENSITY) / 100.0, scale, time)  return }
     if e.package == "concat.gaussian-blur" {
         picture.box_blur(p, (effects.value_of(e, "radius") * scale + 0.5) as int)
         return
@@ -117,7 +161,7 @@ apply(p: Picture, e: Effect, scale: float) {
         for (i = 0; i < n; i = i + 4) { px[i] = table[px[i] as int]  px[i + 1] = table[px[i + 1] as int]  px[i + 2] = table[px[i + 2] as int] }
         return
     }
-    l = _look(e)
+    l = _levels_of(e)
     if l.kind == Kind.None { return }
     at = 0
     for (y = 0; y < p.h; y++) {

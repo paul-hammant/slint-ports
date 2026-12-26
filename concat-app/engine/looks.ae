@@ -1,0 +1,495 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// looks.ae: the looks that go by a point's own colour, with, for some, how the
+// picture is about it: each is one of the original's filters, line for line.
+
+exports ( Look, Spot, look_of, graded )
+
+import core.effects
+import core.model (Effect)
+import engine.tones
+import engine.tones (Rgb, chroma_of, contrast, fade, film_curve, grain, highlights, hsl_band, lift_gamma_gain, matte, mix, mono, rgb, s_curve, saturation, screened, shadows, skin_mask, smoothstep, split_tone, tint_midtones, vibrance, vignette, white_balance)
+
+// A look's settings, in the order it has them.
+struct Knobs { a: float  b: float  c: float }
+
+// `n` is its place below, -1 for none. `soft` is how many pixels across the mean
+// is that it wants of what is about a point, and `glow` the same of what is
+// brighter than `lit`; 0 for neither.
+struct Look { n: int  knobs: Knobs  soft: float  glow: float  lit: float }
+
+// What it is told of a point: that mean and that glow; how far it is from the
+// middle, 1 at a corner; and a grain from -0.5 to 0.5.
+struct Spot { soft: Rgb  glow: Rgb  far: float  grain: float }
+
+const LOOKS[] = [
+    "concat.after-hours", "concat.aquamarine", "concat.autumn", "concat.bleach-bypass", "concat.blush",
+    "concat.bronze", "concat.city-lights", "concat.classic-chrome", "concat.clean", "concat.cloudless-sky",
+    "concat.contrast-pop", "concat.cool-blue", "concat.cool", "concat.cyberpunk", "concat.delicious",
+    "concat.dreamy", "concat.film", "concat.fresh", "concat.golden-hour", "concat.high-contrast-mono",
+    "concat.indie", "concat.instant-print", "concat.landscape-pop", "concat.linen", "concat.luminous",
+    "concat.mint-haze", "concat.mono", "concat.moody", "concat.natural", "concat.neon",
+    "concat.night", "concat.noir", "concat.pink-fuzz", "concat.point-and-shoot", "concat.retro-70s",
+    "concat.rosy", "concat.sci-fi", "concat.silver", "concat.soft-light", "concat.spooky",
+    "concat.super-8", "concat.teal-orange", "concat.tropical", "concat.vaporwave", "concat.vibrance",
+    "concat.vintage", "concat.vivid", "concat.walnut", "concat.warm", "concat.wet-street",
+    "concat.whitewash", "concat.window-seat", "concat.winter-cool"
+]
+
+look_of(e: Effect) -> Look {
+    l = Look { n: -1, knobs: Knobs { a: _knob(e, 0), b: _knob(e, 1), c: _knob(e, 2) }, soft: 0.0, glow: 0.0, lit: 0.0 }
+    for (i = 0; i < LOOKS.len; i++) { if LOOKS[i] == e.package { l.n = i } }
+    if e.package == "concat.blush" { l.soft = 4.0 }
+    if e.package == "concat.city-lights" { l.glow = 8.0  l.lit = 0.7 }
+    if e.package == "concat.dreamy" { l.soft = 3.0 }
+    if e.package == "concat.film" { l.glow = 8.0  l.lit = 0.7 }
+    if e.package == "concat.instant-print" { l.soft = 3.0 }
+    if e.package == "concat.neon" { l.glow = 10.0  l.lit = 0.75 }
+    if e.package == "concat.night" { l.soft = 3.0 }
+    if e.package == "concat.pink-fuzz" { l.glow = 12.0  l.lit = 0.5 }
+    if e.package == "concat.point-and-shoot" { l.soft = 2.0 }
+    if e.package == "concat.soft-light" { l.glow = 10.0  l.lit = 0.6 }
+    if e.package == "concat.vivid" { l.soft = 2.0 }
+    if e.package == "concat.wet-street" { l.glow = 12.0  l.lit = 0.65 }
+    if e.package == "concat.window-seat" { l.glow = 14.0  l.lit = 0.55 }
+    return l
+}
+// Its settings but for how much of the look there is.
+_knob(e: Effect, i: int) -> float {
+    n = 0
+    for p in e.params { if p.key != effects.INTENSITY { if n == i { return p.value }  n = n + 1 } }
+    return 0.0
+}
+
+graded(l: Look, c: Rgb, q: Spot) -> Rgb {
+    k = l.knobs
+    n = l.n
+    if n == 0 { return _after_hours(c, k, q) }
+    if n == 1 { return _aquamarine(c, k, q) }
+    if n == 2 { return _autumn(c, k, q) }
+    if n == 3 { return _bleach_bypass(c, k, q) }
+    if n == 4 { return _blush(c, k, q) }
+    if n == 5 { return _bronze(c, k, q) }
+    if n == 6 { return _city_lights(c, k, q) }
+    if n == 7 { return _classic_chrome(c, k, q) }
+    if n == 8 { return _clean(c, k, q) }
+    if n == 9 { return _cloudless_sky(c, k, q) }
+    if n == 10 { return _contrast_pop(c, k, q) }
+    if n == 11 { return _cool_blue(c, k, q) }
+    if n == 12 { return _cool(c, k, q) }
+    if n == 13 { return _cyberpunk(c, k, q) }
+    if n == 14 { return _delicious(c, k, q) }
+    if n == 15 { return _dreamy(c, k, q) }
+    if n == 16 { return _film(c, k, q) }
+    if n == 17 { return _fresh(c, k, q) }
+    if n == 18 { return _golden_hour(c, k, q) }
+    if n == 19 { return _high_contrast_mono(c, k, q) }
+    if n == 20 { return _indie(c, k, q) }
+    if n == 21 { return _instant_print(c, k, q) }
+    if n == 22 { return _landscape_pop(c, k, q) }
+    if n == 23 { return _linen(c, k, q) }
+    if n == 24 { return _luminous(c, k, q) }
+    if n == 25 { return _mint_haze(c, k, q) }
+    if n == 26 { return _mono(c, k, q) }
+    if n == 27 { return _moody(c, k, q) }
+    if n == 28 { return _natural(c, k, q) }
+    if n == 29 { return _neon(c, k, q) }
+    if n == 30 { return _night(c, k, q) }
+    if n == 31 { return _noir(c, k, q) }
+    if n == 32 { return _pink_fuzz(c, k, q) }
+    if n == 33 { return _point_and_shoot(c, k, q) }
+    if n == 34 { return _retro_70s(c, k, q) }
+    if n == 35 { return _rosy(c, k, q) }
+    if n == 36 { return _sci_fi(c, k, q) }
+    if n == 37 { return _silver(c, k, q) }
+    if n == 38 { return _soft_light(c, k, q) }
+    if n == 39 { return _spooky(c, k, q) }
+    if n == 40 { return _super_8(c, k, q) }
+    if n == 41 { return _teal_orange(c, k, q) }
+    if n == 42 { return _tropical(c, k, q) }
+    if n == 43 { return _vaporwave(c, k, q) }
+    if n == 44 { return _vibrance(c, k, q) }
+    if n == 45 { return _vintage(c, k, q) }
+    if n == 46 { return _vivid(c, k, q) }
+    if n == 47 { return _walnut(c, k, q) }
+    if n == 48 { return _warm(c, k, q) }
+    if n == 49 { return _wet_street(c, k, q) }
+    if n == 50 { return _whitewash(c, k, q) }
+    if n == 51 { return _window_seat(c, k, q) }
+    if n == 52 { return _winter_cool(c, k, q) }
+    return c
+}
+
+_none() -> Rgb { return rgb(0.0, 0.0, 0.0) }
+_one() -> Rgb { return rgb(1.0, 1.0, 1.0) }
+_sharper(o: Rgb, c: Rgb, soft: Rgb, k: float) -> Rgb { return rgb(o.r + (c.r - soft.r) * k, o.g + (c.g - soft.g) * k, o.b + (c.b - soft.b) * k) }
+
+_after_hours(c: Rgb, k: Knobs, q: Spot) -> Rgb {
+    d = k.a / 100.0
+    o = film_curve(c, d, 0.0)
+    o = saturation(o, 1.0 - d * 0.35)
+    o = split_tone(o, rgb(-0.05, 0.0, 0.12), _none(), d)
+    o = tint_midtones(o, rgb(0.0, 0.0, 0.08), d)
+    o = grain(o, q.grain, k.b / 100.0 * 0.1)
+    return o
+}
+_aquamarine(c: Rgb, k: Knobs, q: Spot) -> Rgb {
+    water = k.a / 100.0
+    o = lift_gamma_gain(c, _none(), rgb(1.0 + k.b / 100.0 * 0.2, 1.0 + k.b / 100.0 * 0.2, 1.0 + k.b / 100.0 * 0.2), _one())
+    o = hsl_band(o, 225.0, 60.0, -25.0 * water, 1.0 + water * 0.4, 1.0 + water * 0.12)
+    o = hsl_band(o, 185.0, 50.0, 0.0, 1.0 + water * 0.5, 1.0 + water * 0.08)
+    o = saturation(o, 1.0 + water * 0.06)
+    return o
+}
+_autumn(c: Rgb, k: Knobs, q: Spot) -> Rgb {
+    t = split_tone(c, _none(), rgb(0.1, 0.04, -0.08), 1.0)
+    return saturation(t, 1.1)
+}
+_bleach_bypass(c: Rgb, k: Knobs, q: Spot) -> Rgb {
+    s = saturation(c, 0.35)
+    f = film_curve(s, 0.15, 0.25)
+    return contrast(f, 1.25)
+}
+_blush(c: Rgb, k: Knobs, q: Spot) -> Rgb {
+    glow = k.a / 100.0
+    skin = skin_mask(c)
+    o = mix(c, q.soft, skin * k.b / 100.0 * 0.7)
+    o = hsl_band(o, 20.0, 45.0, 6.0 * glow, 1.0 + glow * 0.1, 1.0 + glow * 0.1)
+    o = matte(o, glow * 0.06, 1.0)
+    o = contrast(o, 1.0 - glow * 0.1)
+    o = split_tone(o, _none(), rgb(0.05, 0.02, 0.0), glow)
+    return o
+}
+_bronze(c: Rgb, k: Knobs, q: Spot) -> Rgb {
+    tone = k.a / 100.0
+    o = saturation(c, 1.0 - tone * 0.9)
+    o = tint_midtones(o, rgb(0.12, 0.04, -0.12), tone)
+    o = split_tone(o, _none(), rgb(0.04, 0.01, -0.04), tone)
+    o = s_curve(o, k.b / 100.0 * 0.6)
+    return o
+}
+_city_lights(c: Rgb, k: Knobs, q: Spot) -> Rgb {
+    l = k.a / 100.0
+    d = k.b / 100.0
+    o = film_curve(c, d * 0.8, 0.0)
+    o = split_tone(o, rgb(0.0, 0.0, 0.1), _none(), d)
+    lit = highlights(c) * smoothstep(0.15, 0.5, chroma_of(c)) * (1.0 - skin_mask(c))
+    o = mix(o, saturation(o, 1.6), lit * l)
+    o = screened(o, q.glow, _one(), l * 0.5)
+    return o
+}
+_classic_chrome(c: Rgb, k: Knobs, q: Spot) -> Rgb {
+    f = film_curve(c, 0.1, 0.35)
+    return saturation(f, 0.9)
+}
+_clean(c: Rgb, k: Knobs, q: Spot) -> Rgb {
+    amount = k.a / 100.0
+    o = s_curve(c, amount * 0.3)
+    o = saturation(o, 1.0 + amount * 0.1)
+    o = hsl_band(o, 10.0, 40.0, 0.0, 1.0 - amount * 0.12, 1.0)
+    return o
+}
+_cloudless_sky(c: Rgb, k: Knobs, q: Spot) -> Rgb {
+    sky = k.a / 100.0
+    greens = k.b / 100.0
+    o = hsl_band(c, 210.0, 70.0, -6.0 * sky, 1.0 + sky * 0.55, 1.0 - sky * 0.08)
+    o = hsl_band(o, 105.0, 60.0, 12.0 * greens, 1.0 - greens * 0.2, 1.0)
+    return o
+}
+_contrast_pop(c: Rgb, k: Knobs, q: Spot) -> Rgb {
+    amount = k.a - 1.0
+    o = contrast(c, 1.0 + amount * 0.7)
+    o = film_curve(o, amount * 0.5, amount * 0.5)
+    return o
+}
+_cool_blue(c: Rgb, k: Knobs, q: Spot) -> Rgb {
+    chill = k.a / 100.0 * (1.0 - skin_mask(c) * 0.7)
+    o = split_tone(c, rgb(-0.08, 0.0, 0.25), _none(), chill)
+    o = tint_midtones(o, rgb(0.0, 0.0, 0.1), chill)
+    o = s_curve(o, k.b / 100.0 * 0.7)
+    return o
+}
+_cool(c: Rgb, k: Knobs, q: Spot) -> Rgb { return white_balance(c, k.a) }
+_cyberpunk(c: Rgb, k: Knobs, q: Spot) -> Rgb {
+    t = split_tone(c, rgb(0.08, -0.02, 0.12), rgb(-0.05, 0.08, 0.1), 1.0)
+    return contrast(saturation(t, 1.15), 1.15)
+}
+_delicious(c: Rgb, k: Knobs, q: Spot) -> Rgb {
+    wb = white_balance(c, 5200.0)
+    s = saturation(wb, 1.3)
+    return s_curve(s, 0.25)
+}
+_dreamy(c: Rgb, k: Knobs, q: Spot) -> Rgb {
+    s = q.soft
+    f = fade(mix(c, s, 0.4), 0.08)
+    return saturation(f, 0.9)
+}
+_film(c: Rgb, k: Knobs, q: Spot) -> Rgb {
+    w = k.b / 100.0
+    o = matte(film_curve(c, 0.6, 0.6), 0.03, 0.97)
+    o = tint_midtones(o, rgb(0.06, 0.0, -0.06), w)
+    o = screened(o, q.glow, rgb(1.0, 0.6, 0.3), 0.15 + w * 0.1)
+    o = grain(o, q.grain, k.a / 100.0 * 0.12)
+    return o
+}
+_fresh(c: Rgb, k: Knobs, q: Spot) -> Rgb {
+    pop = k.a / 100.0
+    o = lift_gamma_gain(c, _none(), rgb(1.0 + k.b / 100.0 * 0.25, 1.0 + k.b / 100.0 * 0.25, 1.0 + k.b / 100.0 * 0.25), _one())
+    o = vibrance(o, pop * 0.9)
+    o = split_tone(o, _none(), rgb(0.0, 0.05, 0.03), pop)
+    return o
+}
+_golden_hour(c: Rgb, k: Knobs, q: Spot) -> Rgb {
+    glow = k.a / 100.0
+    o = white_balance(c, k.b)
+    o = split_tone(o, rgb(0.05, 0.0, 0.04), rgb(0.14, 0.05, 0.0), glow)
+    o = matte(o, glow * 0.04, 1.0)
+    return o
+}
+_high_contrast_mono(c: Rgb, k: Knobs, q: Spot) -> Rgb {
+    g = mono(c, rgb(0.33, 0.33, 0.33))
+    return grain(contrast(g, 1.6), -1.0, 0.03)
+}
+_indie(c: Rgb, k: Knobs, q: Spot) -> Rgb {
+    a = k.a / 100.0
+    keep = 1.0 - skin_mask(c) * 0.8
+    o = saturation(c, 1.0 - a * 0.3)
+    o = tint_midtones(o, rgb(-0.04, 0.06, 0.04), a * keep)
+    o = matte(film_curve(o, 0.3 * a, 0.3 * a), 0.02 * a, 1.0 - 0.02 * a)
+    return o
+}
+_instant_print(c: Rgb, k: Knobs, q: Spot) -> Rgb {
+    f = k.a / 100.0
+    w = k.b / 100.0
+    o = matte(c, f * 0.1, 1.0 - f * 0.05)
+    o = contrast(o, 1.0 - f * 0.1)
+    o = saturation(o, 1.0 - f * 0.15)
+    o = split_tone(o, rgb(-0.06 * f, 0.05 * f, 0.08 * f), rgb(0.1 * w, 0.05 * w, -0.06 * w), 1.0)
+    o = mix(o, q.soft, smoothstep(0.5, 1.0, q.far) * f * 0.6)
+    o = vignette(o, q.far, f * 0.3)
+    return o
+}
+_landscape_pop(c: Rgb, k: Knobs, q: Spot) -> Rgb {
+    g = hsl_band(c, 120.0, 60.0, 0.0, 1.35, 1.05)
+    b = hsl_band(g, 210.0, 50.0, 0.0, 1.25, 1.0)
+    return contrast(b, 1.12)
+}
+_linen(c: Rgb, k: Knobs, q: Spot) -> Rgb {
+    m = k.a / 100.0
+    w = k.b / 100.0
+    o = lift_gamma_gain(c, _none(), rgb(1.0 + m * 0.18, 1.0 + m * 0.18, 1.0 + m * 0.18), _one())
+    o = matte(o, m * 0.12, 1.0 - m * 0.04)
+    o = saturation(o, 1.0 - m * 0.18)
+    o = split_tone(o, _none(), rgb(0.08, 0.03, -0.06), w)
+    o = tint_midtones(o, rgb(0.04, 0.0, -0.04), w)
+    return o
+}
+_luminous(c: Rgb, k: Knobs, q: Spot) -> Rgb {
+    b = k.a / 100.0
+    e = k.b / 100.0
+    o = hsl_band(c, 20.0, 45.0, 4.0 * e, 1.0 - e * 0.15, 1.0 + b * 0.18)
+    o = lift_gamma_gain(o, _none(), rgb(1.0 + b * 0.08, 1.0 + b * 0.08, 1.0 + b * 0.08), _one())
+    return o
+}
+_mint_haze(c: Rgb, k: Knobs, q: Spot) -> Rgb {
+    a = k.a / 100.0
+    keep = 1.0 - skin_mask(c) * 0.5
+    o = matte(c, a * 0.06, 1.0 - a * 0.03)
+    o = saturation(o, 1.0 - a * 0.25)
+    o = tint_midtones(o, rgb(-0.03, 0.08, 0.0), a * keep)
+    o = split_tone(o, _none(), rgb(0.0, 0.06, -0.03), a)
+    return o
+}
+_mono(c: Rgb, k: Knobs, q: Spot) -> Rgb {
+    f = k.a / 100.0
+    r = 0.3 + 0.35 * f
+    b = 0.11 - 0.05 * f
+    o = mono(c, rgb(r, 1.0 - r - b, b))
+    o = s_curve(o, k.b / 100.0 * 0.8)
+    o = grain(o, q.grain, k.c / 100.0 * 0.1)
+    return o
+}
+_moody(c: Rgb, k: Knobs, q: Spot) -> Rgb {
+    depth = k.a / 100.0
+    k_ = 1.0 - depth * 0.06
+    o = film_curve(c, depth * 0.9, 0.0)
+    o = rgb(o.r * k_, o.g * k_, o.b * k_)
+    o = saturation(o, 1.0 - depth * 0.4)
+    o = tint_midtones(o, rgb(0.1, 0.03, -0.08), k.b / 100.0)
+    o = split_tone(o, rgb(0.0, 0.0, 0.06), _none(), depth)
+    o = vignette(o, q.far, depth * 0.7)
+    return o
+}
+_natural(c: Rgb, k: Knobs, q: Spot) -> Rgb {
+    wb = white_balance(c, 5600.0)
+    return contrast(saturation(wb, 1.05), 1.04)
+}
+_neon(c: Rgb, k: Knobs, q: Spot) -> Rgb {
+    g = k.a / 100.0
+    punch = k.b / 100.0
+    o = split_tone(c, rgb(0.18, -0.1, 0.18), rgb(-0.1, 0.1, 0.15), g)
+    o = contrast(o, 1.0 + punch * 0.5)
+    o = saturation(o, 1.0 + punch * 0.6)
+    o = screened(o, q.glow, _one(), g * 0.4)
+    return o
+}
+_night(c: Rgb, k: Knobs, q: Spot) -> Rgb {
+    lift = k.a / 100.0
+    soft = q.soft
+    base = mix(c, soft, shadows(c) * k.b / 100.0)
+    o = lift_gamma_gain(base, rgb(lift * 0.05, lift * 0.05, lift * 0.05), rgb(1.0 + lift * 0.45, 1.0 + lift * 0.45, 1.0 + lift * 0.45), _one())
+    return o
+}
+_noir(c: Rgb, k: Knobs, q: Spot) -> Rgb {
+    g = mono(c, rgb(0.3, 0.3, 0.4))
+    toned = tint_midtones(g, rgb(-0.02, 0.0, 0.05), 1.0)
+    v = vignette(toned, q.far, 0.35)
+    return contrast(v, 1.3)
+}
+_pink_fuzz(c: Rgb, k: Knobs, q: Spot) -> Rgb {
+    haze = k.a / 100.0
+    o = matte(c, haze * 0.1, 1.0)
+    o = contrast(o, 1.0 - haze * 0.2)
+    o = saturation(o, 1.0 - haze * 0.15)
+    o = split_tone(o, _none(), rgb(0.1, -0.04, 0.08), k.b / 100.0)
+    o = screened(o, q.glow, rgb(1.0, 0.85, 0.95), haze * 0.55)
+    return o
+}
+_point_and_shoot(c: Rgb, k: Knobs, q: Spot) -> Rgb {
+    f = k.a / 100.0
+    o = grain(c, highlights(c), f * 0.35)
+    o = saturation(o, 1.0 + f * 0.3)
+    o = contrast(o, 1.0 + f * 0.15)
+    o = split_tone(o, _none(), rgb(-0.02, 0.04, 0.06), f)
+    o = _sharper(o, c, q.soft, 0.8 + f * 0.8)
+    o = grain(o, q.grain, k.b / 100.0 * 0.14)
+    return o
+}
+_retro_70s(c: Rgb, k: Knobs, q: Spot) -> Rgb {
+    f = fade(c, 0.1)
+    t = tint_midtones(f, rgb(0.1, 0.06, -0.12), 1.0)
+    return saturation(t, 0.85)
+}
+_rosy(c: Rgb, k: Knobs, q: Spot) -> Rgb {
+    t = split_tone(c, _none(), rgb(0.08, 0.02, 0.03), 1.0)
+    return saturation(t, 1.08)
+}
+_sci_fi(c: Rgb, k: Knobs, q: Spot) -> Rgb {
+    wb = white_balance(c, 8200.0)
+    t = split_tone(wb, rgb(-0.02, 0.03, 0.06), rgb(0.0, 0.02, 0.03), 1.0)
+    return saturation(t, 0.85)
+}
+_silver(c: Rgb, k: Knobs, q: Spot) -> Rgb {
+    g = mono(c, rgb(0.3, 0.33, 0.37))
+    f = fade(g, 0.05)
+    t = tint_midtones(f, rgb(-0.02, 0.0, 0.03), 1.0)
+    return t
+}
+_soft_light(c: Rgb, k: Knobs, q: Spot) -> Rgb {
+    lift = k.a / 100.0
+    o = matte(c, lift * 0.1, 1.0 - lift * 0.04)
+    o = contrast(o, 1.0 - lift * 0.18)
+    o = saturation(o, 1.0 - lift * 0.12)
+    o = split_tone(o, _none(), rgb(0.07, 0.02, -0.06), k.b / 100.0)
+    o = screened(o, q.glow, rgb(1.0, 0.97, 0.9), lift * 0.35)
+    return o
+}
+_spooky(c: Rgb, k: Knobs, q: Spot) -> Rgb {
+    dread = k.a / 100.0
+    o = saturation(c, 1.0 - dread * 0.6)
+    o = film_curve(o, dread, 0.0)
+    o = contrast(o, 1.0 + dread * 0.2)
+    o = tint_midtones(o, rgb(-0.08, 0.1, 0.06), dread)
+    o = vignette(o, q.far, dread * 0.85)
+    return o
+}
+_super_8(c: Rgb, k: Knobs, q: Spot) -> Rgb {
+    f = fade(c, 0.08)
+    t = split_tone(f, _none(), rgb(0.08, 0.0, -0.06), 1.0)
+    return grain(t, q.grain, 0.05)
+}
+_teal_orange(c: Rgb, k: Knobs, q: Spot) -> Rgb {
+    keep = 1.0 - skin_mask(c) * k.c / 100.0
+    o = split_tone(c, rgb(-0.12, 0.04, 0.16), rgb(0.16, 0.04, -0.12), k.a / 100.0 * keep)
+    o = film_curve(o, k.b / 100.0 * 0.6, k.b / 100.0 * 0.5)
+    return o
+}
+_tropical(c: Rgb, k: Knobs, q: Spot) -> Rgb {
+    t = split_tone(c, _none(), rgb(-0.06, 0.05, 0.08), 1.0)
+    return contrast(saturation(t, 1.35), 1.1)
+}
+_vaporwave(c: Rgb, k: Knobs, q: Spot) -> Rgb {
+    t = split_tone(c, rgb(0.1, 0.0, 0.15), rgb(0.0, 0.08, 0.12), 1.0)
+    return saturation(t, 1.3)
+}
+_vibrance(c: Rgb, k: Knobs, q: Spot) -> Rgb {
+    boosted = vibrance(c, k.a)
+    o = mix(boosted, c, skin_mask(c) * 0.6)
+    return o
+}
+_vintage(c: Rgb, k: Knobs, q: Spot) -> Rgb {
+    age = k.a / 100.0
+    t = k.b / 100.0
+    o = matte(c, age * 0.12, 1.0 - age * 0.06)
+    o = saturation(o, 1.0 - age * 0.35)
+    o = contrast(o, 1.0 - age * 0.1)
+    o = hsl_band(o, 120.0, 70.0, -35.0 * t, 1.0 - t * 0.1, 1.0)
+    o = tint_midtones(o, rgb(0.05, 0.03, -0.08), t)
+    o = vignette(o, q.far, age * 0.4)
+    return o
+}
+_vivid(c: Rgb, k: Knobs, q: Spot) -> Rgb {
+    punch = k.b / 100.0
+    keep = 1.0 - skin_mask(c) * 0.6
+    o = s_curve(c, punch * 0.7)
+    o = mix(o, vibrance(o, k.a / 100.0 * 1.4), keep)
+    o = _sharper(o, c, q.soft, punch * 0.7)
+    return o
+}
+_walnut(c: Rgb, k: Knobs, q: Spot) -> Rgb {
+    w = k.a / 100.0
+    s = k.b / 100.0
+    o = tint_midtones(c, rgb(0.1, 0.03, -0.1), w)
+    o = split_tone(o, rgb(0.04, 0.0, -0.04), _none(), w)
+    o = hsl_band(o, 110.0, 60.0, -20.0 * w, 1.0 - w * 0.3, 1.0 - w * 0.08)
+    o = contrast(o, 1.0 - s * 0.12)
+    o = matte(o, s * 0.05, 1.0)
+    return o
+}
+_warm(c: Rgb, k: Knobs, q: Spot) -> Rgb { return white_balance(c, k.a) }
+_wet_street(c: Rgb, k: Knobs, q: Spot) -> Rgb {
+    h = k.a / 100.0
+    ch = k.b / 100.0
+    o = matte(c, h * 0.08, 1.0 - h * 0.02)
+    o = saturation(o, 1.0 - h * 0.4)
+    o = contrast(o, 1.0 - h * 0.08)
+    o = split_tone(o, rgb(0.0, 0.0, 0.1), _none(), ch)
+    o = tint_midtones(o, rgb(0.0, 0.0, 0.06), ch)
+    o = screened(o, q.glow, rgb(0.85, 0.92, 1.0), h * 0.45)
+    return o
+}
+_whitewash(c: Rgb, k: Knobs, q: Spot) -> Rgb {
+    m = k.a / 100.0
+    o = lift_gamma_gain(c, _none(), rgb(1.0 + m * 0.25, 1.0 + m * 0.25, 1.0 + m * 0.25), _one())
+    o = matte(o, m * 0.14, 1.0 - m * 0.05)
+    o = saturation(o, 1.0 - m * 0.25)
+    o = split_tone(o, _none(), rgb(-0.03, 0.0, 0.06), k.b / 100.0)
+    return o
+}
+_window_seat(c: Rgb, k: Knobs, q: Spot) -> Rgb {
+    haze = k.a / 100.0
+    w = k.b / 100.0
+    keep = 1.0 - skin_mask(c) * 0.6
+    o = matte(c, haze * 0.08, 1.0 - haze * 0.03)
+    o = contrast(o, 1.0 - haze * 0.12)
+    o = split_tone(o, rgb(0.0, 0.0, 0.04), rgb(0.08, 0.02, -0.05), w * keep)
+    o = screened(o, q.glow, rgb(1.0, 0.9, 0.75), haze * 0.5)
+    return o
+}
+_winter_cool(c: Rgb, k: Knobs, q: Spot) -> Rgb {
+    wb = white_balance(c, 8800.0)
+    f = fade(wb, 0.06)
+    return saturation(f, 0.8)
+}

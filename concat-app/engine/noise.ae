@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// noise.ae: the original's hash, bit for bit: a number from 0 to 1 for a point and
+// a seed, the same in the preview and in the export.
+
+exports ( bits_of, hash_bits, hash, grain_seed )
+
+import std.math
+
+const LOW: long = 0xffffffff
+
+// How a 32-bit float is written.
+bits_of(v: float) -> long {
+    if v == 0.0 { return 0 }
+    long sign = 0
+    m = v
+    if m < 0.0 { sign = 0x80000000  m = -m }
+    long e = 127
+    while m >= 2.0 { m = m / 2.0  e = e + 1 }
+    while m < 1.0 { m = m * 2.0  e = e - 1 }
+    long part = math.floor((m - 1.0) * 8388608.0 + 0.5) as long
+    return sign + e * 8388608 + part
+}
+
+hash_bits(x: long, y: long, seed: long) -> float {
+    h = x ^ ((y * 0x9e3779b9) & LOW) ^ ((seed * 0x85ebca6b) & LOW)
+    h = ((h ^ (h >> 16)) * 0x7feb352d) & LOW
+    h = ((h ^ (h >> 15)) * 0x846ca68b) & LOW
+    h = h ^ (h >> 16)
+    return (h >> 8) / 16777216.0
+}
+hash(x: float, y: float, seed: float) -> float { return hash_bits(bits_of(x), bits_of(y), bits_of(seed)) }
+
+// What a frame's grain is drawn with, `time` seconds into the timeline.
+grain_seed(time: float) -> long { t = time * 7.31  return bits_of(t - math.floor(t)) }

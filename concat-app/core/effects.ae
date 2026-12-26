@@ -2,52 +2,41 @@
 // SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
 // Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
 //
-// effects.ae: the effects this port has: seven of the original's packages, by
-// their own names, with their own knobs. The inspector, the file and the
-// compositor read these; what each does to a pixel is in engine/grade.ae.
+// effects.ae: the effects and filters there are, by the original's own names and with
+// its own settings. The inspector, the file and the compositor read these; what each
+// does to a picture is in engine/grade.ae.
 
-exports ( ParamDef, EFFECT_COUNT, find, package_of, name_of, group_of, note_of, param_count, param_at, new_effect, value_of, value_text )
+exports ( INTENSITY, count, find, package_of, name_of, group_of, note_of, is_filter, param_count, param_at, new_effect, value_of, value_text )
 
+import core.effect_table
+import core.effect_table (Setting)
 import core.model (Effect, Param, Track)
 
-struct ParamDef { key: string  label: string  lo: float  hi: float  start: float  step: float  unit: string }
+// How much of a filter there is: one more setting that every filter has, its first.
+const INTENSITY: string = "intensity"
 
-const EFFECT_COUNT: int = 7
-const PACKAGES[] = ["concat.exposure", "concat.contrast", "concat.saturation", "concat.mono", "concat.gaussian-blur", "concat.pixelate", "concat.vignette"]
-const NAMES[] = ["Exposure", "Contrast", "Saturation", "Mono", "Gaussian Blur", "Pixelate", "Vignette"]
-const GROUPS[] = ["Color", "Color", "Color", "Retro", "Blur", "Stylize", "Stylize"]
-const NOTES[] = [
-    "Brighter or darker by stops of light", "More or less contrast about middle grey", "Greyer or richer",
-    "Black and white through a coloured filter", "A soft, even blur", "Blocks of colour", "Darkened corners"
-]
-const FIRST[] = [0, 1, 2, 3, 5, 6, 7, 8]
-const PARAMS[] = [
-    ParamDef { key: "stops", label: "Exposure", lo: -4.0, hi: 4.0, start: 0.0, step: 0.05, unit: "EV" },
-    ParamDef { key: "amount", label: "Contrast", lo: -100.0, hi: 100.0, start: 0.0, step: 1.0, unit: "%" },
-    ParamDef { key: "amount", label: "Saturation", lo: -100.0, hi: 100.0, start: 0.0, step: 1.0, unit: "%" },
-    ParamDef { key: "colour", label: "Colour filter", lo: -100.0, hi: 100.0, start: 40.0, step: 1.0, unit: "%" },
-    ParamDef { key: "contrast", label: "Contrast", lo: 0.0, hi: 100.0, start: 40.0, step: 1.0, unit: "%" },
-    ParamDef { key: "radius", label: "Radius", lo: 1.0, hi: 50.0, start: 10.0, step: 1.0, unit: "px" },
-    ParamDef { key: "size", label: "Size", lo: 2.0, hi: 64.0, start: 16.0, step: 1.0, unit: "px" },
-    ParamDef { key: "strength", label: "Strength", lo: 10.0, hi: 100.0, start: 50.0, step: 1.0, unit: "%" }
-]
-
+count() -> int { return effect_table.DEFS.len }
 find(package: string) -> int {
-    for (i = 0; i < EFFECT_COUNT; i++) { if PACKAGES[i] == package { return i } }
+    for (i = 0; i < effect_table.DEFS.len; i++) { string p = effect_table.DEFS[i].package  if p == package { return i } }
     return -1
 }
-package_of(d: int) -> string { return PACKAGES[d] }
-name_of(d: int) -> string { return NAMES[d] }
-group_of(d: int) -> string { return GROUPS[d] }
-note_of(d: int) -> string { return NOTES[d] }
-param_count(d: int) -> int { return FIRST[d + 1] - FIRST[d] }
-param_at(d: int, i: int) -> ParamDef { return PARAMS[FIRST[d] + i] }
+package_of(d: int) -> string { return effect_table.DEFS[d].package }
+name_of(d: int) -> string { return effect_table.DEFS[d].name }
+group_of(d: int) -> string { return effect_table.DEFS[d].shelf }
+note_of(d: int) -> string { return effect_table.DEFS[d].note }
+is_filter(d: int) -> bool { return effect_table.DEFS[d].filter }
+param_count(d: int) -> int {
+    past = effect_table.SETTINGS.len
+    if d + 1 < effect_table.DEFS.len { past = effect_table.DEFS[d + 1].first }
+    return past - effect_table.DEFS[d].first
+}
+param_at(d: int, i: int) -> Setting { return effect_table.SETTINGS[effect_table.DEFS[d].first + i] }
 
 new_effect(id: int, d: int) -> Effect {
     Param[] ps = []
     for (i = 0; i < param_count(d); i++) { r = param_at(d, i)  ps.push(Param { key: r.key, value: r.start }) }
     Track[] no_keys = []
-    return Effect { id: id, package: PACKAGES[d], on: true, params: ps, tracks: no_keys }
+    return Effect { id: id, package: package_of(d), on: true, params: ps, tracks: no_keys }
 }
 
 value_of(e: Effect, key: string) -> float {
@@ -55,7 +44,7 @@ value_of(e: Effect, key: string) -> float {
     return 0.0
 }
 
-value_text(r: ParamDef, v: float) -> string {
+value_text(r: Setting, v: float) -> string {
     if r.step < 1.0 {
         n = (v * 100.0 + 1000.5) as int - 1000
         sign = ""

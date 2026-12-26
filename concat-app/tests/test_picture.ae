@@ -11,8 +11,10 @@ import engine.light
 import engine.mask
 import engine.picture
 import engine.picture (Picture)
+import std.fs
 import std.math
 import std.spec
+import std.string
 
 const S: long = 705600000
 
@@ -24,11 +26,19 @@ with(package: string, key: string, value: float) -> Effect {
     return e
 }
 
-probe(e: Effect, r: float, g: float, b: float, er: float, eg: float, eb: float) {
-    x, y, z = grade.shade(e, r, g, b, 0.5, 0.5)
-    near(x, er, 0.001 + er * 0.001, "${e.package} red")
-    near(y, eg, 0.001 + eg * 0.001, "${e.package} green")
-    near(z, eb, 0.001, "${e.package} blue")
+pieces(s: string, by: string) -> string[] {
+    a = string.split(s, by)
+    string[] out = []
+    for (i = 0; i < string.array_size(a); i++) { out.push(string.copy(string.array_get(a, i))) }
+    string.array_free(a)
+    return out
+}
+num(s: string) -> float { v, _e = string.to_float(s)  return v }
+// Within the original's own share of it, or of a hundredth when it is less.
+about(a: float, b: float, share: float, what: string) {
+    of = math.abs_float(b)
+    if of < 0.01 { of = 0.01 }
+    near(a, b, share * of + 0.00002, what)
 }
 
 red(p: Picture, x: int, y: int) -> int { c, _a = picture.pixel(p, x, y)  return c >> 16 }
@@ -126,41 +136,46 @@ main() {
         }
     }
     spec.describe(fw, "effects, by the original's probes") {
-        spec.it("exposure") callback {
-            probe(with("concat.exposure", "stops", 0.0), 0.18, 0.18, 0.18, 0.18, 0.18, 0.18)
-            probe(with("concat.exposure", "stops", -4.0), 0.8, 0.4, 0.2, 0.05, 0.025, 0.0125)
-            probe(with("concat.exposure", "stops", 4.0), 0.1, 0.05, 0.02, 1.6, 0.8, 0.32)
-            probe(with("concat.exposure", "stops", -1.5), 4.0, 2.0, 0.5, 1.4142, 0.7071, 0.1768)
-        }
-        spec.it("contrast") callback {
-            probe(with("concat.contrast", "amount", -100.0), 0.36, 0.09, 0.18, 0.18, 0.18, 0.18)
-            probe(with("concat.contrast", "amount", 100.0), 0.36, 0.09, 0.18, 0.72, 0.045, 0.18)
-            probe(with("concat.contrast", "amount", 100.0), 4.0, 0.5, -0.02, 88.8889, 1.38889, -0.02)
-            probe(with("concat.contrast", "amount", 50.0), 0.36, 0.09, 0.18, 0.509117, 0.0636396, 0.18)
-        }
-        spec.it("saturation") callback {
-            probe(with("concat.saturation", "amount", -100.0), 0.6, 0.3, 0.1, 0.333173, 0.333173, 0.333173)
-            probe(with("concat.saturation", "amount", 100.0), 0.6, 0.3, 0.1, 1.42701, 0.239652, -0.00566044)
-            probe(with("concat.saturation", "amount", -30.0), 0.6, 0.3, 0.1, 0.452557, 0.316664, 0.199006)
-        }
-        spec.it("mono") callback {
-            probe(with("concat.mono", "colour", 40.0), 0.3, 0.2, 0.12, 0.23914, 0.23914, 0.23914)
-            low = with("concat.mono", "colour", -100.0)
-            low.params[1].value = 0.0
-            probe(low, 0.45, 0.4, 0.35, 0.38916, 0.38916, 0.38916)
-        }
         spec.it("vignette: the middle as it came, the corners down") callback {
             v = with("concat.vignette", "strength", 50.0)
-            probe(v, 0.18, 0.18, 0.18, 0.18, 0.18, 0.18)
             r, _g, _b = grade.shade(v, 0.18, 0.18, 0.18, 0.0, 0.0)
             spec.assert_true(r < 0.05, "a corner")
         }
+        spec.it("all the original's own probes come out as they do there") callback {
+            text, err = fs.read("tests/probes.txt")
+            spec.assert_ok(err, "read")
+            n = 0
+            for line in pieces(text, "\n") {
+                if line == "" || string.starts_with(line, "#") == 1 { continue }
+                f = pieces(line, " | ")
+                d = effects.find(f[0])
+                if d < 0 { continue }
+                e = effects.new_effect(1, d)
+                for (i = 0; i < e.params.len; i++) {
+                    r = effects.param_at(d, i)
+                    // How much there is of a filter is no part of where it starts.
+                    if r.key != effects.INTENSITY {
+                        if f[1] == "min" { e.params[i].value = r.lo }
+                        if f[1] == "max" { e.params[i].value = r.hi }
+                    }
+                    for one in pieces(f[2], " ") { if string.starts_with(one, "${r.key}=") == 1 { e.params[i].value = num(string.replace_all(one, "${r.key}=", "")) } }
+                }
+                c = pieces(f[3], " ")
+                w = pieces(f[4], " ")
+                r_, g_, b_ = grade.shade(e, num(c[0]), num(c[1]), num(c[2]), 0.5625, 0.5625)
+                about(r_, num(w[0]), num(f[5]), "${f[0]}, ${f[1]}: red")
+                about(g_, num(w[1]), num(f[5]), "${f[0]}, ${f[1]}: green")
+                about(b_, num(w[2]), num(f[5]), "${f[0]}, ${f[1]}: blue")
+                n = n + 1
+            }
+            spec.assert_true(n > 100, "${n} of them")
+        }
         spec.it("over a picture come to what they come to on a colour") callback {
             p = flat(8, 8, 0x808080)
-            grade.apply(p, with("concat.exposure", "stops", 1.0), 1.0)
+            grade.apply(p, with("concat.exposure", "stops", 1.0), 1.0, 0.0)
             near(red(p, 4, 4) / 255.0, grade.to_display(grade.to_light(128.0 / 255.0) * 2.0), 0.004, "a stop up")
-            grade.apply(p, with("concat.pixelate", "size", 4.0), 1.0)
-            grade.apply(p, with("concat.gaussian-blur", "radius", 3.0), 1.0)
+            grade.apply(p, with("concat.pixelate", "size", 4.0), 1.0, 0.0)
+            grade.apply(p, with("concat.gaussian-blur", "radius", 3.0), 1.0, 0.0)
             near(red(p, 4, 4) / 255.0, grade.to_display(grade.to_light(128.0 / 255.0) * 2.0), 0.004, "flat through a blur and blocks")
         }
     }
