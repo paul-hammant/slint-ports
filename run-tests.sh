@@ -9,6 +9,12 @@ ROOT="$(cd "$(dirname "$0")" && pwd)"
 OUT="$ROOT/build/tests"; mkdir -p "$OUT"
 LIBS=(--lib "$ROOT/scene-kit" --lib "$ROOT/vendor/aether-ui" --lib "$ROOT/vendor/aether-ui/tests/lib" --lib "$ROOT/vendor/aether")
 
+# As many at once as there are processors and one: with all of them at once the longest ran out
+# of time.
+mkfifo "$OUT/slots.$$" && exec 9<>"$OUT/slots.$$" && rm "$OUT/slots.$$"
+for ((i = 0; i <= $(getconf _NPROCESSORS_ONLN); i++)); do echo >&9; done
+turn() { local rc; read -r -u 9; "$@"; rc=$?; echo >&9; return $rc; }
+
 unit() {   # unit part file
     local name; name="$1-$(basename "$2" .ae)"
     if ! (cd "$ROOT/$1" && ae build "$2" --quick --lib . "${LIBS[@]}" -o "$OUT/$name") >"$OUT/$name.log" 2>&1; then
@@ -17,7 +23,8 @@ unit() {   # unit part file
     if (cd "$ROOT/$1" && timeout 120 "$OUT/$name") >"$OUT/$name.log" 2>&1; then
         echo "ok   $name: $(grep passing "$OUT/$name.log" | tr -s ' ')"
     else
-        echo "FAIL $name"; grep -E 'FAIL|✗|panic' "$OUT/$name.log" | cut -c1-300 | head -30; return 1
+        [ $? = 124 ] && echo "FAIL $name ran out of time" || echo "FAIL $name"
+        grep -E 'FAIL|✗|panic' "$OUT/$name.log" | cut -c1-300 | head -30; return 1
     fi
 }
 
@@ -69,10 +76,10 @@ app() {    # app part port
 parts=("$@"); [ ${#parts[@]} -gt 0 ] || parts=(scene-kit daw-app concat-app)
 jobs=(); port=9341
 for part in "${parts[@]}"; do
-    for t in "$ROOT/$part"/tests/test_*.ae; do unit "$part" "tests/$(basename "$t")" & jobs+=($!); done
-    if [ "$part" = daw-app ]; then for t in desk errand; do races "$part" "tests/test_$t.ae" & jobs+=($!); done; fi
+    for t in "$ROOT/$part"/tests/test_*.ae; do turn unit "$part" "tests/$(basename "$t")" & jobs+=($!); done
+    if [ "$part" = daw-app ]; then for t in desk errand; do turn races "$part" "tests/test_$t.ae" & jobs+=($!); done; fi
     port=$((port + 1))
-    if [ -f "$ROOT/$part/main.ae" ]; then app "$part" $port & jobs+=($!); addresses "$part" & jobs+=($!); fi
+    if [ -f "$ROOT/$part/main.ae" ]; then turn app "$part" $port & jobs+=($!); turn addresses "$part" & jobs+=($!); fi
 done
 [ $# -gt 0 ] || { "$ROOT/check-docs.sh" --offline & jobs+=($!); }
 bad=0; for j in "${jobs[@]}"; do wait "$j" || bad=1; done
