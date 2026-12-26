@@ -3,8 +3,9 @@
 import core.animate
 import core.demo
 import core.edits
+import core.document
 import core.model
-import core.model (Project, Clip, Media, MediaKind, Content, ShapeKind, LaneSize, MaskShape, MaskMode)
+import core.model (Blend, Project, Clip, Media, MediaKind, Content, ShapeKind, LaneSize, MaskShape, MaskMode)
 import core.project_file
 import engine.compose (Fonts)
 import engine.exporter (Encoder, Settings)
@@ -714,6 +715,25 @@ main() {
             d, _p = editor.one_selected(ed)
             spec.assert_true(d.tracks[0].keys[1].x1 > 0.6 && d.tracks[0].keys[1].x1 < 0.8, "pulled along: ${d.tracks[0].keys[1].x1}")
             spec.assert_true(shows(pane, "Custom"), "and called so")
+        }
+        spec.it("are of a picture's width and height too, beside how it blends and what is cut off it") callback {
+            ed = with_clip(world())
+            s = side_of(ed)
+            press(s, "Key Width")
+            drag_to(s, "Width", 40.0, 0.0)
+            spec.assert_true(ridden(ed, "stretch_x") == 1 && now(ed, "stretch_x") > 1.15, "wider, with a key")
+            press(s, "Blend")
+            press(menu_of(ed), "Menu Screen")
+            drag_to(s, "Left", 100.0, 0.0)
+            c, _o = editor.one_selected(ed)
+            spec.assert_true(c.blend == Blend.Screen, "as light on light")
+            near(c.crop.left, 0.1, 0.001, "a tenth off")
+            drag_to(s, "Right", 9000.0, 0.0)
+            c, _o = editor.one_selected(ed)
+            near(c.crop.left + c.crop.right, 0.9, 0.001, "and never all of it")
+            spec.assert_str_eq(document.undo_label(ed.doc), "Crop", "by name")
+            press(s, "Reset transform")
+            spec.assert_true(now(ed, "stretch_x") == 1.0, "as wide as it was")
         }
         spec.it("go with the rest when the place is reset") callback {
             ed = with_clip(world())

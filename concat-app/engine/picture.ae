@@ -7,8 +7,10 @@
 //
 // Pixels are RGBA, a byte each, the colour not multiplied by the opacity.
 
-exports ( Picture, Path, new_picture, fill, clear, pixel, over, blend_all, new_path, move_to, line_to, end_path, fill_path, box_blur )
+exports ( Picture, Path, new_picture, part, fill, clear, pixel, over, blend_all, new_path, move_to, line_to, end_path, fill_path, box_blur )
 
+import core.model (Blend)
+import engine.light
 import engine.mask
 import engine.mask (Stack)
 import std.math
@@ -19,6 +21,15 @@ struct Picture { w: int  h: int  px: byte[] }
 struct Path { xs: float[]  ys: float[]  ends: int[] }
 
 new_picture(w: int, h: int) -> Picture { return Picture { w: w, h: h, px: make([]byte, w * h * 4) } }
+
+// What is within `x`, `y`, `w` and `h` of it.
+part(p: Picture, x: int, y: int, w: int, h: int) -> Picture {
+    out = new_picture(w, h)
+    from = p.px
+    to = out.px
+    for (r = 0; r < h; r++) { for (i = 0; i < w * 4; i++) { to[r * w * 4 + i] = from[((y + r) * p.w + x) * 4 + i] } }
+    return out
+}
 
 fill(p: Picture, hex: int) {
     px = p.px
@@ -38,36 +49,40 @@ pixel(p: Picture, x: int, y: int) -> (int, int) {
     return ((px[i] as int) << 16) | ((px[i + 1] as int) << 8) | (px[i + 2] as int), px[i + 3] as int
 }
 
-// (r, g, b) at `a` opaque (all 0 to 255) onto the pixel at byte `i`.
-_blend(px: byte[], i: int, r: int, g: int, b: int, a: int) {
+// (r, g, b) at `a` opaque (all 0 to 255) onto the pixel at byte `i`, mixed as light is.
+_blend(px: byte[], i: int, r: int, g: int, b: int, a: int, how: Blend) {
     if a <= 0 { return }
-    under = px[i + 3] as int
-    if a >= 255 {
+    if a >= 255 && how == Blend.Normal {
         px[i] = r as byte
         px[i + 1] = g as byte
         px[i + 2] = b as byte
         px[i + 3] = 255 as byte
         return
     }
-    if under == 255 {
-        k = 255 - a
-        px[i] = ((r * a + (px[i] as int) * k + 127) / 255) as byte
-        px[i + 1] = ((g * a + (px[i + 1] as int) * k + 127) / 255) as byte
-        px[i + 2] = ((b * a + (px[i + 2] as int) * k + 127) / 255) as byte
-        return
-    }
-    left = under * (255 - a) / 255
-    out = a + left
-    px[i] = ((r * a + (px[i] as int) * left) / out) as byte
-    px[i + 1] = ((g * a + (px[i + 1] as int) * left) / out) as byte
-    px[i + 2] = ((b * a + (px[i + 2] as int) * left) / out) as byte
-    px[i + 3] = out as byte
+    al = a / 255.0
+    under = px[i + 3] as int
+    there = under / 255.0
+    all = al + there * (1.0 - al)
+    px[i] = light.level_of(_mix(how, light.LIGHT[r], light.LIGHT[px[i] as int] * there, al) / all) as byte
+    px[i + 1] = light.level_of(_mix(how, light.LIGHT[g], light.LIGHT[px[i + 1] as int] * there, al) / all) as byte
+    px[i + 2] = light.level_of(_mix(how, light.LIGHT[b], light.LIGHT[px[i + 2] as int] * there, al) / all) as byte
+    px[i + 3] = (all * 255.0 + 0.5) as int as byte
+}
+// `colour` over what is `under` it, `a` of it there: all from 0 to 1, and light.
+_mix(how: Blend, colour: float, under: float, a: float) -> float {
+    over = colour * a
+    if how == Blend.Multiply { return over * under + under * (1.0 - a) }
+    if how == Blend.Screen { return over * (1.0 - under) + under }
+    if how == Blend.Add { return over + under }
+    if how == Blend.Lighten { return math.max_float(colour, under) * a + under * (1.0 - a) }
+    if how == Blend.Darken { return math.min_float(colour, under) * a + under * (1.0 - a) }
+    return over + under * (1.0 - a)
 }
 
 // `src` onto `dst`: its middle at (cx, cy), `w` by `h` there, turned `degrees`
 // clockwise. Each pixel under it is looked up in the source between its four
 // nearest, and is as strong as the masks in `cut` leave it.
-over(dst: Picture, src: Picture, cx: float, cy: float, w: float, h: float, degrees: float, opacity: float, flip_h: bool, flip_v: bool, cut: Stack) {
+over(dst: Picture, src: Picture, cx: float, cy: float, w: float, h: float, degrees: float, opacity: float, flip_h: bool, flip_v: bool, cut: Stack, how: Blend) {
     if w < 0.5 || h < 0.5 || src.w < 1 || src.h < 1 { return }
     a = degrees * 0.017453292519943295
     co = math.cos(a)
@@ -133,7 +148,7 @@ over(dst: Picture, src: Picture, cx: float, cy: float, w: float, h: float, degre
                         if flip_v { mv = 1.0 - mv }
                         a_ = (a_ * mask.coverage(cut, mu, mv) + 0.5) as int
                     }
-                    _blend(to, at, r, g, b, a_)
+                    _blend(to, at, r, g, b, a_, how)
                 }
             }
             u = u + du
@@ -150,14 +165,14 @@ _clip(v: int, most: int) -> int {
 }
 
 // One picture over another of its size, no lookup between pixels.
-blend_all(dst: Picture, src: Picture, opacity: float) {
+blend_all(dst: Picture, src: Picture, opacity: float, how: Blend) {
     strength = (opacity * 256.0 + 0.5) as int
     from = src.px
     to = dst.px
     n = dst.w * dst.h * 4
     for (i = 0; i < n; i = i + 4) {
         a = from[i + 3] as int
-        if a > 0 { _blend(to, i, from[i] as int, from[i + 1] as int, from[i + 2] as int, (a * strength) >> 8) }
+        if a > 0 { _blend(to, i, from[i] as int, from[i + 1] as int, from[i + 2] as int, (a * strength) >> 8, how) }
     }
 }
 
@@ -241,7 +256,7 @@ fill_path(dst: Picture, p: *Path, hex: int, opacity: float) {
         if any {
             at = y * dst.w * 4
             for (x = 0; x < dst.w; x++) {
-                if cover[x] > 0.0 { _blend(to, at, r, g, b, (cover[x] / SUB * opacity * 255.0 + 0.5) as int) }
+                if cover[x] > 0.0 { _blend(to, at, r, g, b, (cover[x] / SUB * opacity * 255.0 + 0.5) as int, Blend.Normal) }
                 at = at + 4
             }
         }

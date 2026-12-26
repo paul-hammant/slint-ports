@@ -9,7 +9,7 @@ exports ( Fonts, open_fonts, frame, title_box, clip_box, text_width )
 
 import core.animate
 import core.model
-import core.model (Project, Timeline, Lane, Clip, Content, MediaKind, ShapeKind, Align, Title, Shape)
+import core.model (Blend, Project, Timeline, Lane, Clip, Content, MediaKind, ShapeKind, Align, Title, Shape)
 import engine.grade
 import engine.mask
 import engine.picture
@@ -88,35 +88,43 @@ _draw(p: *Project, tl: Timeline, still: Clip, t: long, amount: float, out: Pictu
         // Its effects on all that is under it, as much as it is opaque.
         held = out
         copy = picture.new_picture(out.w, out.h)
-        picture.blend_all(copy, out, 1.0)
+        picture.blend_all(copy, out, 1.0, Blend.Normal)
         for e in c.effects { grade.apply(copy, e, k) }
-        picture.blend_all(held, copy, opacity)
+        picture.blend_all(held, copy, opacity, Blend.Normal)
         return
     }
     if c.content == Content.Media {
         m = p.media[model.media_index(p, c.media)]
-        fw, fh = _fit(m.width, m.height, out.w, out.h)
-        dw = fw * c.scale
-        dh = fh * c.scale
+        // Of the file as much as is not cut off it, as large as that fits.
+        kw = 1.0 - c.crop.left - c.crop.right
+        kh = 1.0 - c.crop.top - c.crop.bottom
+        fw, fh = _fit(m.width * kw, m.height * kh, out.w, out.h)
+        dw = fw * c.scale * c.stretch_x
+        dh = fh * c.scale * c.stretch_y
         // Asked for no larger than it will be seen, nor than the file has.
-        aw = _least(dw, m.width)
-        ah = _least(dh, m.height)
+        aw = _least(dw / kw, m.width)
+        ah = _least(dh / kh, m.height)
         Picture s = call(source, c.media, model.source_at(c, t), aw, ah)
         if s.w < 1 { return }
+        if kw < 1.0 || kh < 1.0 {
+            x = (c.crop.left * s.w) as int
+            y = (c.crop.top * s.h) as int
+            s = picture.part(s, x, y, _at_least_one((kw * s.w + 0.5) as int, s.w - x), _at_least_one((kh * s.h + 0.5) as int, s.h - y))
+        }
         if c.effects.len > 0 {
             own = picture.new_picture(s.w, s.h)
-            picture.blend_all(own, s, 1.0)
-            for e in c.effects { grade.apply(own, e, s.h / (m.height * 1.0)) }
+            picture.blend_all(own, s, 1.0, Blend.Normal)
+            for e in c.effects { grade.apply(own, e, s.h / (m.height * kh)) }
             s = own
         }
-        picture.over(out, s, out.w * (0.5 + c.x), out.h * (0.5 + c.y), dw, dh, c.rotation, opacity, c.flip_h, c.flip_v, mask.new_stack(c.masks, dw, dh))
+        picture.over(out, s, out.w * (0.5 + c.x), out.h * (0.5 + c.y), dw, dh, c.rotation, opacity, c.flip_h, c.flip_v, mask.new_stack(c.masks, dw, dh), c.blend)
         return
     }
-    if c.effects.len == 0 { _figure(out, c, fonts, opacity)  return }
+    if c.effects.len == 0 && c.blend == Blend.Normal { _figure(out, c, fonts, opacity)  return }
     layer = picture.new_picture(out.w, out.h)
     _figure(layer, c, fonts, 1.0)
     for e in c.effects { grade.apply(layer, e, k) }
-    picture.blend_all(out, layer, opacity)
+    picture.blend_all(out, layer, opacity, c.blend)
 }
 
 _least(want: float, most: int) -> int {
@@ -127,10 +135,11 @@ _least(want: float, most: int) -> int {
 }
 
 // As large as fits, its proportion kept.
-_fit(mw: int, mh: int, w: int, h: int) -> (float, float) {
-    if mw < 1 || mh < 1 { return w * 1.0, h * 1.0 }
-    k = w / (mw * 1.0)
-    if h / (mh * 1.0) < k { k = h / (mh * 1.0) }
+_at_least_one(v: int, most: int) -> int { if v > most { return most } if v < 1 { return 1 } return v }
+_fit(mw: float, mh: float, w: int, h: int) -> (float, float) {
+    if mw < 0.1 || mh < 0.1 { return w * 1.0, h * 1.0 }
+    k = w / mw
+    if h / mh < k { k = h / mh }
     return mw * k, mh * k
 }
 
@@ -171,8 +180,8 @@ title_box(fonts: Fonts, t: Title, h: float) -> (float, float) {
 
 // A point of the clip's own, from its middle, to where it is in the picture.
 _at(c: Clip, w: int, h: int, co: float, si: float, x: float, y: float) -> (float, float) {
-    sx = x * c.scale
-    sy = y * c.scale
+    sx = x * c.scale * c.stretch_x
+    sy = y * c.scale * c.stretch_y
     if c.flip_h { sx = -sx }
     if c.flip_v { sy = -sy }
     return w * (0.5 + c.x) + sx * co - sy * si, h * (0.5 + c.y) + sx * si + sy * co
@@ -350,7 +359,7 @@ clip_box(p: *Project, c: Clip, w: float, h: float, fonts: Fonts) -> (float, floa
     bh = 0.0
     if c.content == Content.Media {
         i = model.media_index(p, c.media)
-        if i >= 0 { bw, bh = _fit(p.media[i].width, p.media[i].height, w as int, h as int) }
+        if i >= 0 { bw, bh = _fit(p.media[i].width * (1.0 - c.crop.left - c.crop.right), p.media[i].height * (1.0 - c.crop.top - c.crop.bottom), w as int, h as int) }
     }
     if c.content == Content.Title { bw, bh = title_box(fonts, c.title, h) }
     if c.content == Content.Shape {
@@ -359,5 +368,5 @@ clip_box(p: *Project, c: Clip, w: float, h: float, fonts: Fonts) -> (float, floa
         if c.shape.height > 0.0 { bh = c.shape.height * h }
         if c.shape.kind == ShapeKind.Line || c.shape.kind == ShapeKind.Arrow { bh = c.shape.stroke_width * h * 3.0 }
     }
-    return w * (0.5 + c.x), h * (0.5 + c.y), bw * c.scale, bh * c.scale
+    return w * (0.5 + c.x), h * (0.5 + c.y), bw * c.scale * c.stretch_x, bh * c.scale * c.stretch_y
 }

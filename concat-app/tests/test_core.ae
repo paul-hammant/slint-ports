@@ -3,7 +3,7 @@ import core.document
 import core.edits
 import core.effects
 import core.model
-import core.model (Project, Media, MediaKind, Content, ShapeKind, Align, Clip)
+import core.model (Blend, Crop, Project, Media, MediaKind, Content, ShapeKind, Align, Clip)
 import core.project_file
 import std.spec
 import std.string
@@ -215,6 +215,10 @@ main() {
                 k.title.align = Align.Left
                 k.rotation = -12.5
                 k.fade_in = S / 4
+                k.stretch_x = 1.5
+                k.stretch_y = 0.25
+                k.blend = Blend.Screen
+                k.crop = Crop { left: 0.1, top: 0.2, right: 0.0, bottom: 0.3 }
                 return k
             })
             edits.add_timeline(p)
@@ -223,6 +227,7 @@ main() {
             spec.assert_ok(err, "read")
             spec.assert_str_eq_diff(project_file.to_text(q), text, "the same")
             spec.assert_str_eq(project_file.left_out(text), "", "with nothing left out")
+            spec.assert_contains(text, "\"blend\":\"screen\"", "in the original's words")
         }
         spec.it("reads the example in the original's own documentation") callback {
             src = "{\"concat-project\":1,\"mint\":{\"0\":4},\"view\":{\"showing\":\"tl1\",\"tabs\":[\"tl1\"]},\"media\":{\"m3\":{\"path\":\"/footage/a.mp4\",\"name\":\"a.mp4\",\"length\":7056000000,\"rate\":{\"num\":30,\"den\":1},\"size\":{\"width\":1920,\"height\":1080},\"has_sound\":true}},\"sequences\":{\"tl1\":{\"name\":\"Timeline 1\",\"frame\":{\"width\":1920,\"height\":1080,\"rate\":{\"num\":30,\"den\":1}}}},\"lanes\":{\"t2\":{\"sequence\":\"tl1\",\"order\":\"i\"}},\"items\":{\"c4\":{\"lane\":\"t2\",\"start\":0,\"len\":1411200000,\"content\":{\"media\":{\"media\":\"m3\"}},\"sound\":{\"volume\":0.5}}}}"
@@ -242,9 +247,9 @@ main() {
         }
         spec.it("names what it does not keep") callback {
             p, _v, _t = cut()
-            text = string.replace_all(project_file.to_text(p), "\"items\":{\n", "\"fonts\":[1],\n\"items\":{\n\"c900\":{\"lane\":\"t2\",\"start\":0,\"len\":1,\"content\":{\"nest\":{}},\"masks\":[],\"picture\":{\"stretch_x\":2},\"effects\":[{\"package\":\"concat.vhs\"}]},\n")
+            text = string.replace_all(project_file.to_text(p), "\"items\":{\n", "\"fonts\":[1],\n\"items\":{\n\"c900\":{\"lane\":\"t2\",\"start\":0,\"len\":1,\"content\":{\"nest\":{}},\"masks\":[],\"picture\":{\"stabilize\":{},\"blend\":\"dodge\"},\"effects\":[{\"package\":\"concat.vhs\"}]},\n")
             lost = project_file.left_out(text)
-            for w in ["fonts", "stretch x", "a nest clip", "concat.vhs"] { spec.assert_contains(lost, w, w) }
+            for w in ["fonts", "stabilize", "the blend dodge", "a nest clip", "concat.vhs"] { spec.assert_contains(lost, w, w) }
         }
     }
     return spec.run_summary(fw)

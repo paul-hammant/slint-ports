@@ -12,7 +12,7 @@
 exports ( to_text, from_text, left_out, save, EXTENSION )
 
 import core.model
-import core.model (Project, Media, MediaKind, Content, ShapeKind, Align, Clip, Lane, Timeline, Title, Shape, Effect, Param, Key, Track, Mask, MaskShape, MaskMode)
+import core.model (Blend, Crop, Project, Media, MediaKind, Content, ShapeKind, Align, Clip, Lane, Timeline, Title, Shape, Effect, Param, Key, Track, Mask, MaskShape, MaskMode)
 import core.animate
 import core.effects
 import scenekit.paint
@@ -205,6 +205,17 @@ _clip(lane: int, c: Clip) -> ptr {
     _moving(pic, "offset_y", c.y, 0.0, c.tracks)
     _moving(pic, "scale", c.scale, 1.0, c.tracks)
     _moving(pic, "rotation", c.rotation, 0.0, c.tracks)
+    _moving(pic, "stretch_x", c.stretch_x, 1.0, c.tracks)
+    _moving(pic, "stretch_y", c.stretch_y, 1.0, c.tracks)
+    if c.blend != Blend.Normal { json.set(pic, "blend", json.str(BLENDS[c.blend as int])) }
+    if c.crop.left + c.crop.top + c.crop.right + c.crop.bottom > 0.0 {
+        cut = json.obj()
+        json.set(cut, "left", json.num(c.crop.left))
+        json.set(cut, "top", json.num(c.crop.top))
+        json.set(cut, "right", json.num(c.crop.right))
+        json.set(cut, "bottom", json.num(c.crop.bottom))
+        json.set(pic, "crop", cut)
+    }
     _moving(pic, "opacity", c.opacity, 1.0, c.tracks)
     _bool(pic, "flip_h", c.flip_h, false)
     _bool(pic, "flip_v", c.flip_v, false)
@@ -459,7 +470,12 @@ _read_clip(id: int, o: ptr) -> Clip! {
         c.scale = _float(p, "scale", 1.0)
         c.rotation = _float(p, "rotation", 0.0)
         c.opacity = _float(p, "opacity", 1.0)
-        for n in ["scale", "offset_x", "offset_y", "rotation", "opacity"] { c.tracks = _read_keys(p, n, shift, c.tracks) }
+        for n in ["scale", "offset_x", "offset_y", "rotation", "stretch_x", "stretch_y", "opacity"] { c.tracks = _read_keys(p, n, shift, c.tracks) }
+        c.stretch_x = _float(p, "stretch_x", 1.0)
+        c.stretch_y = _float(p, "stretch_y", 1.0)
+        for (i = 0; i < BLENDS.len; i++) { if _str(p, "blend", "normal") == BLENDS[i] { c.blend = BLEND_OF[i] } }
+        cut = _get(p, "crop")
+        if cut != null { c.crop = Crop { left: _float(cut, "left", 0.0), top: _float(cut, "top", 0.0), right: _float(cut, "right", 0.0), bottom: _float(cut, "bottom", 0.0) } }
         c.flip_h = _true(p, "flip_h", false)
         c.flip_v = _true(p, "flip_v", false)
     }
@@ -598,12 +614,14 @@ _sort(cs: Clip[]) {
 
 // ── What is not kept ───────────────────────────────────────────────────────
 
+const BLENDS[] = ["normal", "multiply", "screen", "add", "lighten", "darken"]
+const BLEND_OF[] = [Blend.Normal, Blend.Multiply, Blend.Screen, Blend.Add, Blend.Lighten, Blend.Darken]
 const TOP: string = " concat-project mint view media sequences lanes items "
 const MEDIA: string = " path name kind length rate size has_sound streams video_codec audio_codec color range origin "
 const SEQUENCE: string = " name frame linkage "
 const LANE: string = " sequence order visible muted "
 const ITEM: string = " lane start len offset name content picture sound effects masks cut_in link "
-const PICTURE: string = " offset_x offset_y scale rotation opacity flip_h flip_v "
+const PICTURE: string = " offset_x offset_y scale rotation stretch_x stretch_y opacity flip_h flip_v blend crop "
 const EFFECT: string = " id package enabled params "
 const MASK: string = " id name mode invert source x y scale rotation feather expand opacity "
 const SOUND: string = " volume fade_in fade_out muted keep_pitch "
@@ -662,6 +680,10 @@ left_out(text: string) -> string {
         out = _strangers(o, ITEM, out)
         out = _strangers(_get(o, "picture"), PICTURE, out)
         out = _strangers(_get(o, "sound"), SOUND, out)
+        b_ = _str(_get(o, "picture"), "blend", "normal")
+        known_ = false
+        for one in BLENDS { if one == b_ { known_ = true } }
+        if !known_ { out = _note(out, "the blend ${b_}") }
         _c, why = _read_clip(_id(k), o)
         if why != "" { b, _x, _y = json.object_entry(_get(o, "content"), 0)  out = _note(out, "a ${b} clip") }
         if _get(_get(_get(_get(o, "content"), "media"), "time"), "keyed") != null { out = _note(out, "speed curves") }

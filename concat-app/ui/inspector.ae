@@ -13,7 +13,7 @@ import core.edits
 import core.effects
 import core.effects (ParamDef)
 import core.model
-import core.model (Project, Clip, Content, ShapeKind, Align, Effect, MediaKind, Mask, MaskShape, MaskMode)
+import core.model (Blend, Crop, Project, Clip, Content, ShapeKind, Align, Effect, MediaKind, Mask, MaskShape, MaskMode)
 import scenekit.menu
 import scenekit.menu (MenuItem)
 import scenekit.paint
@@ -182,9 +182,10 @@ _look(_ctx: ptr, ed: *Editor, c: Clip) {
         within(stacked(_ctx, 20.0)) { text_at(0.0, 8.0, "It treats everything under it.", tokens.FS, paint.REGULAR, tokens.DIM) }
     } else {
         _section(_ctx, "Transform")
-        for n in ["scale", "offset_x", "offset_y", "rotation"] { _ride(_ctx, ed, c, animate.of_clip(n)) }
+        for n in ["scale", "offset_x", "offset_y", "rotation", "stretch_x", "stretch_y"] { _ride(_ctx, ed, c, animate.of_clip(n)) }
     }
     _ride(_ctx, ed, c, animate.of_clip("opacity"))
+    if c.content != Content.Layer { _choose(_ctx, ed, "Blend", c.blend as int, BLENDS[..]) callback |i: int| { editor.change(ed, "Blend", |k: Clip| { n = k  n.blend = BLEND_OF[i]  return n }) } }
     if c.content == Content.Media {
         r = _row(_ctx, "Mirror")
         w = width_of(r)
@@ -195,13 +196,27 @@ _look(_ctx: ptr, ed: *Editor, c: Clip) {
         gap(_ctx, 6.0)
         button(stacked(_ctx, 30.0), 0.0, 0.0, 110.0, 28.0, "Reset", icons.RESET, false, "Reset transform") callback { keying.reset_place(ed) }
     }
-    if c.content == Content.Media { _masks(_ctx, ed, c) }
+    if c.content == Content.Media { _crop(_ctx, ed, c)  _masks(_ctx, ed, c) }
     if _timed(ed, c) { _speed(_ctx, ed, c) }
     if c.dissolve > 0 {
         _section(_ctx, "Transition")
         _number(_ctx, ed, "Dissolve", model.seconds(c.dissolve), Number { scale: 1.0, step: 0.02, lo: 0.0, hi: 10.0, places: 2, mark: "s" }) callback |v: float| { editor.set_dissolve(ed, c.id, model.ticks(v)) }
     }
 }
+
+const BLENDS[] = ["Normal", "Multiply", "Screen", "Add", "Lighten", "Darken"]
+const BLEND_OF[] = [Blend.Normal, Blend.Multiply, Blend.Screen, Blend.Add, Blend.Lighten, Blend.Darken]
+
+const MOST_CUT: float = 0.9          // off two edges together: a tenth is left
+_crop(_ctx: ptr, ed: *Editor, c: Clip) {
+    k = c.crop
+    _section(_ctx, "Crop")
+    _number(_ctx, ed, "Left", k.left, fine(0.0, (MOST_CUT - k.right) * 100.0)) callback |v: float| { _cut(ed, |n: Crop| { m = n  m.left = v  return m }) }
+    _number(_ctx, ed, "Top", k.top, fine(0.0, (MOST_CUT - k.bottom) * 100.0)) callback |v: float| { _cut(ed, |n: Crop| { m = n  m.top = v  return m }) }
+    _number(_ctx, ed, "Right", k.right, fine(0.0, (MOST_CUT - k.left) * 100.0)) callback |v: float| { _cut(ed, |n: Crop| { m = n  m.right = v  return m }) }
+    _number(_ctx, ed, "Bottom", k.bottom, fine(0.0, (MOST_CUT - k.top) * 100.0)) callback |v: float| { _cut(ed, |n: Crop| { m = n  m.bottom = v  return m }) }
+}
+_cut(ed: *Editor, f: @keep fn) { editor.drag_change(ed, "Crop", |k: Clip| { n = k  Crop to = call(f, k.crop)  n.crop = to  return n }) }
 
 // ── Masks ──────────────────────────────────────────────────────────────────
 

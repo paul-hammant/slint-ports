@@ -3,10 +3,11 @@
 import core.edits
 import core.effects
 import core.model
-import core.model (Project, Media, MediaKind, Content, ShapeKind, Clip, Effect)
+import core.model (Blend, Crop, Project, Media, MediaKind, Content, ShapeKind, Clip, Effect)
 import engine.compose
 import engine.compose (Fonts)
 import engine.grade
+import engine.light
 import engine.mask
 import engine.picture
 import engine.picture (Picture)
@@ -58,19 +59,43 @@ main() {
     spec.describe(fw, "a picture") {
         spec.it("is laid over another, turned and seen through") callback {
             d = flat(40, 40, 0x000000)
-            picture.over(d, flat(10, 10, 0xffffff), 20.0, 20.0, 20.0, 10.0, 0.0, 1.0, false, false, mask.whole())
+            picture.over(d, flat(10, 10, 0xffffff), 20.0, 20.0, 20.0, 10.0, 0.0, 1.0, false, false, mask.whole(), Blend.Normal)
             spec.assert_true(at(d, 11, 20) == 0xffffff && at(d, 28, 20) == 0xffffff, "20 across")
             spec.assert_true(at(d, 20, 13) == 0 && at(d, 20, 26) == 0, "10 down")
             d = flat(40, 40, 0x000000)
-            picture.over(d, flat(10, 10, 0xffffff), 20.0, 20.0, 20.0, 10.0, 90.0, 0.5, false, false, mask.whole())
-            near(red(d, 20, 12) * 1.0, 128.0, 1.5, "turned a quarter, half there")
+            picture.over(d, flat(10, 10, 0xffffff), 20.0, 20.0, 20.0, 10.0, 90.0, 0.5, false, false, mask.whole(), Blend.Normal)
+            near(red(d, 20, 12) * 1.0, 191.0, 1.0, "turned a quarter, half the light there")
             spec.assert_eq(at(d, 12, 20), 0, "and narrow now")
+        }
+        spec.it("meets what is under it as it is told, as light does") callback {
+            // 200 over 100, whole and by half: the original's own sums, worked out apart.
+            hows = [Blend.Normal, Blend.Multiply, Blend.Screen, Blend.Add, Blend.Lighten, Blend.Darken]
+            whole = [200, 78, 207, 215, 200, 100]
+            half = [161, 90, 166, 171, 161, 100]
+            for (i = 0; i < 6; i++) {
+                d = flat(4, 4, 0x640000)
+                picture.blend_all(d, flat(4, 4, 0xc80000), 1.0, hows[i])
+                near(red(d, 1, 1) * 1.0, whole[i] * 1.0, 1.0, "whole, ${i}")
+                d = flat(4, 4, 0x640000)
+                picture.blend_all(d, flat(4, 4, 0xc80000), 0.5, hows[i])
+                near(red(d, 1, 1) * 1.0, half[i] * 1.0, 1.0, "half, ${i}")
+            }
+        }
+        spec.it("comes back as it was from every level there is") callback {
+            for (i = 0; i < 256; i++) { spec.assert_eq(light.level_of(light.LIGHT[i]), i, "${i}") }
+            spec.assert_true(light.level_of(-1.0) == 0 && light.level_of(2.0) == 255, "and no further")
+        }
+        spec.it("over nothing is itself, as strong as it is") callback {
+            d = picture.new_picture(2, 2)
+            picture.blend_all(d, flat(2, 2, 0x804020), 0.5, Blend.Normal)
+            c, a = picture.pixel(d, 0, 0)
+            spec.assert_true(c == 0x804020 && a > 126 && a < 129, "half there")
         }
         spec.it("is flipped, not smeared") callback {
             s = flat(20, 20, 0x000000)
             for (y = 0; y < 20; y++) { for (x = 0; x < 10; x++) { s.px[(y * 20 + x) * 4] = 255 as byte } }
             d = flat(20, 20, 0)
-            picture.over(d, s, 10.0, 10.0, 20.0, 20.0, 0.0, 1.0, true, false, mask.whole())
+            picture.over(d, s, 10.0, 10.0, 20.0, 20.0, 0.0, 1.0, true, false, mask.whole(), Blend.Normal)
             spec.assert_true(red(d, 2, 10) == 0 && red(d, 17, 10) == 255, "the red half is on the right")
         }
         spec.it("fills a path by winding, edges smoothed") callback {
@@ -88,7 +113,7 @@ main() {
             picture.fill_path(d, p, 0xffffff, 1.0)
             spec.assert_true(red(d, 3, 8) == 255 && red(d, 11, 8) == 255, "the ring")
             spec.assert_eq(red(d, 7, 8), 0, "the hole")
-            near(red(d, 2, 8) * 1.0, 128.0, 2.0, "half a pixel is half as bright")
+            near(red(d, 2, 8) * 1.0, 191.0, 2.0, "half a pixel is half the light")
         }
         spec.it("blurs without losing light, and leaves one colour alone") callback {
             d = flat(41, 41, 0x406080)
@@ -156,7 +181,7 @@ main() {
             spec.assert_eq(at(shot(p, 0), 80, 45), 0x00ff00, "the shape on top")
             spec.assert_eq(red(shot(p, 0), 5, 5), 100, "the video round it")
             change(p, s, |c: Clip| { k = c  k.opacity = 0.5  return k })
-            near(red(shot(p, 0), 80, 45) * 1.0, 50.0, 1.5, "half of each")
+            near(red(shot(p, 0), 80, 45) * 1.0, 75.0, 1.0, "half the light of each")
             p.timelines[0].lanes[1].visible = false
             spec.assert_eq(red(shot(p, 0), 80, 45), 100, "the lane is hidden")
         }
@@ -166,13 +191,41 @@ main() {
             f = shot(p, 0)
             spec.assert_true(at(f, 40, 45) == 0 && red(f, 120, 45) == 100, "half size, a quarter right")
         }
+        spec.it("is wider or higher than it was, and has its edges cut off") callback {
+            p, v = scene()
+            change(p, v, |c: Clip| { k = c  k.scale = 0.5  k.stretch_x = 2.0  k.stretch_y = 0.5  return k })
+            f = shot(p, 0)
+            spec.assert_true(red(f, 2, 45) == 100 && at(f, 80, 30) == 0 && red(f, 80, 36) == 100, "as wide as the frame, a quarter as high")
+            change(p, v, |c: Clip| { k = c  k.scale = 1.0  k.stretch_x = 1.0  k.stretch_y = 1.0  k.crop = Crop { left: 0.5, top: 0.0, right: 0.0, bottom: 0.0 }  return k })
+            f = shot(p, 0)
+            spec.assert_true(at(f, 38, 45) == 0 && red(f, 42, 45) == 100 && red(f, 118, 45) == 100 && at(f, 122, 45) == 0, "half as wide, in the middle")
+            change(p, v, |c: Clip| { k = c  k.crop = Crop { left: 0.25, top: 0.25, right: 0.25, bottom: 0.25 }  return k })
+            spec.assert_true(red(shot(p, 0), 2, 2) == 100, "of the same proportion, it fills the frame")
+        }
+        spec.it("keeps the half of a picture that a crop leaves") callback {
+            p, v = scene()
+            change(p, v, |c: Clip| { k = c  k.crop = Crop { left: 0.5, top: 0.0, right: 0.0, bottom: 0.0 }  return k })
+            f = compose.frame(p, p.timelines[0], 0, 160, 90, no_fonts(), |_m: int, _a: long, w: int, h: int| {
+                s = flat(w, h, 0xff0000)
+                for (y = 0; y < h; y++) { for (x = w / 2; x < w; x++) { s.px[(y * w + x) * 4] = 0 as byte  s.px[(y * w + x) * 4 + 2] = 255 as byte } }
+                return s
+            })
+            spec.assert_true(at(f, 42, 45) == 0x0000ff && at(f, 118, 45) == 0x0000ff, "the right one")
+        }
+        spec.it("has a figure meet what is under it as well") callback {
+            p, _v = scene()
+            s = edits.place_shape(p, 1, 0, ShapeKind.Square)
+            change(p, s, |c: Clip| { k = c  k.shape.fill = 0xc80000  k.blend = Blend.Multiply  return k })
+            near(red(shot(p, 0), 80, 45) * 1.0, 78.0, 1.0, "darker")
+            spec.assert_eq(red(shot(p, 0), 5, 5), 100, "and nothing round it")
+        }
         spec.it("dissolves from the clip before") callback {
             p, v = scene()
             edits.trim_end(p, v, S * 4)
             w = edits.place_media(p, p.media[0].id, 0, S * 4)
             edits.set_dissolve(p, w, S)
             near(red(shot(p, S * 4), 80, 45) * 1.0, 130.0, 1.0, "all of the last frame")
-            near(red(shot(p, S * 4 + S / 2), 80, 45) * 1.0, 115.0, 1.5, "half and half")
+            near(red(shot(p, S * 4 + S / 2), 80, 45) * 1.0, 116.0, 1.5, "half and half")
             spec.assert_eq(red(shot(p, S * 5), 80, 45), 110, "and then its own")
         }
         spec.it("puts an adjustment on what is under it only") callback {
