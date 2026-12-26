@@ -1,0 +1,585 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// cuts.ae: the transitions: what is seen part of the way from one picture to the
+// next. Each is one of the original's shaders, line for line.
+
+exports ( Cut, cut_of, ready, between, across )
+
+import core.effects
+import core.model (Effect)
+import engine.lens
+import engine.lens (Lens, Dot, dot, light_at, near_at)
+import engine.light
+import engine.noise (hash)
+import engine.picture
+import engine.picture (Picture)
+import engine.tones
+import engine.tones (Rgb, rgb, smoothstep, luma)
+import std.math
+
+// `n` is its place below, -1 for none; `a` and `b` are its settings, in order. `taps`
+// is where it looks about a point, for one that takes the mean of many: `ready` has it.
+struct Cut { n: int  a: float  b: float  taps: float[] }
+
+const CUTS[] = [
+    "concat.dissolve", "concat.fade-black", "concat.fade-white", "concat.blur-dissolve", "concat.film-burn", "concat.mosaic",
+    "concat.flash-transition", "concat.light-leak-transition", "concat.light-leak-flash", "concat.zoom-transition",
+    "concat.zoom-blur-transition", "concat.slide", "concat.push", "concat.doors", "concat.spin", "concat.swirl", "concat.cube",
+    "concat.glitch-transition", "concat.rgb-split-wipe", "concat.glitch-warp", "concat.linear-wipe", "concat.iris",
+    "concat.shape-wipe", "concat.whip-pan", "concat.clock-wipe", "concat.luma-wipe", "concat.blinds", "concat.page-curl", "concat.ripple"
+]
+
+cut_of(e: Effect) -> Cut {
+    float[] none_ = []
+    k = Cut { n: -1, a: 0.0, b: 0.0, taps: none_ }
+    for (i = 0; i < CUTS.len; i++) { if CUTS[i] == e.package { k.n = i } }
+    if e.params.len > 0 { k.a = e.params[0].value }
+    if e.params.len > 1 { k.b = e.params[1].value }
+    return k
+}
+
+// `p` of the way, 0 to 1, from the one picture to the other of the same size. One
+// that is not known dissolves.
+across(k_: Cut, from: Picture, to: Picture, p: float) -> Picture {
+    k = ready(k_, p)
+    out = picture.new_picture(from.w, from.h)
+    f = lens.new_lens(from, 1.0, 0.0, 0.0)
+    t = lens.new_lens(to, 1.0, 0.0, 0.0)
+    px = out.px
+    i = 0
+    for (y = 0; y < out.h; y++) {
+        v = (y + 0.5) / out.h
+        for (x = 0; x < out.w; x++) {
+            c = between(k, f, t, (x + 0.5) / out.w, v, p)
+            px[i] = light.level_of(c.r) as byte
+            px[i + 1] = light.level_of(c.g) as byte
+            px[i + 2] = light.level_of(c.b) as byte
+            px[i + 3] = (_clamp(c.a, 0.0, 1.0) * 255.0 + 0.5) as int as byte
+            i = i + 4
+        }
+    }
+    return out
+}
+
+// The same for every point `p` of the way.
+ready(k_: Cut, p_: float) -> Cut {
+    k = k_
+    p = _clamp(p_, 0.0, 1.0)
+    if k.n == 3 { k.taps = _blur_taps() }
+    if k.n == 9 { k.taps = _zoom_taps(k, p) }
+    if k.n == 10 { k.taps = _zoom_blur_taps(k, p) }
+    if k.n == 14 { k.taps = _spin_taps(k, p) }
+    return k
+}
+
+// The colour at (u, v), in light, of one that is `ready` for `along`.
+between(k: Cut, f: Lens, t: Lens, u: float, v: float, along: float) -> Dot {
+    p = _clamp(along, 0.0, 1.0)
+    n = k.n
+    if n == 1 { return _dip(f, t, u, v, p, 0.0) }
+    if n == 2 { return _dip(f, t, u, v, p, 1.0) }
+    if n == 3 { return _blur_dissolve(k, f, t, u, v, p) }
+    if n == 4 { return _film_burn(k, f, t, u, v, p) }
+    if n == 5 { return _mosaic(k, f, t, u, v, p) }
+    if n == 6 { return _flash(k, f, t, u, v, p) }
+    if n == 7 { return _light_leak(k, f, t, u, v, p) }
+    if n == 8 { return _light_leak_flash(k, f, t, u, v, p) }
+    if n == 9 { return _zoom(k, f, t, u, v, p) }
+    if n == 10 { return _zoom(k, f, t, u, v, p) }
+    if n == 11 { return _slide(k, f, t, u, v, p) }
+    if n == 12 { return _push(k, f, t, u, v, p) }
+    if n == 13 { return _doors(k, f, t, u, v, p) }
+    if n == 14 { return _spin(k, f, t, u, v, p) }
+    if n == 15 { return _swirl(k, f, t, u, v, p) }
+    if n == 16 { return _cube(f, t, u, v, p) }
+    if n == 17 { return _glitch(k, f, t, u, v, p) }
+    if n == 18 { return _rgb_split(k, f, t, u, v, p) }
+    if n == 19 { return _glitch_warp(k, f, t, u, v, p) }
+    if n == 20 { return _linear_wipe(k, f, t, u, v, p) }
+    if n == 21 { return _iris(k, f, t, u, v, p) }
+    if n == 22 { return _shape_wipe(k, f, t, u, v, p) }
+    if n == 23 { return _whip_pan(k, f, t, u, v, p) }
+    if n == 24 { return _clock_wipe(f, t, u, v, p) }
+    if n == 25 { return _luma_wipe(k, f, t, u, v, p) }
+    if n == 26 { return _blinds(k, f, t, u, v, p) }
+    if n == 27 { return _page_curl(k, f, t, u, v, p) }
+    if n == 28 { return _ripple(k, f, t, u, v, p) }
+    return _blend(light_at(f, u, v), light_at(t, u, v), p)
+}
+
+// ── What they share ────────────────────────────────────────────────────────
+
+const PI: float = 3.14159265358979
+
+_clamp(v: float, lo: float, hi: float) -> float { if v < lo { return lo } if v > hi { return hi } return v }
+_share(v: float) -> float { return _clamp(v, 0.0, 100.0) / 100.0 }
+_pick(v: float, most: float) -> int { return math.floor(_clamp(v, 0.0, most) + 0.5) as int }
+_mix(a: float, b: float, t: float) -> float { return a + (b - a) * t }
+_fract(v: float) -> float { return v - math.floor(v) }
+_long(x: float, y: float) -> float { return math.sqrt(x * x + y * y) }
+_bell(p: float) -> float { return math.sin(PI * p) }
+_ease(v: float) -> float { q = _clamp(v, 0.0, 1.0)  return q * q * (3.0 - 2.0 * q) }
+_shown(v: float) -> float { if v < 0.0 { return -math.pow(-v, 1.0 / 2.4) } return math.pow(v, 1.0 / 2.4) }
+_lit(v: float) -> float { if v < 0.0 { return -math.pow(-v, 2.4) } return math.pow(v, 2.4) }
+_fold(v: float) -> float { return _clamp(math.abs_float(v - 2.0 * math.floor(v * 0.5 + 0.5)), 0.0, 1.0) }
+_inside(x: float, y: float) -> bool { return x >= 0.0 && x <= 1.0 && y >= 0.0 && y <= 1.0 }
+_times(d: Dot, k: float) -> Dot { return dot(d.r * k, d.g * k, d.b * k, d.a) }
+
+// `w` of the second: as four numbers, or by how opaque each is.
+_part(a: Dot, b: Dot, w: float) -> Dot { return dot(_mix(a.r, b.r, w), _mix(a.g, b.g, w), _mix(a.b, b.b, w), _mix(a.a, b.a, w)) }
+_blend(a: Dot, b: Dot, w: float) -> Dot {
+    al = _mix(a.a, b.a, w)
+    k = math.max_float(al, 0.000001)
+    return dot(_mix(a.r * a.a, b.r * b.a, w) / k, _mix(a.g * a.a, b.g * b.a, w) / k, _mix(a.b * a.a, b.b * b.a, w) / k, al)
+}
+_both(f: Lens, t: Lens, u: float, v: float, w: float) -> Dot {
+    if w <= 0.0 { return light_at(f, u, v) }
+    if w >= 1.0 { return light_at(t, u, v) }
+    return _part(light_at(f, u, v), light_at(t, u, v), w)
+}
+
+// A sum of several, each as strong as it is opaque, and their mean.
+_add(sum: Dot, c: Dot, w: float) -> Dot { k = c.a * w  return dot(sum.r + c.r * k, sum.g + c.g * k, sum.b + c.b * k, sum.a + k) }
+_mean(sum: Dot, weight: float) -> Dot { k = math.max_float(sum.a, 0.000001)  return dot(sum.r / k, sum.g / k, sum.b / k, sum.a / weight) }
+_nothing() -> Dot { return dot(0.0, 0.0, 0.0, 0.0) }
+
+// A flash on a level as a screen has it, no further than white.
+_burnt(v: float, flash: float) -> float { s = _shown(v)  return _lit(math.min_float(s + flash, math.max_float(s, 1.0))) }
+_burn(c: Dot, k: float) -> Dot { return dot(_burnt(c.r, k), _burnt(c.g, 0.85 * k), _burnt(c.b, 0.6 * k), c.a) }
+
+// Left, right, up or down.
+_heading(choice: float) -> (float, float) {
+    way = _pick(choice, 3.0)
+    if way == 1 { return 1.0, 0.0 }
+    if way == 2 { return 0.0, -1.0 }
+    if way == 3 { return 0.0, 1.0 }
+    return -1.0, 0.0
+}
+
+// ── Basic, dissolves and light ─────────────────────────────────────────────
+
+_dip(f: Lens, t: Lens, u: float, v: float, p: float, level: float) -> Dot {
+    c = light_at(t, u, v)
+    if p < 0.5 { c = light_at(f, u, v) }
+    k = 1.0 - math.abs_float(1.0 - 2.0 * p)
+    return dot(_lit(_mix(_shown(c.r), level, k)), _lit(_mix(_shown(c.g), level, k)), _lit(_mix(_shown(c.b), level, k)), c.a)
+}
+
+const BLUR_TAPS: int = 24
+_blur_taps() -> float[] {
+    float[] at = []
+    for (i = 0; i < BLUR_TAPS; i++) {
+        r = math.sqrt((i + 0.5) / BLUR_TAPS)
+        at.push(math.cos(i * 2.39996323) * r)
+        at.push(math.sin(i * 2.39996323) * r)
+    }
+    return at
+}
+_defocus(l: Lens, taps: float[], u: float, v: float, radius: float) -> Dot {
+    sum = _nothing()
+    for (i = 0; i < taps.len; i = i + 2) { sum = _add(sum, near_at(l, u + taps[i] * radius / l.w, v + taps[i + 1] * radius / l.h), 1.0) }
+    return _mean(sum, BLUR_TAPS * 1.0)
+}
+_blur_dissolve(k: Cut, f: Lens, t: Lens, u: float, v: float, p: float) -> Dot {
+    radius = _share(k.a) * 0.05 * f.h * _bell(p)
+    w = smoothstep(0.3, 0.7, p)
+    if w <= 0.0 { return _defocus(f, k.taps, u, v, radius) }
+    if w >= 1.0 { return _defocus(t, k.taps, u, v, radius) }
+    return _blend(_defocus(f, k.taps, u, v, radius), _defocus(t, k.taps, u, v, radius), w)
+}
+
+_film_burn(k: Cut, f: Lens, t: Lens, u: float, v: float, p: float) -> Dot {
+    return _burn(_both(f, t, u, v, p), smoothstep(0.0, 0.5, p) * (1.0 - smoothstep(0.5, 1.0, p)) * 4.0 * k.a * 0.01)
+}
+
+_mosaic(k: Cut, f: Lens, t: Lens, u: float, v: float, p: float) -> Dot {
+    widest = _clamp(k.a, 2.0, 20.0) / 100.0 * f.h
+    cell = math.max_float(1.0, math.floor(_mix(1.0, widest, _bell(p) * _bell(p)) + 0.5))
+    x = u
+    y = v
+    if cell > 1.5 {
+        x = _clamp((math.floor(u * f.w / cell) + 0.5) * cell / f.w, 0.0, 1.0)
+        y = _clamp((math.floor(v * f.h / cell) + 0.5) * cell / f.h, 0.0, 1.0)
+    }
+    wide = math.max_float(widest, 1.0)
+    moment = 0.25 + 0.5 * hash(math.floor(math.floor(u * f.w) / wide), math.floor(math.floor(v * f.h) / wide), 23.0)
+    return _both(f, t, x, y, smoothstep(moment - 0.04, moment + 0.04, p))
+}
+
+_flash(k: Cut, f: Lens, t: Lens, u: float, v: float, p: float) -> Dot {
+    tail = math.exp(-5.0)
+    e = math.max_float(0.0, (math.exp(-10.0 * math.abs_float(p - 0.5)) - tail) / (1.0 - tail)) * _clamp(k.b, 20.0, 100.0) / 100.0
+    c = _both(f, t, u, v, smoothstep(0.44, 0.56, p))
+    way = _pick(k.a, 2.0)
+    tint = rgb(1.0, 1.0, 1.0)
+    if way == 1 { tint = rgb(1.0, 0.72, 0.42) }
+    if way == 2 { tint = rgb(0.62, 0.8, 1.0) }
+    b = math.pow(2.0, 4.0 * e)
+    w = smoothstep(0.35, 1.0, e)
+    return dot(_mix(c.r * b * _mix(1.0, tint.r, e), tint.r, w), _mix(c.g * b * _mix(1.0, tint.g, e), tint.g, w), _mix(c.b * b * _mix(1.0, tint.b, e), tint.b, w), c.a)
+}
+
+_light_leak(k: Cut, f: Lens, t: Lens, u: float, v: float, p: float) -> Dot {
+    warmth = _share(k.a)
+    aspect = f.w / f.h
+    d = (u * aspect + (1.0 - v) * 0.45) / (aspect + 0.45) - _mix(-0.35, 1.35, p)
+    c = _both(f, t, u, v, 1.0 - smoothstep(-0.12, 0.12, d))
+    amber = tones.mix(rgb(1.0, 0.92, 0.8), rgb(1.0, 0.45, 0.12), warmth)
+    fringe = tones.mix(rgb(1.0, 0.85, 0.75), rgb(0.95, 0.18, 0.08), warmth)
+    b = _bell(p)
+    glow = math.exp(-d * d / 0.02) * 0.9 * b
+    core = math.exp(-d * d / 0.003) * 1.2 * b
+    edge = math.exp(-(d + 0.16) * (d + 0.16) / 0.012) * 0.35 * b
+    return dot(c.r + amber.r * glow + core + fringe.r * edge, c.g + amber.g * glow + 0.97 * core + fringe.g * edge, c.b + amber.b * glow + 0.92 * core + fringe.b * edge, c.a)
+}
+
+_light_leak_flash(k: Cut, f: Lens, t: Lens, u: float, v: float, p: float) -> Dot {
+    at = u * 0.7 + v * 0.3 - p
+    curve = 1.0 - math.abs_float(p * 2.0 - 1.0)
+    return _burn(_both(f, t, u, v, p), (curve * 0.8 + math.exp(-at * at * 12.0) * 0.5) * k.a * 0.01)
+}
+
+// ── Zooms, slides and spins ────────────────────────────────────────────────
+
+const SPAN: float = 0.9162907
+_zoom_taps(k: Cut, p: float) -> float[] {
+    float[] at = []
+    sense = 1.0
+    if k.a > 0.5 { sense = -1.0 }
+    e = _ease(p)
+    zoom = 2.0 * SPAN * e
+    if e >= 0.5 { zoom = zoom - 2.0 * SPAN }
+    reach = SPAN * p * (1.0 - p)
+    for (i = 0; i < 12; i++) { at.push(math.exp(-sense * (zoom + (i / 11.0 - 0.5) * reach))) }
+    return at
+}
+_zoom_blur_taps(k: Cut, p: float) -> float[] {
+    float[] at = []
+    strength = _share(k.a)
+    peak = math.log(1.0 + 2.0 * strength)
+    zoom = peak * _ease(p * 2.0)
+    if p >= 0.5 { zoom = peak * (1.0 - _ease(p * 2.0 - 1.0)) }
+    streak = 0.35 * strength * _bell(p)
+    for (i = 0; i < 16; i++) { at.push(math.exp(-zoom) * (1.0 - streak * i / 15.0)) }
+    return at
+}
+// Nearer or farther by each of the taps, of whichever picture is on show by then.
+_zoom(k: Cut, f: Lens, t: Lens, u: float, v: float, p: float) -> Dot {
+    l = f
+    if p >= 0.5 { l = t }
+    sum = _nothing()
+    for by in k.taps { sum = _add(sum, near_at(l, _fold((u - 0.5) * by + 0.5), _fold((v - 0.5) * by + 0.5)), 1.0) }
+    return _mean(sum, k.taps.len * 1.0)
+}
+
+_slide(k: Cut, f: Lens, t: Lens, u: float, v: float, p: float) -> Dot {
+    left = (1.0 - p) * (1.0 - p) * (1.0 - p)
+    dx, dy = _heading(k.a)
+    x = u + dx * left
+    y = v + dy * left
+    if _inside(x, y) { return light_at(t, x, y) }
+    // The shadow of the one on top, on the one it has not got to.
+    gap = ((x - _clamp(x, 0.0, 1.0)) * dx + (y - _clamp(y, 0.0, 1.0)) * dy) * (math.abs_float(dx) * f.w + math.abs_float(dy) * f.h)
+    return _times(light_at(f, u, v), 1.0 - 0.35 * math.exp(-gap / (0.04 * f.h)) * math.min_float((1.0 - left) * 4.0, 1.0))
+}
+
+_push(k: Cut, f: Lens, t: Lens, u: float, v: float, p: float) -> Dot {
+    dx, dy = _heading(k.a)
+    gone = p * p * (3.0 - 2.0 * p)
+    span = 0.03 * 6.0 * p * (1.0 - p) / 1.5
+    sum = _nothing()
+    weight = 0.0
+    for (i = 0; i < 13; i++) {
+        at = i / 12.0 - 0.5
+        w = 1.0 - math.abs_float(at) * 1.8
+        x = u - dx * at * span
+        y = v - dy * at * span
+        nx = x + dx * (1.0 - gone)
+        ny = y + dy * (1.0 - gone)
+        if _inside(nx, ny) { sum = _add(sum, near_at(t, nx, ny), w) } else { sum = _add(sum, near_at(f, x - dx * gone, y - dy * gone), w) }
+        weight = weight + w
+    }
+    return _mean(sum, weight)
+}
+
+_doors(k: Cut, f: Lens, t: Lens, u: float, v: float, p: float) -> Dot {
+    way = _pick(k.a, 3.0)
+    closing = way >= 2
+    sideways = way == 0 || way == 2
+    q = p
+    if closing { q = 1.0 - p }
+    open = q * q * q * (q * (q * 6.0 - 15.0) + 10.0)
+    a = v
+    if sideways { a = u }
+    // Each half goes off its own way.
+    door = a - 0.5 * open
+    on = door > 0.5
+    if a < 0.5 { door = a + 0.5 * open  on = door < 0.5 }
+    front = f
+    back = t
+    if closing { front = t  back = f }
+    if on {
+        if sideways { return light_at(front, door, v) }
+        return light_at(front, u, door)
+    }
+    zoom = _mix(0.92, 1.0, open)
+    gap = math.abs_float(a - 0.5) - 0.5 * open
+    return _times(light_at(back, (u - 0.5) * zoom + 0.5, (v - 0.5) * zoom + 0.5), 1.0 - 0.45 * (1.0 - smoothstep(0.0, 0.06, gap)) * smoothstep(0.0, 0.05, open))
+}
+
+_spin_taps(k: Cut, p: float) -> float[] {
+    float[] at = []
+    whole = _clamp(k.a, 0.5, 2.0) * 6.28318531
+    angle = whole * _ease(p)
+    if p >= 0.5 { angle = angle - whole }
+    arc = whole * 6.0 * p * (1.0 - p) / 30.0
+    for (i = 0; i < 11; i++) { a = angle + (i / 10.0 - 0.5) * arc  at.push(math.cos(a))  at.push(math.sin(a)) }
+    return at
+}
+_spin(k: Cut, f: Lens, t: Lens, u: float, v: float, p: float) -> Dot {
+    l = f
+    if p >= 0.5 { l = t }
+    x = (u - 0.5) * l.w
+    y = (v - 0.5) * l.h
+    sum = _nothing()
+    for (i = 0; i < k.taps.len; i = i + 2) {
+        c = k.taps[i]
+        s = k.taps[i + 1]
+        sum = _add(sum, near_at(l, _fold((c * x + s * y) / l.w + 0.5), _fold((c * y - s * x) / l.h + 0.5)), 1.0)
+    }
+    return _mean(sum, 11.0)
+}
+
+_swirl(k: Cut, f: Lens, t: Lens, u: float, v: float, p: float) -> Dot {
+    x = (u - 0.5) * f.w
+    y = (v - 0.5) * f.h
+    fall = 1.0 - math.min_float(_long(x, y) / (0.5 * _long(f.w, f.h)), 1.0)
+    angle = _share(k.a) * 15.7079633 * _bell(p) * fall * fall
+    c = math.cos(angle)
+    s = math.sin(angle)
+    au = (c * x - s * y) / f.w + 0.5
+    av = (s * x + c * y) / f.h + 0.5
+    return _blend(light_at(f, au, av), light_at(t, au, av), smoothstep(0.35, 0.65, p))
+}
+
+// Where the ray through (x, y) meets the side of the cube from (cx, cz) along
+// (rx, rz): how far along and down it, how far off, below nothing for a miss, and
+// how squarely it is faced.
+const EYE: float = 1.6
+_meet(x: float, y: float, cx: float, cz: float, rx: float, rz: float) -> (float, float, float, float) {
+    denom = x * rz - EYE * rx
+    facing = -denom / _long(x, EYE)
+    far = (cx * rz - (cz + EYE) * rx) / denom
+    along = ((x * far - cx) * rx + (EYE * far - EYE - cz) * rz) / (rx * rx + rz * rz)
+    down = y * far
+    if facing > 0.0 && far > 0.0 && along >= 0.0 && along <= 1.0 && math.abs_float(down) <= 0.5 { return along, down + 0.5, far, facing }
+    return along, down + 0.5, -1.0, facing
+}
+_cube(f: Lens, t: Lens, u: float, v: float, p: float) -> Dot {
+    turn = _ease(p) * PI / 2.0
+    away = 1.0 + 0.2 * _bell(p) * _bell(p)
+    x = (u - 0.5) * away
+    y = (v - 0.5) * away
+    c = math.cos(turn) * 0.5
+    s = math.sin(turn) * 0.5
+    ax, ay, az, aw = _meet(x, y, -c - s, 0.5 - c + s, 2.0 * c, -2.0 * s)
+    bx, by, bz, bw = _meet(x, y, c - s, 0.5 - c - s, 2.0 * s, 2.0 * c)
+    if bz > 0.0 && (az <= 0.0 || bz < az) { return _times(light_at(t, bx, by), _mix(0.45, 1.0, bw)) }
+    if az > 0.0 { return _times(light_at(f, ax, ay), _mix(0.45, 1.0, aw)) }
+    return dot(0.0, 0.0, 0.0, 1.0)
+}
+
+// ── Glitches ───────────────────────────────────────────────────────────────
+
+_glitch(k: Cut, f: Lens, t: Lens, u: float, v: float, p: float) -> Dot {
+    wild = _share(k.a) * _bell(p)
+    deal = math.floor(p * 18.0)
+    band = math.floor(v * _mix(6.0, 14.0, hash(deal, 1.0, 3.0)))
+    if hash(band, deal, 7.0) > 0.7 { band = 100.0 + math.floor(v * 48.0) }
+    thrown = 0.0
+    if hash(band, deal, 13.0) >= 1.0 - wild { thrown = 1.0 }
+    split = 0.012 * wild * thrown
+    l = f
+    if smoothstep(0.15, 0.85, p) >= hash(band, deal, 17.0) { l = t }
+    x = _fract(u + (hash(band, deal, 11.0) - 0.5) * 0.3 * wild * thrown)
+    c = light_at(l, x, v)
+    lift = 1.0 + 0.25 * thrown * wild
+    return dot(light_at(l, x + split, v).r * lift, c.g * lift, light_at(l, x - split, v).b * lift, c.a)
+}
+
+_rgb_split(k: Cut, f: Lens, t: Lens, u: float, v: float, p: float) -> Dot {
+    shift = _share(k.a) * f.h / 12.0 * _bell(p) / f.w
+    r = _both(f, t, u + shift, v, smoothstep(0.34, 0.5, p))
+    g = _both(f, t, u, v, smoothstep(0.42, 0.58, p))
+    b = _both(f, t, u - shift, v, smoothstep(0.5, 0.66, p))
+    return dot(r.r, g.g, b.b, math.max_float(math.max_float(r.a, g.a), b.a))
+}
+
+_glitch_warp(k: Cut, f: Lens, t: Lens, u: float, v: float, p: float) -> Dot {
+    by = (hash(math.floor(v * 20.0), math.floor(p * 15.0), 1.0) - 0.5) * math.sin(p * 3.14159) * k.a * 0.001
+    return dot(_both(f, t, u + by * 1.5, v, p).r, _both(f, t, u + by, v, p).g, _both(f, t, u - by, v, p).b, _both(f, t, u, v, p).a)
+}
+
+// ── Wipes ──────────────────────────────────────────────────────────────────
+
+_linear_wipe(k: Cut, f: Lens, t: Lens, u: float, v: float, p: float) -> Dot {
+    way = _pick(k.a, 3.0)
+    at = u
+    if way == 1 { at = 1.0 - u }
+    if way == 2 { at = v }
+    if way == 3 { at = 1.0 - v }
+    all = f.w
+    if way >= 2 { all = f.h }
+    soft = math.max_float(_share(k.b) * f.h / 6.0, 0.75)
+    line = _mix(-soft, all + soft, p)
+    return _both(f, t, u, v, 1.0 - smoothstep(line - soft, line + soft, at * all))
+}
+
+_iris(k: Cut, f: Lens, t: Lens, u: float, v: float, p: float) -> Dot {
+    soft = math.max_float(_share(k.a) * f.h / 8.0, 0.75)
+    radius = _mix(-soft, 0.5 * _long(f.w, f.h) + soft, _ease(p))
+    return _both(f, t, u, v, 1.0 - smoothstep(radius - soft, radius + soft, _long((u - 0.5) * f.w, (v - 0.5) * f.h)))
+}
+
+// How far (x, y) is outside the shape, less than nothing within it.
+_heart(x_: float, y_: float) -> float {
+    x = math.abs_float(x_)
+    y = y_ + 0.15
+    bx = math.abs_float((x + y) * 0.70710678) - 0.6
+    by = math.abs_float((y - x) * 0.70710678) - 0.6
+    square = _long(math.max_float(bx, 0.0), math.max_float(by, 0.0)) + math.min_float(math.max_float(bx, by), 0.0)
+    return math.min_float(square, _long(x - 0.4243, y - 0.4243) - 0.6)
+}
+_star(x: float, y: float) -> float {
+    sector = 1.25663706
+    a = math.atan2(x, y)
+    a = math.abs_float(a - sector * math.floor(a / sector + 0.5))
+    r = _long(x, y)
+    qx = math.sin(a) * r
+    qy = math.cos(a) * r - 1.0
+    ex = math.sin(0.62831853) * 0.4
+    ey = math.cos(0.62831853) * 0.4 - 1.0
+    h = _clamp((qx * ex + qy * ey) / (ex * ex + ey * ey), 0.0, 1.0)
+    d = _long(qx - ex * h, qy - ey * h)
+    if ex * qy - ey * qx < 0.0 { return -d }
+    return d
+}
+_shape_wipe(k: Cut, f: Lens, t: Lens, u: float, v: float, p: float) -> Dot {
+    kind = _pick(k.a, 2.0)
+    reach = 1.0
+    if kind == 1 { reach = 1.6 }
+    if kind == 2 { reach = 2.7 }
+    soft = math.max_float(_share(k.b) * f.h / 10.0, 0.75)
+    size = math.max_float((0.5 * _long(f.w, f.h) * reach + 2.0 * soft) * p * p * (2.0 - p), 0.001)
+    x = (u - 0.5) * f.w / size
+    y = (0.5 - v) * f.h / size
+    far = _long(x, y) - 1.0
+    if kind == 1 { far = _heart(x, y) }
+    if kind == 2 { far = _star(x, y) }
+    return _both(f, t, u, v, 1.0 - smoothstep(-soft, soft, far * size))
+}
+
+_whip_pan(k: Cut, f: Lens, t: Lens, u: float, v: float, p: float) -> Dot {
+    window = _mix(1.06, 0.25, _clamp(k.a, 20.0, 100.0) / 100.0)
+    q = _clamp((p - 0.5) / window + 0.5, 0.0, 1.0)
+    smear = math.min_float(6.0 * q * (1.0 - q) / window / 30.0 * 1.6, 0.6)
+    sum = _nothing()
+    for (i = 0; i < 24; i++) {
+        x = u + (i / 23.0 - 0.5) * smear + _ease(q)
+        if x > 1.0 { sum = _add(sum, near_at(t, x - 1.0, v), 1.0) } else { sum = _add(sum, near_at(f, x, v), 1.0) }
+    }
+    return _mean(sum, 24.0)
+}
+
+_clock_wipe(f: Lens, t: Lens, u: float, v: float, p: float) -> Dot {
+    if p >= 1.0 { return light_at(t, u, v) }
+    x = (u - 0.5) * f.w
+    y = (v - 0.5) * f.h
+    behind = (p - _fract(math.atan2(x, -y) / 6.28318531 + 1.0)) * 6.28318531 * _long(x, y)
+    return _both(f, t, u, v, smoothstep(-0.75, 0.75, behind))
+}
+
+_luma_wipe(k: Cut, f: Lens, t: Lens, u: float, v: float, p: float) -> Dot {
+    a = light_at(f, u, v)
+    b = light_at(t, u, v)
+    at = _clamp(0.85 * _shown(luma(rgb(a.r, a.g, a.b))) + 0.15 * _shown(luma(rgb(b.r, b.g, b.b))), 0.0, 1.0)
+    if _pick(k.a, 1.0) == 0 { at = 1.0 - at }
+    s = math.max_float(_share(k.b) * 0.35, 0.01)
+    edge = p * (1.0 + 2.0 * s) - s
+    return _part(a, b, 1.0 - smoothstep(edge - s, edge + s, at))
+}
+
+_blinds(k: Cut, f: Lens, t: Lens, u: float, v: float, p: float) -> Dot {
+    n = _clamp(math.floor(k.b + 0.5), 3.0, 24.0)
+    upright = _pick(k.a, 1.0) == 1
+    a = v
+    if upright { a = u }
+    index = math.min_float(math.floor(a * n), n - 1.0)
+    face = math.cos(_ease((p - 0.4 * index / (n - 1.0)) / 0.6) * PI)
+    l = t
+    // One that is edge on has turned.
+    if face > 0.000001 { l = f }
+    width = math.max_float(math.abs_float(face), 0.001)
+    off = (a * n - index - 0.5) / width
+    if math.abs_float(off) > 0.5 { return _times(light_at(l, u, v), 0.04) }
+    at = (index + 0.5 + off) / n
+    if upright { return _times(light_at(l, at, v), _mix(0.35, 1.0, width)) }
+    return _times(light_at(l, u, at), _mix(0.35, 1.0, width))
+}
+
+// The back of the page: mostly paper.
+const RADIUS: float = 0.11
+_underside(c: Dot, lit: float) -> Dot { return dot(_mix(c.r, c.a, 0.72) * lit, _mix(c.g, c.a, 0.72) * lit, _mix(c.b, c.a, 0.72) * lit, c.a) }
+_page_curl(k: Cut, f: Lens, t: Lens, u: float, v: float, p: float) -> Dot {
+    way = _pick(k.a, 3.0)
+    from_right = way == 0 || way == 2
+    corner = way <= 1
+    aspect = f.w / f.h
+    x = u * aspect
+    // The way the page is pulled, from where, and how far there is to go.
+    dx = -1.0
+    dy = 0.0
+    sy = 0.5
+    if corner { s = math.sqrt(1.3025)  dx = -1.0 / s  dy = -0.55 / s  sy = 1.0 }
+    sx = aspect
+    far = 0.0
+    if !from_right { dx = -dx  sx = 0.0  far = aspect }
+    fold = _ease(p) * ((far - sx) * dx - sy * dy + 1.7 * RADIUS)
+    along = (x - sx) * dx + (v - sy) * dy
+    past = along - fold
+    lit = smoothstep(0.0, 0.08, p) * (1.0 - smoothstep(0.92, 1.0, p))
+    if past > 0.0 {
+        over = -PI * RADIUS - 2.0 * past
+        ox = (x + over * dx) / aspect
+        oy = v + over * dy
+        if _inside(ox, oy) { return _underside(light_at(f, ox, oy), 0.94 - 0.1 * smoothstep(0.0, 0.5, past)) }
+        return _times(light_at(f, u, v), 1.0 - 0.3 * lit * (1.0 - smoothstep(0.0, 0.1, past)))
+    }
+    if past > -RADIUS {
+        turn = math.asin(_clamp(-past / RADIUS, 0.0, 1.0))
+        top = -past - RADIUS * (PI - turn)
+        tx = (x + top * dx) / aspect
+        ty = v + top * dy
+        if _inside(tx, ty) { return _underside(light_at(f, tx, ty), _mix(0.5, 0.94, math.cos(turn))) }
+        near = -past - RADIUS * turn
+        nx = (x + near * dx) / aspect
+        ny = v + near * dy
+        if _inside(nx, ny) { return _times(light_at(f, nx, ny), 1.0 - 0.4 * math.sin(turn)) }
+    }
+    return _times(light_at(t, u, v), 1.0 - 0.42 * lit * smoothstep(-RADIUS - 0.14, -RADIUS, past))
+}
+
+_ripple(k: Cut, f: Lens, t: Lens, u: float, v: float, p: float) -> Dot {
+    s = _share(k.a)
+    aspect = f.w / f.h
+    x = (u - 0.5) * aspect
+    y = v - 0.5
+    r = _long(x, y)
+    front = p * (0.5 * _long(aspect, 1.0) + 0.3)
+    wave = 0.0
+    if r <= front { wave = math.sin((front - r) * 42.0) * math.exp(-(front - r) * 6.0) * _bell(p) }
+    by = wave * 0.03 * s / math.max_float(r, 0.0001)
+    return _times(_both(f, t, u + x * by / aspect, v + y * by, smoothstep(0.0, 0.18, front - 0.15 - r)), 1.0 + 0.25 * s * wave)
+}

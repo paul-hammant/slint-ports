@@ -6,7 +6,10 @@ import core.model
 import core.model (Blend, Crop, Project, Media, MediaKind, Content, ShapeKind, Clip, Effect)
 import engine.compose
 import engine.compose (Fonts)
+import engine.cuts
 import engine.grade
+import engine.lens
+import engine.lens (Lens)
 import engine.light
 import engine.mask
 import engine.picture
@@ -23,6 +26,22 @@ near(a: float, b: float, by: float, what: string) { spec.assert_true(math.abs_fl
 with(package: string, key: string, value: float) -> Effect {
     e = effects.new_effect(1, effects.find(package))
     for (i = 0; i < e.params.len; i++) { if e.params[i].key == key { e.params[i].value = value } }
+    return e
+}
+
+all_of(c: string) -> Lens { w = pieces(c, " ")  return lens.one_colour(lens.dot(num(w[0]), num(w[1]), num(w[2]), num(w[3]))) }
+// That effect at its least, its most or where it starts, with some settings over those.
+probed(d: int, from: string, over: string) -> Effect {
+    e = effects.new_effect(1, d)
+    for (i = 0; i < e.params.len; i++) {
+        r = effects.param_at(d, i)
+        // How much there is of a filter is no part of where it starts.
+        if r.key != effects.INTENSITY {
+            if from == "min" { e.params[i].value = r.lo }
+            if from == "max" { e.params[i].value = r.hi }
+        }
+        for one in pieces(over, " ") { if string.starts_with(one, "${r.key}=") == 1 { e.params[i].value = num(string.replace_all(one, "${r.key}=", "")) } }
+    }
     return e
 }
 
@@ -151,17 +170,8 @@ main() {
                 if line == "" || string.starts_with(line, "#") == 1 { continue }
                 f = pieces(line, " | ")
                 d = effects.find(f[0])
-                if d < 0 { continue }
-                e = effects.new_effect(1, d)
-                for (i = 0; i < e.params.len; i++) {
-                    r = effects.param_at(d, i)
-                    // How much there is of a filter is no part of where it starts.
-                    if r.key != effects.INTENSITY {
-                        if f[1] == "min" { e.params[i].value = r.lo }
-                        if f[1] == "max" { e.params[i].value = r.hi }
-                    }
-                    for one in pieces(f[2], " ") { if string.starts_with(one, "${r.key}=") == 1 { e.params[i].value = num(string.replace_all(one, "${r.key}=", "")) } }
-                }
+                if d < 0 || effects.is_transition(d) { continue }
+                e = probed(d, f[1], f[2])
                 c = pieces(f[3], " ")
                 w = pieces(f[4], " ")
                 r_, g_, b_, a_ = grade.shade(e, num(c[0]), num(c[1]), num(c[2]), num(c[3]), 0.5625, 0.5625)
@@ -172,6 +182,37 @@ main() {
                 n = n + 1
             }
             spec.assert_true(n > 250, "${n} of them")
+        }
+        spec.it("and so does every transition, part of the way from one colour to another") callback {
+            text, _err = fs.read("tests/probes.txt")
+            n = 0
+            for line in pieces(text, "\n") {
+                f = pieces(line, " | ")
+                if f.len < 8 || string.starts_with(line, "#") == 1 { continue }
+                d = effects.find(f[0])
+                k = cuts.ready(cuts.cut_of(probed(d, f[1], f[2])), num(f[7]))
+                spec.assert_true(k.n >= 0, "${f[0]} is one of them")
+                c = cuts.between(k, all_of(f[3]), all_of(f[6]), 0.5625, 0.5625, num(f[7]))
+                w = pieces(f[4], " ")
+                about(c.r, num(w[0]), num(f[5]), "${f[0]}, ${f[1]}: red")
+                about(c.g, num(w[1]), num(f[5]), "${f[0]}, ${f[1]}: green")
+                about(c.b, num(w[2]), num(f[5]), "${f[0]}, ${f[1]}: blue")
+                about(c.a, num(w[3]), num(f[5]), "${f[0]}, ${f[1]}: how opaque")
+                n = n + 1
+            }
+            spec.assert_true(n > 80, "${n} of them")
+        }
+        spec.it("every transition starts at the one picture and ends at the other") callback {
+            a = flat(32, 18, 0x406080)
+            b = flat(32, 18, 0xc09030)
+            for (d = 0; d < effects.count(); d++) {
+                if !effects.is_transition(d) { continue }
+                string w = effects.package_of(d)
+                k = cuts.cut_of(effects.new_effect(1, d))
+                // The original's leak is lit from the first, and its doors in shade to the last.
+                if w != "concat.light-leak-flash" { spec.assert_eq(at(cuts.across(k, a, b, 0.0), 9, 5), 0x406080, "${w} at first") }
+                if w != "concat.doors" { spec.assert_eq(at(cuts.across(k, a, b, 1.0), 9, 5), 0xc09030, "${w} at last") }
+            }
         }
         spec.it("that look about them leave one colour alone, and find an edge") callback {
             for w in ["concat.sharpen", "concat.fisheye", "concat.mirror", "concat.kaleidoscope", "concat.displace", "concat.chromatic-aberration"] {
