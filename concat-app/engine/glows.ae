@@ -7,7 +7,7 @@
 // several passes; what is seen of it at a point is read back from that. The first four
 // answer in a colour as a screen has it, and the rest in light.
 
-exports ( glow_plane, bloom_plane, halation_plane, corona_plane, crt_plane, frame_plane, zoom_plane, zoom_marks, motion_plane,
+exports ( smaller, spread, step_of, glow_plane, bloom_plane, halation_plane, corona_plane, crt_plane, frame_plane, zoom_plane, zoom_marks, motion_plane,
     glow, bloom_pulse, halation, corona, crt, blur_frame, zoom_blur, motion_blur )
 
 import engine.lens
@@ -23,7 +23,7 @@ import std.math
 // The picture `by` times smaller, each point the mean of what `weigh` makes of those it
 // is of: |c: Dot, level: float| -> Dot, `c` in light and `level` how bright it looks. Its
 // answer is as strong as it is opaque.
-_smaller(l: Lens, by: int, weigh: fn) -> Plane {
+smaller(l: Lens, by: int, weigh: fn) -> Plane {
     if l.flat {
         p = new_plane(1, 1)
         s = shown_at(l, 0.5, 0.5)
@@ -58,10 +58,10 @@ _smaller(l: Lens, by: int, weigh: fn) -> Plane {
 }
 _put(p: Plane, i: int, c: Dot, k: float) { p.px[i] = c.r * k  p.px[i + 1] = c.g * k  p.px[i + 2] = c.b * k  p.px[i + 3] = c.a * k }
 // So many of the timeline's points, in the picture's: one at least.
-_step(l: Lens, points: float) -> int { n = math.floor(points * l.scale + 0.5) as int  if n < 1 { return 1 } return n }
+step_of(l: Lens, points: float) -> int { n = math.floor(points * l.scale + 0.5) as int  if n < 1 { return 1 } return n }
 
 // Spread along both ways by a bell: `sides` has what the middle counts for, then the next.
-_spread(p: Plane, across: float[], down: float[]) -> Plane {
+spread(p: Plane, across: float[], down: float[]) -> Plane {
     mid = new_plane(p.w, p.h)
     out = new_plane(p.w, p.h)
     for (y = 0; y < p.h; y++) { _line(p.px, mid.px, y * p.w * 4, 4, p.w, across) }
@@ -127,10 +127,10 @@ _screen(base: float, over: float) -> float { b = math.min_float(base, 1.0)  retu
 // ── Glows ──────────────────────────────────────────────────────────────────
 
 glow_plane(l: Lens) -> Plane {
-    by = _step(l, 4.0)
-    p = _smaller(l, by) callback |c: Dot, _level: float| { return dot(c.r * c.a, c.g * c.a, c.b * c.a, c.a) }
+    by = step_of(l, 4.0)
+    p = smaller(l, by) callback |c: Dot, _level: float| { return dot(c.r * c.a, c.g * c.a, c.b * c.a, c.a) }
     s = _bell(math.max_float(16.0 * l.scale / by, 0.3))
-    return _spread(p, s, s)
+    return spread(p, s, s)
 }
 glow(l: Lens, u: float, v: float, amount: float) -> Dot {
     c = shown_at(l, u, v)
@@ -140,14 +140,14 @@ glow(l: Lens, u: float, v: float, amount: float) -> Dot {
 }
 
 bloom_plane(l: Lens) -> Plane {
-    by = _step(l, 4.0)
-    p = _smaller(l, by) callback |c: Dot, level: float| {
+    by = step_of(l, 4.0)
+    p = smaller(l, by) callback |c: Dot, level: float| {
         k = 0.0
         if level > 0.55 { k = math.pow(smoothstep(0.55, 1.0, level), 2.4) * c.a }
         return dot(c.r * k, c.g * k, c.b * k, c.a)
     }
     s = _bell(math.max_float(12.0 * l.scale / by, 0.3))
-    return _spread(p, s, s)
+    return spread(p, s, s)
 }
 bloom_pulse(l: Lens, u: float, v: float, amount: float, speed: float) -> Dot {
     c = shown_at(l, u, v)
@@ -158,12 +158,12 @@ bloom_pulse(l: Lens, u: float, v: float, amount: float, speed: float) -> Dot {
 
 halation_plane(l: Lens, threshold: float, radius: float) -> Plane {
     onset = clamp(threshold, 20.0, 95.0) / 100.0
-    p = _smaller(l, _step(l, 4.0)) callback |c: Dot, level: float| {
+    p = smaller(l, step_of(l, 4.0)) callback |c: Dot, level: float| {
         k = smoothstep(onset, math.min_float(onset + 0.25, 1.0), level * c.a) * c.a
         return dot(c.r * k, c.g * k, c.b * k, k)
     }
     s = _bell(math.max_float(clamp(radius, 4.0, 60.0) / 100.0 * p.h * 0.25, 0.5))
-    return _spread(p, s, s)
+    return spread(p, s, s)
 }
 halation(l: Lens, u: float, v: float, amount: float, tint: float) -> Dot {
     c = shown_at(l, u, v)
@@ -179,13 +179,13 @@ corona_plane(l: Lens, threshold: float, radius: float) -> Plane {
     // As small as leaves four of its points to the haze's width.
     by = 1
     while by * 8.0 <= wide && by < 64 { by = by * 2 }
-    p = _smaller(l, by) callback |c: Dot, level: float| {
+    p = smaller(l, by) callback |c: Dot, level: float| {
         y = level * c.a
         return dot(y * smoothstep(onset, math.min_float(onset + 0.3, 1.0), y), 0.0, 0.0, 1.0)
     }
     // Making it smaller and reading it back have spread it some already.
     s = _round_bell(math.max_float(math.sqrt(wide * wide - by * by * 0.25 / 0.68697) / by, 0.3))
-    return _spread(p, s, s)
+    return spread(p, s, s)
 }
 corona(l: Lens, u: float, v: float, amount: float, cool: float) -> Dot {
     c = shown_at(l, u, v)
@@ -200,7 +200,7 @@ const LINES: float = 240.0
 const TURN: float = 6.28318531
 
 crt_plane(l: Lens) -> Plane {
-    p = _smaller(l, _step(l, 8.0)) callback |c: Dot, _level: float| { return dot(c.r * c.a, c.g * c.a, c.b * c.a, c.a) }
+    p = smaller(l, step_of(l, 8.0)) callback |c: Dot, _level: float| { return dot(c.r * c.a, c.g * c.a, c.b * c.a, c.a) }
     for (i = 0; i < p.w * p.h * 4; i = i + 4) {
         a = math.max_float(p.px[i + 3], 0.000001)
         level = clamp(luma(rgb(p.px[i] / a, p.px[i + 1] / a, p.px[i + 2] / a)), 0.0, 1.0)
@@ -290,7 +290,7 @@ crt(l: Lens, u: float, v: float, curve: float, lines: float, mask: float, glow_:
 
 const ENLARGE: float = 1.12
 frame_plane(l: Lens, blur: float) -> Plane {
-    by = _step(l, 8.0)
+    by = step_of(l, 8.0)
     w = math.ceil(l.w / by) as int
     h = math.ceil(l.h / by) as int
     p = new_plane(w, h)
@@ -304,7 +304,7 @@ frame_plane(l: Lens, blur: float) -> Plane {
         }
     }
     s = _bell(lerp(1.0, 6.0, share(blur)))
-    return _spread(p, s, s)
+    return spread(p, s, s)
 }
 blur_frame(l: Lens, u: float, v: float, size: float, shade: float) -> Dot {
     part = clamp(size, 40.0, 95.0) / 100.0
@@ -334,7 +334,7 @@ zoom_marks(amount: float, fine: bool) -> float[] {
     return marks
 }
 zoom_plane(l: Lens, amount: float, x: float, y: float) -> Plane {
-    if l.flat { return _smaller(l, 1) callback |c: Dot, _level: float| { return dot(c.r * c.a, c.g * c.a, c.b * c.a, c.a) } }
+    if l.flat { return smaller(l, 1) callback |c: Dot, _level: float| { return dot(c.r * c.a, c.g * c.a, c.b * c.a, c.a) } }
     p = new_plane(l.p.w, l.p.h)
     marks = zoom_marks(amount, true)
     cu = x / 100.0

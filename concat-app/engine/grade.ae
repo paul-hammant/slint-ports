@@ -11,6 +11,7 @@ import core.effects
 import core.model (Effect)
 import engine.grading
 import engine.grading (Grading)
+import engine.keyer
 import engine.lens
 import engine.lens (Lens)
 import engine.light
@@ -89,6 +90,11 @@ shade(e: Effect, r: float, g: float, b: float, a: float, u: float, v: float) -> 
         s = _amount(e)
         return r + (decoded(c.r) - r) * s, g + (decoded(c.g) - g) * s, b + (decoded(c.b) - b) * s, c.a
     }
+    if e.package == KEY {
+        l = lens.one_colour(lens.dot(r, g, b, a))
+        c = keyer.keyed(keyer.key_of(e, l), l, u, v)
+        return c.r, c.g, c.b, c.a
+    }
     if _grades(e) {
         c = grading.graded(grading.grading_of(e), rgb(encoded(r), encoded(g), encoded(b)))
         return decoded(c.r), decoded(c.g), decoded(c.b), a
@@ -149,6 +155,25 @@ _filter(p: Picture, l: Look, amount: float, scale: float, time: float) {
         }
     }
 }
+const KEY: string = "concat.chroma-key"
+_cut_out(p: Picture, e: Effect, scale: float) {
+    l = lens.new_lens(picture.part(p, 0, 0, p.w, p.h), scale, 0.0, 0.0)
+    k = keyer.key_of(e, l)
+    if !k.on && k.view == 0 { return }
+    px = p.px
+    i = 0
+    for (y = 0; y < p.h; y++) {
+        for (x = 0; x < p.w; x++) {
+            c = keyer.keyed(k, l, (x + 0.5) / p.w, (y + 0.5) / p.h)
+            px[i] = light.level_of(c.r) as byte
+            px[i + 1] = light.level_of(c.g) as byte
+            px[i + 2] = light.level_of(c.b) as byte
+            px[i + 3] = _byte(c.a)
+            i = i + 4
+        }
+    }
+}
+
 _grades(e: Effect) -> bool { return e.package == "concat.color-wheels" || e.package == "concat.curves" }
 _graded(p: Picture, g: Grading) {
     if !g.wheels && !g.curves { return }
@@ -210,6 +235,7 @@ apply(p: Picture, e: Effect, scale: float, time: float, into: float) {
     o = optics.optic_of(e)
     if o.n >= 0 { _through(p, o, _amount(e), scale, time, into)  return }
     if _grades(e) { _graded(p, grading.grading_of(e))  return }
+    if e.package == KEY { _cut_out(p, e, scale)  return }
     if e.package == "concat.gaussian-blur" {
         picture.box_blur(p, (effects.value_of(e, "radius") * scale + 0.5) as int)
         return

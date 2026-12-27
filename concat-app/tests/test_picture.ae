@@ -187,7 +187,7 @@ main() {
                 about(a_, num(w[3]), num(f[5]), "${f[0]}, ${f[1]}: how opaque")
                 n = n + 1
             }
-            spec.assert_true(n > 250, "${n} of them")
+            spec.assert_true(n > 410, "${n} of them")
         }
         spec.it("and so does every transition, part of the way from one colour to another") callback {
             text, _err = fs.read("tests/probes.txt")
@@ -287,6 +287,46 @@ main() {
             for (y = 0; y < 54; y++) { for (x = 0; x < 10; x++) { d.px[(y * 96 + x) * 4] = 255 as byte } }
             grade.apply(d, effects.new_effect(1, effects.find("concat.blur-frame")), 0.2, 0.0, 0.0)
             spec.assert_true(at(d, 48, 27) == 0x204060 && red(d, 13, 27) == 255 && red(d, 95, 27) < 32, "whole inside its frame, and darker about it")
+        }
+        spec.it("take a green screen out, lit unevenly as it is, and leave who is before it") callback {
+            studio = || {
+                p = flat(160, 90, 0x00b140)
+                // Darker to the right, as a screen is; someone in the middle, and a grey prop.
+                for (y = 0; y < 90; y++) {
+                    for (x = 0; x < 160; x++) {
+                        i = (y * 160 + x) * 4
+                        p.px[i + 1] = (177 - x / 4) as byte
+                        if x >= 60 && x < 100 && y >= 20 { p.px[i] = 200 as byte  p.px[i + 1] = 150 as byte  p.px[i + 2] = 120 as byte }
+                        if x >= 110 && x < 130 && y >= 60 { p.px[i] = 128 as byte  p.px[i + 1] = 128 as byte  p.px[i + 2] = 128 as byte }
+                    }
+                }
+                return p
+            }
+            seen = |p: Picture, x: int, y: int| { _c, a = picture.pixel(p, x, y)  return a }
+            e = effects.new_effect(1, effects.find("concat.chroma-key"))
+            Picture a = call(studio)
+            grade.apply(a, e, 0.1, 0.0, 0.0)
+            spec.assert_true(call(seen, a, 10, 10) == 0 && call(seen, a, 150, 80) == 0, "the screen goes, in the light and out of it")
+            spec.assert_true(call(seen, a, 80, 60) == 255 && call(seen, a, 120, 75) == 255, "and they stay")
+            spec.assert_true(at(a, 80, 60) == 0xc89678 && at(a, 120, 75) == 0x808080, "in their own colours")
+            width = |p: Picture| { n = 0  for (x = 40; x < 108; x++) { _c, o = picture.pixel(p, x, 50)  if o > 127 { n = n + 1 } }  return n }
+            Picture less = call(studio)
+            e.params = effects.with_value(e.params, "grow", -10.0)
+            grade.apply(less, e, 0.1, 0.0, 0.0)
+            whole = call(width, a) as int
+            spec.assert_true(call(width, less) as int < whole, "drawn in")
+            Picture soft = call(studio)
+            e.params = effects.with_value(effects.with_value(e.params, "grow", 0.0), "feather", 8.0)
+            grade.apply(soft, e, 0.1, 0.0, 0.0)
+            edge = call(seen, soft, 58, 50) as int
+            spec.assert_true(edge > 10 && edge < 200, "softened: ${edge}")
+            Picture view = call(studio)
+            e.params = effects.with_value(effects.with_value(e.params, "feather", 0.0), "view", 2.0)
+            grade.apply(view, e, 0.1, 0.0, 0.0)
+            spec.assert_true(at(view, 10, 10) == 0 && at(view, 80, 60) == 0xffffff, "or shown as what goes and what stays")
+            no_screen = flat(160, 90, 0x806040)
+            grade.apply(no_screen, effects.new_effect(1, effects.find("concat.chroma-key")), 0.1, 0.0, 0.0)
+            spec.assert_eq(at(no_screen, 80, 45), 0x806040, "with no screen nothing is done")
         }
         spec.it("go by the time, and are the same at the same time") callback {
             for w in ["concat.glitch", "concat.old-film", "concat.beat-pulse", "concat.film-grain", "concat.falling-dust", "concat.vhs-tracking", "concat.strobe"] {

@@ -443,6 +443,7 @@ _effect(_ctx: ptr, ed: *Editor, c: Clip, e: Effect) {
     gap(_ctx, 6.0)
 }
 
+const BROADCAST_GREEN: float = 11616511.0       // 0x00b140ff
 _param(_ctx: ptr, ed: *Editor, c: Clip, e: Effect, d: Setting) {
     v = effects.value_of(e, d.key)
     q = animate.of_effect(e.id, d.key)
@@ -452,7 +453,11 @@ _param(_ctx: ptr, ed: *Editor, c: Clip, e: Effect, d: Setting) {
     }
     if d.kind == Knob.Switch { _toggle(_ctx, d.label, v > 0.5) callback { keying.drag_number(ed, d.label, q, 1.0 - v) }  return }
     if d.kind == Knob.Colour {
-        _colour(_ctx, ed, d.label, ((v as long) >> 8) as int) callback |hex: int| { keying.drag_number(ed, d.label, q, hex * 256.0 + 255.0) }
+        // One that starts as none is found in the picture until it is picked.
+        if d.start == 0.0 { _toggle(_ctx, "Find ${d.label}", v == 0.0) callback { if v == 0.0 { keying.drag_number(ed, d.label, q, BROADCAST_GREEN) } else { keying.drag_number(ed, d.label, q, 0.0) } } }
+        shown = ((v as long) >> 8) as int
+        if v == 0.0 { shown = -1 }
+        _colour(_ctx, ed, d.label, shown) callback |hex: int| { keying.drag_number(ed, d.label, q, hex * 256.0 + 255.0) }
         return
     }
     r = stacked(_ctx, 46.0)
