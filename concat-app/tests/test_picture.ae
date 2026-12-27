@@ -247,6 +247,41 @@ main() {
             grade.apply(b, e, 0.1, 21.0, 21.0)
             spec.assert_eq(differ(a, b), 0, "still by then")
         }
+        spec.it("spread the light of what is bright about it, evenly and no further than they reach") callback {
+            for w in ["concat.glow", "concat.bloom-pulse", "concat.halation", "concat.corona", "concat.crt"] {
+                e = effects.new_effect(1, effects.find(w))
+                dark = flat(192, 108, 0x101010)
+                grade.apply(dark, e, 0.2, 0.0, 0.0)
+                p = flat(192, 108, 0x101010)
+                for (y = 50; y < 58; y++) { for (x = 92; x < 100; x++) { for (k = 0; k < 3; k++) { p.px[(y * 192 + x) * 4 + k] = 255 as byte } } }
+                grade.apply(p, e, 0.2, 0.0, 0.0)
+                spec.assert_true(red(p, 89, 54) > red(dark, 89, 54), "${w} beside it")
+                if w != "concat.crt" { near(red(p, 88, 54) * 1.0, red(p, 103, 54) * 1.0, 2.0, "${w} as much on the other side") }
+                spec.assert_eq(red(p, 12, 54), red(dark, 12, 54), "${w} and none far off")
+            }
+        }
+        spec.it("blur along a line, out from a point, and round a smaller picture") callback {
+            line = || {
+                p = flat(96, 54, 0x000000)
+                for (y = 0; y < 54; y++) { p.px[(y * 96 + 48) * 4] = 255 as byte }
+                return p
+            }
+            Picture a = call(line)
+            across = effects.new_effect(1, effects.find("concat.motion-blur"))
+            grade.apply(a, across, 0.2, 0.0, 0.0)
+            spec.assert_true(red(a, 48, 27) < 250 && red(a, 51, 27) > 0 && red(a, 80, 27) == 0, "across the line it is spread")
+            Picture b = call(line)
+            across.params[1].value = 90.0
+            grade.apply(b, across, 0.2, 0.0, 0.0)
+            spec.assert_true(red(b, 48, 27) == 255 && red(b, 51, 27) == 0, "and along it there is nothing to spread")
+            Picture c = call(line)
+            grade.apply(c, effects.new_effect(1, effects.find("concat.zoom-blur")), 0.2, 0.0, 0.0)
+            spec.assert_true(red(c, 48, 27) == 255, "the middle of a zoom stays")
+            d = flat(96, 54, 0x204060)
+            for (y = 0; y < 54; y++) { for (x = 0; x < 10; x++) { d.px[(y * 96 + x) * 4] = 255 as byte } }
+            grade.apply(d, effects.new_effect(1, effects.find("concat.blur-frame")), 0.2, 0.0, 0.0)
+            spec.assert_true(at(d, 48, 27) == 0x204060 && red(d, 13, 27) == 255 && red(d, 95, 27) < 32, "whole inside its frame, and darker about it")
+        }
         spec.it("go by the time, and are the same at the same time") callback {
             for w in ["concat.glitch", "concat.old-film", "concat.beat-pulse", "concat.film-grain", "concat.falling-dust", "concat.vhs-tracking", "concat.strobe"] {
                 e = effects.new_effect(1, effects.find(w))

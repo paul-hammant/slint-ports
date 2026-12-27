@@ -10,7 +10,7 @@ exports ( shake, impact, beat_shake, zoom_pulse, prism_shake, seen, split )
 
 import engine.lens (Lens, Dot, dot, light_at)
 import engine.noise (hash)
-import engine.sums (clamp, share, pick, lerp, quintic, fold, gather, gathered, nothing)
+import engine.sums (clamp, share, pick, lerp, length, quintic, fold, gather, gathered, nothing)
 import std.math
 
 const TURN: float = 6.28318531
@@ -35,7 +35,30 @@ _open(l: Lens, blur: float, at: fn) -> float[] {
         a, b, x, y = _mark(q, l)
         for m in [a, b, x, y] { marks.push(m) }
     }
-    return marks
+    return _enough(marks, l)
+}
+
+// Of nine places, as many as can be told apart: a corner of the picture shows how far
+// it is from the first of them to the last.
+_enough(marks: float[], l: Lens) -> float[] {
+    last = marks.len - 4
+    float[] out = []
+    if last < 4 { for m in marks { out.push(m) }  return out }
+    x0, y0 = _corner(marks, 0, l)
+    x1, y1 = _corner(marks, last, l)
+    far = length(x1 - x0, y1 - y0)
+    by = 1
+    if far < 6.0 { by = 2 }
+    if far < 2.5 { by = 4 }
+    first = 0
+    if far < 0.6 { first = 4  by = 9 }
+    for (k = first; k * 4 <= last; k = k + by) { for (i = 0; i < 4; i++) { out.push(marks[k * 4 + i]) } }
+    return out
+}
+_corner(marks: float[], i: int, l: Lens) -> (float, float) {
+    x = l.w / 2.0 - marks[i + 2]
+    y = l.h / 2.0 - marks[i + 3]
+    return marks[i] * x + marks[i + 1] * y, marks[i] * y - marks[i + 1] * x
 }
 
 _through(l: Lens, u: float, v: float, i: int) -> Dot {
@@ -88,9 +111,9 @@ shake(l: Lens, style: float, amount: float, speed: float, rotation: float, blur:
     }
 }
 
-impact(l: Lens, amount: float, length: float, punch: float, direction: float, blur: float) -> float[] {
+impact(l: Lens, amount: float, lasts: float, punch: float, direction: float, blur: float) -> float[] {
     much = share(amount)
-    long_ = clamp(length, 0.1, 2.0)
+    long_ = clamp(lasts, 0.1, 2.0)
     a = hash(0.0, 7.0, 3.0) * TURN
     dx = math.cos(a)
     dy = math.sin(a)
@@ -110,9 +133,9 @@ impact(l: Lens, amount: float, length: float, punch: float, direction: float, bl
     }
 }
 
-beat_shake(l: Lens, bpm: float, amount: float, length: float, punch: float, blur: float) -> float[] {
+beat_shake(l: Lens, bpm: float, amount: float, lasts: float, punch: float, blur: float) -> float[] {
     beat = 60.0 / clamp(bpm, 40.0, 240.0)
-    long_ = beat * clamp(length, 10.0, 100.0) / 100.0
+    long_ = beat * clamp(lasts, 10.0, 100.0) / 100.0
     much = share(amount)
     into = l.into
     cover = _cover(l, 0.045 * much, 0.02 * much)
@@ -141,7 +164,7 @@ zoom_pulse(l: Lens, bpm: float, amount: float, blur: float) -> float[] {
         a, b, x, y = _mark(Pose { x: 0.0, y: 0.0, tilt: 0.0, zoom: 1.0 + much * math.exp(-5.0 * (t - math.floor(t / beat) * beat) / beat) }, l)
         for m in [a, b, x, y] { marks.push(m) }
     }
-    return marks
+    return _enough(marks, l)
 }
 
 prism_shake(l: Lens, amount: float, speed: float, split_: float) -> float[] {
