@@ -6,10 +6,10 @@
 // its own settings. The inspector, the file and the compositor read these; what each
 // does to a picture is in engine/grade.ae.
 
-exports ( INTENSITY, count, find, package_of, name_of, group_of, note_of, sort_of, is_filter, is_transition, is_effect, param_count, param_at, new_effect, value_of, value_text, choices_of )
+exports ( INTENSITY, count, find, package_of, name_of, group_of, note_of, sort_of, is_filter, is_transition, is_effect, param_count, param_at, new_effect, value_of, with_value, value_text, choices_of )
 
 import core.effect_table
-import core.effect_table (Setting, Sort)
+import core.effect_table (Setting, Sort, Knob)
 import core.model (Effect, Param, Track)
 import std.string
 
@@ -38,7 +38,7 @@ param_at(d: int, i: int) -> Setting { return effect_table.SETTINGS[effect_table.
 
 new_effect(id: int, d: int) -> Effect {
     Param[] ps = []
-    for (i = 0; i < param_count(d); i++) { r = param_at(d, i)  ps.push(Param { key: r.key, value: r.start }) }
+    for (i = 0; i < param_count(d); i++) { r = param_at(d, i)  if r.kind != Knob.Curve { ps.push(Param { key: r.key, value: r.start }) } }
     Track[] no_keys = []
     return Effect { id: id, package: package_of(d), on: true, params: ps, tracks: no_keys }
 }
@@ -46,6 +46,15 @@ new_effect(id: int, d: int) -> Effect {
 value_of(e: Effect, key: string) -> float {
     for v in e.params { if v.key == key { return v.value } }
     return 0.0
+}
+
+// The settings with that one so: changed, or one more.
+with_value(ps: Param[], key: string, v: float) -> Param[] {
+    Param[] out = []
+    there = false
+    for p in ps { if p.key == key { out.push(Param { key: key, value: v })  there = true } else { out.push(p) } }
+    if !there { out.push(Param { key: key, value: v }) }
+    return out
 }
 
 value_text(r: Setting, v: float) -> string {

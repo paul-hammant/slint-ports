@@ -24,6 +24,7 @@ import std.string
 import ui.editor
 import ui.editor (Editor)
 import ui.icons
+import ui.grading_panel
 import ui.keying
 import ui.numbers
 import ui.numbers (Number, shown, from_shown, percent, fine)
@@ -112,12 +113,7 @@ _box(r: ptr, ed: *Editor, x: float, name: string, label: string, v: float, n: Nu
         if phase == scene.DRAG_START { editor.begin_drag(ed)  return }
         if phase == scene.DRAG_END { editor.end_drag(ed)  return }
         call(set, from_shown(v * n.scale + by * n.step, n))
-    }, || {
-        editor.ask(ed, name, shown(v, n)) callback |s: string| {
-            to, bad = string.to_float(string.trim(s))
-            if bad != "" { editor.say(ed, "“${s}” is not a number") } else { editor.begin_drag(ed)  call(set, from_shown(to, n))  editor.end_drag(ed) }
-        }
-    })
+    }, || { editor.ask_number(ed, name, shown(v, n)) callback |to: float| { call(set, from_shown(to, n)) } })
 }
 const BOX_W: float = 78.0
 
@@ -432,7 +428,18 @@ _effect(_ctx: ptr, ed: *Editor, c: Clip, e: Effect) {
     switch_(r, w - 62.0, 8.0, e.on, "Use ${name}") callback { editor.run(ed, "Effect", |p: *Project| { return edits.toggle_effect(p, c.id, id) }) }
     icon_button(r, w - 26.0, 4.0, 26.0, 26.0, icons.TRASH, 13.0, false, true, "Remove ${name}") callback { editor.run(ed, "Remove effect", |p: *Project| { return edits.remove_effect(p, c.id, id) }) }
     if d < 0 { return }
-    for (i = 0; i < effects.param_count(d); i++) { _param(_ctx, ed, c, e, effects.param_at(d, i)) }
+    string[] wheels = []
+    string[] discs = []
+    string[] curves = []
+    string[] tabs = []
+    for (i = 0; i < effects.param_count(d); i++) {
+        q = effects.param_at(d, i)
+        if q.kind == Knob.Wheel { wheels.push(string.substring(q.key, 0, string.length(q.key) - 2))  discs.push(q.label) }
+        if q.kind == Knob.Curve { curves.push(q.key)  tabs.push(q.label) }
+        if q.kind != Knob.Wheel && q.kind != Knob.Part && q.kind != Knob.Curve { _param(_ctx, ed, c, e, q) }
+    }
+    if wheels.len > 0 { grading_panel.wheels(_ctx, ed, c, e, wheels, discs) }
+    if curves.len > 0 { grading_panel.curves(_ctx, ed, e, curves, tabs) }
     gap(_ctx, 6.0)
 }
 

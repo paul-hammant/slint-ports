@@ -19,7 +19,7 @@ exports (
     detach, set_volume, set_fade, set_cut_len, toggle_dissolve, add_transition, cut_for, change, drag_change, run_change, set_speed, add_effect, add_effect_or_layer,
     import_media, add_file, add_to_timeline, drop_media, drop_done, drop_at, add_title, add_shape, add_layer, remove_media,
     lane_flag, lane_size, add_lane, remove_lane, move_lane, new_timeline, show_timeline, rename_timeline, remove_timeline,
-    open_menu, close_menu, ask, ask_colour, answer, cancel_ask, pick, new_project, adopt, open_project, open_named, save_project, save_as, title, is_dirty, leave, before_leaving,
+    open_menu, close_menu, ask, ask_colour, ask_number, answer, cancel_ask, pick, new_project, adopt, open_project, open_named, save_project, save_as, title, is_dirty, leave, before_leaving,
     open_export, close_export, pick_export_path, export_frame, is_exporting, start_export, export_step, cancel_export, set_frame, set_rate, set_ground, source_of, peaks, card_of,
     HEAD_W, RULER_H, RATE, FRAME_COUNT, frame_size, frame_name, frame_note, RATE_COUNT, rate_of, rate_name
 )
@@ -100,6 +100,8 @@ struct Editor {
     page: Page
     filter: int          // 0 all media, then a MediaKind and one
     media: int           // the file chosen in the bin
+    channel: int         // the curve that is worked on
+    hues: Picture        // the disc of a colour wheel
     shelf: int           // the filters on show: 0 all, then a shelf of them
     tab: int             // the inspector's
     mask: int            // the mask being worked on, by its id
@@ -171,6 +173,7 @@ new_editor(p: @keep *Project, host: @keep Host, fonts: @keep Fonts, out: @keep O
     ed.export_mbps = 12.0
     ed.shown_mark = -1
     ed.shown = picture.new_picture(0, 0)
+    ed.hues = picture.new_picture(0, 0)
     ed.watchers = watchers.new_watchers()
     ed.menu = menu.new_menu()
     ed.asking = question.new_question()
@@ -812,6 +815,14 @@ close_menu(ed: *Editor) { menu.put_away(ed.menu)  changed(ed) }
 ask(ed: *Editor, what: string, text: string, done: @keep fn) { question.ask(ed.asking, what, text, done)  changed(ed) }
 
 // `done` is |hex: int|, told only of a colour.
+// A number typed for one that is shown, and `done` with it: |to: float| { }, one step.
+ask_number(ed: *Editor, what: string, was: string, done: @keep fn) {
+    ask(ed, what, was) callback |s: string| {
+        to, bad = string.to_float(string.trim(s))
+        if bad != "" { say(ed, "“${s}” is not a number") } else { begin_drag(ed)  call(done, to)  end_drag(ed) }
+    }
+}
+
 ask_colour(ed: *Editor, what: string, hex: int, done: @keep fn) {
     was = "ffffff"
     if hex >= 0 { was = paint.hex_text(hex) }

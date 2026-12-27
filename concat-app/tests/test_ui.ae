@@ -3,6 +3,8 @@
 import core.animate
 import core.demo
 import core.edits
+import core.curve
+import core.curve (Point)
 import core.document
 import core.effects
 import core.model
@@ -239,6 +241,59 @@ main() {
             editor.answer(ed, "ff8000")
             spec.assert_true(set_to(ed, 2, "colour") == 4286578943.0, "with nothing seen through it")
             spec.assert_eq(ed.doc.past.len, steps + 3, "three steps")
+        }
+        spec.it("has wheels pushed by their pucks and bent curves, each a step to undo") callback {
+            ed = with_clip(world())
+            s = side_of(ed)
+            c, _o = editor.one_selected(ed)
+            editor.add_effect(ed, c.id, "concat.color-wheels")
+            press(s, "Effects")
+            steps = ed.doc.past.len
+            drag_to(s, "Gain wheel", 900.0, 0.0)
+            spec.assert_true(set_to(ed, 0, "gain.x") == 1.0 && set_to(ed, 0, "gain.y") == 0.0, "to its rim and no further")
+            press_double(s, "Gain wheel")
+            spec.assert_true(set_to(ed, 0, "gain.x") == 0.0, "and back to the middle")
+            drag_to(s, "Lift master", 20.0, 0.0)
+            near(set_to(ed, 0, "lift.m"), 0.2, 0.0001, "its master up")
+            press_double(s, "Gamma master")
+            editor.answer(ed, "-7")
+            spec.assert_true(set_to(ed, 0, "gamma.m") == -1.0, "as low as it goes")
+            spec.assert_eq(ed.doc.past.len, steps + 4, "four steps")
+            press(s, "Key Lift")
+            d, _p = editor.one_selected(ed)
+            spec.assert_eq(d.effects[0].tracks.len, 3, "keyed as one, all three numbers")
+            press(s, "Key Lift")
+            e, _q = editor.one_selected(ed)
+            spec.assert_eq(e.effects[0].tracks.len, 0, "and off")
+        }
+        spec.it("puts points on a curve, moves them and takes them off") callback {
+            ed = with_clip(world())
+            s = side_of(ed)
+            c, _o = editor.one_selected(ed)
+            editor.add_effect(ed, c.id, "concat.curves")
+            press(s, "Effects")
+            steps = ed.doc.past.len
+            press(s, "Red curve")
+            drag_to(s, "Curve graph", 0.0, -40.0)
+            points = || { k, _one = editor.one_selected(ed)  return curve.stored(k.effects[0].params, "red") }
+            Point[] ps = call(points)
+            spec.assert_eq(ps.len, 3, "one more than its ends")
+            spec.assert_true(ps[2].x == 0.5 && ps[2].y > 0.6, "higher in the middle")
+            spec.assert_eq(ed.doc.past.len, steps + 1, "in a step")
+            was = ps[2].y
+            drag_to(s, "Curve point 2", 0.0, 30.0)
+            Point[] qs = call(points)
+            spec.assert_true(qs[2].x == 0.5 && qs[2].y < was - 0.05, "taken down, and not along")
+            drag_to(s, "Curve point 2", 0.0, -900.0)
+            Point[] rs = call(points)
+            spec.assert_eq(rs.len, 2, "off the square, gone")
+            editor.undo(ed)
+            press_double(s, "Curve point 2")
+            Point[] ts = call(points)
+            spec.assert_eq(ts.len, 2, "or by a double click")
+            spec.assert_true(!has_touch(s, "Curve point 2") && has_touch(s, "Curve point 1"), "nor drawn")
+            press(s, "Luma curve")
+            spec.assert_true(!has_touch(s, "Curve point 0"), "the others are as they were")
         }
         spec.it("lays a filter over the lanes, found on its shelf") callback {
             ed = with_clip(world())

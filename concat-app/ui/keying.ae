@@ -9,14 +9,14 @@
 exports (
     Marks, posed, inside, moves, set_number, drag_number, toggle_key, step_key, step_any, clear_row, clear_all, move_key, shape_key,
     jump, ruler_marks, move_marks, marks_of, rows_of, mask_rows, toggle_pane, show_pane, reset_place,
-    current_mask, pick_mask, add_mask, remove_mask, move_mask, reshape_mask, set_mode, flip_mask, drag_mask, mask_name
+    current_mask, pick_mask, add_mask, remove_mask, move_mask, reshape_mask, set_mode, flip_mask, drag_mask, mask_name, toggle_keys, drag_params
 )
 
 import core.animate
 import core.animate (Row, Owner)
 import core.edits
 import core.model
-import core.model (Project, Clip, Content, Key, Mask, MaskShape, MaskMode)
+import core.model (Project, Clip, Content, Key, Mask, MaskShape, MaskMode, Effect, Param)
 import engine.mask_frame
 import ui.editor
 import ui.editor (Editor)
@@ -70,6 +70,37 @@ step_key(ed: *Editor, r: Row, by: int) {
     i = animate.key_after(ks, _at(ed, c))
     if by < 0 { i = animate.key_before(ks, _at(ed, c)) }
     if i >= 0 { _go(ed, c, ks[i].at) }
+}
+
+// Several numbers that are keyed as one: a wheel's three.
+toggle_keys(ed: *Editor, rs: @keep Row[]) {
+    c, one = editor.one_selected(ed)
+    if !one || !inside(ed, c) { return }
+    long at = _at(ed, c)
+    if animate.key_at(animate.keys_of(c, rs[0]), at) >= 0 {
+        editor.run_change(ed, "Remove key", |k: Clip| { n = k  for r in rs { n = animate.take_key(n, r, at) }  return n })
+        return
+    }
+    editor.run_change(ed, "Add key", |k: Clip| {
+        n = k
+        for r in rs { n = animate.put_key(n, r, animate.ease_before(animate.keys_of(k, r), at, animate.worth(k, r, at))) }
+        return n
+    })
+}
+
+// The settings of that effect made over: `f` is |ps: Param[]| -> Param[].
+drag_params(ed: *Editor, label: string, effect: int, f: @keep fn) {
+    editor.drag_change(ed, label, |k: Clip| {
+        n = k
+        Effect[] es = []
+        for e in k.effects {
+            q = e
+            if e.id == effect { Param[] to = call(f, e.params)  q.params = to }
+            es.push(q)
+        }
+        n.effects = es
+        return n
+    })
 }
 
 // The same among every key the clip has.

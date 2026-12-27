@@ -22,6 +22,9 @@ keyframes, and a film at the end of it. It is a port of
 ![The Effects page, and an effect's settings](screenshots/effects.png)
 *A light leak over that, its settings at the right.*
 
+![Color wheels and curves in the inspector](screenshots/grading.png)
+*Dawn by its wheels, its shadows bluer and its lights warmer, and a curve over that.*
+
 ![The Transitions page, and a page curl in the preview](screenshots/transitions.png)
 *Night turned over like a page, to dawn.*
 

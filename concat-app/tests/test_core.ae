@@ -1,4 +1,5 @@
 // The document core: the rules, the edits, the history and the file.
+import core.curve
 import core.document
 import core.edits
 import core.effects
@@ -256,6 +257,20 @@ main() {
             spec.assert_err_contains(e2, "later edition", "edition 2")
             _c, e3 = project_file.from_text("{\"concat-project\":1}")
             spec.assert_err_contains(e3, "damaged", "no timeline")
+        }
+        spec.it("keeps the points of a curve") callback {
+            p, v, _t = cut()
+            edits.add_effect(p, v, "concat.curves")
+            edits.change_clips(p, one(v), |c: Clip| { k = c  n = k.effects.len - 1  k.effects[n].params = curve.put(k.effects[n].params, "blue", -1, 0.25, 0.75)  return k })
+            text = project_file.to_text(p)
+            q, err = project_file.from_text(text)
+            spec.assert_ok(err, "read")
+            spec.assert_str_eq_diff(project_file.to_text(q), text, "the same")
+            spec.assert_str_eq(project_file.left_out(text), "", "with nothing left out")
+            c = clip(q, v)
+            b = curve.bend(c.effects[c.effects.len - 1].params, "blue")
+            spec.assert_true(b.xs.len == 3 && curve.at(b, 0.25) == 0.75 && curve.at(b, 1.5) == 1.5, "through its points, and on past white")
+            for (i = 0; i < 20; i++) { spec.assert_true(curve.at(b, i / 20.0) < curve.at(b, (i + 1) / 20.0), "always climbing") }
         }
         spec.it("puts a transition that lies over a cut on that cut") callback {
             p, v, _t = cut()

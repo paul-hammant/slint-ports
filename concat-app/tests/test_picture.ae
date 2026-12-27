@@ -3,7 +3,7 @@
 import core.edits
 import core.effects
 import core.model
-import core.model (Blend, Crop, Project, Media, MediaKind, Content, ShapeKind, Clip, Effect)
+import core.model (Param, Blend, Crop, Project, Media, MediaKind, Content, ShapeKind, Clip, Effect)
 import engine.compose
 import engine.compose (Fonts)
 import engine.cuts
@@ -14,6 +14,7 @@ import engine.light
 import engine.mask
 import engine.picture
 import engine.picture (Picture)
+import engine.sums (encoded, decoded)
 import std.fs
 import std.math
 import std.spec
@@ -36,11 +37,16 @@ probed(d: int, from: string, over: string) -> Effect {
     for (i = 0; i < e.params.len; i++) {
         r = effects.param_at(d, i)
         // How much there is of a filter is no part of where it starts.
-        if r.key != effects.INTENSITY {
+        // A puck stays in the middle of its wheel.
+        if r.key != effects.INTENSITY && !(string.ends_with(r.key, ".x") == 1 || string.ends_with(r.key, ".y") == 1) {
             if from == "min" { e.params[i].value = r.lo }
             if from == "max" { e.params[i].value = r.hi }
         }
         for one in pieces(over, " ") { if string.starts_with(one, "${r.key}=") == 1 { e.params[i].value = num(string.replace_all(one, "${r.key}=", "")) } }
+    }
+    for one in pieces(over, " ") {
+        kv = pieces(one, "=")
+        if kv.len == 2 && string.contains(kv[0], ".") == 1 && effects.value_of(e, kv[0]) == 0.0 { e.params.push(Param { key: kv[0], value: num(kv[1]) }) }
     }
     return e
 }
@@ -298,10 +304,10 @@ main() {
         spec.it("over a picture come to what they come to on a colour") callback {
             p = flat(8, 8, 0x808080)
             grade.apply(p, with("concat.exposure", "stops", 1.0), 1.0, 0.0, 0.0)
-            near(red(p, 4, 4) / 255.0, grade.to_display(grade.to_light(128.0 / 255.0) * 2.0), 0.004, "a stop up")
+            near(red(p, 4, 4) / 255.0, encoded(decoded(128.0 / 255.0) * 2.0), 0.004, "a stop up")
             grade.apply(p, with("concat.pixelate", "size", 4.0), 1.0, 0.0, 0.0)
             grade.apply(p, with("concat.gaussian-blur", "radius", 3.0), 1.0, 0.0, 0.0)
-            near(red(p, 4, 4) / 255.0, grade.to_display(grade.to_light(128.0 / 255.0) * 2.0), 0.004, "flat through a blur and blocks")
+            near(red(p, 4, 4) / 255.0, encoded(decoded(128.0 / 255.0) * 2.0), 0.004, "flat through a blur and blocks")
         }
     }
     spec.describe(fw, "a frame") {

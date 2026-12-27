@@ -14,6 +14,8 @@ exports ( to_text, from_text, left_out, save, EXTENSION )
 import core.model
 import core.model (Blend, Crop, Project, Media, MediaKind, Content, ShapeKind, Align, Clip, Lane, Timeline, Title, Shape, Effect, Param, Key, Track, Mask, MaskShape, MaskMode)
 import core.animate
+import core.curve
+import core.effect_table (Knob)
 import core.effects
 import scenekit.paint
 import std.fs
@@ -445,6 +447,15 @@ _read_effect(e: ptr, shift: long) -> (Effect, bool) {
             k.tracks = _read_keys(ps, k.params[n].key, shift, k.tracks)
         }
     }
+    if ps != null {
+        for (i = 0; i < effects.param_count(d); i++) {
+            r = effects.param_at(d, i)
+            if r.kind != Knob.Curve { continue }
+            for (n = 0; n < curve.MOST; n++) {
+                for axis in ["x", "y"] { key = "${r.key}.${n}.${axis}"  if _get(ps, key) != null { k.params.push(Param { key: key, value: _float(ps, key, 0.0) }) } }
+            }
+        }
+    }
     return k, true
 }
 
@@ -706,7 +717,7 @@ _strangers(o: ptr, known: string, out: string) -> string {
 _params_of(package: string) -> string {
     d = effects.find(package)
     out = ""
-    if d >= 0 { for (i = 0; i < effects.param_count(d); i++) { r = effects.param_at(d, i)  out = "${out} ${r.key} " } }
+    if d >= 0 { for (i = 0; i < effects.param_count(d); i++) { r = effects.param_at(d, i)  out = "${out} ${r.key} "  if r.kind == Knob.Curve { for (n = 0; n < curve.MOST; n++) { out = "${out} ${r.key}.${n}.x  ${r.key}.${n}.y " } } } }
     return out
 }
 
