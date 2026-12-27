@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// camera.ae: the effects that shake the camera: where it is at each of the moments a
+// frame is open for is worked out once, and the frame is the mean of what it saw.
+// Each is one of the original's shaders.
+
+exports ( shake, impact, beat_shake, zoom_pulse, prism_shake, seen, split )
+
+import engine.lens (Lens, Dot, dot, light_at)
+import engine.noise (hash)
+import engine.sums (clamp, share, pick, lerp, quintic, fold, gather, gathered, nothing)
+import std.math
+
+const TURN: float = 6.28318531
+const TAPS: int = 9
+
+// Where the camera is: its shift, in heights of the picture, its tilt and its zoom.
+struct Pose { x: float  y: float  tilt: float  zoom: float }
+
+// What `seen` wants of a pose: how it turns a point back, and by how much it moves it.
+_mark(at: Pose, l: Lens) -> (float, float, float, float) { return math.cos(at.tilt) / at.zoom, math.sin(at.tilt) / at.zoom, at.x * l.h, at.y * l.h }
+
+// Those of a frame open `blur` of a 24th of a second, by the camera's place at a time.
+_open(l: Lens, blur: float, at: fn) -> float[] {
+    float[] marks = []
+    open = share(blur) / 24.0
+    n = TAPS
+    if open <= 0.0 { n = 1 }
+    for (k = 0; k < n; k++) {
+        after_ = 0.0
+        if n > 1 { after_ = (k / 8.0 - 0.5) * open }
+        Pose q = call(at, after_)
+        a, b, x, y = _mark(q, l)
+        for m in [a, b, x, y] { marks.push(m) }
+    }
+    return marks
+}
+
+_through(l: Lens, u: float, v: float, i: int) -> Dot {
+    x = (u - 0.5) * l.w - l.marks[i + 2]
+    y = (v - 0.5) * l.h - l.marks[i + 3]
+    c = l.marks[i]
+    s = l.marks[i + 1]
+    return light_at(l, fold((c * x + s * y) / l.w + 0.5), fold((c * y - s * x) / l.h + 0.5))
+}
+seen(l: Lens, u: float, v: float) -> Dot {
+    n = l.marks.len / 4
+    if n == 1 { return _through(l, u, v, 0) }
+    sum = nothing()
+    for (k = 0; k < n; k++) { sum = gather(sum, _through(l, u, v, k * 4), 1.0) }
+    return gathered(sum, n * 1.0)
+}
+// Red, green and blue each by a camera of its own.
+split(l: Lens, u: float, v: float) -> Dot {
+    g = _through(l, u, v, 4)
+    return dot(_through(l, u, v, 0).r, g.g, _through(l, u, v, 8).b, g.a)
+}
+
+// The zoom at which no edge shows, however far it moves and tilts.
+_cover(l: Lens, reach: float, tilt: float) -> float {
+    return (math.cos(tilt) + math.sin(tilt) * math.max_float(l.w / l.h, l.h / l.w)) * (1.0 + 2.0 * reach)
+}
+// Smooth and random, from -1 to 1.
+_wobble(t: float, seed: float) -> float {
+    i = math.floor(t)
+    return lerp(hash(i, seed, 5.0), hash(i + 1.0, seed, 5.0), quintic(t - i)) * 2.0 - 1.0
+}
+
+shake(l: Lens, style: float, amount: float, speed: float, rotation: float, blur: float) -> float[] {
+    way = pick(style, 2.0)
+    sx = 0.016
+    sy = 0.014
+    sz = 1.4
+    if way == 1 { sx = 0.008  sy = 0.006  sz = 14.0 }
+    if way == 2 { sx = 0.035  sy = 0.022  sz = 7.0 }
+    much = share(amount) * 2.0
+    reach = sx * much
+    tilt = sy * much * share(rotation) * 2.0
+    rate = sz * math.pow(2.0, share(speed) * 4.0 - 2.0)
+    now = l.time
+    cover = _cover(l, reach, tilt)
+    return _open(l, blur) callback |after_: float| {
+        t = (now + after_) * rate
+        return Pose { x: (_wobble(t, 1.0) * 0.75 + _wobble(t * 2.3, 2.0) * 0.25) * reach, y: (_wobble(t, 3.0) * 0.75 + _wobble(t * 2.3, 4.0) * 0.25) * reach,
+            tilt: (_wobble(t * 0.8, 5.0) * 0.8 + _wobble(t * 1.9, 6.0) * 0.2) * tilt, zoom: cover }
+    }
+}
+
+impact(l: Lens, amount: float, length: float, punch: float, direction: float, blur: float) -> float[] {
+    much = share(amount)
+    long_ = clamp(length, 0.1, 2.0)
+    a = hash(0.0, 7.0, 3.0) * TURN
+    dx = math.cos(a)
+    dy = math.sin(a)
+    way = pick(direction, 2.0)
+    if way == 1 { if dx >= 0.0 { dx = 1.0 } else { dx = -1.0 }  dy = 0.0 }
+    if way == 2 { if dy >= 0.0 { dy = 1.0 } else { dy = -1.0 }  dx = 0.0 }
+    lean = 1.0
+    if hash(0.0, 9.0, 3.0) > 0.5 { lean = -1.0 }
+    into = l.into
+    cover = _cover(l, 0.06 * much, 0.03 * much)
+    kick = 0.25 * share(punch)
+    return _open(l, blur) callback |after_: float| {
+        t = math.max_float(into + after_, 0.0) / long_
+        decay = math.exp(-3.0 * t)
+        off = 0.06 * much * decay * math.cos(TURN * 6.6 * t)
+        return Pose { x: dx * off, y: dy * off, tilt: 0.03 * much * decay * math.sin(TURN * 4.8 * t) * lean, zoom: (1.0 + kick * math.exp(-4.0 * t)) * cover }
+    }
+}
+
+beat_shake(l: Lens, bpm: float, amount: float, length: float, punch: float, blur: float) -> float[] {
+    beat = 60.0 / clamp(bpm, 40.0, 240.0)
+    long_ = beat * clamp(length, 10.0, 100.0) / 100.0
+    much = share(amount)
+    into = l.into
+    cover = _cover(l, 0.045 * much, 0.02 * much)
+    kick = 0.2 * share(punch)
+    return _open(l, blur) callback |after_: float| {
+        t = math.max_float(into + after_, 0.0)
+        n = math.floor(t / beat)
+        since = (t - n * beat) / long_
+        by = much * math.exp(-3.0 * since) * math.cos(TURN * 4.0 * since)
+        a = hash(n, 11.0, 3.0) * TURN
+        lean = 1.0
+        if hash(n, 13.0, 3.0) > 0.5 { lean = -1.0 }
+        return Pose { x: math.cos(a) * 0.045 * by, y: math.sin(a) * 0.045 * by, tilt: 0.02 * by * lean, zoom: (1.0 + kick * math.exp(-4.0 * since)) * cover }
+    }
+}
+
+// Closer at each beat and back, its frame open for as much of the beat before.
+zoom_pulse(l: Lens, bpm: float, amount: float, blur: float) -> float[] {
+    beat = 60.0 / clamp(bpm, 40.0, 240.0)
+    much = 0.2 * share(amount)
+    into = math.max_float(l.into, 0.0)
+    float[] marks = []
+    open = beat * 0.25 * share(blur)
+    for (k = 0; k < TAPS; k++) {
+        t = math.max_float(into - open * k / 8.0, 0.0)
+        a, b, x, y = _mark(Pose { x: 0.0, y: 0.0, tilt: 0.0, zoom: 1.0 + much * math.exp(-5.0 * (t - math.floor(t / beat) * beat) / beat) }, l)
+        for m in [a, b, x, y] { marks.push(m) }
+    }
+    return marks
+}
+
+prism_shake(l: Lens, amount: float, speed: float, split_: float) -> float[] {
+    much = share(amount) * 2.0
+    apart = 0.022 * much * share(split_)
+    t = l.time * 12.0 * math.pow(2.0, share(speed) * 4.0 - 2.0)
+    x = _wobble(t, 1.0) * 0.008 * much
+    y = _wobble(t, 2.0) * 0.008 * much
+    cover = _cover(l, 0.008 * much + apart, 0.0)
+    float[] marks = []
+    for (k = 0; k < 3; k++) {
+        px = x
+        py = y
+        if k == 0 { px = x + _wobble(t, 3.0) * apart  py = y + _wobble(t, 4.0) * apart }
+        if k == 2 { px = x + _wobble(t, 5.0) * apart  py = y + _wobble(t, 6.0) * apart }
+        a, b, mx, my = _mark(Pose { x: px, y: py, tilt: 0.0, zoom: cover }, l)
+        for m in [a, b, mx, my] { marks.push(m) }
+    }
+    return marks
+}

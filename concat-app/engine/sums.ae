@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// sums.ae: the small sums that the effects and the transitions are all made of.
+
+exports ( PI, clamp, share, pick, lerp, fract, length, ease, quintic, encoded, decoded, fold, times, gather, gathered, nothing )
+
+import engine.lens (Dot, dot)
+import std.math
+
+const PI: float = 3.14159265358979
+
+clamp(v: float, lo: float, hi: float) -> float { if v < lo { return lo } if v > hi { return hi } return v }
+// A setting of 0 to 100 as 0 to 1; and one that is a choice as its number, to `most`.
+share(v: float) -> float { return clamp(v, 0.0, 100.0) / 100.0 }
+pick(v: float, most: float) -> int { return math.floor(clamp(v, 0.0, most) + 0.5) as int }
+lerp(a: float, b: float, t: float) -> float { return a + (b - a) * t }
+fract(v: float) -> float { return v - math.floor(v) }
+length(x: float, y: float) -> float { return math.sqrt(x * x + y * y) }
+ease(v: float) -> float { q = clamp(v, 0.0, 1.0)  return q * q * (3.0 - 2.0 * q) }
+quintic(f: float) -> float { return f * f * f * (f * (f * 6.0 - 15.0) + 10.0) }
+
+// A level of light as a screen has it, and back. One below black keeps its sign.
+encoded(v: float) -> float { if v < 0.0 { return -math.pow(-v, 1.0 / 2.4) } return math.pow(v, 1.0 / 2.4) }
+decoded(v: float) -> float { if v < 0.0 { return -math.pow(-v, 2.4) } return math.pow(v, 2.4) }
+
+// Past an edge the picture goes on as its own reflection.
+fold(v: float) -> float { return clamp(math.abs_float(v - 2.0 * math.floor(v * 0.5 + 0.5)), 0.0, 1.0) }
+
+times(d: Dot, k: float) -> Dot { return dot(d.r * k, d.g * k, d.b * k, d.a) }
+
+// Several colours summed, each as strong as it is opaque and `w` of it, and their mean.
+nothing() -> Dot { return dot(0.0, 0.0, 0.0, 0.0) }
+gather(sum: Dot, c: Dot, w: float) -> Dot { k = c.a * w  return dot(sum.r + c.r * k, sum.g + c.g * k, sum.b + c.b * k, sum.a + k) }
+gathered(sum: Dot, weight: float) -> Dot { k = math.max_float(sum.a, 0.000001)  return dot(sum.r / k, sum.g / k, sum.b / k, sum.a / weight) }

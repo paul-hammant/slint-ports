@@ -17,7 +17,7 @@ Back to [the README](README.md).
   what is under it. Light is what is mixed, at a gamma of 2.4, as the original mixes it.
 - Masks on video and stills: six shapes, stacked by adding, subtracting and
   intersecting, with feather and expansion, held by grips in the preview.
-- 29 of the original's 47 effects and 56 of its 57 filters, checked against all of its
+- 36 of the original's 47 effects and 56 of its 57 filters, checked against all of its
   own reference values for them. A filter goes on a layer over the lanes, as much of it
   as you like; its card shows it on a small view drawn here, where the original has
   photographs.
@@ -29,11 +29,11 @@ Back to [the README](README.md).
 
 ## Not ported
 
-Speed curves, masks an effect is held to, mask tracking, chroma key; the other 18
-effects (blurs, glows, shakes, wheels and curves among them), the filter Adjust, LUTs
-and custom effects; captions, speech, voices, transcripts and every AI feature;
-voiceover recording; stickers, templates and nested timelines; the audio page, pitch and
-loudness; HDR; the GPU renderer; movable panels, themes, languages and accounts.
+Speed curves, masks an effect is held to, mask tracking, chroma key; the other 11
+effects (blurs, glows, wheels and curves), the filter Adjust, LUTs and custom effects;
+captions, speech, voices, transcripts and every AI feature; voiceover recording;
+stickers, templates and nested timelines; the audio page, pitch and loudness; HDR; the
+GPU renderer; movable panels, themes, languages and accounts.
 
 Pictures are composed on the CPU and decoded on the window's thread: 1080p previews
 well at half size, and 4K sources or many layers will drop frames. Importing reads a
