@@ -1,10 +1,10 @@
-/* vgcore/gl_win32.c — the OpenGL functions vgcore/gl.ae calls that Windows
+/* ae2d/gl_win32.c — the OpenGL functions ae2d/gl.ae calls that Windows
  * does not export.
  *
  * opengl32.dll is OpenGL 1.1. Everything newer belongs to the driver and is
  * asked for by name, with a context current, through wglGetProcAddress. Each
  * function here asks the first time it is called and keeps the answer; one
- * the driver does not have does nothing and returns 0, and vgcore.gl then
+ * the driver does not have does nothing and returns 0, and ae2d.gl then
  * reports that its program was not made (gl_ok).
  *
  * Nothing of the toolkit and nothing of vg. */
@@ -70,5 +70,5 @@ VFN(glVertexAttribPointer, (GLuint index, GLint size, GLenum kind, GLboolean nor
 VFN(glVertexAttribDivisor, (GLuint index, GLuint divisor), (index, divisor))
 VFN(glDrawArraysInstanced, (GLenum mode, GLint first, GLsizei count, GLsizei instances), (mode, first, count, instances))
 #else
-typedef int vgcore_gl_win32_is_for_windows;
+typedef int ae2d_gl_win32_is_for_windows;
 #endif

@@ -1,9 +1,9 @@
-// vgcore/gpu.ae — a scene's records as what a GPU draws.
+// ae2d/gpu.ae — a scene's records as what a GPU draws.
 //
-// A third consumer of vgcore.scene, beside vgcore.draw (pixels on the CPU)
-// and vgcore.batch. It owns no GPU: it turns a scene into instances, one
+// A third consumer of ae2d.scene, beside ae2d.draw (pixels on the CPU)
+// and ae2d.batch. It owns no GPU: it turns a scene into instances, one
 // quad each, and tells a DEVICE what to do with them through nine
-// operations. vgcore.gl is that device on OpenGL; vgcore.gpusoft is it in
+// operations. ae2d.gl is that device on OpenGL; ae2d.gpusoft is it in
 // plain memory, for a machine with no GPU and as the statement of what the
 // shader must work out. A Vulkan or a Metal device is those nine again.
 //
@@ -34,7 +34,7 @@
 //
 // WHERE TILES COME FROM
 //
-// vgcore.draw, the CPU consumer, draws one item by itself (draw_tile) and
+// ae2d.draw, the CPU consumer, draws one item by itself (draw_tile) and
 // that is uploaded to one of two atlases. So a path, a stroke, a run of
 // glyphs, a gradient and a picture are on the GPU what they are on the
 // CPU, to the byte, and the GPU composites them. A tile is kept by what it
@@ -47,16 +47,16 @@
 // Every mode is one program and both atlases are always bound, so a run of
 // items is one call whatever kinds are in it, in the scene's own sequence.
 // A call ends only where the target changes: a layer's start and end, and
-// a blurred backdrop. (vgcore.batch's sorting is for a device that has a
+// a blurred backdrop. (ae2d.batch's sorting is for a device that has a
 // pipeline a kind; this one does not need it.)
 //
 // EFFECTIVE, NOT REQUESTED
 //
-//   What vgcore.draw cannot draw as asked this cannot either, and counts
+//   What ae2d.draw cannot draw as asked this cannot either, and counts
 //   (gpu_skipped): they are the same tiles.
 //   A rounded rectangle, a disc and a ring in the shader have their edge
 //   from the distance to it, where the CPU fills a polygon: the pixels on
-//   a curved edge differ by a few levels in 255 (vgcore/test/test_gpu.ae
+//   a curved edge differ by a few levels in 255 (tests/test_gpu.ae
 //   says how many). Under a transform that is not a turn and one scale
 //   they are tiles, as the CPU draws them.
 //   A blurred backdrop is read back from the device, blurred on the CPU
@@ -82,11 +82,11 @@ import std.mem
 import std.math
 import std.floatarr
 import std.intmap
-import vgcore.scene
-import vgcore.draw
-import vgcore.damage
-import vgcore.surface
-import vgcore.pixmap
+import ae2d.scene
+import ae2d.draw
+import ae2d.damage
+import ae2d.surface
+import ae2d.pixmap
 
 extern malloc(size: int) -> ptr
 extern free(p: ptr)
@@ -124,7 +124,7 @@ const MODE_COLOUR: int = 4
 const MODE_LAYER: int = 5
 
 // (where each field starts, in floats: gpu_layout is what says so, and
-// vgcore/test/test_gpu.ae holds these to it)
+// tests/test_gpu.ae holds these to it)
 const K_BOX: int = 0
 const K_SHAPE: int = 4
 const K_HOW: int = 8
@@ -181,7 +181,7 @@ struct Gpu {
     h: int
     dev: ptr         // the device's closure
     own: ptr        //   and what it is given first
-    td: ptr          // vgcore.draw: what tiles are drawn with
+    td: ptr          // ae2d.draw: what tiles are drawn with
     inst: ptr        // instances not yet drawn
     n: int
     cap: int
@@ -289,7 +289,7 @@ gpu_forget(p: ptr) {
     g.lost = 1
 }
 
-// The vgcore.draw that tiles are drawn with: give it the glyph outlines
+// The ae2d.draw that tiles are drawn with: give it the glyph outlines
 // (draw.draw_glyph_source) the scene's faces need.
 gpu_drawer(p: ptr) -> ptr { g = p as *Gpu; return g.td }
 
@@ -942,7 +942,7 @@ _clip_tile(g: *Gpu, s: ptr, c: int) -> int {
 // ─── the blurred backdrop ────────────────────────────────────────
 
 // What is drawn so far, every open layer on it, read back, blurred as
-// vgcore.draw blurs it, and uploaded as a tile of colour.
+// ae2d.draw blurs it, and uploaded as a tile of colour.
 _take(g: *Gpu, s: ptr, i: int) {
     g.glass = -1
     _flush(g)

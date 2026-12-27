@@ -1,32 +1,93 @@
-# vgcore
+# ae2d
 
-The part of vg that stands by itself. Plain functions over buffers the caller
-owns; nothing of the toolkit (`ui`, any `aether_ui_` name) and nothing of
-vg's scene, grammar or backends. `ci.sh` fails if that stops being true, and
-runs `vgcore/test/` with nothing linked but Aether's own library.
+2D vector pictures for Aether, held as data and drawn two ways: on the CPU
+to pixels, or composited by a GPU, to the same picture byte for byte.
 
-It is here, inside aether-ui, because vg is its first and so far only user.
-Whether anything else takes it up, and where it then lives, is not decided
-here.
+It is a package of its own so that a UI toolkit and a 3D engine can both use
+it and neither has to depend on the other. aether-ui's AeVG builds its scenes
+and draws them with it; an engine draws the same scenes over its own frame.
+Plain functions over buffers the caller owns, and nothing imported but
+Aether's standard library. `ae2d.gl` alone calls out, to the OpenGL the host
+has current.
+
+It began as `vgcore/` inside aether-ui and was moved here, with its history,
+on 2026-12-26.
+
+## Using it
+
+    ae add github.com/aether-lang-dev/ae2d
+
+or a checkout patched in (a git submodule under `deps/`, with `[patch]` in
+`aether.toml`), then:
+
+```aether
+import ae2d.scene
+import ae2d.draw
+
+s = scene.scene_new(800, 600, 1.0)
+red = scene.scene_paint_solid(s, 255.0, 0.0, 0.0, 1.0)
+r = scene.scene_rect(s, 40.0, 40.0, 120.0, 80.0, 8.0, 8.0, red)
+scene.scene_settle(s)
+// ae2d.draw fills a premultiplied RGBA8 buffer of yours from it, whole or
+// only where the scene says it changed; ae2d.gpu gives a GPU its instances.
+```
+
+`ae2d/scene.ae`'s header is the description of the format and is meant to be
+read in place of a design document. `ae2d/gpu.ae`'s is the same for the GPU
+consumer and the nine operations it asks of a device.
+
+## What holds it to account
+
+`./ci.sh`: ae2d names no toolkit and no engine; every `tests/test_*.ae` runs
+linked with nothing but libaether; `ae2d.gl` is run on this machine's OpenGL
+with no window and held to the device in memory and to the CPU's pictures.
+aether-ui's own suite holds the CPU consumer to its rasteriser byte for byte
+on its reference scenes.
+
+## A picture from somewhere else
+
+ae2d has no SVG reader and wants none. A picture made with a toolkit's loader
+is baked into Aether source that imports only `ae2d.scene`
+(`ae2d.scenecode`), and that source is built into the program:
+
+    svg_bake badge.svg badge badge.ae 512        # aether-ui's apps/svg_bake
+
+```aether
+import badge
+under = scene.scene_xf(s, 0, 0.5, 0.0, 0.0, 0.5, 100.0, 40.0)
+badge.badge(s, under)                 // half the size, at (100, 40)
+```
+
+`tests/gpl/tiger.ae` is the Ghostscript tiger made that way, 305 records,
+drawn by `tests/test_tiger.ae`. It is GPL test data, apart from the package:
+see `tests/gpl/NOTICE.md`.
+
+## What is not settled
+
+The record format is a proposal that has been built and measured, not a
+promise: see "NOT HERE YET" in `ae2d/scene.ae`. Until it is declared stable,
+pin a commit.
+
+## The modules
 
 | module | what it does | used by |
 |---|---|---|
-| `vgcore.cover` | Each pixel's exact covered area under the nonzero or the even-odd rule, from an outline's lines. A port of font-zy's rasteriser (MIT, `THIRD_PARTY_LICENSES.md`). | `vg.backend.pixels`: every fill, every glyph mask |
-| `vgcore.flatten` | How many chords a quadratic or a cubic needs to stay within a tolerance at the size it is drawn. | `vg.grammar.flatpath` (both backends), glyph curves in `vg.backend.pixels` |
-| `vgcore.masks` | Coverage masks kept under a number the caller makes up, in two generations within a budget. | `vg.backend.pixels`: glyphs by face, size and quarter pixel |
-| `vgcore.outline` | The lines of a shape: polygons, discs, a polyline's fill and its stroke (a quad a segment, a wedge a joint, butt, round and square caps, miter, round and bevel joints), all wound one way. | `vg.backend.pixels`: every shape's edges |
-| `vgcore.paint` | One colour, or a gradient along a line or out from a point (an ellipse, turned, with a focal point; pad, reflect, repeat), laid a row of coverage at a time onto a buffer or into a clip. | `vg.backend.pixels`: every fill |
-| `vgcore.surface` | Premultiplied RGBA8 buffers of the caller's: source-over, a layer over what is under it, the straight copy, a picture pixel for pixel or scaled (nearest, or the four texels about). | `vg.backend.pixels`: its frame, groups, images |
-| `vgcore.damage` | Which rectangle of a picture a new frame changes: each drawing step's number (a hash of all it depends on) and box, held against the frame before. | `vg.backend.pixels`: `pixels_damage_begin` |
-| `vgcore.blur` | A Gaussian blur of an RGBA8 buffer, two passes. | shadows and filters (`vg/raster/render_as_raster.ae`) |
-| `vgcore.pixmap` | The blurred picture behind a shape, and a picture with another's alpha. | both backends: `backdrop_blur`, `image_mask` |
-| `vgcore.scene` | A picture as records: what to draw, held as flat arrays that any number of consumers read. See below. | `vg.backend.records`; the consumers here |
-| `vgcore.draw` | A scene's records as pixels on the CPU, whole or only where the scene says it changed. | `vg.backend.records` |
-| `vgcore.batch` | A scene's items in the sequence and the runs a GPU draws them in, and rectangles and discs as instance records. | nothing: for a device with a pipeline a kind, which `vgcore.gpu`'s is not |
-| `vgcore.gpu` | A scene's records as what a GPU draws: instances, one quad each, tiles in two atlases, and nine operations asked of a device. Owns no GPU. See below. | `examples/gpuscene_demo` |
-| `vgcore.gpusoft` | That device in plain memory: for a machine with no GPU, and the statement of what a shader must work out. | tests |
-| `vgcore.gl` | That device on OpenGL 3.3 core or ES 3.0, in a context the host has current. `gl_win32.c` is the functions Windows' own OpenGL lacks. | `examples/gpuscene_demo`, in a `gpuview` |
-| `vgcore.scenedump` | A scene as text, a line an item. | tests |
+| `ae2d.cover` | Each pixel's exact covered area under the nonzero or the even-odd rule, from an outline's lines. A port of font-zy's rasteriser (MIT, `THIRD_PARTY_LICENSES.md`). | `vg.backend.pixels`: every fill, every glyph mask |
+| `ae2d.flatten` | How many chords a quadratic or a cubic needs to stay within a tolerance at the size it is drawn. | `vg.grammar.flatpath` (both backends), glyph curves in `vg.backend.pixels` |
+| `ae2d.masks` | Coverage masks kept under a number the caller makes up, in two generations within a budget. | `vg.backend.pixels`: glyphs by face, size and quarter pixel |
+| `ae2d.outline` | The lines of a shape: polygons, discs, a polyline's fill and its stroke (a quad a segment, a wedge a joint, butt, round and square caps, miter, round and bevel joints), all wound one way. | `vg.backend.pixels`: every shape's edges |
+| `ae2d.paint` | One colour, or a gradient along a line or out from a point (an ellipse, turned, with a focal point; pad, reflect, repeat), laid a row of coverage at a time onto a buffer or into a clip. | `vg.backend.pixels`: every fill |
+| `ae2d.surface` | Premultiplied RGBA8 buffers of the caller's: source-over, a layer over what is under it, the straight copy, a picture pixel for pixel or scaled (nearest, or the four texels about). | `vg.backend.pixels`: its frame, groups, images |
+| `ae2d.damage` | Which rectangle of a picture a new frame changes: each drawing step's number (a hash of all it depends on) and box, held against the frame before. | `vg.backend.pixels`: `pixels_damage_begin` |
+| `ae2d.blur` | A Gaussian blur of an RGBA8 buffer, two passes. | shadows and filters (`vg/raster/render_as_raster.ae`) |
+| `ae2d.pixmap` | The blurred picture behind a shape, and a picture with another's alpha. | both backends: `backdrop_blur`, `image_mask` |
+| `ae2d.scene` | A picture as records: what to draw, held as flat arrays that any number of consumers read. See below. | `vg.backend.records`; the consumers here |
+| `ae2d.draw` | A scene's records as pixels on the CPU, whole or only where the scene says it changed. | `vg.backend.records` |
+| `ae2d.batch` | A scene's items in the sequence and the runs a GPU draws them in, and rectangles and discs as instance records. | nothing: for a device with a pipeline a kind, which `ae2d.gpu`'s is not |
+| `ae2d.gpu` | A scene's records as what a GPU draws: instances, one quad each, tiles in two atlases, and nine operations asked of a device. Owns no GPU. See below. | `examples/gpuscene_demo` |
+| `ae2d.gpusoft` | That device in plain memory: for a machine with no GPU, and the statement of what a shader must work out. | tests |
+| `ae2d.gl` | That device on OpenGL 3.3 core or ES 3.0, in a context the host has current. `gl_win32.c` is the functions Windows' own OpenGL lacks. | `examples/gpuscene_demo`, in a `gpuview` |
+| `ae2d.scenedump` | A scene as text, a line an item. | tests |
 
 ## The scene: one format, several consumers
 
@@ -40,7 +101,7 @@ its kind, the caller's id, and indexes into four side tables: transforms
 (each with a parent), paints, clips (each inside a parent clip) and
 resources (pictures and font faces, the only pointers). Geometry is numbers
 in one pool, in the item's own units. Each item's box in device pixels and
-its *order* are worked out by the scene. `vgcore/scene.ae`'s header is the
+its *order* are worked out by the scene. `ae2d/scene.ae`'s header is the
 whole description; it is meant to be read in place of a design document.
 
 **What was chosen, and what it costs.**
@@ -87,7 +148,7 @@ use any of this.
 
 ## The GPU consumer
 
-`vgcore.gpu` reads the same records and draws them on a GPU, by way of a
+`ae2d.gpu` reads the same records and draws them on a GPU, by way of a
 *device* it is given. It is in three files so that the next device is a
 small one:
 
@@ -128,7 +189,7 @@ disagree about what an instance is.
 | `COLOUR` | A tile of colour: gradients, pictures, a blurred backdrop. | The same. |
 | `LAYER` | A layer's own picture at its opacity. | Its items. |
 
-Tiles are drawn by `vgcore.draw` (`draw_tile`: one item, by itself), so what
+Tiles are drawn by `ae2d.draw` (`draw_tile`: one item, by itself), so what
 comes from a tile is on the GPU what it is on the CPU. They are kept by what
 they are a picture of. One program draws every mode, so a run of items is
 one draw call whatever kinds are in it; a call ends only at a layer's start
@@ -181,29 +242,29 @@ there says so.
 
 ## What holds it to account
 
-- `vgcore/test/test_cover.ae`: areas worked out by hand (half-pixel edges,
+- `tests/test_cover.ae`: areas worked out by hand (half-pixel edges,
   either winding, holes, overlaps, outlines larger than the patch).
-- `vgcore/test/test_flatten.ae`: the counts keep every chord within the
+- `tests/test_flatten.ae`: the counts keep every chord within the
   tolerance, and a third as many would not.
-- `vgcore/test/test_masks.ae`: kept, found, replaced, and let go within the
+- `tests/test_masks.ae`: kept, found, replaced, and let go within the
   budget.
-- `vgcore/test/test_outline.ae`: the area inside a stroke with each cap and
+- `tests/test_outline.ae`: the area inside a stroke with each cap and
   each joint, a closed one, repeated points, a ring, at a scale.
-- `vgcore/test/test_paint.ae`: colours along a gradient at points worked out
+- `tests/test_paint.ae`: colours along a gradient at points worked out
   by hand (each spread, three stops, an ellipse, a turned one, a focal
   point), rows laid with and without a clip, a clip made of coverage.
-- `vgcore/test/test_surface.ae`: the bytes of a blend, a layer, a stack, a
+- `tests/test_surface.ae`: the bytes of a blend, a layer, a stack, a
   blit and a scaled picture.
-- `vgcore/test/test_damage.ae`: frames the same, changed in one step, a
+- `tests/test_damage.ae`: frames the same, changed in one step, a
   step fewer, a step more, steps with no box, the numbers themselves.
-- `vgcore/test/test_blur.ae`: the kernel and the blur of small pictures.
-- `vgcore/test/test_scene.ae`: boxes, orders and transforms inside
+- `tests/test_blur.ae`: the kernel and the blur of small pictures.
+- `tests/test_scene.ae`: boxes, orders and transforms inside
   transforms worked out by hand; the item under a point; 60 scenes from
   seeds drawn by order against drawn as given; 480 frames of kept scenes and
   240 of rebuilt ones drawn by their damage against drawn whole; an item
   more in the middle of a rebuilt scene is its own box of damage.
-- `vgcore/test/test_gpu.ae`: `vgcore.gpu` on the device in memory against
-  `vgcore.draw`: 60 scenes from seeds with curves as tiles and in the
+- `tests/test_gpu.ae`: `ae2d.gpu` on the device in memory against
+  `ae2d.draw`: 60 scenes from seeds with curves as tiles and in the
   shader, 240 frames of kept scenes by damage against drawn whole and
   against the CPU, what is and is not drawn again when a shape moves by
   whole pixels, by part of one, turns or changes colour, an atlas emptied
@@ -212,7 +273,7 @@ there says so.
   without its paint, a clip's texel off by one, a layer's opacity ignored,
   an atlas emptied before what waited was drawn, the shader's curve moved a
   tenth of a pixel, its clip not applied) each fail it or `gl_check`.
-- `vgcore/gltest/run.sh`: `vgcore.gl` on this machine's OpenGL with no
+- `tests/gl/run.sh`: `ae2d.gl` on this machine's OpenGL with no
   window (CGL, or EGL without a display), against the device in memory and
   the CPU. `ci.sh` runs it and prints the driver it ran on, or SKIP and why.
 - `vg/test/test_gpu_scenes.ae`: the eight reference scenes (real text,

@@ -1,6 +1,6 @@
-// vgcore/draw.ae — a scene's records as pixels, on the CPU.
+// ae2d/draw.ae — a scene's records as pixels, on the CPU.
 //
-// One consumer of vgcore.scene; vgcore.batch is another. It reads the
+// One consumer of ae2d.scene; ae2d.batch is another. It reads the
 // scene through its accessors and writes a premultiplied RGBA8 buffer of
 // its own with the rest of this directory: lines from outline, coverage
 // from cover, colour from paint, onto a surface.
@@ -13,7 +13,7 @@
 //   buf = draw.draw_pixels(d)             // w * h * 4 bytes, rows top down
 //
 // draw_damage leaves the buffer what draw_scene would have, to the byte
-// (vgcore/test/test_scene.ae): a shape that reaches into a damaged
+// (tests/test_scene.ae): a shape that reaches into a damaged
 // rectangle has its coverage worked out as for the whole shape, and only
 // the painting of it keeps to the rectangle.
 //
@@ -27,7 +27,7 @@
 //   stretches one way more than another are those of the mean stretch;
 //   a linear gradient under one is the gradient between its two ends moved.
 //
-// Glyphs are masks, kept by face, size and quarter pixel (vgcore.masks),
+// Glyphs are masks, kept by face, size and quarter pixel (ae2d.masks),
 // when they are upright, no taller than 64 pixels and opaque; else their
 // outlines are filled. The face is the caller's: draw_glyph_source says how
 // to get a glyph's outline from it.
@@ -45,14 +45,14 @@ exports (
 import std.mem
 import std.math
 import std.floatarr
-import vgcore.scene
-import vgcore.cover
-import vgcore.outline
-import vgcore.paint
-import vgcore.surface
-import vgcore.flatten
-import vgcore.masks
-import vgcore.pixmap
+import ae2d.scene
+import ae2d.cover
+import ae2d.outline
+import ae2d.paint
+import ae2d.surface
+import ae2d.flatten
+import ae2d.masks
+import ae2d.pixmap
 
 extern malloc(size: int) -> ptr
 extern free(p: ptr)
@@ -71,9 +71,9 @@ struct Draw {
     target: ptr      // where items draw: base, or the innermost layer
     clip: ptr        // the mask of the clip in force (w*h, 0..255), or null
     cov: ptr         // floatarr w+2: one pixel row's coverage
-    ol: ptr          // vgcore.outline: the lines of the shape at hand
-    pt: ptr          // vgcore.paint: its paint
-    cv: ptr          // vgcore.cover: the patch a fill is worked out in
+    ol: ptr          // ae2d.outline: the lines of the shape at hand
+    pt: ptr          // ae2d.paint: its paint
+    cv: ptr          // ae2d.cover: the patch a fill is worked out in
     pts: ptr         // floatarr: points moved or copied out of the pool
     s: float         // device pixels to a unit, of the scene at hand
     mask_mode: int   // 1 while a clip's outline is being filled into `mask`
@@ -85,7 +85,7 @@ struct Draw {
     lay_cap: int
     glass: ptr       // the blurred backdrop last taken, and its Area
     garea: ptr
-    glyphs: ptr      // vgcore.masks
+    glyphs: ptr      // ae2d.masks
     faces: ptr       // the faces those are of, GLYPH_FACES pointers
     n_faces: int
     gsrc: ptr        // closure (sink, face, gid, chords): a glyph's outline
@@ -285,7 +285,7 @@ draw_rect(p: ptr, s: ptr, x0: int, y0: int, x1: int, y1: int) {
 
 // draw_items(d, s, list, n) — the `n` items whose numbers are the ints at
 // `list`, in that sequence, onto a cleared picture: for a sequence other
-// than the scene's own (vgcore.batch's, by order).
+// than the scene's own (ae2d.batch's, by order).
 draw_items(p: ptr, s: ptr, list: ptr, n: int) {
     d = p as *Draw
     scene.scene_settle(s)
@@ -300,7 +300,7 @@ draw_items(p: ptr, s: ptr, list: ptr, n: int) {
 // `white` 1 an item of one colour is painted opaque white, so the alpha of
 // each pixel is its coverage and the colour is the reader's to apply. 1
 // when it was drawn as asked, 0 when it could not be (draw_skipped's
-// cases) or is not a kind that paints. What vgcore.gpu makes its tiles of:
+// cases) or is not a kind that paints. What ae2d.gpu makes its tiles of:
 // the same coverage, to the byte, as the item has in draw_scene.
 draw_tile(p: ptr, s: ptr, i: int, white: int) -> int {
     d = p as *Draw

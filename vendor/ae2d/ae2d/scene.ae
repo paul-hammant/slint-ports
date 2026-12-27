@@ -1,8 +1,8 @@
-// vgcore/scene.ae — a picture as records: what to draw, held as data.
+// ae2d/scene.ae — a picture as records: what to draw, held as data.
 //
 // Nothing here draws. A scene is flat arrays that any number of consumers
-// read: vgcore.draw fills pixels from it, vgcore.batch sorts it into the
-// runs a GPU draws in one call each, vgcore.scenedump prints it. A consumer
+// read: ae2d.draw fills pixels from it, ae2d.batch sorts it into the
+// runs a GPU draws in one call each, ae2d.scenedump prints it. A consumer
 // needs the accessors at the foot of this file and nothing else.
 //
 //   s = scene.scene_new(800, 600, 1.0)            // device pixels, and pixels to a unit
@@ -42,7 +42,7 @@
 // items its box overlaps. Two items of one order touch no pixel in common,
 // so they may be drawn in either sequence, on two threads, or in one GPU
 // call; drawn by ascending order the picture is the same to the byte
-// (vgcore/test/test_scene.ae). A layer's start and end, and a blurred
+// (tests/test_scene.ae). A layer's start and end, and a blurred
 // backdrop, are above everything before them and below everything after.
 // The overlap is asked of a grid of 32-pixel cells, each remembering the
 // last few items to reach into it: exact while a cell is not crowded, and
@@ -64,7 +64,7 @@
 //
 // WHAT A CONSUMER MAY NOT BE ABLE TO DO
 //
-// The format says what is wanted; a consumer says what it did. vgcore.draw
+// The format says what is wanted; a consumer says what it did. ae2d.draw
 // counts the items it could not draw as asked (draw_skipped). Kinds from
 // HOST up are the caller's own: a consumer that does not know one steps
 // over it, since every item says where its numbers are and its box.
@@ -84,7 +84,7 @@
 exports (
     scene_new, scene_free, scene_clear, scene_width, scene_height, scene_scale, scene_set_scale, scene_bytes,
     scene_id, scene_use_xf, scene_use_clip, scene_current_clip,
-    scene_xf, scene_xf_set, scene_xf_move, scene_xf_count, scene_world,
+    scene_xf, scene_xf_set, scene_xf_move, scene_xf_count, scene_xf_parent, scene_xf_local, scene_world,
     scene_paint_solid, scene_color, scene_paint_linear, scene_paint_radial, scene_paint_stop, scene_paint_set_solid,
     scene_paint_count, scene_paint_at,
     scene_path_begin, scene_path_move, scene_path_line, scene_path_close, scene_path_end, scene_path_points,
@@ -108,7 +108,7 @@ import std.mem
 import std.math
 import std.floatarr
 import std.intmap
-import vgcore.damage
+import ae2d.damage
 
 extern malloc(size: int) -> ptr
 extern free(p: ptr)
@@ -504,6 +504,21 @@ scene_xf_move(p: ptr, slot: int, e: float, f: float) {
 }
 
 scene_xf_count(p: ptr) -> int { s = p as *Scene; return s.xf_n }
+
+// A transform as it was given: the one it is inside (0: none), and its own
+// six numbers, not multiplied by its parents'. What a consumer that writes a
+// scene out again reads (ae2d.scenecode).
+scene_xf_parent(p: ptr, slot: int) -> int {
+    s = p as *Scene
+    if slot <= 0 || slot >= s.xf_n { return 0 }
+    return floatarr.get_unchecked(s.xfs, slot * XF) as int
+}
+scene_xf_local(p: ptr, slot: int) -> (float, float, float, float, float, float) {
+    s = p as *Scene
+    o = slot * XF + 2
+    return floatarr.get_unchecked(s.xfs, o), floatarr.get_unchecked(s.xfs, o + 1), floatarr.get_unchecked(s.xfs, o + 2),
+           floatarr.get_unchecked(s.xfs, o + 3), floatarr.get_unchecked(s.xfs, o + 4), floatarr.get_unchecked(s.xfs, o + 5)
+}
 
 // A transform with all its parents', as of the last scene_settle.
 scene_world(p: ptr, slot: int) -> (float, float, float, float, float, float) {
@@ -926,7 +941,7 @@ scene_res(p: ptr, bytes: ptr, w: int, h: int, len: int, hash: long, copy: int) -
 
 // A font face of the caller's, `upem` font units to its em. The scene only
 // carries the pointer: what a face is, is between the caller and whoever
-// draws glyphs (vgcore.draw asks the caller for a glyph's outline).
+// draws glyphs (ae2d.draw asks the caller for a glyph's outline).
 scene_face(p: ptr, face: ptr, upem: int) -> int {
     s = p as *Scene
     long hash = damage.hash_long(damage.hash_start(80), mem.ptr_to_long(face))
@@ -1404,7 +1419,7 @@ _item_box(s: *Scene, i: int) -> (int, int, int, int) {
     if kind == BACKDROP_TAKE { return 0, 0, 0, 0 }
     if kind == BACKDROP {
         // as far as the blur reads and the blurred picture is put down
-        // (vgcore.pixmap.backdrop_area: three sigma and its cells' rounding)
+        // (ae2d.pixmap.backdrop_area: three sigma and its cells' rounding)
         pad = (_f(s, g + 8) * 3.0 * s.s + 32.0) / s.s
         x0, y0, x1, y1 = _dev_box(s, 0, _f(s, g), _f(s, g + 1), _f(s, g + 2), _f(s, g + 3), pad)
     } else {
@@ -1837,7 +1852,7 @@ _item_hash(s: *Scene, i: int) -> long {
 // scene_shape_hash(s, i) — a number for what item i is apart from where it
 // is put, what it is painted with and what clips it: its kind, its flags,
 // its geometry, a stroke's width and miter, its picture or face. A consumer
-// that keeps what it worked out for a shape (vgcore.gpu's tiles) keys it by
+// that keeps what it worked out for a shape (ae2d.gpu's tiles) keys it by
 // this and by whatever else it used.
 scene_shape_hash(p: ptr, i: int) -> long {
     s = p as *Scene
