@@ -328,6 +328,34 @@ main() {
             grade.apply(no_screen, effects.new_effect(1, effects.find("concat.chroma-key")), 0.1, 0.0, 0.0)
             spec.assert_eq(at(no_screen, 80, 45), 0x806040, "with no screen nothing is done")
         }
+        spec.it("adjusts a picture by what is set, and not at all when nothing is") callback {
+            half = || {
+                p = flat(32, 18, 0x404040)
+                for (y = 0; y < 18; y++) { for (x = 16; x < 32; x++) { for (k = 0; k < 3; k++) { p.px[(y * 32 + x) * 4 + k] = 192 as byte } } }
+                return p
+            }
+            by = |key: string, v: float| {
+                e = effects.new_effect(1, effects.find("concat.adjust"))
+                e.params = effects.with_value(e.params, key, v)
+                Picture q = call(half)
+                grade.apply(q, e, 1.0, 0.0, 0.0)
+                return q
+            }
+            Picture was = call(half)
+            Picture same = call(by, "exposure", 0.0)
+            spec.assert_eq(differ(same, was), 0, "at rest")
+            Picture up = call(by, "shadows", 100.0)
+            spec.assert_true(red(up, 4, 9) > 80 && red(up, 28, 9) == 192, "shadows lifted, and the light left")
+            Picture down = call(by, "highlights", -100.0)
+            spec.assert_true(red(down, 4, 9) == 64 && red(down, 28, 9) < 180, "highlights brought down, and the dark left")
+            Picture sharp = call(by, "sharpen", 100.0)
+            spec.assert_true(red(sharp, 15, 9) < 50 && red(sharp, 16, 9) > 206 && red(sharp, 4, 9) == 64, "the edge sharpened alone")
+            Picture dim = call(by, "vignette", 100.0)
+            spec.assert_true(red(dim, 31, 0) < 60 && red(dim, 17, 9) == 192, "the corners darker, and not the middle")
+            Picture warm = call(by, "temperature", 3500.0)
+            c = at(warm, 28, 9)
+            spec.assert_true((c >> 16) > 192 && (c & 255) < 192, "a warmer light")
+        }
         spec.it("go by the time, and are the same at the same time") callback {
             for w in ["concat.glitch", "concat.old-film", "concat.beat-pulse", "concat.film-grain", "concat.falling-dust", "concat.vhs-tracking", "concat.strobe"] {
                 e = effects.new_effect(1, effects.find(w))

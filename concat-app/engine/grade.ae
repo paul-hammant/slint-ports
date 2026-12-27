@@ -9,6 +9,8 @@ exports ( shade, apply )
 
 import core.effects
 import core.model (Effect)
+import engine.adjust
+import engine.adjust (Adjust)
 import engine.grading
 import engine.grading (Grading)
 import engine.keyer
@@ -22,20 +24,12 @@ import engine.optics
 import engine.optics (Optic)
 import engine.picture
 import engine.picture (Picture)
-import engine.sums (encoded, decoded)
+import engine.sums (encoded, decoded, contrasted)
 import engine.tones
 import engine.tones (rgb)
 import std.math
 
-const MID_GREY: float = 0.18
-
-
 _luma(r: float, g: float, b: float) -> float { return 0.2126 * r + 0.7152 * g + 0.0722 * b }
-
-_contrast(v: float, amount: float) -> float {
-    if v <= 0.0 { return v }
-    return MID_GREY * math.pow(v / MID_GREY, amount)
-}
 
 // The effects that work on a screen's levels and not in light, as the eye sees
 // them, with their settings read once for a whole picture.
@@ -79,7 +73,7 @@ shade(e: Effect, r: float, g: float, b: float, a: float, u: float, v: float) -> 
     }
     if e.package == "concat.contrast" {
         k = 1.0 + effects.value_of(e, "amount") / 100.0
-        return _contrast(r, k), _contrast(g, k), _contrast(b, k), a
+        return contrasted(r, k), contrasted(g, k), contrasted(b, k), a
     }
     k = looks.look_of(e)
     if k.n >= 0 { x, y, z = _seen(k, e, r, g, b, u, v)  return x, y, z, a }
@@ -89,6 +83,11 @@ shade(e: Effect, r: float, g: float, b: float, a: float, u: float, v: float) -> 
         if !o.shown { return c.r, c.g, c.b, c.a }
         s = _amount(e)
         return r + (decoded(c.r) - r) * s, g + (decoded(c.g) - g) * s, b + (decoded(c.b) - b) * s, c.a
+    }
+    if e.package == ADJUST {
+        d = rgb(encoded(r), encoded(g), encoded(b))
+        c = adjust.adjusted(adjust.adjust_of(e), d, d, u, v)
+        return decoded(c.r), decoded(c.g), decoded(c.b), a
     }
     if e.package == KEY {
         l = lens.one_colour(lens.dot(r, g, b, a))
@@ -155,6 +154,30 @@ _filter(p: Picture, l: Look, amount: float, scale: float, time: float) {
         }
     }
 }
+const ADJUST: string = "concat.adjust"
+_adjust(p: Picture, a: Adjust, amount: float, scale: float) {
+    if !a.any || amount <= 0.0 { return }
+    px = p.px
+    int[] near = []
+    // Five by five, half a point apart, is near enough three by three.
+    if a.sharpen > 0.0 { near = picture.around(p, 0.5 * scale, 0.0, false) }
+    i = 0
+    for (y = 0; y < p.h; y++) {
+        for (x = 0; x < p.w; x++) {
+            if px[i + 3] as int > 0 {
+                d = rgb((px[i] as int) / 255.0, (px[i + 1] as int) / 255.0, (px[i + 2] as int) / 255.0)
+                about = d
+                if near.len > 0 { o = math.max_float(near[i + 3] * 1.0, 1.0)  about = rgb(near[i] / o, near[i + 1] / o, near[i + 2] / o) }
+                c = adjust.adjusted(a, d, about, (x + 0.5) / p.w, (y + 0.5) / p.h)
+                px[i] = _some(px[i] as int, _byte(c.r), amount)
+                px[i + 1] = _some(px[i + 1] as int, _byte(c.g), amount)
+                px[i + 2] = _some(px[i + 2] as int, _byte(c.b), amount)
+            }
+            i = i + 4
+        }
+    }
+}
+
 const KEY: string = "concat.chroma-key"
 _cut_out(p: Picture, e: Effect, scale: float) {
     l = lens.new_lens(picture.part(p, 0, 0, p.w, p.h), scale, 0.0, 0.0)
@@ -236,6 +259,7 @@ apply(p: Picture, e: Effect, scale: float, time: float, into: float) {
     if o.n >= 0 { _through(p, o, _amount(e), scale, time, into)  return }
     if _grades(e) { _graded(p, grading.grading_of(e))  return }
     if e.package == KEY { _cut_out(p, e, scale)  return }
+    if e.package == ADJUST { _adjust(p, adjust.adjust_of(e), _amount(e), scale)  return }
     if e.package == "concat.gaussian-blur" {
         picture.box_blur(p, (effects.value_of(e, "radius") * scale + 0.5) as int)
         return
