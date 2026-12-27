@@ -3,13 +3,14 @@
 | Directory | From | Commit | Licence |
 |---|---|---|---|
 | `aether/` | https://github.com/aether-lang-dev/aether | `22348aa4c6aba3f7e5d27f8ff83b5cc5c6029302` (0.1039.0) | MIT, `aether/LICENSE` |
-| `aether-ui/` | https://github.com/aether-lang-dev/aether-ui | `eb17c472c8680e879b54eaba24b4ae1c7647957e` | MIT, stated in `aether-ui/README.md` |
+| `aether-ui/` | https://github.com/aether-lang-dev/aether-ui | `55754130b4a0906e4e9657aed7aa8d6d544efb1b` | MIT, stated in `aether-ui/README.md` |
+| `ae2d/`, which aether-ui draws with | https://github.com/aether-lang-dev/ae2d | `cb746a26ed2c56e044cb80afdf6602c933702b2f`, the one aether-ui names | MIT, `ae2d/LICENSE` |
 
 The first commit of each, and of each later version, is upstream's files, unchanged. What was left out is
 whole directories a build does not read: Aether's `tests`, `docs` (but for
 `closures-and-builder-dsl.md`), `examples`, `benchmarks`, `editor` and `contrib`
-(but for `avcodec` and `midi`); aether-ui's `apps`, `examples`, `docs/design`, `vg/test`,
-`vgcore/test` and `tests` (but for `tests/lib`).
+(but for `avcodec` and `midi`); aether-ui's `apps`, `examples`, `docs/design`, `vg/test`
+and `tests` (but for `tests/lib`), and what it has of its own at its top; ae2d's `tests`.
 
 A change made here is a commit of its own after that one, so `git log -p -- vendor/aether`
 back to the last "unchanged" shows what differs from upstream and can be sent back.
@@ -23,9 +24,6 @@ What else was changed here before, Aether has taken in: capture and `set_period`
 the mutex of `std.sync`, `contrib.midi`, `seek` in `contrib.avcodec`, and six fixes to the
 compiler.
 
-- **aether-ui, `backend/aether_ui_gtk4.c`**: a textarea may be lower than the 80 it opens at,
-  where a height is asked for.
-
-What else was changed in aether-ui here before, it has taken in.
+What was changed in aether-ui here before, it has taken in, and nothing is changed now.
 
 ae3d is not vendored: neither app draws in 3D.

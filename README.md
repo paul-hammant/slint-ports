@@ -76,7 +76,7 @@ aether-ui also has macOS and Windows backends; the apps have only been run on Li
 |---|---|
 | [`daw-app/`](daw-app/README.md), [`concat-app/`](concat-app/README.md) | an app each: `core/` its document, `engine/` its sound or pictures, `ui/` its panes, `tests/` |
 | [`scene-kit/`](scene-kit) | what both share: a drawn element tree, menus, sound in and out |
-| [`vendor/`](vendor/README.md) | Aether and aether-ui, with the changes made to them here |
+| [`vendor/`](vendor/README.md) | Aether, aether-ui and the ae2d it draws with |
 | [`build.sh`](build.sh) | builds the apps |
 | [`run-tests.sh`](run-tests.sh) | every test |
 | [`screenshots.sh`](screenshots.sh) | makes the pictures again |
@@ -99,4 +99,4 @@ theirs is here.
 
 Both apps stay under AGPL-3.0-or-later, as their originals are, and so is `scene-kit`.
 Copyright in the originals stays with their authors, named at the head of each file and in
-each app's README. Aether and aether-ui are MIT.
+each app's README. Aether, aether-ui and ae2d are MIT.

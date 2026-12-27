@@ -1,10 +1,14 @@
 # Gaps met in Aether and aether-ui
 
 Any that is met goes in this file, and comes out of it when it is fixed. There is none in Aether
-at 0.1039.0, and one in aether-ui at `eb17c47`, which is mended here: [the changes made to
-each](vendor/README.md).
+at 0.1039.0, and one in aether-ui at `5575413`. The one change made here is a warning that Aether
+does not give: [vendored sources](vendor/README.md).
 
-## A textarea cannot be lower than 80 on GTK
+## vg measures text in one face only
 
-`set_height(area, 55)` leaves it 80 high, over what is under it: the scroll view around it is
-made with a least height that nothing takes back. Mended here.
+`vg.text_width`, `text_extent` and `ellipsize` go by the serif face that `text` has when none is
+named, and take no other. Text drawn with `canvas_fill_text` in the interface's own face, or in
+bold, is placed by the wrong width: a centred label is off its centre, and nothing is said.
+
+Until they take a family and a weight, `scene-kit/scenekit/paint.ae` calls the backend's
+`aether_ui_canvas_text_width_impl`, which takes both.

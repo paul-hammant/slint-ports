@@ -7,7 +7,7 @@ ROOT="$(cd "$(dirname "$0")" && pwd)"
 . "$ROOT/env.sh"
 . "$ROOT/window.sh"
 OUT="$ROOT/build/shots"; mkdir -p "$OUT"
-LIBS=(--lib . --lib "$ROOT/scene-kit" --lib "$ROOT/vendor/aether-ui" --lib "$ROOT/vendor/aether-ui/tests/lib" --lib "$ROOT/vendor/aether")
+LIBS=(--lib . --lib "$ROOT/scene-kit" --lib "$ROOT/vendor/aether-ui" --lib "$ROOT/vendor/aether-ui/tests/lib" --lib "$ROOT/vendor/ae2d" --lib "$ROOT/vendor/aether")
 
 shots() {  # shots part port
     if [ "${REBUILD:-1}" = 1 ] && ! (cd "$ROOT/$1" && ae build main.ae --units=auto "${LIBS[@]}" -DAETHER_UI_WITH_DRIVER -o "$OUT/$1" &&

@@ -178,15 +178,18 @@ label(c: int, s: string, x: float, mid_y: float, size: float, weight: int, hex: 
 label_in(c: int, s: string, x: float, w: float, mid_y: float, size: float, weight: int, align: int, hex: int, a: float) {
     at = x
     if align != LEFT {
-        tw = vg.text_width(size, s)
+        tw = _wide(s, size, weight)
         if align == CENTER { at = x + (w - tw) / 2.0 }
         if align == RIGHT { at = x + w - tw }
     }
     label(c, s, at, mid_y, size, weight, hex, a)
 }
 
-// How wide a line of text is.
-text_width(s: string, size: float) -> float { return vg.text_width(size, s) }
+// How wide a line of text is. vg measures in the face its own text has when none is named,
+// a serif one; this is the one that `label` draws in.
+text_width(s: string, size: float) -> float { return _wide(s, size, REGULAR) }
+extern aether_ui_canvas_text_width_impl(size: float, text: string, flags: int, family: string) -> float
+_wide(s: string, size: float, weight: int) -> float { return aether_ui_canvas_text_width_impl(size, s, weight, "") }
 
 // A text as the lines it takes in `w`: broken at spaces, or anywhere in a word that is wider.
 wrapped(s: string, size: float, w: float) -> string[] {
@@ -228,7 +231,23 @@ _fits(s: string, size: float, w: float) -> int {
 // What fits in `w`, ending in "…" when that is not all.
 label_fit(c: int, s: string, x: float, w: float, mid_y: float, size: float, weight: int, hex: int, a: float) {
     if w < size { return }
-    label(c, vg.ellipsize(size, s, w), x, mid_y, size, weight, hex, a)
+    label(c, _cut(s, size, weight, w), x, mid_y, size, weight, hex, a)
+}
+_cut(s: string, size: float, weight: int, w: float) -> string {
+    if _wide(s, size, weight) <= w { return s }
+    // As many of its bytes as fit, found by halves, and never part of a letter.
+    lo = 0
+    hi = string.length(s)
+    while hi - lo > 1 {
+        mid = (lo + hi) / 2
+        if _wide("${_whole(s, mid)}…", size, weight) <= w { lo = mid } else { hi = mid }
+    }
+    return "${_whole(s, lo)}…"
+}
+_whole(s: string, n_: int) -> string {
+    n = n_
+    while n > 0 && ((string.char_at(s, n) & 192) == 128) { n = n - 1 }
+    return string.substring(s, 0, n)
 }
 
 // An SVG path read, to be drawn as often as wanted; null when it cannot be.

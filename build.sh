@@ -9,7 +9,7 @@ parts=("$@"); [ ${#parts[@]} -gt 0 ] || parts=(daw-app concat-app)
 
 app() {
     local part="$1"
-    if ! (cd "$ROOT/$part" && ae build main.ae --lib . --lib "$ROOT/scene-kit" --lib "$ROOT/vendor/aether-ui" --lib "$ROOT/vendor/aether" \
+    if ! (cd "$ROOT/$part" && ae build main.ae --lib . --lib "$ROOT/scene-kit" --lib "$ROOT/vendor/aether-ui" --lib "$ROOT/vendor/ae2d" --lib "$ROOT/vendor/aether" \
           -o "$ROOT/build/$part") >"$ROOT/build/$part.log" 2>&1; then
         echo "$part does not build"; grep -A5 '^error' "$ROOT/build/$part.log" || tail -20 "$ROOT/build/$part.log"; return 1
     fi

@@ -7,7 +7,7 @@ ROOT="$(cd "$(dirname "$0")" && pwd)"
 . "$ROOT/env.sh"
 . "$ROOT/window.sh"
 OUT="$ROOT/build/tests"; mkdir -p "$OUT"
-LIBS=(--lib "$ROOT/scene-kit" --lib "$ROOT/vendor/aether-ui" --lib "$ROOT/vendor/aether-ui/tests/lib" --lib "$ROOT/vendor/aether")
+LIBS=(--lib "$ROOT/scene-kit" --lib "$ROOT/vendor/aether-ui" --lib "$ROOT/vendor/aether-ui/tests/lib" --lib "$ROOT/vendor/ae2d" --lib "$ROOT/vendor/aether")
 
 # As many at once as there are processors and one: with all of them at once the longest ran out
 # of time.
