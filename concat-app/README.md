@@ -25,6 +25,9 @@ keyframes, and a film at the end of it. It is a port of
 ![Color wheels and curves in the inspector](screenshots/grading.png)
 *Dawn by its wheels, its shadows bluer and its lights warmer, and a curve over that.*
 
+![The Adjust page in the inspector](screenshots/adjust.png)
+*Adjust, a page that every clip with a picture has: here a warmer light on Dawn.*
+
 ![The Transitions page, and a page curl in the preview](screenshots/transitions.png)
 *Night turned over like a page, to dawn.*
 

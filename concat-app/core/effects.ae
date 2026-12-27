@@ -6,15 +6,21 @@
 // its own settings. The inspector, the file and the compositor read these; what each
 // does to a picture is in engine/grade.ae.
 
-exports ( INTENSITY, count, find, package_of, name_of, group_of, note_of, sort_of, is_filter, is_transition, is_effect, param_count, param_at, new_effect, value_of, with_value, value_text, choices_of )
+exports ( INTENSITY, count, find, package_of, name_of, group_of, note_of, sort_of, is_filter, is_transition, is_effect, param_count, param_at, new_effect, value_of, with_value, value_text, choices_of, ADJUST, PANEL, panel_of, id_on
+)
 
 import core.effect_table
 import core.effect_table (Setting, Sort, Knob)
-import core.model (Effect, Param, Track)
+import core.model (Clip, Effect, Param, Track)
 import std.string
 
 // How much of a filter there is: one more setting that every filter has, its first.
 const INTENSITY: string = "intensity"
+
+const ADJUST: string = "concat.adjust"
+// Stands for the Adjust a clip has, whatever its own id, and for the one it would have:
+// a clip gets one when something in it is first set.
+const PANEL: int = -1
 
 count() -> int { return effect_table.DEFS.len }
 find(package: string) -> int {
@@ -75,4 +81,15 @@ choices_of(r: Setting) -> string[] {
     for (i = 0; i < string.array_size(a); i++) { out.push(string.copy(string.array_get(a, i))) }
     string.array_free(a)
     return out
+}
+
+// A clip's Adjust, under the id that stands for it; at rest when it has none.
+panel_of(c: Clip) -> Effect {
+    for e in c.effects { if e.package == ADJUST { p = e  p.id = PANEL  return p } }
+    return new_effect(PANEL, find(ADJUST))
+}
+// The effect's own id on that clip; PANEL still when that is asked for and there is none.
+id_on(c: Clip, id: int) -> int {
+    if id == PANEL { for e in c.effects { if e.package == ADJUST { return e.id } } }
+    return id
 }

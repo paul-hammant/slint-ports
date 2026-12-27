@@ -8,9 +8,10 @@
 exports (
     Owner, Row, of_clip, of_mask, of_effect, same_row, HAIR, near, ease, value_at, content_at, timeline_at, posed,
     keys_of, constant, worth, write, put_key, take_key, clear, clear_all, copy_keys, linear, ease_before, key_before, key_after, key_at,
-    places, move_places, stretch, has_keys, CLIP_NUMBERS, MASK_NUMBERS
+    places, move_places, stretch, has_keys, CLIP_NUMBERS, MASK_NUMBERS, with_panel
 )
 
+import core.effects
 import core.model
 import core.model (Clip, Mask, Effect, Param, Key, Track)
 import std.math
@@ -94,7 +95,7 @@ _keys(ts: Track[], name: string) -> Key[] {
 
 keys_of(c: Clip, r: Row) -> Key[] {
     if r.owner == Owner.Mask { for m in c.masks { if m.id == r.id { return _keys(m.tracks, r.name) } } }
-    if r.owner == Owner.Effect { for e in c.effects { if e.id == r.id { return _keys(e.tracks, r.name) } } }
+    if r.owner == Owner.Effect { id = effects.id_on(c, r.id)  for e in c.effects { if e.id == id { return _keys(e.tracks, r.name) } } }
     if r.owner == Owner.Clip { return _keys(c.tracks, r.name) }
     Key[] none_ = []
     return none_
@@ -118,6 +119,7 @@ _mask_number(m: Mask, n: string) -> float {
 constant(c: Clip, r: Row) -> float {
     if r.owner == Owner.Mask { for m in c.masks { if m.id == r.id { return _mask_number(m, r.name) } } }
     if r.owner == Owner.Effect {
+        if r.id == effects.PANEL { return effects.value_of(effects.panel_of(c), r.name) }
         for e in c.effects { if e.id == r.id { for p in e.params { if p.key == r.name { return p.value } } } }
         if r.id == model.cut_id(c) { for p in c.cut.params { if p.key == r.name { return p.value } } }
     }
@@ -168,8 +170,23 @@ _params_with(ps: Param[], n: string, v: float) -> Param[] {
     return out
 }
 
-_set(c: Clip, r: Row, v: float) -> Clip {
-    if r.owner == Owner.Clip { return _clip_with(c, r.name, v) }
+// The clip with an Adjust, first of its effects, if `id` stands for that and it has none.
+// It has no id of its own yet: edits.change_clips gives it one.
+with_panel(c: Clip, id: int) -> Clip {
+    if effects.id_on(c, id) != effects.PANEL { return c }
+    Effect[] es = []
+    es.push(effects.new_effect(0, effects.find(effects.ADJUST)))
+    for e in c.effects { es.push(e) }
+    k = c
+    k.effects = es
+    return k
+}
+
+_set(c_: Clip, r: Row, v: float) -> Clip {
+    if r.owner == Owner.Clip { return _clip_with(c_, r.name, v) }
+    c = c_
+    if r.owner == Owner.Effect { c = with_panel(c_, r.id) }
+    id = effects.id_on(c, r.id)
     k = c
     if r.owner == Owner.Mask {
         Mask[] ms = []
@@ -178,7 +195,7 @@ _set(c: Clip, r: Row, v: float) -> Clip {
     } else {
         Effect[] es = []
         if r.id == model.cut_id(c) { k.cut.params = _params_with(c.cut.params, r.name, v)  return k }
-        for e in c.effects { n = e  if e.id == r.id { n.params = _params_with(e.params, r.name, v) }  es.push(n) }
+        for e in c.effects { n = e  if e.id == id { n.params = _params_with(e.params, r.name, v) }  es.push(n) }
         k.effects = es
     }
     return k
@@ -236,7 +253,10 @@ _tracks_with(ts: Track[], name: string, ks: Key[]) -> Track[] {
     return out
 }
 
-_set_keys(c: Clip, r: Row, ks: Key[]) -> Clip {
+_set_keys(c_: Clip, r: Row, ks: Key[]) -> Clip {
+    c = c_
+    if r.owner == Owner.Effect && ks.len > 0 { c = with_panel(c_, r.id) }
+    id = effects.id_on(c, r.id)
     k = c
     if r.owner == Owner.Clip { k.tracks = _tracks_with(c.tracks, r.name, ks) }
     if r.owner == Owner.Mask {
@@ -246,7 +266,7 @@ _set_keys(c: Clip, r: Row, ks: Key[]) -> Clip {
     }
     if r.owner == Owner.Effect {
         Effect[] es = []
-        for e in c.effects { n = e  if e.id == r.id { n.tracks = _tracks_with(e.tracks, r.name, ks) }  es.push(n) }
+        for e in c.effects { n = e  if e.id == id { n.tracks = _tracks_with(e.tracks, r.name, ks) }  es.push(n) }
         k.effects = es
     }
     return k

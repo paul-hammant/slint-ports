@@ -64,6 +64,7 @@ inspector(_ctx: ptr, ed: @keep *Editor) {
         col = column(root, tokens.PAD, 4.0 - ed.inspect_y, w - 2.0 * tokens.PAD)
         if kinds[on] == LOOK { _look(col, ed, c) }
         if kinds[on] == SOUND { _sound(col, ed, c) }
+        if kinds[on] == ADJUST { _section(col, "Adjust")  _settings(col, ed, c, effects.panel_of(c)) }
         if kinds[on] == EFFECTS { _effects(col, ed, c) }
         ed.inspect_h = used_by(col) + 16.0
         if ed.inspect_h > h - HEAD {
@@ -76,6 +77,7 @@ inspector(_ctx: ptr, ed: @keep *Editor) {
 const LOOK: int = 0
 const SOUND: int = 1
 const EFFECTS: int = 2
+const ADJUST: int = 3
 
 _tabs(ed: *Editor, c: Clip) -> (string[], int[]) {
     string[] names = []
@@ -90,7 +92,7 @@ _tabs(ed: *Editor, c: Clip) -> (string[], int[]) {
         kinds.push(LOOK)
     }
     if model.has_sound(p, c) { names.push("Audio")  kinds.push(SOUND) }
-    if model.has_picture(p, c) { names.push("Effects")  kinds.push(EFFECTS) }
+    if model.has_picture(p, c) { names.push("Adjust")  kinds.push(ADJUST)  names.push("Effects")  kinds.push(EFFECTS) }
     return names, kinds
 }
 
@@ -427,19 +429,41 @@ _effect(_ctx: ptr, ed: *Editor, c: Clip, e: Effect) {
     text_at(r, 0.0, ROW / 2.0, name, tokens.FS, paint.BOLD, tokens.FG)
     switch_(r, w - 62.0, 8.0, e.on, "Use ${name}") callback { editor.run(ed, "Effect", |p: *Project| { return edits.toggle_effect(p, c.id, id) }) }
     icon_button(r, w - 26.0, 4.0, 26.0, 26.0, icons.TRASH, 13.0, false, true, "Remove ${name}") callback { editor.run(ed, "Remove effect", |p: *Project| { return edits.remove_effect(p, c.id, id) }) }
+    // Adjust has a page of its own.
+    if e.package != effects.ADJUST { _settings(_ctx, ed, c, e) }
+}
+
+// The heads that Adjust's settings are under, each over the first of its own.
+_head_over(e: Effect, key: string) -> string {
+    if e.package != effects.ADJUST { return "" }
+    if key == "temperature" { return "Color" }
+    if key == "exposure" { return "Lightness" }
+    if key == "sharpen" { return "Effects" }
+    if key == "lift.x" { return "Wheels" }
+    if key == "luma" { return "Curves" }
+    return ""
+}
+_head(_ctx: ptr, name: string) { if name != "" { within(stacked(_ctx, 26.0)) { text_at(0.0, 13.0, name, tokens.FS_SM, paint.BOLD, tokens.DIM) } } }
+
+_settings(_ctx: ptr, ed: *Editor, c: Clip, e: Effect) {
+    d = effects.find(e.package)
     if d < 0 { return }
+    over_wheels = ""
+    over_curves = ""
     string[] wheels = []
     string[] discs = []
     string[] curves = []
     string[] tabs = []
     for (i = 0; i < effects.param_count(d); i++) {
         q = effects.param_at(d, i)
-        if q.kind == Knob.Wheel { wheels.push(string.substring(q.key, 0, string.length(q.key) - 2))  discs.push(q.label) }
-        if q.kind == Knob.Curve { curves.push(q.key)  tabs.push(q.label) }
-        if q.kind != Knob.Wheel && q.kind != Knob.Part && q.kind != Knob.Curve { _param(_ctx, ed, c, e, q) }
+        // A file can have less of the whole of Adjust, but its page does not offer it.
+        if e.package == effects.ADJUST && q.key == effects.INTENSITY { continue }
+        if q.kind == Knob.Wheel { wheels.push(string.substring(q.key, 0, string.length(q.key) - 2))  discs.push(q.label)  if wheels.len == 1 { over_wheels = _head_over(e, q.key) } }
+        if q.kind == Knob.Curve { curves.push(q.key)  tabs.push(q.label)  if curves.len == 1 { over_curves = _head_over(e, q.key) } }
+        if q.kind != Knob.Wheel && q.kind != Knob.Part && q.kind != Knob.Curve { _head(_ctx, _head_over(e, q.key))  _param(_ctx, ed, c, e, q) }
     }
-    if wheels.len > 0 { grading_panel.wheels(_ctx, ed, c, e, wheels, discs) }
-    if curves.len > 0 { grading_panel.curves(_ctx, ed, e, curves, tabs) }
+    if wheels.len > 0 { _head(_ctx, over_wheels)  grading_panel.wheels(_ctx, ed, c, e, wheels, discs) }
+    if curves.len > 0 { _head(_ctx, over_curves)  grading_panel.curves(_ctx, ed, e, curves, tabs) }
     gap(_ctx, 6.0)
 }
 

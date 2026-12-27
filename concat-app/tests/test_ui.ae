@@ -281,6 +281,38 @@ main() {
             e, _q = editor.one_selected(ed)
             spec.assert_eq(e.effects[0].tracks.len, 0, "and off")
         }
+        spec.it("adjusts a clip from a page of its own, and puts Adjust on it when first set") callback {
+            ed = with_clip(world())
+            s = side_of(ed)
+            press(s, "Adjust")
+            spec.assert_true(shows(s, "6500 K") && shows(s, "Lightness") && shows(s, "Curves") && !shows(s, "Intensity"), "at rest")
+            c, _o = editor.one_selected(ed)
+            spec.assert_eq(c.effects.len, 0, "nothing on it for being looked at")
+            editor.add_effect(ed, c.id, "concat.contrast")
+            steps = ed.doc.past.len
+            drag_to(s, "Contrast", 900.0, 0.0)
+            spec.assert_true(set_to(ed, 0, "contrast") == 100.0, "all the way")
+            press_double(s, "Contrast")
+            drag_to(s, "Curve graph", 0.0, -40.0)
+            drag_to(s, "Gain wheel", 900.0, 0.0)
+            press(s, "Key Exposure")
+            d, _p = editor.one_selected(ed)
+            spec.assert_true(d.effects.len == 2 && d.effects[0].package == "concat.adjust" && d.effects[0].id > 0, "one, before the rest")
+            spec.assert_true(d.effects[0].tracks.len == 1 && set_to(ed, 0, "contrast") == 0.0 && set_to(ed, 0, "gain.x") == 1.0 && curve.stored(d.effects[0].params, "luma").len == 3, "with all of it")
+            spec.assert_eq(ed.doc.past.len, steps + 5, "a step each")
+            press(s, "Effects")
+            press(s, "Remove Adjust")
+            e, _q = editor.one_selected(ed)
+            spec.assert_eq(e.effects.len, 1, "taken off as any other")
+        }
+        spec.it("places an adjustment to grade with, at its Adjust page") callback {
+            ed = fresh(world())
+            editor.add_adjustment(ed)
+            s = side_of(ed)
+            c, _o = editor.one_selected(ed)
+            spec.assert_true(shows(s, "Exposure") && c.effects.len == 1, "ready to set")
+            spec.assert_str_eq(model.clip_name(editor.project(ed), c), "Adjustment", "named for what it is")
+        }
         spec.it("puts points on a curve, moves them and takes them off") callback {
             ed = with_clip(world())
             s = side_of(ed)

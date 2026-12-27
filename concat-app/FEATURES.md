@@ -17,10 +17,12 @@ Back to [the README](README.md).
   what is under it. Light is what is mixed, at a gamma of 2.4, as the original mixes it.
 - Masks on video and stills: six shapes, stacked by adding, subtracting and
   intersecting, with feather and expansion, held by grips in the preview.
-- All 47 of the original's effects and 56 of its 57 filters, checked against all of its
+- All 47 of the original's effects and 57 filters, checked against all of its
   own reference values for them. A filter goes on a layer over the lanes, as much of it
   as you like; its card shows it on a small view drawn here, where the original has
   photographs.
+- Adjust, a page for every clip with a picture: temperature and tint, light and its tones,
+  sharpness, fade and vignette, three wheels and four curves, all with keys but the curves.
 - All 29 of its transitions, checked the same way. One lies half either side of its cut, and
   both clips run on through it, or are held at a frame where a file has no more.
 - Undo and redo, and the original's `.concat` project format. Opening a project
@@ -29,7 +31,7 @@ Back to [the README](README.md).
 
 ## Not ported
 
-Speed curves, masks an effect is held to, mask tracking, the filter Adjust, LUTs and
+Speed curves, masks an effect is held to, mask tracking, LUTs and
 custom effects; captions, speech, voices, transcripts and every AI feature; voiceover
 recording; stickers, templates and nested timelines; the audio page, pitch and loudness;
 HDR; the GPU renderer; movable panels, themes, languages and accounts.

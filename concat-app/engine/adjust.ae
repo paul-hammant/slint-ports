@@ -5,7 +5,7 @@
 // adjust.ae: the Adjust panel's thirteen settings with its wheels and curves, in the order
 // a colourist works: the light, then the tones, then the edges and the frame.
 
-exports ( Adjust, adjust_of, adjusted )
+exports ( Adjust, adjust_of, adjusted, table_of )
 
 import core.effects
 import core.model (Effect)
@@ -58,6 +58,24 @@ adjust_of(e: Effect) -> Adjust {
         saturation: richer, shadows: shadows * 0.18, highlights: highlights * 0.18, whites: whites * 0.1, blacks: blacks * 0.1, fade: fade * 0.25, sharpen: sharpen * 2.0, vignette: vignette, grading: grading.grading_of(e) }
     a.any = a.in_light || s != 0.0 || shadows != 0.0 || highlights != 0.0 || whites != 0.0 || blacks != 0.0 || fade != 0.0 || sharpen != 0.0 || vignette != 0.0 || a.grading.wheels || a.grading.curves
     return a
+}
+
+// Where red, green and blue each go by themselves, wherever they are, what each level of
+// 255 comes to: 256 for red, then green's and blue's. Empty where they do not.
+table_of(a: Adjust) -> float[] {
+    float[] out = []
+    if a.balance.len > 0 || a.saturation != 1.0 || a.shadows != 0.0 || a.highlights != 0.0 || a.whites != 0.0 || a.blacks != 0.0 { return out }
+    if a.sharpen > 0.0 || a.vignette > 0.0 || a.grading.curves { return out }
+    for (k = 0; k < 3; k++) {
+        for (i = 0; i < 256; i++) {
+            v = i / 255.0
+            c = adjusted(a, rgb(v, v, v), rgb(v, v, v), 0.5, 0.5)
+            if k == 0 { out.push(c.r) }
+            if k == 1 { out.push(c.g) }
+            if k == 2 { out.push(c.b) }
+        }
+    }
+    return out
 }
 
 // By so much, but a level of light no further down than black.

@@ -114,11 +114,14 @@ place_shape(p: *Project, lane: int, at: long, kind: ShapeKind) -> int {
     return c.id
 }
 
-// An adjustment: its effects work on everything under it.
+// Its effects work on everything under it. An adjustment is one with nothing but Adjust on it.
 place_layer(p: *Project, lane: int, at: long, package: string) -> int {
     c = model.new_clip(model.mint(p), Content.Layer, at, LAYER_LEN)
     def = effects.find(package)
-    if def >= 0 { c.name = effects.name_of(def)  c.effects.push(effects.new_effect(model.mint(p), def)) }
+    if def >= 0 {
+        if package != effects.ADJUST { c.name = effects.name_of(def) }
+        c.effects.push(effects.new_effect(model.mint(p), def))
+    }
     _put(p, _lane_for(p, lane, at, LAYER_LEN), c)
     return c.id
 }
@@ -329,6 +332,13 @@ change_clips(p: *Project, ids: int[], change: fn) -> string {
             if holds(ids, p.timelines[t].lanes[l].clips[k].id) {
                 if p.timelines[t].lanes[l].locked { return "the lane is locked" }
                 Clip c = call(change, p.timelines[t].lanes[l].clips[k])
+                // An effect new on it is given its id here; one without a picture takes none.
+                for (i = 0; i < c.effects.len; i++) {
+                    if c.effects[i].id == 0 {
+                        if !model.has_picture(p, c) { c.effects = p.timelines[t].lanes[l].clips[k].effects  break }
+                        c.effects[i].id = model.mint(p)
+                    }
+                }
                 p.timelines[t].lanes[l].clips[k] = c
             }
         }
