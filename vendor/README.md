@@ -2,7 +2,7 @@
 
 | Directory | From | Commit | Licence |
 |---|---|---|---|
-| `aether/` | https://github.com/aether-lang-dev/aether | `b64105b826895863d1e4e07745a0764e2f6d8f4a` (0.1038.0) | MIT, `aether/LICENSE` |
+| `aether/` | https://github.com/aether-lang-dev/aether | `22348aa4c6aba3f7e5d27f8ff83b5cc5c6029302` (0.1039.0) | MIT, `aether/LICENSE` |
 | `aether-ui/` | https://github.com/aether-lang-dev/aether-ui | `eb17c472c8680e879b54eaba24b4ae1c7647957e` | MIT, stated in `aether-ui/README.md` |
 
 The first commit of each, and of each later version, is upstream's files, unchanged. What was left out is
