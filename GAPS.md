@@ -1,109 +1,38 @@
 # Gaps met in Aether and aether-ui
 
-Any that is met goes in this file, and comes out of it when it is fixed. There are four in
-Aether at 0.1034.0 and one in aether-ui at `eb17c47`, which is mended here: [the changes made
-to each](vendor/README.md):
+Any that is met goes in this file, and comes out of it when it is fixed. There is one in Aether
+at 0.1035.0 and one in aether-ui at `eb17c47`, and both are mended here: [the changes made to
+each](vendor/README.md).
 
-## A loop's variable takes the type of another of that name
+## A struct a call returns, given where a sum is taken, is released twice
 
-Two loops of one function over different things cannot share a name, and it is the C compiler
-that says so, about lines that are not in the source:
+What it holds is freed when the statement ends, and again with the sum it was put in. Whatever
+kept hold of it is left with memory that is something else's by then:
 
 ```
-struct R { file: string }
+struct Add { parts: int[] }
+struct Del { at: int }
+type Edit = Add | Del
+struct Box { all: int[][] }
+
+add(n: int) -> Add { int[] ps = []  for (i = 0; i < 40; i++) { ps.push(n) }  return Add { parts: ps } }
+apply(b: *Box, e: Edit) { match e { Add -> { b.all.push(e.parts) }  Del -> { println("none") } } }
 main() {
-    R[] rs = []
-    rs.push(R { file: "a" })
-    for one in ["x", "y"] { println(one) }
-    for one in rs { println(one.file) }
+    b = heap.new(Box)
+    for (i = 0; i < 50; i++) { apply(b, add(i)) }
+    for ps in b.all { println("${ps[0]}") }
 }
 ```
 
-> error: request for member 'file' in something not a structure or union
+It should print 0 to 49. It prints other numbers, or stops with `free(): double free detected`.
 
-Worse, a loop inside a closure takes the type of a variable outside it that it has nothing to
-do with. That can build, and then stop when it runs: `for q in names` in a closure did, in a
-function that has a `q` of another type.
+**It is easily missed.** With one call and nothing kept, the answer is right and the program ends
+well: `println("${total(many())}")` prints what it should, and only `valgrind` tells of the
+reads of what was freed. An optional or a tuple in place of the sum does the same, and so does a
+call that gives a field of what is passed, `apply(b, Add { data: mk(i) })`.
 
-Until it is fixed, give each its own name.
-
-## Two modules' enums of one name are taken for each other
-
-An enum is a module's own until it is exported, and another module may have one of the same
-name. A program that uses both does not build: the constants of the one are looked for in the
-other, and the line it names is in neither.
-
-```
-// table.ae
-exports ( Kind, Row, ROWS )
-enum Kind { A, B }
-struct Row { k: Kind }
-const ROWS[] = [ Row { k: Kind.B } ]
-
-// uses.ae
-import table
-exports ( many )
-enum Kind { C, D }
-many() -> int { k = Kind.D  if k == Kind.D { return table.ROWS.len }  return 0 }
-```
-
-> error[E0200]: 'B' is not a member of enum 'Kind'
-
-Until it is fixed, give each a name no other has.
-
-## A string field of another module's constants is compared by its address
-
-A module that reads another's table of structs does not know what type a field of it has, and
-`==` on a string then compares where the two are and not what is in them. Nothing is said:
-
-```
-// table.ae
-exports ( Row, ROWS )
-struct Row { id: string }
-const ROWS[] = [ Row { id: "one" }, Row { id: "two" } ]
-
-// uses.ae
-import table
-exports ( is_second )
-is_second(s: string) -> bool { return table.ROWS[1].id == s }
-
-// main.ae
-import uses
-import std.string
-main() { println("${uses.is_second(string.substring("xtwox", 1, 4))}") }
-```
-
-> false
-
-It is right when `main.ae` imports `table` before `uses`, and so a test of the same module can
-pass where the program fails. In a function above `main` it is wrong even then. A list of plain
-strings is not affected.
-
-Until it is fixed, let the module that has the table do the looking up. `run-tests.sh` looks for
-such a comparison in the C made of each app.
-
-## An array literal handed to a closure that a struct holds is no slice
-
-`call` of a closure that is in sight takes one. Of one that is a field's, a `fn` with nothing
-said of what it takes, an array that was written out goes as its address alone, and the closure
-reads its length from whatever is next. Nothing is said:
-
-```
-struct Host { find: fn }
-main() {
-    h = Host { find: |names: string[]| { println("${names.len}") } }
-    g = h.find
-    w = ["a", "b"]
-    call(g, w)
-}
-```
-
-> panic: slice: a length past 2^31 elements does not fit .len's int
-
-With the array in the call itself, `call(g, ["a", "b"])`, the C compiler refuses it. One that
-was pushed to, or that a function gave, is handed over whole.
-
-Until it is fixed, push to one.
+It is right with the struct in a variable first: `a = add(i)`, then `apply(b, a)`. Mended here,
+in two changes, each with a test.
 
 ## A textarea cannot be lower than 80 on GTK
 
