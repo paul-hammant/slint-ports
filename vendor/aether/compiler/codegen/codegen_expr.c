@@ -8900,6 +8900,20 @@ const char* stmt_struct_temp_of(const ASTNode* expr) {
     return NULL;
 }
 
+/* The struct literal being emitted that a slot takes, which destroys what
+ * its fields hold with it. A literal a call only borrows is not destroyed so,
+ * and a struct a call gives a field of it stays the statement's. */
+static const ASTNode* g_owned_literal = NULL;
+
+/* Struct literal `e` as the value of a slot that owns it (emit_struct_take):
+ * a struct a call gives one of its fields is taken by the field. */
+void generate_owned_struct_literal(CodeGenerator* gen, ASTNode* e) {
+    const ASTNode* saved = g_owned_literal;
+    g_owned_literal = e;
+    generate_expression(gen, e);
+    g_owned_literal = saved;
+}
+
 /* #2369: is `call` a call of C's malloc, under any Aether name bound to it
  * (`extern malloc(n)`, `@extern("malloc") m(n)`)? */
 static int call_is_c_malloc(CodeGenerator* gen, ASTNode* call) {
@@ -8951,15 +8965,6 @@ static int array_literal_arg_temp(CodeGenerator* gen, ASTNode* arg) {
     return 1;
 }
 
-/* The struct literal that a composite argument's temporary owns: a variant
- * passed where a sum is taken (`apply(p, Add { d: mk() })`). It is destroyed
- * with that temporary, and so is what its fields hold, while a struct that a
- * call gives one of them may be held by a temporary of the statement too
- * (stmt_struct_temp_of), which destroys it as well. Such a field takes a
- * reference of its own. A literal that a call only borrows is not destroyed
- * so, and its fields take none. */
-static const ASTNode* g_owned_literal = NULL;
-
 /* R3: the caller owns what it passes. A fresh optional or tuple argument is
  * a temporary of the statement, as an array literal is: taken, journaled,
  * and dropped when its block is done. */
@@ -8973,10 +8978,7 @@ static void emit_composite_arg_temp(CodeGenerator* gen, ASTNode* arg, Type* t) {
     else
         fprintf(gen->output, "(aether_unwind_track((const void*)&%s, %s), %s(&%s), %s = ", tv,
                 own_fn(gen, t, "drop_unwind"), own_fn(gen, t, "drop"), tv, tv);
-    const ASTNode* outer_literal = g_owned_literal;
-    g_owned_literal = arg && arg->type == AST_STRUCT_LITERAL ? arg : NULL;
     emit_composite_take(gen, arg, t);
-    g_owned_literal = outer_literal;
     fprintf(gen->output, ", %s)", tv);
     push_own_drop_carrier(gen, tv, t, 0, 0);
 }
@@ -14930,12 +14932,8 @@ void generate_expression(CodeGenerator* gen, ASTNode* expr) {
                     /* #2528: a `string[N]` / `fn[N]` field owns every element:
                      * a literal's elements are copied or taken. */
                     emit_owned_array_literal(gen, fv, fdecl->element_type->kind == TYPE_STRING ? 1 : 2);
-                } else if (owned_literal && fv && fv->type == AST_STRUCT_LITERAL) {
-                    g_owned_literal = fv;   /* what it holds goes with it */
-                    generate_expression(gen, fv);
-                    g_owned_literal = expr;
                 } else if (struct_owning_strings(gen, fv ? fv->node_type : NULL) &&
-                           (struct_take_shape(fv) || (owned_literal && stmt_struct_temp_of(fv)))) {
+                           (struct_take_shape(fv) || owned_literal)) {
                     /* #2497: a struct field held by value takes the struct. */
                     emit_struct_take(gen, fv, struct_owning_strings(gen, fv->node_type), NULL);
                 } else if ((fdecl && fdecl->kind == TYPE_FUNCTION && !fdecl->is_fnptr) ||
