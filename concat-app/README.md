@@ -37,6 +37,9 @@ keyframes, and a film at the end of it. It is a port of
 ![A film seen through a round mask](screenshots/mask.png)
 *A film with a circle for a mask, and the grips that move, size, turn and soften it.*
 
+![Adjust held to a heart](screenshots/effect-mask.png)
+*An effect held to a mask: most of the colour is gone, inside the heart alone.*
+
 ![The keyframes pane](screenshots/keyframes.png)
 *The same film's keys: scale, rotation and opacity, each on a line of its own.*
 

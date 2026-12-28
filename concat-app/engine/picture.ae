@@ -7,7 +7,7 @@
 //
 // Pixels are RGBA, a byte each, the colour not multiplied by the opacity.
 
-exports ( Picture, Path, new_picture, part, fill, clear, pixel, over, blend_all, new_path, move_to, line_to, end_path, fill_path, box_blur, around )
+exports ( Picture, Path, new_picture, part, fill, clear, pixel, over, blend_all, new_path, move_to, line_to, end_path, fill_path, box_blur, around, within )
 
 import core.model (Blend)
 import engine.light
@@ -404,4 +404,29 @@ _five(from: int[], to: int[], base: int, w: int, us: int[], vs: int[], parts: in
     to[w + 1] = c1 >> 10
     to[w + 2] = c2 >> 10
     to[w + 3] = c3 >> 10
+}
+
+// `was` again wherever `where` does not cover `p`, which is the same size and changed
+// since. The mask is on the picture as it is seen, flips and all.
+within(p: Picture, was: Picture, where: Stack, flip_h: bool, flip_v: bool) {
+    to = p.px
+    from = was.px
+    i = 0
+    for (y = 0; y < p.h; y++) {
+        v = (y + 0.5) / p.h
+        if flip_v { v = 1.0 - v }
+        for (x = 0; x < p.w; x++) {
+            u = (x + 0.5) / p.w
+            if flip_h { u = 1.0 - u }
+            some = (mask.coverage(where, u, v) * 256.0 + 0.5) as int
+            if some < 256 {
+                // What is clear has no colour to give.
+                a = (from[i + 3] as int) * (256 - some)
+                b = (to[i + 3] as int) * some
+                if a + b > 0 { for (k = 0; k < 3; k++) { to[i + k] = (((from[i + k] as int) * a + (to[i + k] as int) * b + (a + b) / 2) / (a + b)) as byte } }
+                to[i + 3] = ((a + b + 128) >> 8) as byte
+            }
+            i = i + 4
+        }
+    }
 }

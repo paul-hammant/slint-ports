@@ -108,7 +108,7 @@ _draw(p: *Project, tl: Timeline, still: Clip, at_: long, past: long, out: Pictur
         held = out
         copy = picture.new_picture(out.w, out.h)
         picture.blend_all(copy, out, 1.0, Blend.Normal)
-        for e in c.effects { grade.apply(copy, e, k, model.seconds(t), model.seconds(t - c.start)) }
+        for e in c.effects { _apply(copy, c, e, k, t, out.w * 1.0, out.h * 1.0) }
         picture.blend_all(held, copy, opacity, Blend.Normal)
         return
     }
@@ -133,7 +133,7 @@ _draw(p: *Project, tl: Timeline, still: Clip, at_: long, past: long, out: Pictur
         if c.effects.len > 0 {
             own = picture.new_picture(s.w, s.h)
             picture.blend_all(own, s, 1.0, Blend.Normal)
-            for e in c.effects { grade.apply(own, e, s.h / (m.height * kh), model.seconds(t), model.seconds(t - c.start)) }
+            for e in c.effects { _apply(own, c, e, s.h / (m.height * kh), t, dw, dh) }
             s = own
         }
         picture.over(out, s, out.w * (0.5 + c.x), out.h * (0.5 + c.y), dw, dh, c.rotation, opacity, c.flip_h, c.flip_v, mask.new_stack(c.masks, dw, dh), c.blend)
@@ -142,8 +142,24 @@ _draw(p: *Project, tl: Timeline, still: Clip, at_: long, past: long, out: Pictur
     if c.effects.len == 0 && c.blend == Blend.Normal { _figure(out, c, fonts, opacity)  return }
     layer = picture.new_picture(out.w, out.h)
     _figure(layer, c, fonts, 1.0)
-    for e in c.effects { grade.apply(layer, e, k, model.seconds(t), model.seconds(t - c.start)) }
+    for e in c.effects { _apply(layer, c, e, k, t, out.w * 1.0, out.h * 1.0) }
     picture.blend_all(out, layer, opacity, c.blend)
+}
+
+// One of the clip's effects on its picture, which is seen `w` by `h`: only inside the mask
+// that it is held to, if it is to one.
+_apply(p: Picture, c: Clip, e: Effect, scale: float, t: long, w: float, h: float) {
+    if e.mask != 0 && e.on {
+        for m in c.masks {
+            if m.id == e.mask {
+                was = picture.part(p, 0, 0, p.w, p.h)
+                grade.apply(p, e, scale, model.seconds(t), model.seconds(t - c.start))
+                picture.within(p, was, mask.only(m, w, h), c.flip_h, c.flip_v)
+                return
+            }
+        }
+    }
+    grade.apply(p, e, scale, model.seconds(t), model.seconds(t - c.start))
 }
 
 _least(want: float, most: int) -> int {

@@ -213,6 +213,7 @@ _effect(e: Effect) -> ptr {
     json.set(o, "id", json.str("e${e.id}"))
     json.set(o, "package", json.str(e.package))
     _bool(o, "enabled", e.on, true)
+    if e.mask != 0 { json.set(o, "mask", json.str("mk${e.mask}")) }
     ps = json.obj()
     for v in e.params { json.set(ps, v.key, _ride(v.value, _ks(e.tracks, v.key))) }
     json.set(o, "params", ps)
@@ -478,6 +479,7 @@ _read_effect(e: ptr, shift: long) -> (Effect, bool) {
     if d < 0 { return effects.new_effect(0, 0), false }
     k = effects.new_effect(_id(_str(e, "id", "")), d)
     k.on = _true(e, "enabled", true)
+    if _get(e, "mask") != null { k.mask = _id(_str(e, "mask", "")) }
     ps = _get(e, "params")
     if ps != null {
         for (n = 0; n < k.params.len; n++) {
@@ -595,6 +597,12 @@ _read_clip(id: int, o: ptr) -> Clip! {
             k, odd = _read_mask(q, shift)
             if odd == "" { c.masks.push(k) }
         }
+    }
+    // One held to a mask that is not here works everywhere.
+    for (i = 0; i < c.effects.len; i++) {
+        found = false
+        for k in c.masks { if k.id == c.effects[i].mask { found = true } }
+        if !found { c.effects[i].mask = 0 }
     }
     cut = _get(o, "cut_in")
     if cut != null {
@@ -752,7 +760,7 @@ const SEQUENCE: string = " name frame linkage "
 const LANE: string = " sequence order visible muted "
 const ITEM: string = " lane start len offset name content picture sound effects masks cut_in link "
 const PICTURE: string = " offset_x offset_y scale rotation stretch_x stretch_y opacity flip_h flip_v blend crop "
-const EFFECT: string = " id package enabled params "
+const EFFECT: string = " id package enabled params mask "
 const MASK: string = " id name mode invert source x y scale rotation feather expand opacity "
 const SOUND: string = " volume fade_in fade_out muted keep_pitch "
 

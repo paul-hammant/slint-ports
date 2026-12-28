@@ -6,13 +6,14 @@
 // project, on the timeline showing, and gives back "" or why it cannot.
 
 exports (
+    hold_effect, hold_effect_new,
     add_media, remove_media, place_media, place_title, place_shape, place_layer, remove_clips, move_clips, trim_start, trim_end,
     split_clips, duplicate_clips, set_speed, set_speed_curve, detach_sound, ripple_close, add_lane, remove_lane, move_lane, add_timeline, remove_timeline,
     rename_timeline, add_effect, remove_effect, set_param, add_mask, remove_mask, move_mask, change_mask, reshape_mask, toggle_effect, change_clips, set_cut, STILL_LEN, holds
 )
 
 import core.model
-import core.model (Project, Media, MediaKind, Content, ShapeKind, Clip, Lane, Timeline, Effect, Param, Mask, MaskShape, Track)
+import core.model (Project, Media, MediaKind, Content, ShapeKind, Clip, Lane, Timeline, Effect, Param, Mask, MaskShape, MaskMode, Track)
 import core.animate
 import core.effects
 import core.retime
@@ -224,7 +225,11 @@ _timed(p: *Project, c: Clip) -> bool {
 // A copy's effects and masks are not the ones it was copied from.
 _own_ids(p: *Project, c: Clip) {
     for (e = 0; e < c.effects.len; e++) { c.effects[e].id = model.mint(p) }
-    for (m = 0; m < c.masks.len; m++) { c.masks[m].id = model.mint(p) }
+    for (m = 0; m < c.masks.len; m++) {
+        was = c.masks[m].id
+        c.masks[m].id = model.mint(p)
+        for (e = 0; e < c.effects.len; e++) { if c.effects[e].mask == was { c.effects[e].mask = c.masks[m].id } }
+    }
 }
 
 split_clips(p: *Project, ids: int[], at: long) -> string {
@@ -472,7 +477,31 @@ remove_mask(p: *Project, clip: int, mask: int) -> string {
     ms = p.timelines[t].lanes[i].clips[j].masks
     for (n = 0; n < ms.len; n++) { if n != k { out.push(ms[n]) } }
     p.timelines[t].lanes[i].clips[j].masks = out
+    // An effect that worked inside it works everywhere.
+    for (e = 0; e < p.timelines[t].lanes[i].clips[j].effects.len; e++) { if p.timelines[t].lanes[i].clips[j].effects[e].mask == mask { p.timelines[t].lanes[i].clips[j].effects[e].mask = 0 } }
     return ""
+}
+
+// An effect of the clip held to one of its masks; 0 for all of the picture.
+hold_effect(p: *Project, clip: int, effect: int, mask: int) -> string {
+    int[] one = []
+    one.push(clip)
+    return change_clips(p, one, |c: Clip| {
+        n = animate.with_panel(c, effect)
+        id = effects.id_on(n, effect)
+        Effect[] es = []
+        for e in n.effects { q = e  if e.id == id { q.mask = mask }  es.push(q) }
+        n.effects = es
+        return n
+    })
+}
+// The same to a new one, which cuts nothing else. Its id, 0 when there is no picture for it.
+hold_effect_new(p: *Project, clip: int, effect: int, shape: MaskShape) -> int {
+    id = add_mask(p, clip, shape)
+    if id == 0 { return 0 }
+    change_mask(p, clip, id, |m: Mask| { n = m  n.mode = MaskMode.Off  return n })
+    hold_effect(p, clip, effect, id)
+    return id
 }
 
 // Up the list by one for -1, down it for 1.

@@ -497,9 +497,28 @@ _head_over(e: Effect, key: string) -> string {
 }
 _head(_ctx: ptr, name: string) { if name != "" { within(stacked(_ctx, 26.0)) { text_at(0.0, 13.0, name, tokens.FS_SM, paint.BOLD, tokens.DIM) } } }
 
+// Where on the picture an effect works: all of it, or inside a mask of the clip's or a new
+// one. The new one is there for the effect alone and cuts nothing.
+_where(_ctx: ptr, ed: *Editor, c: Clip, e: Effect, name: string) {
+    now = "Whole picture"
+    for (i = 0; i < c.masks.len; i++) { if c.masks[i].id == e.mask { now = keying.mask_name(c.masks[i], i) } }
+    id = e.id
+    r = _row(_ctx, "Where")
+    choice(r, width_of(r) - 150.0, 3.0, 150.0, 28.0, now, "Where ${name}") callback |x: float, y: float| {
+        MenuItem[] m = []
+        m.push(menu.item(0, "Whole picture", "", e.mask == 0))
+        for (i = 0; i < c.masks.len; i++) { m.push(menu.item(c.masks[i].id, keying.mask_name(c.masks[i], i), "", c.masks[i].id == e.mask)) }
+        for (i = 0; i < MASKS.len; i++) { m.push(menu.item(-1 - i, "New ${MASKS[i]}", "", false)) }
+        editor.open_menu(ed, m, x, y) callback |to: int| {
+            if to >= 0 { keying.hold_effect(ed, c.id, id, to) } else { keying.hold_effect_new(ed, c.id, id, MASK_OF[-1 - to]) }
+        }
+    }
+}
+
 _settings(_ctx: ptr, ed: *Editor, c: Clip, e: Effect) {
     d = effects.find(e.package)
     if d < 0 { return }
+    if c.content == Content.Media { _where(_ctx, ed, c, e, effects.name_of(d)) }
     over_wheels = ""
     over_curves = ""
     string[] wheels = []

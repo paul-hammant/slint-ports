@@ -278,6 +278,30 @@ main() {
             spec.assert_eq(edits.add_mask(p, t, MaskShape.Star), 0, "not on a title")
         }
     }
+    spec.describe(fw, "an effect held to a mask") {
+        spec.it("keeps to its own clip's when that is copied and cut, in its file, and not at all when the mask goes") callback {
+            p, id = film()
+            edits.add_effect(p, id, "concat.contrast")
+            e = the_clip(p, 0).effects[0].id
+            m = edits.hold_effect_new(p, id, e, MaskShape.Star)
+            c = the_clip(p, 0)
+            spec.assert_true(c.effects[0].mask == m && c.masks[0].mode == MaskMode.Off, "a new one, that cuts nothing")
+            int[] one = []
+            one.push(id)
+            edits.duplicate_clips(p, one)
+            d = the_clip(p, 1)
+            spec.assert_true(d.masks[0].id != m && d.effects[0].mask == d.masks[0].id, "a copy's is the copy's")
+            spec.assert_str_eq(model.check(p), "", "")
+            text = project_file.to_text(p)
+            spec.assert_contains(text, "\"mask\":\"mk${m}\"", "as the original writes it")
+            spec.assert_str_eq(project_file.left_out(text), "", "nothing left out")
+            q, _e = project_file.from_text(text)
+            spec.assert_eq(the_clip(q, 0).effects[0].mask, m, "and read back")
+            edits.remove_mask(p, id, m)
+            spec.assert_eq(the_clip(p, 0).effects[0].mask, 0, "everywhere")
+            spec.assert_true(edits.hold_effect(p, id, e, 987654) == "" && model.check(p) != "", "one it has not got is refused")
+        }
+    }
     spec.describe(fw, "a mask's grips") {
         spec.it("are on its edge, turned with the picture") callback {
             m = a_mask(MaskShape.Rectangle, 0.5, 0.25)

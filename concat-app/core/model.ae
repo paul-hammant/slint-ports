@@ -76,7 +76,8 @@ struct Shape {
 }
 
 struct Param { key: string  value: float }
-struct Effect { id: int  package: string  on: bool  params: Param[]  tracks: Track[] }
+// It works only inside `mask`, one of the same clip's; 0 for all of the picture.
+struct Effect { id: int  package: string  on: bool  params: Param[]  tracks: Track[]  mask: int }
 
 // A number that changes over its clip: its keys in order, no two at an instant.
 // `at` is on the clip's content axis (`offset` is where that starts to show), so
@@ -180,7 +181,7 @@ new_clip(id: int, content: Content, start: long, len: long) -> Clip {
         id: id, name: "", start: start, len: len, offset: 0, content: content, media: 0, sound_only: false, speed: 1.0, ramp: retime.no_ramp(),
         title: new_title(), shape: new_shape(ShapeKind.Square), x: 0.0, y: 0.0, scale: 1.0, stretch_x: 1.0, stretch_y: 1.0, rotation: 0.0, opacity: 1.0,
         blend: Blend.Normal, crop: Crop { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 },
-        flip_h: false, flip_v: false, volume: 1.0, fade_in: 0, fade_out: 0, muted: false, effects: none_, masks: no_masks, tracks: no_keys, cut: Effect { id: 0, package: "concat.dissolve", on: true, params: no_params, tracks: no_keys }, cut_len: 0
+        flip_h: false, flip_v: false, volume: 1.0, fade_in: 0, fade_out: 0, muted: false, effects: none_, masks: no_masks, tracks: no_keys, cut: Effect { id: 0, package: "concat.dissolve", on: true, params: no_params, tracks: no_keys, mask: 0 }, cut_len: 0
     }
 }
 
@@ -248,7 +249,7 @@ copy_clip(c: Clip) -> Clip {
 _copy_effect(e: Effect) -> Effect {
     Param[] ps = []
     for v in e.params { ps.push(v) }
-    return Effect { id: e.id, package: e.package, on: e.on, params: ps, tracks: copy_tracks(e.tracks) }
+    return Effect { id: e.id, package: e.package, on: e.on, params: ps, tracks: copy_tracks(e.tracks), mask: e.mask }
 }
 
 copy_lane(l: Lane) -> Lane {
@@ -467,6 +468,11 @@ _check_clip(p: *Project, c: Clip) -> string {
     if c.opacity < 0.0 || c.opacity > 1.0 { return "an opacity is 0 to 1" }
     for t in c.tracks { why = _check_track(t)  if why != "" { return why } }
     for e in c.effects { for t in e.tracks { why = _check_track(t)  if why != "" { return why } } }
+    for e in c.effects {
+        found = e.mask == 0
+        for k in c.masks { if k.id == e.mask { found = true } }
+        if !found { return "an effect works inside a mask of its own clip" }
+    }
     for k in c.masks {
         if k.scale <= 0.0 || k.width < 0.0 || k.height < 0.0 { return "a mask has a size" }
         if !_share(k.feather) || !_share(k.opacity) || !_share(k.roundness) { return "a mask's feather, opacity and roundness are 0 to 1" }
