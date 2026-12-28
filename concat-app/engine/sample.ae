@@ -5,14 +5,17 @@
 // looks differ about: a sky, a low sun, water, leaves, stone in shade, and a face's
 // colours. The original's cards are photographs; none of them is here.
 
-exports ( seen_through, seen_by )
+exports ( seen_through, seen_by, seen_with )
 
 import core.cube (Table)
+import core.effect_table (Sort)
 import core.effects
 import core.model (Effect)
 import engine.cuts
 import engine.grade
 import engine.luts
+import engine.packs
+import engine.packs (Pack)
 import engine.picture
 import engine.picture (Picture)
 import std.math
@@ -98,15 +101,35 @@ seen_by(t: *Table, w: int, h: int) -> Picture {
     return p
 }
 
+// The same through an effect that came in a folder, set as it says its card is to be.
+seen_with(k: *Pack, w: int, h: int) -> Picture {
+    p = _drawn(w, h, k.screen)
+    e = effects.made(1, k.id)
+    for v in k.card { e.params = effects.with_value(e.params, v.key, v.value) }
+    if k.sort == Sort.Transition {
+        at = k.progress
+        if at < 0.0 { at = 0.42 }
+        return packs.across(k, e, p, _other(w, h), at, MOMENT)
+    }
+    at = k.moment
+    if at < 0.0 { at = MOMENT }
+    packs.treat(k, e, p, at, at)
+    return p
+}
+
+// The view the other way round, in two colours: what a transition goes to.
+_other(w: int, h: int) -> Picture {
+    q = seen_through("concat.mirror", w, h)
+    grade.apply(q, effects.new_effect(1, effects.find("concat.duotone")), h / 1080.0, 0.0, 0.0)
+    return q
+}
+
 // `w` by `h`, through the filter or effect of that name.
 seen_through(package: string, w: int, h: int) -> Picture {
     p = _drawn(w, h, _told(package, "screen", -1.0) as int)
     d = effects.find(package)
     if d >= 0 && effects.is_transition(d) {
-        // To the same view the other way round, in two colours.
-        q = seen_through("concat.mirror", w, h)
-        grade.apply(q, effects.new_effect(1, effects.find("concat.duotone")), h / 1080.0, 0.0, 0.0)
-        return cuts.across(cuts.cut_of(effects.new_effect(1, d)), p, q, _told(package, "at", 0.42))
+        return cuts.across(cuts.cut_of(effects.new_effect(1, d)), p, _other(w, h), _told(package, "at", 0.42))
     }
     if d >= 0 { at = _told(package, "at", MOMENT)  grade.apply(p, _set_as_shown(d), h / 1080.0, at, at) }
     return p

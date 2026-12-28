@@ -112,6 +112,22 @@ main() {
             spec.assert_true(clip_like("Clip Red Only") != "", "on a layer")
             press("Media page")
         }
+        spec.it("brings in an effect with its shader, and reads it again when it has changed") callback {
+            fs.mkdir_p("${out}/sweep")
+            for name in ["effect.toml", "effect.wgsl"] { text, _e = fs.read("${string.replace_all(os.getenv("FIXTURES"), "tests/fixtures", "examples/sweep")}/${name}")  fs.write("${out}/sweep/${name}", text) }
+            press("Effects page")
+            uidriver.answer_prompt("open", "${out}/sweep/effect.toml")
+            press("Import effect")
+            spec.assert_true(wait_shows("Imported Sweep, on the shelf Example", 40), "said")
+            home = "${out}/config/concat-aether/effects/example.sweep"
+            spec.assert_true(fs.file_exists("${home}/effect.wgsl") == 1 && has("Add Sweep"), "kept, and on its shelf")
+            fs.write("${home}/effect.wgsl", "struct Params { strength: f32 }")
+            press("All")
+            press("Reload your own effects")
+            sleep(500)
+            spec.assert_true(has("Dismiss") && !has("Example"), "one that is wrong now is said to be, and is not offered")
+            press("Media page")
+        }
         spec.it("exports a film that reads back, and saves the project") callback {
             press("New timeline")
             press("Add card.mp4")

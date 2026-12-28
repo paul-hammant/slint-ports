@@ -6,11 +6,11 @@
 // its own settings. The inspector, the file and the compositor read these; what each
 // does to a picture is in engine/grade.ae.
 
-exports ( INTENSITY, count, find, package_of, name_of, group_of, note_of, sort_of, is_filter, is_transition, is_effect, param_count, param_at, new_effect, made, is_lut, value_of, with_value, value_text, choices_of, ADJUST, PANEL, panel_of, id_on
+exports ( join, forget, shelves, INTENSITY, count, find, package_of, name_of, group_of, note_of, sort_of, is_filter, is_transition, is_effect, param_count, param_at, new_effect, made, is_lut, value_of, with_value, value_text, choices_of, ADJUST, PANEL, panel_of, id_on
 )
 
 import core.effect_table
-import core.effect_table (Setting, Sort, Knob)
+import core.effect_table (Def, Setting, Sort, Knob)
 import core.model (Clip, Effect, Param, Track)
 import std.string
 
@@ -22,30 +22,76 @@ const ADJUST: string = "concat.adjust"
 // a clip gets one when something in it is first set.
 const PANEL: int = -1
 
-count() -> int { return effect_table.DEFS.len }
+// Those that came with a folder of their own, after all of the table's: engine/packs.ae
+// reads and draws them, and an editor says here which there are.
+var brought: Def[] = []
+var brought_with: Setting[] = []
+
+join(package: string, name: string, sort: Sort, shelf: string, note: string, settings: Setting[]) {
+    brought.push(Def { package: package, name: name, sort: sort, shelf: shelf, note: note, first: brought_with.len })
+    for s in settings { brought_with.push(s) }
+}
+forget() {
+    Def[] no_defs = []
+    Setting[] no_settings = []
+    brought = no_defs
+    brought_with = no_settings
+}
+
+count() -> int { return effect_table.DEFS.len + brought.len }
+_def(d: int) -> Def { if d >= effect_table.DEFS.len { return brought[d - effect_table.DEFS.len] } return effect_table.DEFS[d] }
 // A look a person brought in, whichever: engine/luts.ae has them.
 is_lut(package: string) -> bool { return string.starts_with(package, OWN) == 1 }
 const OWN: string = "user."
 find(package_: string) -> int {
+    for (i = 0; i < brought.len; i++) { if brought[i].package == package_ { return effect_table.DEFS.len + i } }
     package = package_
     if is_lut(package_) { package = OWN }
     for (i = 0; i < effect_table.DEFS.len; i++) { if effect_table.DEFS[i].package == package { return i } }
     return -1
 }
-package_of(d: int) -> string { return effect_table.DEFS[d].package }
-name_of(d: int) -> string { return effect_table.DEFS[d].name }
-group_of(d: int) -> string { return effect_table.DEFS[d].shelf }
-note_of(d: int) -> string { return effect_table.DEFS[d].note }
-sort_of(d: int) -> Sort { return effect_table.DEFS[d].sort }
-is_filter(d: int) -> bool { return effect_table.DEFS[d].sort == Sort.Filter }
-is_transition(d: int) -> bool { return effect_table.DEFS[d].sort == Sort.Transition }
-is_effect(d: int) -> bool { return effect_table.DEFS[d].sort == Sort.Effect }
+package_of(d: int) -> string { return _def(d).package }
+name_of(d: int) -> string { return _def(d).name }
+group_of(d: int) -> string { return _def(d).shelf }
+note_of(d: int) -> string { return _def(d).note }
+sort_of(d: int) -> Sort { return _def(d).sort }
+is_filter(d: int) -> bool { return _def(d).sort == Sort.Filter }
+is_transition(d: int) -> bool { return _def(d).sort == Sort.Transition }
+is_effect(d: int) -> bool { return _def(d).sort == Sort.Effect }
+
+// The shelves that those of a kind are on, all of them first, and how many are on each. A
+// person's own come before the rest.
+shelves(kind: Sort) -> (string[], int[]) {
+    string[] names = []
+    int[] counts = []
+    names.push("All")
+    counts.push(0)
+    for (n = 0; n < count(); n++) {
+        i = (n + effect_table.DEFS.len) % count()
+        if sort_of(i) != kind { continue }
+        counts[0] = counts[0] + 1
+        string shelf = group_of(i)
+        at = -1
+        for (k = 0; k < names.len; k++) { if names[k] == shelf { at = k } }
+        if at < 0 { names.push(shelf)  counts.push(1) } else { counts[at] = counts[at] + 1 }
+    }
+    return names, counts
+}
+
 param_count(d: int) -> int {
+    k = d - effect_table.DEFS.len
+    if k >= 0 {
+        if k + 1 < brought.len { return brought[k + 1].first - brought[k].first }
+        return brought_with.len - brought[k].first
+    }
     past = effect_table.SETTINGS.len
     if d + 1 < effect_table.DEFS.len { past = effect_table.DEFS[d + 1].first }
     return past - effect_table.DEFS[d].first
 }
-param_at(d: int, i: int) -> Setting { return effect_table.SETTINGS[effect_table.DEFS[d].first + i] }
+param_at(d: int, i: int) -> Setting {
+    if d >= effect_table.DEFS.len { return brought_with[_def(d).first + i] }
+    return effect_table.SETTINGS[effect_table.DEFS[d].first + i]
+}
 
 // The effect of that name, which there must be, as it starts.
 made(id: int, package: string) -> Effect {

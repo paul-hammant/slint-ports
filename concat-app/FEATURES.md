@@ -28,6 +28,9 @@ Back to [the README](README.md).
   photographs.
 - Adjust, a page for every clip with a picture: temperature and tint, light and its tones,
   sharpness, fade and vignette, three wheels and four curves, all with keys but the curves.
+- Effects, filters and transitions from folders, as the original keeps its own: a manifest and a
+  WGSL shader, compiled here and run on the processor. [`EFFECTS.md`](EFFECTS.md) says how to make
+  one. All 133 of the original's come to its own reference values this way too.
 - LUTs from `.cube` files, read as the original reads them, those for ACEScct in log. A copy is
   kept for every project, in `~/.config/concat-aether/luts`; a project names the look it uses
   and says when that is not here.
@@ -39,7 +42,7 @@ Back to [the README](README.md).
 
 ## Not ported
 
-Mask tracking and custom effects; captions, speech, voices, transcripts and every
+Mask tracking; effects a project carries with it, and those from the original's Hub; captions, speech, voices, transcripts and every
 AI feature; voiceover recording; stickers, templates and nested timelines; the audio page, pitch and loudness;
 HDR; the GPU renderer; movable panels, themes, languages and accounts.
 

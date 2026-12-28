@@ -14,7 +14,8 @@ keyframes, and a film at the end of it. It is a port of
 | Uses | [`scene-kit`](../scene-kit), `contrib.avcodec`; the `ffmpeg` program, to export |
 | Checked | by [`tests/`](tests); effects also against the original's own reference values |
 
-[`FEATURES.md`](FEATURES.md) goes through what it does and what is not ported.
+[`FEATURES.md`](FEATURES.md) goes through what it does and what is not ported, and
+[`EFFECTS.md`](EFFECTS.md) how to make an effect of your own.
 
 ![The Filters page, each filter on a small view](screenshots/filters.png)
 *The filters on the Retro shelf, and Vintage laid over the demo film.*
@@ -33,6 +34,9 @@ keyframes, and a film at the end of it. It is a port of
 
 ![A look from a .cube file on a film](screenshots/lut.png)
 *A LUT brought in from a file: its card on the Adjust page, and how much of it at the right.*
+
+![An effect made outside the app, on a film](screenshots/own-effect.png)
+*An effect brought in from a folder, [`examples/sweep`](examples/sweep): its shader is run here.*
 
 ![A speed curve in the inspector](screenshots/speed.png)
 *A film slowed to a quarter in its middle, and its speed on a graph of doublings.*

@@ -16,6 +16,7 @@ import engine.grade
 import engine.luts
 import engine.luts (Library)
 import engine.mask
+import engine.packs
 import engine.picture
 import engine.picture (Picture, Path)
 import std.math
@@ -74,7 +75,8 @@ frame(p: *Project, tl: Timeline, t: long, w: int, h: int, fonts: Fonts, looks: *
             two = picture.part(out, 0, 0, w, h)
             if model.has_picture(p, l.clips[b]) { _draw(p, tl, l.clips[b], t, len / 2, one, fonts, looks, source) }
             if model.has_picture(p, l.clips[n]) { _draw(p, tl, l.clips[n], t, len / 2, two, fonts, looks, source) }
-            out = cuts.across(cuts.cut_of(l.clips[n].cut), one, two, (t - from) / (len * 1.0))
+            k = luts.pack_of(looks, l.clips[n].cut.package)
+            if k != null { out = packs.across(k, l.clips[n].cut, one, two, (t - from) / (len * 1.0), model.seconds(t)) } else { out = cuts.across(cuts.cut_of(l.clips[n].cut), one, two, (t - from) / (len * 1.0)) }
             continue
         }
         for c in l.clips { if t >= c.start && t < model.clip_end(c) && model.has_picture(p, c) { _draw(p, tl, c, t, 0, out, fonts, looks, source) } }
@@ -166,6 +168,8 @@ _apply(p: Picture, looks: *Library, c: Clip, e: Effect, scale: float, t: long, w
 }
 
 _change(p: Picture, looks: *Library, e: Effect, scale: float, time: float, into: float) {
+    k = luts.pack_of(looks, e.package)
+    if k != null { packs.treat(k, e, p, time, into)  return }
     if !effects.is_lut(e.package) { grade.apply(p, e, scale, time, into)  return }
     t = luts.table_of(looks, e.package)
     if e.on && t != null { luts.apply(p, t, effects.value_of(e, effects.INTENSITY) / 100.0) }

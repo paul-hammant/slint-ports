@@ -24,6 +24,7 @@ import scenekit.scene
 import scenekit.scene (Surface, headless, press, press_double, press_right, drag_to, wheel, has_touch, shows, refresh, pointer_down, pointer_move, pointer_up, touch_box)
 import soundkit.speaker (Output)
 import soundkit.wav (Sound)
+import std.fs
 import std.math
 import std.spec
 import std.string
@@ -42,7 +43,7 @@ import ui.title_bar (title_bar)
 const S: long = 705600000
 
 // What the mock was asked for, a word each; and what it is to answer.
-struct World { asked: string  file: string  save_to: string  text: string  refuse: string  bad: string  recent: string[]  clock: long  played: int  held: int  frames: int }
+struct World { asked: string  file: string  save_to: string  text: string  refuse: string  bad: string  recent: string[]  clock: long  played: int  held: int  frames: int  pack: string }
 
 world() -> *World {
     w = heap.new(World)
@@ -52,6 +53,7 @@ world() -> *World {
     w.text = ""
     w.refuse = ""
     w.bad = ""
+    w.pack = ""
     return w
 }
 
@@ -78,12 +80,19 @@ mock(w: @keep *World) -> Host {
             for (i = 0; i < 48000; i++) { xs[i] = 0.5 }
             return Sound { rate: 48000, channels: 1, frames: 48000, samples: xs }
         },
-        load: |file: string| { w.asked = "${w.asked}load:${file} "  return w.text },
+        load: |file: string| {
+            // An effect is read as it is.
+            if string.index_of(file, "effect.") >= 0 { real, _e = fs.read(file)  return real }
+            w.asked = "${w.asked}load:${file} "
+            return w.text
+        },
         save: |_p: ptr, file: string| { w.asked = "${w.asked}save:${file} "  return w.refuse },
         recent: || { return w.recent },
         remember: |file: string| { w.asked = "${w.asked}remember:${file} " },
         luts: || { string[] files = []  files.push("/kept/Old Film.cube")  return files },
         keep_lut: |file: string| { w.asked = "${w.asked}keep:${file} "  if w.refuse != "" { return "" } return "/kept/${file}" },
+        packs: || { string[] out = []  if w.pack != "" { out.push(w.pack) }  return out },
+        keep_pack: |file: string, id: string| { w.asked = "${w.asked}keep:${file} as ${id} "  if w.refuse != "" { return "" } w.pack = "examples/sweep"  return w.pack },
         encoder: Encoder {
             begin: |s: Settings, num: int, den: int, _wav: string| { w.asked = "${w.asked}encode:${s.path}:${s.width}x${s.height}@${num}/${den} "  return w.refuse },
             frame: |_p: Picture| { w.frames = w.frames + 1  return "" },
@@ -307,6 +316,44 @@ main() {
             press(menu_of(ed), "Menu Whole picture")
             e, _q = editor.one_selected(ed)
             spec.assert_true(e.effects[1].mask == 0 && e.effects[0].mask != 0, "and one let go")
+        }
+        spec.it("brings an effect in from its folder, and it is as any other") callback {
+            w = world()
+            ed = with_clip(w)
+            s = bin_of(ed)
+            press(s, "Effects page")
+            w.file = "tests/effects/concat.exposure/effect.toml"
+            press(s, "Import effect")
+            spec.assert_contains(ed.notice, "may not start with", "one that says it is the original's own is refused")
+            w.file = "nowhere/effect.toml"
+            press(s, "Import effect")
+            spec.assert_true(ed.notice != "" && w.pack == "", "")
+            spec.assert_contains(ed.notice, "cannot be read", "and one that is not there")
+            w.file = "examples/sweep/effect.toml"
+            press(s, "Import effect")
+            spec.assert_contains(ed.notice, "Imported Sweep", "")
+            spec.assert_contains(w.asked, "keep:examples/sweep/effect.toml as example.sweep", "kept")
+            spec.assert_true(has_touch(s, "Add Sweep") && !has_touch(s, "Add Exposure"), "its own shelf is what is seen")
+            press(s, "Add Sweep")
+            c, _o = editor.one_selected(ed)
+            spec.assert_true(c.effects.len == 1 && c.effects[0].package == "example.sweep" && c.effects[0].params.len == 4, "on the clip, as it starts")
+            t = side_of(ed)
+            press(t, "Effects")
+            spec.assert_true(shows(t, "Sweep") && shows(t, "3.00 s") && has_touch(t, "Lean"), "with its settings")
+            press(t, "Lean")
+            spec.assert_true(set_to(ed, 0, "lean") == 0.0, "to be set")
+            text = project_file.to_text(editor.project(ed))
+            spec.assert_str_eq(project_file.left_out(text), "", "in the project whole")
+            q, _e = project_file.from_text(text)
+            spec.assert_str_eq(project_file.to_text(q), text, "and back")
+            while thumbs.wanting(ed.thumbs) { thumbs.work(ed.thumbs) }
+            spec.assert_true(editor.card_of(ed, "example.sweep").w > 0, "and a card of its own")
+            press(s, "Effects page")
+            press(s, "Reload your own effects")
+            spec.assert_contains(ed.notice, "Loaded 1", "")
+            gone = fresh(world())
+            spec.assert_contains(project_file.left_out(text), "the effect example.sweep", "said where it is not here")
+            spec.assert_eq(clips(gone, 0).len, 0, "")
         }
         spec.it("brings a LUT in, puts it on the clip, and says when one is not here") callback {
             w = world()

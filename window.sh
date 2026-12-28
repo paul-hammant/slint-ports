@@ -7,7 +7,7 @@ in_window() (
     local app="$5" program="$6" display rc xvfb pid
     export AETHER_UI_TEST_PORT="$2" AETHER_UI_NO_ANIMATION=1 LIBGL_ALWAYS_SOFTWARE=1 GTK_A11Y=none
     export FONTCONFIG_FILE="$ROOT/$1/assets/fonts.conf" SPEC_OUT="$3"
-    export XDG_CONFIG_HOME="$SPEC_OUT/config"
+    export XDG_CONFIG_HOME="$SPEC_OUT/config" FIXTURES="$ROOT/$1/tests/fixtures"
     rm -rf "$SPEC_OUT"; mkdir -p "$SPEC_OUT"
     export XDG_DATA_HOME="$SPEC_OUT/data"
     # A keyboard for it to hear: ALSA's place taken by a stand-in fed from a fifo.

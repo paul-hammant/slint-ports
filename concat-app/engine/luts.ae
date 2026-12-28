@@ -2,14 +2,15 @@
 // SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
 // Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
 //
-// luts.ae: the looks a person has brought in, and a picture through one. Each is read
+// luts.ae: the looks a person has brought in, with their effects, and a picture through one. Each is read
 // when it is first wanted: a large one is megabytes of text.
 
-exports ( Library, new_library, add, count, package_at, name_at, times_at, find, name_of, table_of, apply )
+exports ( Library, new_library, add, count, package_at, name_at, times_at, find, name_of, add_pack, drop_packs, pack_of, round_of, table_of, apply )
 
 import core.cube
 import core.cube (Table)
 import engine.light
+import engine.packs (Pack)
 import engine.picture
 import engine.picture (Picture)
 import engine.sums (encoded, decoded)
@@ -17,7 +18,9 @@ import std.math
 
 // `times` is how often one of that name has been brought in, for what was drawn of the last.
 struct Lut { package: string  name: string  file: string  table: *Table  tried: bool  times: int }
-struct Library { luts: Lut[]  load: fn }
+// `packs` are the effects that came in folders, and `round` how often they were read.
+struct Kept { p: *Pack }
+struct Library { luts: Lut[]  load: fn  packs: Kept[]  round: int }
 
 // `load` is |file: string| -> string.
 new_library(load: @keep fn) -> *Library {
@@ -34,6 +37,20 @@ add(l: *Library, file: string, table: @keep *Table) {
     for k in l.luts { if k.package == package { times = k.times + 1  if k.table != null { heap.free(k.table) } } else { out.push(k) } }
     out.push(Lut { package: package, name: cube.name_of(file), file: file, table: table, tried: table != null, times: times })
     l.luts = out
+}
+
+add_pack(l: *Library, p: @keep *Pack) { l.packs.push(Kept { p: p }) }
+drop_packs(l: *Library) {
+    Kept[] none_ = []
+    l.packs = none_
+    l.round = l.round + 1
+}
+round_of(l: *Library) -> int { return l.round }
+// null for none of that name.
+pack_of(l: *Library, package: string) -> *Pack {
+    if l == null { return null }
+    for k in l.packs { if k.p.id == package { return k.p } }
+    return null
 }
 
 count(l: *Library) -> int { return l.luts.len }

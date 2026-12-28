@@ -28,6 +28,7 @@ desktop() -> Host {
     lib = media.open_library()
     list = _own("recent")
     kept = _own("luts")
+    own = _own("effects")
     return Host {
         now: || { return os.now_monotonic_ms() },
         choose_file: |title: string| { return ui.open_file(title, "") },
@@ -44,12 +45,14 @@ desktop() -> Host {
         remember: |file: string| { _remember(list, file) },
         luts: || { return _luts(kept) },
         keep_lut: |file: string| { return _keep_lut(kept, file) },
+        packs: || { return _packs(own) },
+        keep_pack: |file: string, id: string| { return _keep_pack(own, file, id) },
         encoder: exporter.ffmpeg()
     }
 }
 
 // $XDG_CONFIG_HOME/concat-aether: `recent` has a path to a line, the last opened first;
-// `luts` is a folder of the looks brought in.
+// `luts` is a folder of the looks brought in, and `effects` one of a folder to each effect.
 _own(name: string) -> string {
     dir = os_getenv("XDG_CONFIG_HOME")
     if dir != null { return "${dir}/concat-aether/${name}" }
@@ -60,16 +63,40 @@ _own(name: string) -> string {
 
 _luts(dir: string) -> string[] {
     string[] out = []
+    for name in _inside(dir) { if string.ends_with(string.to_lower(name), ".cube") == 1 { out.push("${dir}/${name}") } }
+    return out
+}
+// What is in a folder, by name, however the disk has it.
+_inside(dir: string) -> string[] {
+    string[] out = []
     list, err = fs.list_dir(dir)
     if err != "" { return out }
-    for (i = 0; i < fs.dir_list_count(list); i++) {
-        name = "${fs.dir_list_get(list, i)}"
-        if string.ends_with(string.to_lower(name), ".cube") == 1 { out.push("${dir}/${name}") }
-    }
+    for (i = 0; i < fs.dir_list_count(list); i++) { out.push("${fs.dir_list_get(list, i)}") }
     fs.dir_list_free(list)
-    // By name, however the folder has them.
     for (i = 1; i < out.len; i++) { for (k = i; k > 0 && string.compare(out[k], out[k - 1]) < 0; k--) { string held = out[k]  out[k] = out[k - 1]  out[k - 1] = held } }
     return out
+}
+
+// Whatever has an `effect.toml`, by name.
+_packs(dir: string) -> string[] {
+    string[] out = []
+    for name in _inside(dir) { if fs.file_exists("${dir}/${name}/effect.toml") == 1 { out.push("${dir}/${name}") } }
+    return out
+}
+
+// What is beside that `effect.toml` and may be read by it, copied to a folder of its name.
+_keep_pack(dir: string, file: string, id: string) -> string {
+    if dir == "" { return "" }
+    from = fs.path_dirname(file)
+    to = "${dir}/${id}"
+    if from == to { return to }
+    if fs.mkdir_p(to) != "" { return "" }
+    for name in _inside(from) {
+        if name != "effect.toml" && string.ends_with(name, ".wgsl") == 0 && string.ends_with(name, ".cube") == 0 { continue }
+        text, err = fs.read("${from}/${name}")
+        if err != "" || fs.write_atomic("${to}/${name}", string.bytes(text)) != "" { return "" }
+    }
+    return to
 }
 
 // A copy in that folder, instead of any that a project would call the same.
