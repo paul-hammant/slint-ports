@@ -4,6 +4,7 @@
 // Effects kept in folders: six of the original's against its own reference values, one drawn
 // on a picture, and what is said of a folder that is wrong.
 
+import core.effect_table
 import core.effect_table (Knob, Sort)
 import core.model (Effect, Param, Track)
 import engine.packs
@@ -15,7 +16,7 @@ import std.math
 import std.spec
 import std.string
 
-const DIR: string = "tests/effects"
+const DIR: string = "assets/effects"
 
 pieces(s: string, by: string) -> string[] {
     a = string.split(s, by)
@@ -82,25 +83,36 @@ main() {
             text, err = fs.read("tests/probes.txt")
             spec.assert_str_eq(err, "", "")
             tried = 0
-            for id in ["concat.exposure", "concat.chroma-key", "concat.curves", "concat.golden-hour", "concat.page-curl", "concat.halation"] {
-                p = kept(id)
-                for line in pieces(text, "\n") {
-                    if string.starts_with(line, "${id} |") == 0 { continue }
-                    f = pieces(line, " | ")
-                    float[] to = []
-                    progress = 0.0
-                    if f.len > 6 { to = four(f[6])  progress = num(f[7]) }
-                    got = packs.through(p, at(p, f[1], f[2]), 8, four(f[3]), to, progress, 1.0)
-                    want = four(f[4])
-                    spec.assert_eq(got.len, 4, "${line} is drawn")
-                    for (k = 0; k < got.len; k++) {
-                        most = num(f[5]) * math.max_float(math.abs_float(want[k]), 0.01) + 0.00002
-                        spec.assert_true(math.abs_float(got[k] - want[k]) <= most, "${line}: ${got[k]} for ${want[k]}")
-                    }
-                    tried = tried + 1
+            p = kept("concat.adjust")
+            for line in pieces(text, "\n") {
+                if line == "" || string.starts_with(line, "#") == 1 { continue }
+                f = pieces(line, " | ")
+                if f[0] != p.id { p = kept(f[0]) }
+                float[] to = []
+                progress = 0.0
+                if f.len > 6 { to = four(f[6])  progress = num(f[7]) }
+                got = packs.through(p, at(p, f[1], f[2]), 8, four(f[3]), to, progress, 1.0)
+                want = four(f[4])
+                spec.assert_eq(got.len, 4, "${line} is drawn")
+                for (k = 0; k < got.len; k++) {
+                    most = num(f[5]) * math.max_float(math.abs_float(want[k]), 0.01) + 0.00002
+                    spec.assert_true(math.abs_float(got[k] - want[k]) <= most, "${line}: ${got[k]} for ${want[k]}")
+                }
+                tried = tried + 1
+            }
+            spec.assert_true(tried > 500, "${tried} of them")
+        }
+        spec.it("are all there, and say what core/effect_table.ae does") callback {
+            for d in effect_table.DEFS {
+                if string.starts_with(d.package, packs.MAKERS_OWN) == 0 { continue }
+                p = kept(d.package)
+                spec.assert_true(p.name == d.name && p.shelf == d.shelf, d.package)
+                for (i = 0; i < p.settings.len; i++) {
+                    a = p.settings[i]
+                    b = effect_table.SETTINGS[d.first + i]
+                    spec.assert_true(a.key == b.key && a.lo == b.lo && a.hi == b.hi && a.start == b.start && a.kind == b.kind, "${d.package}: ${a.key}, ${b.key}")
                 }
             }
-            spec.assert_true(tried > 25, "${tried} of them")
         }
         spec.it("say what they are and what may be set") callback {
             p = kept("concat.chroma-key")
@@ -118,14 +130,14 @@ main() {
             p, why = packs.read(text, |file: string| { b, _q = fs.read("examples/sweep/${file}")  return b })
             spec.assert_str_eq(why, "", "")
             q = grey(0x404040)
-            packs.treat(p, fx(at(p, "", "lean=0")), q, 7.0, 1.5)
+            packs.treat(p, fx(at(p, "", "lean=0")), q, 1.0, 7.0, 1.5)
             spec.assert_true(colour(q, 2, 10) == 0x404040 && (colour(q, 20, 3) >> 16) > 0x60, "its band is half way at half its time")
         }
         spec.it("is drawn on a picture, by its settings and where it is") callback {
             p, why = mine("${TOP}${DRAWN}[[param]]\nkey = \"stops\"\nlabel = \"Stops\"\nmin = -4\nmax = 4\n", "struct Params { stops: f32 }\nfn effect(uv: vec2<f32>) -> vec4<f32> { let c = sample(uv); if (uv.x < 0.5) { return c; } return vec4(exposure(c.rgb, params.stops), c.a); }")
             spec.assert_str_eq(why, "", "read")
             q = grey(0x404040)
-            packs.treat(p, fx(at(p, "", "stops=2.4")), q, 0.0, 0.0)
+            packs.treat(p, fx(at(p, "", "stops=2.4")), q, 1.0, 0.0, 0.0)
             spec.assert_eq(colour(q, 5, 10), 0x404040, "left alone")
             spec.assert_eq(colour(q, 30, 10), 0x808080, "2.4 stops is twice the level")
             q.px[(10 * 40 + 30) * 4 + 3] = 0 as byte
@@ -135,7 +147,7 @@ main() {
             spec.assert_str_eq(why, "", "read")
             q = picture.new_picture(200, 250)
             picture.fill(q, 0x808080)
-            for (k = 0; k < 4; k++) { packs.treat(p, fx(at(p, "", "")), q, 0.0, 0.0) }
+            for (k = 0; k < 4; k++) { packs.treat(p, fx(at(p, "", "")), q, 1.0, 0.0, 0.0) }
             wrong = 0
             for (y = 0; y < 250; y++) { for (x = 0; x < 200; x++) { if colour(q, x, y) != ((x << 16) | (y << 8) | x) { wrong = wrong + 1 } } }
             spec.assert_eq(wrong, 0, "every pixel knows its place")
@@ -145,36 +157,43 @@ main() {
                 p = kept(id)
                 a = patterned(255)
                 b = patterned(255)
-                packs.treat(p, fx(at(p, "", "")), a, 0.4, 0.4)
+                packs.treat(p, fx(at(p, "", "")), a, 1.0, 0.4, 0.4)
                 for (k = 0; k < p.passes.len; k++) { p.passes[k].solid = p.passes[k].prog }
-                packs.treat(p, fx(at(p, "", "")), b, 0.4, 0.4)
+                packs.treat(p, fx(at(p, "", "")), b, 1.0, 0.4, 0.4)
                 spec.assert_eq(apart(a, b), 0, id)
                 // One with a hole in it does not go that way: it would be filled.
                 p = kept(id)
                 a = patterned(0)
-                packs.treat(p, fx(at(p, "", "")), a, 0.4, 0.4)
+                packs.treat(p, fx(at(p, "", "")), a, 1.0, 0.4, 0.4)
                 spec.assert_eq(a.px[(5 * 40 + 5) * 4 + 3] as int, 0, "${id} keeps the hole")
             }
+        }
+        spec.it("may ask for the colour of one place, whichever pixel it is") callback {
+            p, why = mine("${TOP}${DRAWN}", "fn effect(uv: vec2<f32>) -> vec4<f32> { let one = sample(vec2(0.0125, 0.025)).g; return vec4(sample(uv).rgb * 2.0 + 0.0 * one, 1.0); }")
+            spec.assert_str_eq(why, "", "read")
+            q = grey(0x203040)
+            packs.treat(p, fx(at(p, "", "")), q, 1.0, 0.0, 0.0)
+            spec.assert_eq(colour(q, 20, 10), 0x2b4055, "twice the light, and no more")
         }
         spec.it("may draw in passes, each smaller, and read the pixels beside it") callback {
             p, why = mine("${TOP}${DRAWN}[[wgsl.pass]]\ntarget = \"small\"\nshrink = [\"if(by < 2, 1, by * 2)\", \"4\"]\n[[param]]\nkey = \"by\"\nlabel = \"By\"\nmin = 0\nmax = 8\ndefault = 4\n", "struct Params { by: f32 }\nfn small(uv: vec2<f32>) -> vec4<f32> { return vec4(vec3(1.0 / small_size().x), 1.0); }\nfn small_size() -> vec2<f32> { return ceil(frame.size / vec2(params.by * 2.0, 4.0)); }\nfn effect(uv: vec2<f32>) -> vec4<f32> { let t = small_texel(); return vec4(vec3(select(0.0, 1.0, abs(t.x - small_at(uv).x) < 0.0001 && abs(t.y - 0.2) < 0.0001)), 1.0); }")
             spec.assert_str_eq(why, "", "read")
             q = grey(0)
-            packs.treat(p, fx(at(p, "", "")), q, 0.0, 0.0)
+            packs.treat(p, fx(at(p, "", "")), q, 1.0, 0.0, 0.0)
             spec.assert_eq(colour(q, 20, 10), 0xffffff, "a fifth of a side of 40 by 8, and of 20 by 4")
         }
         spec.it("may be a cut, a table, a choice, a point or a colour") callback {
             cut = string.replace_all(string.replace_all("${TOP}${DRAWN}", "\"effect\"", "\"transition\""), "[wgsl]", "[transition]")
             p, why = mine(cut, "fn transition(uv: vec2<f32>, progress: f32) -> vec4<f32> { return select(from_at(uv), to_at(uv), uv.x < progress); }")
             spec.assert_str_eq(why, "", "a wipe")
-            f = packs.across(p, fx(at(p, "", "")), grey(0xff0000), grey(0x0000ff), 0.5, 0.0)
+            f = packs.across(p, fx(at(p, "", "")), grey(0xff0000), grey(0x0000ff), 1.0, 0.5, 0.0)
             spec.assert_true(colour(f, 5, 5) == 0x0000ff && colour(f, 30, 5) == 0xff0000, "half way")
             k, wrong = mine("${TOP}${DRAWN}[[param]]\nkey = \"how\"\nlabel = \"How\"\ntype = \"enum\"\nvalues = [0, 1]\nlabels = [\"One\", \"Other\"]\nmax = 1\n[[param]]\nkey = \"at\"\nlabel = \"At\"\ntype = \"point\"\n[[param]]\nkey = \"ink\"\nlabel = \"Ink\"\ntype = \"color\"\nmax = 4294967295\ndefault = 4278190335\n",
                 "struct Params { ink: vec4<f32>, at: vec2<f32>, how: f32 }\nfn effect(uv: vec2<f32>) -> vec4<f32> { if (params.how > 0.5 && distance(uv, params.at) < 0.2) { return params.ink; } return vec4(lut(vec3(0.0)), 1.0); }")
             spec.assert_str_eq(wrong, "", "read")
             spec.assert_true(k.settings[0].choices == "One|Other" && k.settings[1].key == "at.x" && k.settings[2].key == "at.y", "")
             q = grey(0x808080)
-            packs.treat(k, fx(at(k, "", "how=1 at.x=0.25")), q, 0.0, 0.0)
+            packs.treat(k, fx(at(k, "", "how=1 at.x=0.25")), q, 1.0, 0.0, 0.0)
             spec.assert_true(colour(q, 10, 10) == 0xff0000 && colour(q, 30, 10) == 0, "red where it is said to be")
         }
         spec.it("that is wrong is refused, and said why") callback {

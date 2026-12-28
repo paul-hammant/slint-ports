@@ -6,15 +6,12 @@ import core.model
 import core.model (Param, Blend, Crop, Project, Media, MediaKind, Content, ShapeKind, Clip, Effect, Mask, MaskShape, MaskMode)
 import engine.compose
 import engine.compose (Fonts)
-import engine.cuts
-import engine.grade
-import engine.lens
-import engine.lens (Lens)
 import engine.light
+import engine.looks
+import engine.looks (Library)
 import engine.mask
 import engine.picture
 import engine.picture (Picture)
-import engine.sums (encoded, decoded)
 import std.fs
 import std.math
 import std.spec
@@ -24,53 +21,18 @@ const S: long = 705600000
 
 near(a: float, b: float, by: float, what: string) { spec.assert_true(math.abs_float(a - b) <= by, "${what}: ${a} is about ${b}") }
 
-with(package: string, key: string, value: float) -> Effect {
-    e = effects.new_effect(1, effects.find(package))
-    for (i = 0; i < e.params.len; i++) { if e.params[i].key == key { e.params[i].value = value } }
-    return e
-}
-
-all_of(c: string) -> Lens { w = pieces(c, " ")  return lens.one_colour(lens.dot(num(w[0]), num(w[1]), num(w[2]), num(w[3]))) }
-// That effect at its least, its most or where it starts, with some settings over those.
-probed(d: int, from: string, over: string) -> Effect {
-    e = effects.new_effect(1, d)
-    for (i = 0; i < e.params.len; i++) {
-        r = effects.param_at(d, i)
-        // How much there is of a filter is no part of where it starts.
-        // A puck stays in the middle of its wheel.
-        if r.key != effects.INTENSITY && !(string.ends_with(r.key, ".x") == 1 || string.ends_with(r.key, ".y") == 1) {
-            if from == "min" { e.params[i].value = r.lo }
-            if from == "max" { e.params[i].value = r.hi }
-        }
-        for one in pieces(over, " ") { if string.starts_with(one, "${r.key}=") == 1 { e.params[i].value = num(string.replace_all(one, "${r.key}=", "")) } }
-    }
-    for one in pieces(over, " ") {
-        kv = pieces(one, "=")
-        if kv.len == 2 && string.contains(kv[0], ".") == 1 && effects.value_of(e, kv[0]) == 0.0 { e.params.push(Param { key: kv[0], value: num(kv[1]) }) }
-    }
-    return e
-}
-
-pieces(s: string, by: string) -> string[] {
-    a = string.split(s, by)
-    string[] out = []
-    for (i = 0; i < string.array_size(a); i++) { out.push(string.copy(string.array_get(a, i))) }
-    string.array_free(a)
-    return out
-}
-num(s: string) -> float { v, _e = string.to_float(s)  return v }
-// Within the original's own share of it, or of a hundredth when it is less.
-about(a: float, b: float, share: float, what: string) {
-    of = math.abs_float(b)
-    if of < 0.01 { of = 0.01 }
-    near(a, b, share * of + 0.00002, what)
-}
-
 red(p: Picture, x: int, y: int) -> int { c, _a = picture.pixel(p, x, y)  return c >> 16 }
 at(p: Picture, x: int, y: int) -> int { c, _a = picture.pixel(p, x, y)  return c }
 
 flat(w: int, h: int, hex: int) -> Picture { p = picture.new_picture(w, h)  picture.fill(p, hex)  return p }
 
+// The app's own effects, each read but once.
+struct Own { l: *Library }
+var kept_: Own[] = []
+stock() -> *Library {
+    if kept_.len == 0 { kept_.push(Own { l: looks.new_library(|file: string| { s, _e = fs.read(file)  return s }, "assets") }) }
+    return kept_[0].l
+}
 no_fonts() -> Fonts { return Fonts { regular: null, bold: null, italic: null } }
 
 // A 160 x 90 timeline with a file of one colour for ten seconds on it.
@@ -81,7 +43,7 @@ scene() -> (*Project, int) {
 }
 
 shot(p: *Project, t: long) -> Picture {
-    return compose.frame(p, p.timelines[0], t, 160, 90, no_fonts(), null, |_m: int, at_: long, w: int, h: int| {
+    return compose.frame(p, p.timelines[0], t, 160, 90, no_fonts(), stock(), |_m: int, at_: long, w: int, h: int| {
         // Red goes up with the time in the file: 10 for each second.
         return flat(w, h, (((at_ / S) as int * 10 + 100) << 16) | 0x2030)
     })
@@ -163,229 +125,6 @@ main() {
             spec.assert_true(red(s, 20, 20) < 255 && red(s, 20, 20) > 0 && red(s, 22, 20) >= 0, "a dot spreads")
         }
     }
-    spec.describe(fw, "effects, by the original's probes") {
-        spec.it("vignette: the middle as it came, the corners down") callback {
-            v = with("concat.vignette", "strength", 50.0)
-            r, _g, _b, _a = grade.shade(v, 0.18, 0.18, 0.18, 1.0, 0.0, 0.0)
-            spec.assert_true(r < 0.05, "a corner")
-        }
-        spec.it("all the original's own probes come out as they do there") callback {
-            text, err = fs.read("tests/probes.txt")
-            spec.assert_ok(err, "read")
-            n = 0
-            for line in pieces(text, "\n") {
-                if line == "" || string.starts_with(line, "#") == 1 { continue }
-                f = pieces(line, " | ")
-                d = effects.find(f[0])
-                if d < 0 || effects.is_transition(d) { continue }
-                e = probed(d, f[1], f[2])
-                c = pieces(f[3], " ")
-                w = pieces(f[4], " ")
-                r_, g_, b_, a_ = grade.shade(e, num(c[0]), num(c[1]), num(c[2]), num(c[3]), 0.5625, 0.5625)
-                about(r_, num(w[0]), num(f[5]), "${f[0]}, ${f[1]}: red")
-                about(g_, num(w[1]), num(f[5]), "${f[0]}, ${f[1]}: green")
-                about(b_, num(w[2]), num(f[5]), "${f[0]}, ${f[1]}: blue")
-                about(a_, num(w[3]), num(f[5]), "${f[0]}, ${f[1]}: how opaque")
-                n = n + 1
-            }
-            spec.assert_true(n > 410, "${n} of them")
-        }
-        spec.it("and so does every transition, part of the way from one colour to another") callback {
-            text, _err = fs.read("tests/probes.txt")
-            n = 0
-            for line in pieces(text, "\n") {
-                f = pieces(line, " | ")
-                if f.len < 8 || string.starts_with(line, "#") == 1 { continue }
-                d = effects.find(f[0])
-                k = cuts.ready(cuts.cut_of(probed(d, f[1], f[2])), num(f[7]))
-                spec.assert_true(k.n >= 0, "${f[0]} is one of them")
-                c = cuts.between(k, all_of(f[3]), all_of(f[6]), 0.5625, 0.5625, num(f[7]))
-                w = pieces(f[4], " ")
-                about(c.r, num(w[0]), num(f[5]), "${f[0]}, ${f[1]}: red")
-                about(c.g, num(w[1]), num(f[5]), "${f[0]}, ${f[1]}: green")
-                about(c.b, num(w[2]), num(f[5]), "${f[0]}, ${f[1]}: blue")
-                about(c.a, num(w[3]), num(f[5]), "${f[0]}, ${f[1]}: how opaque")
-                n = n + 1
-            }
-            spec.assert_true(n > 80, "${n} of them")
-        }
-        spec.it("every transition starts at the one picture and ends at the other") callback {
-            a = flat(32, 18, 0x406080)
-            b = flat(32, 18, 0xc09030)
-            for (d = 0; d < effects.count(); d++) {
-                if !effects.is_transition(d) { continue }
-                string w = effects.package_of(d)
-                k = cuts.cut_of(effects.new_effect(1, d))
-                // The original's leak is lit from the first, and its doors in shade to the last.
-                if w != "concat.light-leak-flash" { spec.assert_eq(at(cuts.across(k, a, b, 0.0), 9, 5), 0x406080, "${w} at first") }
-                if w != "concat.doors" { spec.assert_eq(at(cuts.across(k, a, b, 1.0), 9, 5), 0xc09030, "${w} at last") }
-            }
-        }
-        spec.it("that look about them leave one colour alone, and find an edge") callback {
-            for w in ["concat.sharpen", "concat.fisheye", "concat.mirror", "concat.kaleidoscope", "concat.displace", "concat.chromatic-aberration"] {
-                p = flat(32, 18, 0x406080)
-                grade.apply(p, effects.new_effect(1, effects.find(w)), 1.0, 1.0, 1.0)
-                spec.assert_eq(at(p, 9, 9), 0x406080, w)
-            }
-            p = flat(32, 18, 0x404040)
-            for (y = 0; y < 18; y++) { for (x = 16; x < 32; x++) { for (k = 0; k < 3; k++) { p.px[(y * 32 + x) * 4 + k] = 192 as byte } } }
-            q = picture.part(p, 0, 0, 32, 18)
-            grade.apply(q, effects.new_effect(1, effects.find("concat.sharpen")), 1.0, 0.0, 0.0)
-            spec.assert_true(red(q, 15, 9) < 60 && red(q, 16, 9) > 196 && red(q, 4, 9) == 64, "darker and lighter at it, as it was away from it")
-            grade.apply(p, effects.new_effect(1, effects.find("concat.mirror")), 1.0, 0.0, 0.0)
-            spec.assert_true(red(p, 30, 9) == 64 && red(p, 2, 9) == 64, "the left on the right")
-        }
-        spec.it("shake the camera, with no edge of the picture in view, and settle") callback {
-            for w in ["concat.shake", "concat.impact", "concat.beat-shake", "concat.zoom-pulse", "concat.prism-shake"] {
-                e = effects.new_effect(1, effects.find(w))
-                p = flat(64, 36, 0x406080)
-                p.px[(18 * 64 + 40) * 4] = 255 as byte
-                q = picture.part(p, 0, 0, 64, 36)
-                grade.apply(q, e, 0.1, 0.03, 0.03)
-                spec.assert_true(differ(p, q) > 0, "${w} moves it")
-                spec.assert_eq(at(q, 0, 0), 0x406080, "${w} to its corner")
-            }
-            // Long after the blow the picture is only as much larger as hides its edges.
-            e = effects.new_effect(1, effects.find("concat.impact"))
-            a = flat(64, 36, 0x406080)
-            for (y = 0; y < 36; y++) { a.px[(y * 64 + 32) * 4] = 255 as byte }
-            b = picture.part(a, 0, 0, 64, 36)
-            grade.apply(a, e, 0.1, 20.0, 20.0)
-            grade.apply(b, e, 0.1, 21.0, 21.0)
-            spec.assert_eq(differ(a, b), 0, "still by then")
-        }
-        spec.it("spread the light of what is bright about it, evenly and no further than they reach") callback {
-            for w in ["concat.glow", "concat.bloom-pulse", "concat.halation", "concat.corona", "concat.crt"] {
-                e = effects.new_effect(1, effects.find(w))
-                dark = flat(192, 108, 0x101010)
-                grade.apply(dark, e, 0.2, 0.0, 0.0)
-                p = flat(192, 108, 0x101010)
-                for (y = 50; y < 58; y++) { for (x = 92; x < 100; x++) { for (k = 0; k < 3; k++) { p.px[(y * 192 + x) * 4 + k] = 255 as byte } } }
-                grade.apply(p, e, 0.2, 0.0, 0.0)
-                spec.assert_true(red(p, 89, 54) > red(dark, 89, 54), "${w} beside it")
-                if w != "concat.crt" { near(red(p, 88, 54) * 1.0, red(p, 103, 54) * 1.0, 2.0, "${w} as much on the other side") }
-                spec.assert_eq(red(p, 12, 54), red(dark, 12, 54), "${w} and none far off")
-            }
-        }
-        spec.it("blur along a line, out from a point, and round a smaller picture") callback {
-            line = || {
-                p = flat(96, 54, 0x000000)
-                for (y = 0; y < 54; y++) { p.px[(y * 96 + 48) * 4] = 255 as byte }
-                return p
-            }
-            Picture a = call(line)
-            across = effects.new_effect(1, effects.find("concat.motion-blur"))
-            grade.apply(a, across, 0.2, 0.0, 0.0)
-            spec.assert_true(red(a, 48, 27) < 250 && red(a, 51, 27) > 0 && red(a, 80, 27) == 0, "across the line it is spread")
-            Picture b = call(line)
-            across.params[1].value = 90.0
-            grade.apply(b, across, 0.2, 0.0, 0.0)
-            spec.assert_true(red(b, 48, 27) == 255 && red(b, 51, 27) == 0, "and along it there is nothing to spread")
-            Picture c = call(line)
-            grade.apply(c, effects.new_effect(1, effects.find("concat.zoom-blur")), 0.2, 0.0, 0.0)
-            spec.assert_true(red(c, 48, 27) == 255, "the middle of a zoom stays")
-            d = flat(96, 54, 0x204060)
-            for (y = 0; y < 54; y++) { for (x = 0; x < 10; x++) { d.px[(y * 96 + x) * 4] = 255 as byte } }
-            grade.apply(d, effects.new_effect(1, effects.find("concat.blur-frame")), 0.2, 0.0, 0.0)
-            spec.assert_true(at(d, 48, 27) == 0x204060 && red(d, 13, 27) == 255 && red(d, 95, 27) < 32, "whole inside its frame, and darker about it")
-        }
-        spec.it("take a green screen out, lit unevenly as it is, and leave who is before it") callback {
-            studio = || {
-                p = flat(160, 90, 0x00b140)
-                // Darker to the right, as a screen is; someone in the middle, and a grey prop.
-                for (y = 0; y < 90; y++) {
-                    for (x = 0; x < 160; x++) {
-                        i = (y * 160 + x) * 4
-                        p.px[i + 1] = (177 - x / 4) as byte
-                        if x >= 60 && x < 100 && y >= 20 { p.px[i] = 200 as byte  p.px[i + 1] = 150 as byte  p.px[i + 2] = 120 as byte }
-                        if x >= 110 && x < 130 && y >= 60 { p.px[i] = 128 as byte  p.px[i + 1] = 128 as byte  p.px[i + 2] = 128 as byte }
-                    }
-                }
-                return p
-            }
-            seen = |p: Picture, x: int, y: int| { _c, a = picture.pixel(p, x, y)  return a }
-            e = effects.new_effect(1, effects.find("concat.chroma-key"))
-            Picture a = call(studio)
-            grade.apply(a, e, 0.1, 0.0, 0.0)
-            spec.assert_true(call(seen, a, 10, 10) == 0 && call(seen, a, 150, 80) == 0, "the screen goes, in the light and out of it")
-            spec.assert_true(call(seen, a, 80, 60) == 255 && call(seen, a, 120, 75) == 255, "and they stay")
-            spec.assert_true(at(a, 80, 60) == 0xc89678 && at(a, 120, 75) == 0x808080, "in their own colours")
-            width = |p: Picture| { n = 0  for (x = 40; x < 108; x++) { _c, o = picture.pixel(p, x, 50)  if o > 127 { n = n + 1 } }  return n }
-            Picture less = call(studio)
-            e.params = effects.with_value(e.params, "grow", -10.0)
-            grade.apply(less, e, 0.1, 0.0, 0.0)
-            whole = call(width, a) as int
-            spec.assert_true(call(width, less) as int < whole, "drawn in")
-            Picture soft = call(studio)
-            e.params = effects.with_value(effects.with_value(e.params, "grow", 0.0), "feather", 8.0)
-            grade.apply(soft, e, 0.1, 0.0, 0.0)
-            edge = call(seen, soft, 58, 50) as int
-            spec.assert_true(edge > 10 && edge < 200, "softened: ${edge}")
-            Picture view = call(studio)
-            e.params = effects.with_value(effects.with_value(e.params, "feather", 0.0), "view", 2.0)
-            grade.apply(view, e, 0.1, 0.0, 0.0)
-            spec.assert_true(at(view, 10, 10) == 0 && at(view, 80, 60) == 0xffffff, "or shown as what goes and what stays")
-            no_screen = flat(160, 90, 0x806040)
-            grade.apply(no_screen, effects.new_effect(1, effects.find("concat.chroma-key")), 0.1, 0.0, 0.0)
-            spec.assert_eq(at(no_screen, 80, 45), 0x806040, "with no screen nothing is done")
-        }
-        spec.it("adjusts a picture by what is set, and not at all when nothing is") callback {
-            half = || {
-                p = flat(32, 18, 0x404040)
-                for (y = 0; y < 18; y++) { for (x = 16; x < 32; x++) { for (k = 0; k < 3; k++) { p.px[(y * 32 + x) * 4 + k] = 192 as byte } } }
-                return p
-            }
-            by = |key: string, v: float| {
-                e = effects.new_effect(1, effects.find("concat.adjust"))
-                e.params = effects.with_value(e.params, key, v)
-                Picture q = call(half)
-                grade.apply(q, e, 1.0, 0.0, 0.0)
-                return q
-            }
-            Picture was = call(half)
-            Picture same = call(by, "exposure", 0.0)
-            spec.assert_eq(differ(same, was), 0, "at rest")
-            Picture up = call(by, "shadows", 100.0)
-            spec.assert_true(red(up, 4, 9) > 80 && red(up, 28, 9) == 192, "shadows lifted, and the light left")
-            Picture down = call(by, "highlights", -100.0)
-            spec.assert_true(red(down, 4, 9) == 64 && red(down, 28, 9) < 180, "highlights brought down, and the dark left")
-            Picture sharp = call(by, "sharpen", 100.0)
-            spec.assert_true(red(sharp, 15, 9) < 50 && red(sharp, 16, 9) > 206 && red(sharp, 4, 9) == 64, "the edge sharpened alone")
-            Picture dim = call(by, "vignette", 100.0)
-            spec.assert_true(red(dim, 31, 0) < 60 && red(dim, 17, 9) == 192, "the corners darker, and not the middle")
-            // Exposure alone goes by a table; with a vignette, whose middle is clear, it does not.
-            both = effects.new_effect(1, effects.find("concat.adjust"))
-            both.params = effects.with_value(effects.with_value(both.params, "exposure", 1.0), "vignette", 50.0)
-            Picture slow = call(half)
-            grade.apply(slow, both, 1.0, 0.0, 0.0)
-            Picture fast = call(by, "exposure", 1.0)
-            spec.assert_true(red(fast, 15, 9) == red(slow, 15, 9) && red(fast, 16, 9) == red(slow, 16, 9) && red(fast, 15, 9) > 80, "the same by either way")
-            Picture warm = call(by, "temperature", 3500.0)
-            c = at(warm, 28, 9)
-            spec.assert_true((c >> 16) > 192 && (c & 255) < 192, "a warmer light")
-        }
-        spec.it("go by the time, and are the same at the same time") callback {
-            for w in ["concat.glitch", "concat.old-film", "concat.beat-pulse", "concat.film-grain", "concat.falling-dust", "concat.vhs-tracking", "concat.strobe"] {
-                e = effects.new_effect(1, effects.find(w))
-                a = flat(64, 36, 0x406080)
-                b = flat(64, 36, 0x406080)
-                c = flat(64, 36, 0x406080)
-                grade.apply(a, e, 0.1, 2.0, 0.0)
-                grade.apply(b, e, 0.1, 2.0, 0.0)
-                grade.apply(c, e, 0.1, 3.7, 0.1)
-                spec.assert_eq(differ(a, b), 0, "${w} again")
-                spec.assert_true(differ(a, c) > 0, "${w} later")
-            }
-        }
-        spec.it("over a picture come to what they come to on a colour") callback {
-            p = flat(8, 8, 0x808080)
-            grade.apply(p, with("concat.exposure", "stops", 1.0), 1.0, 0.0, 0.0)
-            near(red(p, 4, 4) / 255.0, encoded(decoded(128.0 / 255.0) * 2.0), 0.004, "a stop up")
-            grade.apply(p, with("concat.pixelate", "size", 4.0), 1.0, 0.0, 0.0)
-            grade.apply(p, with("concat.gaussian-blur", "radius", 3.0), 1.0, 0.0, 0.0)
-            near(red(p, 4, 4) / 255.0, encoded(decoded(128.0 / 255.0) * 2.0), 0.004, "flat through a blur and blocks")
-        }
-    }
     spec.describe(fw, "a frame") {
         spec.it("shows the file's moment, through a trim and a speed") callback {
             p, v = scene()
@@ -458,7 +197,7 @@ main() {
         spec.it("keeps the half of a picture that a crop leaves") callback {
             p, v = scene()
             change(p, v, |c: Clip| { k = c  k.crop = Crop { left: 0.5, top: 0.0, right: 0.0, bottom: 0.0 }  return k })
-            f = compose.frame(p, p.timelines[0], 0, 160, 90, no_fonts(), null, |_m: int, _a: long, w: int, h: int| {
+            f = compose.frame(p, p.timelines[0], 0, 160, 90, no_fonts(), stock(), |_m: int, _a: long, w: int, h: int| {
                 s = flat(w, h, 0xff0000)
                 for (y = 0; y < h; y++) { for (x = w / 2; x < w; x++) { s.px[(y * w + x) * 4] = 0 as byte  s.px[(y * w + x) * 4 + 2] = 255 as byte } }
                 return s

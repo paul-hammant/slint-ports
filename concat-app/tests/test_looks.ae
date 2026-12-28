@@ -1,0 +1,260 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+//
+// What the app's own effects do to a picture, asked for by name: that they show, that they are
+// even, that they stay in the frame and that they go by the time.
+
+import core.effects
+import core.model (Effect)
+import engine.light
+import engine.looks
+import engine.picture
+import engine.picture (Picture)
+import std.fs
+import std.math
+import std.spec
+import std.string
+
+near(a: float, b: float, by: float, what: string) { spec.assert_true(math.abs_float(a - b) <= by, "${what}: ${a} is about ${b}") }
+with(package: string, key: string, value: float) -> Effect {
+    e = effects.new_effect(1, effects.find(package))
+    for (i = 0; i < e.params.len; i++) { if e.params[i].key == key { e.params[i].value = value } }
+    return e
+}
+
+red(p: Picture, x: int, y: int) -> int { c, _a = picture.pixel(p, x, y)  return c >> 16 }
+at(p: Picture, x: int, y: int) -> int { c, _a = picture.pixel(p, x, y)  return c }
+
+flat(w: int, h: int, hex: int) -> Picture { p = picture.new_picture(w, h)  picture.fill(p, hex)  return p }
+
+differ(a: Picture, b: Picture) -> int { n = 0  for (i = 0; i < a.px.len; i++) { if a.px[i] != b.px[i] { n = n + 1 } }  return n }
+
+main() {
+    fw = spec.init()
+    asked = 0
+    kept = looks.new_library(|file: string| { asked = asked + 1  s, _e = fs.read(file)  return s }, "assets")
+    spec.describe(fw, "the app's own effects") {
+        spec.it("are read when they are wanted, and once") callback {
+            spec.assert_eq(asked, 0, "none yet")
+            p = flat(8, 8, 0x808080)
+            looks.change(kept, p, with("concat.exposure", "stops", 1.0), 1.0, 0.0, 0.0)
+            spec.assert_eq(asked, 2, "what it says of itself and its shader")
+            looks.change(kept, p, with("concat.exposure", "stops", 1.0), 1.0, 0.0, 0.0)
+            spec.assert_eq(asked, 2, "")
+        }
+        spec.it("are left alone when they are off, at none of it, or not there") callback {
+            p = flat(8, 8, 0x405060)
+            e = with("concat.exposure", "stops", 1.0)
+            e.on = false
+            looks.change(kept, p, e, 1.0, 0.0, 0.0)
+            looks.change(kept, p, with("concat.mono", effects.INTENSITY, 0.0), 1.0, 0.0, 0.0)
+            e = with("concat.exposure", "stops", 1.0)
+            e.package = "concat.no-such-thing"
+            looks.change(kept, p, e, 1.0, 0.0, 0.0)
+            looks.change(null, p, with("concat.exposure", "stops", 1.0), 1.0, 0.0, 0.0)
+            spec.assert_eq(at(p, 4, 4), 0x405060, "")
+            q = looks.cross(kept, e, p, flat(8, 8, 0x112233), 1.0, 0.6, 0.0)
+            spec.assert_eq(at(q, 4, 4), 0x112233, "a cut, for a transition that is not here")
+        }
+        spec.it("look the same in a preview half the size") callback {
+            for w in ["concat.glow", "concat.motion-blur", "concat.halftone", "concat.soft-light"] {
+                a = flat(192, 108, 0x101010)
+                for (y = 40; y < 68; y++) { for (x = 80; x < 112; x++) { for (k = 0; k < 3; k++) { a.px[(y * 192 + x) * 4 + k] = 240 as byte } } }
+                b = flat(96, 54, 0x101010)
+                for (y = 20; y < 34; y++) { for (x = 40; x < 56; x++) { for (k = 0; k < 3; k++) { b.px[(y * 96 + x) * 4 + k] = 240 as byte } } }
+                looks.change(kept, a, effects.new_effect(1, effects.find(w)), 0.2, 0.0, 0.0)
+                looks.change(kept, b, effects.new_effect(1, effects.find(w)), 0.1, 0.0, 0.0)
+                // Beside the edge, where how far it reaches shows, and over a few pixels.
+                for x in [36, 38, 58] {
+                    m = 0.0
+                    n = 0.0
+                    for (y = 24; y < 30; y++) { for (i = 0; i < 2; i++) { n = n + red(b, x + i, y) / 12.0 } }
+                    for (y = 48; y < 60; y++) { for (i = 0; i < 4; i++) { m = m + red(a, x * 2 + i, y) / 48.0 } }
+                    near(m, n, 14.0, "${w} at ${x}")
+                }
+            }
+        }
+        spec.it("darken the corners, for a vignette, and not the middle") callback {
+            p = flat(64, 36, 0x808080)
+            looks.change(kept, p, with("concat.vignette", "strength", 50.0), 1.0, 0.0, 0.0)
+            spec.assert_true(red(p, 0, 0) < 90 && red(p, 32, 18) == 128, "")
+        }
+        spec.it("every transition starts at the one picture and ends at the other") callback {
+            a = flat(32, 18, 0x406080)
+            b = flat(32, 18, 0xc09030)
+            for (d = 0; d < effects.count(); d++) {
+                if !effects.is_transition(d) { continue }
+                string w = effects.package_of(d)
+                e = effects.new_effect(1, d)
+                // The original's leak is lit from the first, and its doors in shade to the last.
+                if w != "concat.light-leak-flash" { spec.assert_eq(at(looks.cross(kept, e, a, b, 1.0, 0.0, 0.0), 9, 5), 0x406080, "${w} at first") }
+                if w != "concat.doors" { spec.assert_eq(at(looks.cross(kept, e, a, b, 1.0, 1.0, 0.0), 9, 5), 0xc09030, "${w} at last") }
+            }
+        }
+        spec.it("that look about them leave one colour alone, and find an edge") callback {
+            for w in ["concat.sharpen", "concat.fisheye", "concat.mirror", "concat.kaleidoscope", "concat.displace", "concat.chromatic-aberration"] {
+                p = flat(32, 18, 0x406080)
+                looks.change(kept, p, effects.new_effect(1, effects.find(w)), 1.0, 1.0, 1.0)
+                spec.assert_eq(at(p, 9, 9), 0x406080, w)
+            }
+            p = flat(32, 18, 0x404040)
+            for (y = 0; y < 18; y++) { for (x = 16; x < 32; x++) { for (k = 0; k < 3; k++) { p.px[(y * 32 + x) * 4 + k] = 192 as byte } } }
+            q = picture.part(p, 0, 0, 32, 18)
+            looks.change(kept, q, effects.new_effect(1, effects.find("concat.sharpen")), 1.0, 0.0, 0.0)
+            spec.assert_true(red(q, 15, 9) < 60 && red(q, 16, 9) > 196 && red(q, 4, 9) == 64, "darker and lighter at it, as it was away from it")
+            looks.change(kept, p, effects.new_effect(1, effects.find("concat.mirror")), 1.0, 0.0, 0.0)
+            spec.assert_true(red(p, 30, 9) == 64 && red(p, 2, 9) == 64, "the left on the right")
+        }
+        spec.it("shake the camera, with no edge of the picture in view, and settle") callback {
+            for w in ["concat.shake", "concat.impact", "concat.beat-shake", "concat.zoom-pulse", "concat.prism-shake"] {
+                e = effects.new_effect(1, effects.find(w))
+                p = flat(64, 36, 0x406080)
+                p.px[(18 * 64 + 40) * 4] = 255 as byte
+                q = picture.part(p, 0, 0, 64, 36)
+                looks.change(kept, q, e, 0.1, 0.03, 0.03)
+                spec.assert_true(differ(p, q) > 0, "${w} moves it")
+                spec.assert_eq(at(q, 0, 0), 0x406080, "${w} to its corner")
+            }
+            // Long after the blow the picture is only as much larger as hides its edges.
+            e = effects.new_effect(1, effects.find("concat.impact"))
+            a = flat(64, 36, 0x406080)
+            for (y = 0; y < 36; y++) { a.px[(y * 64 + 32) * 4] = 255 as byte }
+            b = picture.part(a, 0, 0, 64, 36)
+            looks.change(kept, a, e, 0.1, 20.0, 20.0)
+            looks.change(kept, b, e, 0.1, 21.0, 21.0)
+            spec.assert_eq(differ(a, b), 0, "still by then")
+        }
+        spec.it("spread the light of what is bright about it, evenly and no further than they reach") callback {
+            for w in ["concat.glow", "concat.bloom-pulse", "concat.halation", "concat.corona", "concat.crt"] {
+                e = effects.new_effect(1, effects.find(w))
+                dark = flat(192, 108, 0x101010)
+                looks.change(kept, dark, e, 0.2, 0.0, 0.0)
+                p = flat(192, 108, 0x101010)
+                for (y = 50; y < 58; y++) { for (x = 92; x < 100; x++) { for (k = 0; k < 3; k++) { p.px[(y * 192 + x) * 4 + k] = 255 as byte } } }
+                looks.change(kept, p, e, 0.2, 0.0, 0.0)
+                spec.assert_true(red(p, 89, 54) > red(dark, 89, 54), "${w} beside it")
+                if w != "concat.crt" { near(red(p, 88, 54) * 1.0, red(p, 103, 54) * 1.0, 2.0, "${w} as much on the other side") }
+                spec.assert_eq(red(p, 12, 54), red(dark, 12, 54), "${w} and none far off")
+            }
+        }
+        spec.it("blur along a line, out from a point, and round a smaller picture") callback {
+            line = || {
+                p = flat(96, 54, 0x000000)
+                for (y = 0; y < 54; y++) { p.px[(y * 96 + 48) * 4] = 255 as byte }
+                return p
+            }
+            Picture a = call(line)
+            across = effects.new_effect(1, effects.find("concat.motion-blur"))
+            looks.change(kept, a, across, 0.2, 0.0, 0.0)
+            spec.assert_true(red(a, 48, 27) < 250 && red(a, 51, 27) > 0 && red(a, 80, 27) == 0, "across the line it is spread")
+            Picture b = call(line)
+            across.params[1].value = 90.0
+            looks.change(kept, b, across, 0.2, 0.0, 0.0)
+            spec.assert_true(red(b, 48, 27) == 255 && red(b, 51, 27) == 0, "and along it there is nothing to spread")
+            Picture c = call(line)
+            looks.change(kept, c, effects.new_effect(1, effects.find("concat.zoom-blur")), 0.2, 0.0, 0.0)
+            spec.assert_true(red(c, 48, 27) > 240, "the middle of a zoom stays: ${red(c, 48, 27)}")
+            d = flat(96, 54, 0x204060)
+            for (y = 0; y < 54; y++) { for (x = 0; x < 10; x++) { d.px[(y * 96 + x) * 4] = 255 as byte } }
+            looks.change(kept, d, effects.new_effect(1, effects.find("concat.blur-frame")), 0.2, 0.0, 0.0)
+            spec.assert_true(at(d, 48, 27) == 0x204060 && red(d, 13, 27) == 255 && red(d, 95, 27) < 32, "whole inside its frame, and darker about it")
+        }
+        spec.it("take a green screen out, lit unevenly as it is, and leave who is before it") callback {
+            studio = || {
+                p = flat(160, 90, 0x00b140)
+                // Darker to the right, as a screen is; someone in the middle, and a grey prop.
+                for (y = 0; y < 90; y++) {
+                    for (x = 0; x < 160; x++) {
+                        i = (y * 160 + x) * 4
+                        p.px[i + 1] = (177 - x / 4) as byte
+                        if x >= 60 && x < 100 && y >= 20 { p.px[i] = 200 as byte  p.px[i + 1] = 150 as byte  p.px[i + 2] = 120 as byte }
+                        if x >= 110 && x < 130 && y >= 60 { p.px[i] = 128 as byte  p.px[i + 1] = 128 as byte  p.px[i + 2] = 128 as byte }
+                    }
+                }
+                return p
+            }
+            seen = |p: Picture, x: int, y: int| { _c, a = picture.pixel(p, x, y)  return a }
+            e = effects.new_effect(1, effects.find("concat.chroma-key"))
+            Picture a = call(studio)
+            looks.change(kept, a, e, 0.1, 0.0, 0.0)
+            spec.assert_true(call(seen, a, 10, 10) == 0 && call(seen, a, 150, 80) == 0, "the screen goes, in the light and out of it: ${call(seen, a, 10, 10) as int} ${call(seen, a, 150, 80) as int} ${call(seen, a, 40, 45) as int} ${call(seen, a, 80, 60) as int}")
+            spec.assert_true(call(seen, a, 80, 60) == 255 && call(seen, a, 120, 75) == 255, "and they stay")
+            spec.assert_true(at(a, 80, 60) == 0xc89678 && at(a, 120, 75) == 0x808080, "in their own colours")
+            width = |p: Picture| { n = 0  for (x = 40; x < 108; x++) { _c, o = picture.pixel(p, x, 50)  if o > 127 { n = n + 1 } }  return n }
+            Picture less = call(studio)
+            e.params = effects.with_value(e.params, "grow", -10.0)
+            looks.change(kept, less, e, 0.1, 0.0, 0.0)
+            whole = call(width, a) as int
+            spec.assert_true(call(width, less) as int < whole, "drawn in")
+            Picture soft = call(studio)
+            e.params = effects.with_value(effects.with_value(e.params, "grow", 0.0), "feather", 8.0)
+            looks.change(kept, soft, e, 0.1, 0.0, 0.0)
+            edge = call(seen, soft, 59, 50) as int
+            spec.assert_true(edge > 10 && edge < 200, "softened: ${edge}")
+            Picture view = call(studio)
+            e.params = effects.with_value(effects.with_value(e.params, "feather", 0.0), "view", 2.0)
+            looks.change(kept, view, e, 0.1, 0.0, 0.0)
+            spec.assert_true(at(view, 10, 10) == 0 && at(view, 80, 60) == 0xffffff, "or shown as what goes and what stays")
+            no_screen = flat(160, 90, 0x806040)
+            looks.change(kept, no_screen, effects.new_effect(1, effects.find("concat.chroma-key")), 0.1, 0.0, 0.0)
+            spec.assert_eq(at(no_screen, 80, 45), 0x806040, "with no screen nothing is done")
+        }
+        spec.it("adjusts a picture by what is set, and not at all when nothing is") callback {
+            half = || {
+                p = flat(32, 18, 0x404040)
+                for (y = 0; y < 18; y++) { for (x = 16; x < 32; x++) { for (k = 0; k < 3; k++) { p.px[(y * 32 + x) * 4 + k] = 192 as byte } } }
+                return p
+            }
+            by = |key: string, v: float| {
+                e = effects.new_effect(1, effects.find("concat.adjust"))
+                e.params = effects.with_value(e.params, key, v)
+                Picture q = call(half)
+                looks.change(kept, q, e, 1.0, 0.0, 0.0)
+                return q
+            }
+            Picture was = call(half)
+            Picture same = call(by, "exposure", 0.0)
+            spec.assert_eq(differ(same, was), 0, "at rest")
+            Picture up = call(by, "shadows", 100.0)
+            spec.assert_true(red(up, 4, 9) > 80 && red(up, 28, 9) == 192, "shadows lifted, and the light left")
+            Picture down = call(by, "highlights", -100.0)
+            spec.assert_true(red(down, 4, 9) == 64 && red(down, 28, 9) < 180, "highlights brought down, and the dark left")
+            Picture sharp = call(by, "sharpen", 100.0)
+            spec.assert_true(red(sharp, 15, 9) < 50 && red(sharp, 16, 9) > 206 && red(sharp, 4, 9) == 64, "the edge sharpened alone")
+            Picture dim = call(by, "vignette", 100.0)
+            spec.assert_true(red(dim, 31, 0) < 60 && red(dim, 17, 9) == 192, "the corners darker, and not the middle")
+            // Exposure alone goes by a table; with a vignette, whose middle is clear, it does not.
+            both = effects.new_effect(1, effects.find("concat.adjust"))
+            both.params = effects.with_value(effects.with_value(both.params, "exposure", 1.0), "vignette", 50.0)
+            Picture slow = call(half)
+            looks.change(kept, slow, both, 1.0, 0.0, 0.0)
+            Picture fast = call(by, "exposure", 1.0)
+            spec.assert_true(red(fast, 15, 9) == red(slow, 15, 9) && red(fast, 16, 9) == red(slow, 16, 9) && red(fast, 15, 9) > 80, "the same by either way")
+            Picture warm = call(by, "temperature", 3500.0)
+            c = at(warm, 28, 9)
+            spec.assert_true((c >> 16) > 192 && (c & 255) < 192, "a warmer light")
+        }
+        spec.it("go by the time, and are the same at the same time") callback {
+            for w in ["concat.glitch", "concat.old-film", "concat.beat-pulse", "concat.film-grain", "concat.falling-dust", "concat.vhs-tracking", "concat.strobe"] {
+                e = effects.new_effect(1, effects.find(w))
+                a = flat(64, 36, 0x406080)
+                b = flat(64, 36, 0x406080)
+                c = flat(64, 36, 0x406080)
+                looks.change(kept, a, e, 0.1, 2.0, 0.0)
+                looks.change(kept, b, e, 0.1, 2.0, 0.0)
+                looks.change(kept, c, e, 0.1, 3.7, 0.1)
+                spec.assert_eq(differ(a, b), 0, "${w} again")
+                spec.assert_true(differ(a, c) > 0, "${w} later")
+            }
+        }
+        spec.it("over a picture come to what they come to on a colour") callback {
+            p = flat(8, 8, 0x808080)
+            looks.change(kept, p, with("concat.exposure", "stops", 1.0), 1.0, 0.0, 0.0)
+            near(red(p, 4, 4) / 255.0, light.encoded(light.decoded(128.0 / 255.0) * 2.0), 0.004, "a stop up")
+            looks.change(kept, p, with("concat.pixelate", "size", 4.0), 1.0, 0.0, 0.0)
+            looks.change(kept, p, with("concat.gaussian-blur", "radius", 3.0), 1.0, 0.0, 0.0)
+            near(red(p, 4, 4) / 255.0, light.encoded(light.decoded(128.0 / 255.0) * 2.0), 0.004, "flat through a blur and blocks")
+        }
+    }
+    return spec.run_summary(fw)
+}

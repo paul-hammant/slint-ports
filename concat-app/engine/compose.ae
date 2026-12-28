@@ -11,12 +11,9 @@ import core.animate
 import core.effects
 import core.model
 import core.model (Effect, Blend, Project, Timeline, Lane, Clip, Content, MediaKind, ShapeKind, Align, Title, Shape)
-import engine.cuts
-import engine.grade
-import engine.luts
-import engine.luts (Library)
+import engine.looks
+import engine.looks (Library)
 import engine.mask
-import engine.packs
 import engine.picture
 import engine.picture (Picture, Path)
 import std.math
@@ -61,9 +58,9 @@ _face(f: Fonts, t: Title) -> ptr {
 // A cap is this much of the face's size.
 const CAP: float = 0.7
 
-// The picture at `t`, `w` by `h`. `looks` are those a person brought in, null for none. `source` is |media: int, at: long, w: int, h: int|
+// The picture at `t`, `w` by `h`. `kept` is what effects there are, null for none. `source` is |media: int, at: long, w: int, h: int|
 // -> Picture: that moment of a file, no larger than asked, 0 wide when it cannot be read.
-frame(p: *Project, tl: Timeline, t: long, w: int, h: int, fonts: Fonts, looks: *Library, source: fn) -> Picture {
+frame(p: *Project, tl: Timeline, t: long, w: int, h: int, fonts: Fonts, kept: *Library, source: fn) -> Picture {
     out = picture.new_picture(w, h)
     picture.fill(out, tl.ground)
     for l in tl.lanes {
@@ -73,13 +70,12 @@ frame(p: *Project, tl: Timeline, t: long, w: int, h: int, fonts: Fonts, looks: *
             // All there is so far with the one clip over it, and with the other.
             one = picture.part(out, 0, 0, w, h)
             two = picture.part(out, 0, 0, w, h)
-            if model.has_picture(p, l.clips[b]) { _draw(p, tl, l.clips[b], t, len / 2, one, fonts, looks, source) }
-            if model.has_picture(p, l.clips[n]) { _draw(p, tl, l.clips[n], t, len / 2, two, fonts, looks, source) }
-            k = luts.pack_of(looks, l.clips[n].cut.package)
-            if k != null { out = packs.across(k, l.clips[n].cut, one, two, (t - from) / (len * 1.0), model.seconds(t)) } else { out = cuts.across(cuts.cut_of(l.clips[n].cut), one, two, (t - from) / (len * 1.0)) }
+            if model.has_picture(p, l.clips[b]) { _draw(p, tl, l.clips[b], t, len / 2, one, fonts, kept, source) }
+            if model.has_picture(p, l.clips[n]) { _draw(p, tl, l.clips[n], t, len / 2, two, fonts, kept, source) }
+            out = looks.cross(kept, l.clips[n].cut, one, two, h / (tl.height * 1.0), (t - from) / (len * 1.0), model.seconds(t))
             continue
         }
-        for c in l.clips { if t >= c.start && t < model.clip_end(c) && model.has_picture(p, c) { _draw(p, tl, c, t, 0, out, fonts, looks, source) } }
+        for c in l.clips { if t >= c.start && t < model.clip_end(c) && model.has_picture(p, c) { _draw(p, tl, c, t, 0, out, fonts, kept, source) } }
     }
     return out
 }
@@ -101,7 +97,7 @@ _moment(p: *Project, tl: Timeline, c: Clip, t: long, past: long) -> long {
 }
 
 // Its place, its keys and its effects stay as they are at its ends.
-_draw(p: *Project, tl: Timeline, still: Clip, at_: long, past: long, out: Picture, fonts: Fonts, looks: *Library, source: fn) {
+_draw(p: *Project, tl: Timeline, still: Clip, at_: long, past: long, out: Picture, fonts: Fonts, kept: *Library, source: fn) {
     long t = at_
     if t < still.start { t = still.start }
     if past > 0 && t > model.clip_end(still) - model.frame_len(tl) { t = model.clip_end(still) - model.frame_len(tl) }
@@ -113,7 +109,7 @@ _draw(p: *Project, tl: Timeline, still: Clip, at_: long, past: long, out: Pictur
         held = out
         copy = picture.new_picture(out.w, out.h)
         picture.blend_all(copy, out, 1.0, Blend.Normal)
-        for e in c.effects { _apply(copy, looks, c, e, k, t, out.w * 1.0, out.h * 1.0) }
+        for e in c.effects { _apply(copy, kept, c, e, k, t, out.w * 1.0, out.h * 1.0) }
         picture.blend_all(held, copy, opacity, Blend.Normal)
         return
     }
@@ -138,7 +134,7 @@ _draw(p: *Project, tl: Timeline, still: Clip, at_: long, past: long, out: Pictur
         if c.effects.len > 0 {
             own = picture.new_picture(s.w, s.h)
             picture.blend_all(own, s, 1.0, Blend.Normal)
-            for e in c.effects { _apply(own, looks, c, e, s.h / (m.height * kh), t, dw, dh) }
+            for e in c.effects { _apply(own, kept, c, e, s.h / (m.height * kh), t, dw, dh) }
             s = own
         }
         picture.over(out, s, out.w * (0.5 + c.x), out.h * (0.5 + c.y), dw, dh, c.rotation, opacity, c.flip_h, c.flip_v, mask.new_stack(c.masks, dw, dh), c.blend)
@@ -147,32 +143,24 @@ _draw(p: *Project, tl: Timeline, still: Clip, at_: long, past: long, out: Pictur
     if c.effects.len == 0 && c.blend == Blend.Normal { _figure(out, c, fonts, opacity)  return }
     layer = picture.new_picture(out.w, out.h)
     _figure(layer, c, fonts, 1.0)
-    for e in c.effects { _apply(layer, looks, c, e, k, t, out.w * 1.0, out.h * 1.0) }
+    for e in c.effects { _apply(layer, kept, c, e, k, t, out.w * 1.0, out.h * 1.0) }
     picture.blend_all(out, layer, opacity, c.blend)
 }
 
 // One of the clip's effects on its picture, which is seen `w` by `h`: only inside the mask
 // that it is held to, if it is to one.
-_apply(p: Picture, looks: *Library, c: Clip, e: Effect, scale: float, t: long, w: float, h: float) {
+_apply(p: Picture, kept: *Library, c: Clip, e: Effect, scale: float, t: long, w: float, h: float) {
     if e.mask != 0 && e.on {
         for m in c.masks {
             if m.id == e.mask {
                 was = picture.part(p, 0, 0, p.w, p.h)
-                _change(p, looks, e, scale, model.seconds(t), model.seconds(t - c.start))
+                looks.change(kept, p, e, scale, model.seconds(t), model.seconds(t - c.start))
                 picture.within(p, was, mask.only(m, w, h), c.flip_h, c.flip_v)
                 return
             }
         }
     }
-    _change(p, looks, e, scale, model.seconds(t), model.seconds(t - c.start))
-}
-
-_change(p: Picture, looks: *Library, e: Effect, scale: float, time: float, into: float) {
-    k = luts.pack_of(looks, e.package)
-    if k != null { packs.treat(k, e, p, time, into)  return }
-    if !effects.is_lut(e.package) { grade.apply(p, e, scale, time, into)  return }
-    t = luts.table_of(looks, e.package)
-    if e.on && t != null { luts.apply(p, t, effects.value_of(e, effects.INTENSITY) / 100.0) }
+    looks.change(kept, p, e, scale, model.seconds(t), model.seconds(t - c.start))
 }
 
 _least(want: float, most: int) -> int {

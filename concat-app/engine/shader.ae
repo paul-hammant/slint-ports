@@ -243,6 +243,16 @@ _plainly(c: *Maker, op: Op, x: int, y: int, z: int) -> int {
     if op == Op.FAbs && c.known[x] { return _real(c, math.abs_float(c.num[x])) }
     if (op == Op.FRound || op == Op.FFloor || op == Op.FCeil || op == Op.FTrunc) && c.known[x] && c.num[x] == math.floor(c.num[x]) { return x }
     if y < 0 { return -1 }
+    // A small whole power is so many of it multiplied, as graphics cards have it, and shaders
+    // count on it: that is of a number less than nothing too, where any other power is of none.
+    if op == Op.FPow && c.known[y] && (c.num[y] == 1.0 || c.num[y] == 2.0 || c.num[y] == 3.0 || c.num[y] == 4.0) {
+        n = c.num[y] as int
+        if n == 1 { return x }
+        two = _op(c, Op.FMul, x, x, -1)
+        if n == 2 { return two }
+        if n == 3 { return _op(c, Op.FMul, two, x, -1) }
+        return _op(c, Op.FMul, two, two, -1)
+    }
     if op == Op.And || op == Op.Or {
         none_ = 0
         if op == Op.Or { none_ = -1 }
@@ -1674,7 +1684,9 @@ compile_for(t: *Tree, entry: string, solid: string[]) -> (*Program, string) {
     slot = _places(c, p, code, uv, out)
     p.code = _placed(c, p, code, slot)
     // A register to each of those that are the same for all, and no thought for how many.
+    // The first is for what a sum gives that nobody wants.
     evens = make([]int, c.even.len)
+    p.evens = 1
     for (r = 0; r < c.even.len; r++) {
         if !c.even[r] || !wants[r] { continue }
         evens[r] = p.evens

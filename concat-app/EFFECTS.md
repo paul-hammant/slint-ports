@@ -2,7 +2,7 @@
 
 An effect is a folder with two files, as in the original: `effect.toml` says what it is and what may
 be set, and a shader in WGSL gives each pixel its colour. [`examples/sweep`](examples/sweep) is a
-whole one to start from.
+whole one to start from, and all of the app's own are in [`assets/effects`](assets/effects).
 
 **To use one**, press *Import an effect* on the Effects, Filters or Transitions page and choose its
 `effect.toml`. The folder is copied to `~/.config/concat-aether/effects`, for every project. To work
@@ -19,12 +19,12 @@ has the picture by `sample(uv)`, or `from_at(uv)` and `to_at(uv)` in a transitio
 `params`; and `frame.size`, `frame.time` and `frame.clip_time`, in pixels and seconds. The functions
 of the original's library are there too, such as `luma`, `exposure`, `hash` and `soften`: they are all
 in [`shader_library.ae`](engine/shader_library.ae). It may draw first into smaller pictures of its
-own, by `[[wgsl.pass]]`: [`concat.halation`](tests/effects/concat.halation) does.
+own, by `[[wgsl.pass]]`: [`concat.halation`](assets/effects/concat.halation) does.
 
 ## What differs from the original
 
-- Shaders run on the processor, all its cores at once, and not on a graphics card. At half size
-  on four cores most take 5 to 45 ms a frame, and a big blur up to 80, which plays with some
-  frames dropped. It exports as it should.
+- Shaders run on the processor, all its cores at once, and not on a graphics card. In a preview
+  half the size of the film, on four cores, nearly all take 5 to 50 ms a frame. A long blur takes
+  up to 150, and plays with frames dropped. It exports as it should.
 - Effects on sound, a title's reveal and `[[replaces]]` are not read, and a choice's values are 0, 1, 2 and on.
 - A project names the effects it uses and does not carry them: import them wherever it is opened.

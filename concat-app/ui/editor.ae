@@ -39,10 +39,10 @@ import core.model (Project, Timeline, Lane, Clip, Media, MediaKind, Content, Sha
 import core.project_file
 import engine.compose
 import engine.compose (Fonts)
-import engine.luts
+import engine.looks
 import engine.packs
 import engine.packs (Pack)
-import engine.luts (Library)
+import engine.looks (Library)
 import engine.exporter
 import engine.exporter (Encoder, Job, Settings)
 import engine.picture
@@ -75,6 +75,7 @@ struct Host {
     probe: fn            // |path| -> Found
     picture: fn          // |path, ms, w, h| -> Picture, 0 wide when it cannot be read
     sound: fn            // |path| -> Sound
+    assets: string       // the folder of what comes with the app
     load: fn             // |path| -> string, "" when it cannot be read
     save: fn             // |project: ptr, path| -> string, "" or why not
     recent: fn           // || -> string[], the projects opened lately, the last first
@@ -178,10 +179,10 @@ new_editor(p: @keep *Project, host: @keep Host, fonts: @keep Fonts, out: @keep O
     ed.doc = document.new_document(p)
     ed.host = host
     ed.fonts = fonts
-    ed.looks = luts.new_library(host.load)
+    ed.looks = looks.new_library(host.load, host.assets)
     kept = host.luts
     string[] files = call(kept)
-    for f in files { luts.add(ed.looks, f, null) }
+    for f in files { looks.add(ed.looks, f, null) }
     read_effects(ed, false)
     ed.path = ""
     ed.notice = ""
@@ -205,9 +206,9 @@ new_editor(p: @keep *Project, host: @keep Host, fonts: @keep Fonts, out: @keep O
     ed.thumbs = thumbs.new_thumbs() callback |file: string, ms: int, w: int, h: int| {
         if string.starts_with(file, CARD) == 1 {
             string package = string.replace_all(file, CARD, "")
-            if string.index_of(package, "#") >= 0 { k = luts.pack_of(ed.looks, string.substring(package, 0, string.index_of(package, "#")))  if k != null { return sample.seen_with(k, w, h) } }
-            if effects.is_lut(package) { return sample.seen_by(luts.table_of(ed.looks, string.substring(package, 0, string.index_of(package, "#"))), w, h) }
-            return sample.seen_through(package, w, h)
+            cut = string.index_of(package, "#")
+            if cut >= 0 { package = string.substring(package, 0, cut) }
+            return sample.seen_through(ed.looks, package, w, h)
         }
         f = ed.host.picture
         Picture pic = call(f, file, ms, w, h)
@@ -714,10 +715,10 @@ add_effect_or_layer(ed: *Editor, package: string) {
 
 // A small view through that filter; 0 wide until there is one.
 card_of(ed: *Editor, package: string) -> Picture {
-    if luts.pack_of(ed.looks, package) != null { return thumbs.thumb(ed.thumbs, "${CARD}${package}#${luts.round_of(ed.looks)}", 0, 16, 9) }
-    i = luts.find(ed.looks, package)
+    if looks.pack_of(ed.looks, package) != null { return thumbs.thumb(ed.thumbs, "${CARD}${package}#${looks.round_of(ed.looks)}", 0, 16, 9) }
+    i = looks.find(ed.looks, package)
     // Another brought in under the same name has another card.
-    if i >= 0 { return thumbs.thumb(ed.thumbs, "${CARD}${package}#${luts.times_at(ed.looks, i)}", 0, 16, 9) }
+    if i >= 0 { return thumbs.thumb(ed.thumbs, "${CARD}${package}#${looks.times_at(ed.looks, i)}", 0, 16, 9) }
     return thumbs.thumb(ed.thumbs, "${CARD}${package}", 0, 16, 9)
 }
 const CARD: string = "card:"
@@ -738,7 +739,7 @@ import_lut(ed: *Editor) {
     keep = ed.host.keep_lut
     string kept = call(keep, file)
     if kept == "" { heap.free(t)  say(ed, "${path.basename(file)} could not be kept")  return }
-    luts.add(ed.looks, kept, t)
+    looks.add(ed.looks, kept, t)
     ed.page = Page.Layers
     ed.shelf = LUTS
     ed.shown_mark = -1       // a clip may have the one that was of its name
@@ -762,7 +763,7 @@ _effect_at(ed: *Editor, file: string) -> (*Pack, string) {
 // All those kept, again: whoever is making one changes its files and looks at it.
 read_effects(ed: *Editor, aloud: bool) {
     if is_exporting(ed) { return }
-    luts.drop_packs(ed.looks)
+    looks.drop_packs(ed.looks)
     effects.forget()
     f = ed.host.packs
     string[] folders = call(f)
@@ -772,7 +773,7 @@ read_effects(ed: *Editor, aloud: bool) {
         p, why = _effect_at(ed, "${dir}/effect.toml")
         if why == "" && effects.find(p.id) >= 0 && !effects.is_lut(p.id) { why = "there is a ${p.id} already" }
         if why != "" { if first == "" { first = "${path.basename(dir)}: ${why}" }  wrong = wrong + 1  continue }
-        luts.add_pack(ed.looks, p)
+        looks.add_pack(ed.looks, p)
         effects.join(p.id, p.name, p.sort, p.shelf, p.note, p.settings)
     }
     ed.shown_mark = -1
@@ -804,8 +805,8 @@ import_effect(ed: *Editor) {
 
 // What an effect is called: one brought in, as its file was.
 effect_name(ed: *Editor, package: string) -> string {
-    if effects.is_lut(package) && luts.pack_of(ed.looks, package) == null {
-        string name = luts.name_of(ed.looks, package)
+    if effects.is_lut(package) && looks.pack_of(ed.looks, package) == null {
+        string name = looks.name_of(ed.looks, package)
         if name == "" { return "${package} (missing)" }
         return name
     }
@@ -818,7 +819,7 @@ effect_name(ed: *Editor, package: string) -> string {
 _missing_luts(ed: *Editor, p: *Project) -> string {
     out = ""
     for tl in p.timelines { for l in tl.lanes { for c in l.clips { for e in c.effects {
-        if !effects.is_lut(e.package) || luts.pack_of(ed.looks, e.package) != null || luts.find(ed.looks, e.package) >= 0 || string.index_of(", ${out},", ", ${e.package},") >= 0 { continue }
+        if !effects.is_lut(e.package) || looks.pack_of(ed.looks, e.package) != null || looks.find(ed.looks, e.package) >= 0 || string.index_of(", ${out},", ", ${e.package},") >= 0 { continue }
         if out != "" { out = "${out}, " }
         out = "${out}${e.package}"
     } } } }

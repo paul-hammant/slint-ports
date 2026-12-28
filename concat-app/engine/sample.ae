@@ -5,79 +5,14 @@
 // looks differ about: a sky, a low sun, water, leaves, stone in shade, and a face's
 // colours. The original's cards are photographs; none of them is here.
 
-exports ( seen_through, seen_by, seen_with )
+exports ( seen_through )
 
-import core.cube (Table)
-import core.effect_table (Sort)
 import core.effects
-import core.model (Effect)
-import engine.cuts
-import engine.grade
-import engine.luts
-import engine.packs
-import engine.packs (Pack)
+import engine.looks
+import engine.looks (Library)
 import engine.picture
 import engine.picture (Picture)
 import std.math
-
-// What the original's cards are shown with where its settings as they start would show
-// little: a setting, or when in its clip or how far on its way it is, `at`, or a colour
-// that whoever is in the view stands before, a `screen`.
-struct Show { package: string  key: string  value: float }
-const SHOWS[] = [
-    Show { package: "concat.beat-pulse", key: "at", value: 0.02 },
-    Show { package: "concat.beat-shake", key: "at", value: 0.04 },
-    Show { package: "concat.chroma-key", key: "screen", value: 45376.0 },
-    Show { package: "concat.cloudless-sky", key: "sky", value: 100.0 },
-    Show { package: "concat.cloudless-sky", key: "greens", value: 100.0 },
-    Show { package: "concat.color-wheels", key: "lift.x", value: 0.0 },
-    Show { package: "concat.color-wheels", key: "lift.y", value: -0.6 },
-    Show { package: "concat.color-wheels", key: "gain.x", value: 0.35 },
-    Show { package: "concat.color-wheels", key: "gain.y", value: 0.45 },
-    Show { package: "concat.contrast", key: "amount", value: 40.0 },
-    Show { package: "concat.corona", key: "amount", value: 80.0 },
-    Show { package: "concat.corona", key: "threshold", value: 45.0 },
-    Show { package: "concat.crt", key: "curve", value: 65.0 },
-    Show { package: "concat.curves", key: "luma.0.x", value: 0.0 },
-    Show { package: "concat.curves", key: "luma.0.y", value: 0.0 },
-    Show { package: "concat.curves", key: "luma.1.x", value: 0.25 },
-    Show { package: "concat.curves", key: "luma.1.y", value: 0.18 },
-    Show { package: "concat.curves", key: "luma.2.x", value: 0.75 },
-    Show { package: "concat.curves", key: "luma.2.y", value: 0.84 },
-    Show { package: "concat.curves", key: "luma.3.x", value: 1.0 },
-    Show { package: "concat.curves", key: "luma.3.y", value: 1.0 },
-    Show { package: "concat.displace", key: "amount", value: 90.0 },
-    Show { package: "concat.exposure", key: "stops", value: 1.0 },
-    Show { package: "concat.film-burn", key: "at", value: 0.15 },
-    Show { package: "concat.flash-transition", key: "at", value: 0.42 },
-    Show { package: "concat.flash", key: "at", value: 0.08 },
-    Show { package: "concat.halation", key: "amount", value: 75.0 },
-    Show { package: "concat.halation", key: "threshold", value: 38.0 },
-    Show { package: "concat.impact", key: "at", value: 0.06 },
-    Show { package: "concat.light-leak-flash", key: "at", value: 0.15 },
-    Show { package: "concat.luma-key", key: "threshold", value: 35.0 },
-    Show { package: "concat.remove-black", key: "screen", value: 0.0 },
-    Show { package: "concat.rgb-flash", key: "at", value: 0.03 },
-    Show { package: "concat.saturation", key: "amount", value: 50.0 },
-    Show { package: "concat.scan-lines", key: "count", value: 110.0 },
-    Show { package: "concat.shape-wipe", key: "at", value: 0.55 },
-    Show { package: "concat.strobe", key: "at", value: 0.02 },
-    Show { package: "concat.white-balance", key: "temperature", value: 4500.0 },
-    Show { package: "concat.zoom-pulse", key: "at", value: 0.03 }
-]
-_told(package: string, key: string, or_: float) -> float {
-    for s in SHOWS { if s.package == package && s.key == key { return s.value } }
-    return or_
-}
-_set_as_shown(d: int) -> Effect {
-    string package = effects.package_of(d)
-    e = effects.new_effect(1, d)
-    for s in SHOWS {
-        if s.package != package || s.key == "at" || s.key == "screen" { continue }
-        e.params = effects.with_value(e.params, s.key, s.value)
-    }
-    return e
-}
 
 _drawn(w: int, h: int, screen: int) -> Picture {
     p = picture.new_picture(w, h)
@@ -94,49 +29,38 @@ _drawn(w: int, h: int, screen: int) -> Picture {
     return p
 }
 
-// The same view by a table that was brought in; as it is, for one that cannot be read.
-seen_by(t: *Table, w: int, h: int) -> Picture {
-    p = _drawn(w, h, -1)
-    if t != null { luts.apply(p, t, 1.0) }
-    return p
-}
+// When in its clip an effect that moves is shown, one that does not say: those that flash
+// are still doing it. And how far on its way a transition is.
+const MOMENT: float = 0.12
+const PROGRESS: float = 0.42
 
-// The same through an effect that came in a folder, set as it says its card is to be.
-seen_with(k: *Pack, w: int, h: int) -> Picture {
-    p = _drawn(w, h, k.screen)
-    e = effects.made(1, k.id)
-    for v in k.card { e.params = effects.with_value(e.params, v.key, v.value) }
-    if k.sort == Sort.Transition {
-        at = k.progress
-        if at < 0.0 { at = 0.42 }
-        return packs.across(k, e, p, _other(w, h), at, MOMENT)
+// `w` by `h`, through whatever of that name there is, set as it says its card is to be.
+seen_through(kept: *Library, package: string, w: int, h: int) -> Picture {
+    e = effects.made(1, package)
+    k = looks.any_pack(kept, package)
+    at = -1.0
+    progress = -1.0
+    screen = -1
+    if k != null {
+        for v in k.card { e.params = effects.with_value(e.params, v.key, v.value) }
+        at = k.moment
+        progress = k.progress
+        screen = k.screen
     }
-    at = k.moment
     if at < 0.0 { at = MOMENT }
-    packs.treat(k, e, p, at, at)
+    if progress < 0.0 { progress = PROGRESS }
+    p = _drawn(w, h, screen)
+    if effects.is_transition(effects.find(package)) { return looks.cross(kept, e, p, _other(kept, w, h), h / 1080.0, progress, at) }
+    looks.change(kept, p, e, h / 1080.0, at, at)
     return p
 }
 
 // The view the other way round, in two colours: what a transition goes to.
-_other(w: int, h: int) -> Picture {
-    q = seen_through("concat.mirror", w, h)
-    grade.apply(q, effects.new_effect(1, effects.find("concat.duotone")), h / 1080.0, 0.0, 0.0)
+_other(kept: *Library, w: int, h: int) -> Picture {
+    q = seen_through(kept, "concat.mirror", w, h)
+    looks.change(kept, q, effects.made(1, "concat.duotone"), h / 1080.0, 0.0, 0.0)
     return q
 }
-
-// `w` by `h`, through the filter or effect of that name.
-seen_through(package: string, w: int, h: int) -> Picture {
-    p = _drawn(w, h, _told(package, "screen", -1.0) as int)
-    d = effects.find(package)
-    if d >= 0 && effects.is_transition(d) {
-        return cuts.across(cuts.cut_of(effects.new_effect(1, d)), p, _other(w, h), _told(package, "at", 0.42))
-    }
-    if d >= 0 { at = _told(package, "at", MOMENT)  grade.apply(p, _set_as_shown(d), h / 1080.0, at, at) }
-    return p
-}
-
-// When in its clip an effect that moves is shown: one that flashes is still doing it.
-const MOMENT: float = 0.12
 
 // The colour at (x, y), a picture's height being 1 and its width `across`.
 _view(x: float, y: float, across: float, screen: int) -> int {

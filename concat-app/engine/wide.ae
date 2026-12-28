@@ -28,9 +28,9 @@ enum Op {
 }
 
 // A picture a program reads: four numbers to a pixel, or three to a colour of a table that
-// is `deep` too.
-struct Field { w: int  h: int  deep: int  px: ptr }
-field(w: int, h: int, deep: int, px: @into ptr) -> Field { return Field { w: w, h: h, deep: deep, px: px } }
+// is `deep` too. It may be told to be `wide` by `tall` and have fewer pixels than that.
+struct Field { w: int  h: int  deep: int  px: ptr  wide: int  tall: int }
+field(w: int, h: int, deep: int, px: @into ptr) -> Field { return Field { w: w, h: h, deep: deep, px: px, wide: w, tall: h } }
 
 lane_file(registers: int, lanes: int) -> ptr { long n = registers + 1  return malloc(n * lanes * 4) }
 
@@ -420,7 +420,11 @@ _sample(f: ptr, p: Field, u: int, v: int, d0: int, d1: int, d2: int, d3: int, n:
 _load(r: f32[], m: int[], p: Field, x: int, y: int, d0: int, d1: int, d2: int, d3: int, n: int) {
     px = p.px as f32[]
     for (i = 0; i < n; i++) {
-        at = (_held(m[y + i], p.h - 1) * p.w + _held(m[x + i], p.w - 1)) * 4
+        across = _held(m[x + i], p.wide - 1)
+        down = _held(m[y + i], p.tall - 1)
+        if p.wide != p.w { across = across * p.w / p.wide }
+        if p.tall != p.h { down = down * p.h / p.tall }
+        at = (down * p.w + across) * 4
         r[d0 + i] = px[at]
         r[d1 + i] = px[at + 1]
         r[d2 + i] = px[at + 2]

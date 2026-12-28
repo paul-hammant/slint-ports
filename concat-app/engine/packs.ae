@@ -323,7 +323,7 @@ _try(r: *Reader) {
     Param[] ps = []
     for s in r.p.settings { if s.kind != Knob.Curve { ps.push(Param { key: s.key, value: s.start }) } }
     ok = true
-    if r.p.sort == Sort.Transition { ok = _across(r.p, ps, q, q, 0.5, 0.0) != null } else { ok = _treat(r.p, ps, q, 0.0, 0.0) }
+    if r.p.sort == Sort.Transition { ok = _across(r.p, ps, q, q, 1.0, 0.5, 0.0) != null } else { ok = _treat(r.p, ps, q, 1.0, 0.0, 0.0) }
     if !ok { _no(r, "its shader has a loop that goes on and on") }
 }
 
@@ -384,11 +384,10 @@ _smaller(by: *Program, params: float[]) -> int {
 
 // The passes over pictures in light, `one` and for a transition `two`, all `w` by `h`; what
 // comes of the last, to be let go of, or null when it did not end.
+// `w` by `h` pixels of a picture that is as large as `frame` says.
 _passes(p: *Pack, ps: Param[], w: int, h: int, one: ptr, two: ptr, solid: bool, frame: @keep float[], progress: float) -> ptr {
     params = _filled(p, ps)
-    ptr[] made = []
-    int[] ws = []
-    int[] hs = []
+    Field[] made = []
     n = p.passes.len
     f32[4] nothing = [0.0, 0.0, 0.0, 0.0]
     bad = false
@@ -398,34 +397,38 @@ _passes(p: *Pack, ps: Param[], w: int, h: int, one: ptr, two: ptr, solid: bool, 
         if solid { prog = k.solid }
         a = _smaller(k.across, params)
         d = _smaller(k.down, params)
-        pw = (w + a - 1) / a
-        ph = (h + d - 1) / d
+        wide_ = ((frame[0] as int) + a - 1) / a
+        tall = ((frame[1] as int) + d - 1) / d
+        // No finer than what there is to see it with.
+        pw = _least(wide_, w)
+        ph = _least(tall, h)
         Field[] fields = []
         for s in prog.pics {
-            f = Field { w: 1, h: 1, deep: 0, px: nothing[0..] as ptr }
-            if s == "source" || s == "from_texture" { f = Field { w: w, h: h, deep: 0, px: one } }
-            if s == "to_texture" { f = Field { w: w, h: h, deep: 0, px: two } }
-            if s == "lut_texture" { f = Field { w: _side(p), h: _side(p), deep: _side(p), px: p.deep } }
-            for (j = 0; j < i; j++) { if s == "${p.passes[j].name}_picture" { f = Field { w: ws[j], h: hs[j], deep: 0, px: made[j] } } }
+            f = wide.field(1, 1, 0, nothing[0..] as ptr)
+            if s == "source" || s == "from_texture" { f = _of_frame(w, h, one, frame) }
+            if s == "to_texture" { f = _of_frame(w, h, two, frame) }
+            if s == "lut_texture" { f = wide.field(_side(p), _side(p), _side(p), p.deep) }
+            for (j = 0; j < i; j++) { if s == "${p.passes[j].name}_picture" { f = made[j] } }
             fields.push(f)
         }
         to = _room(pw, ph)
-        made.push(to)
-        ws.push(pw)
-        hs.push(ph)
+        made.push(Field { w: pw, h: ph, deep: 0, px: to, wide: wide_, tall: tall })
         pics = prog.pics
         if !shader.draw(prog, pw, ph, to, fields, |g: string, off: int| {
             if g == "params" { return params[off] }
             if g == "frame" { return frame[off] }
             if g == "transition" { return progress }
-            for (q = 0; q < pics.len; q++) { if pics[q] == g { if off == 0 { return fields[q].w * 1.0 } if off == 1 { return fields[q].h * 1.0 } return fields[q].deep * 1.0 } }
+            for (q = 0; q < pics.len; q++) { if pics[q] == g { if off == 0 { return fields[q].wide * 1.0 } if off == 1 { return fields[q].tall * 1.0 } return fields[q].deep * 1.0 } }
             return 0.0
         }) { bad = true  break }
     }
-    for (i = 0; i < made.len - 1; i++) { free(made[i]) }
-    if bad { free(made[made.len - 1])  return null }
-    return made[made.len - 1]
+    for (i = 0; i < made.len - 1; i++) { free(made[i].px) }
+    if bad { free(made[made.len - 1].px)  return null }
+    return made[made.len - 1].px
 }
+_least(a: int, b: int) -> int { if a < b { return a } return b }
+_of_frame(w: int, h: int, px: @into ptr, frame: float[]) -> Field { return Field { w: w, h: h, deep: 0, px: px, wide: frame[0] as int, tall: frame[1] as int } }
+_size(n: int, scale: float) -> float { return math.floor(n / scale + 0.5) }
 
 // ── A picture of bytes ─────────────────────────────────────────────────────
 
@@ -467,10 +470,10 @@ _seen_rows(from: ptr, p: Picture, top: int, past: int) {
 }
 _level(v: f32) -> byte { if !(v > 0.0) { return 0 as byte } if v >= 1.0 { return 255 as byte } return light.level_of(v as float) as byte }
 
-_treat(p: *Pack, ps: Param[], q: Picture, time: float, into: float) -> bool {
+_treat(p: *Pack, ps: Param[], q: Picture, scale: float, time: float, into: float) -> bool {
     from = _lit(q)
     float[] frame = []
-    for v in [q.w * 1.0, q.h * 1.0, time, _strength(p, ps), into] { frame.push(v) }
+    for v in [_size(q.w, scale), _size(q.h, scale), time, _strength(p, ps), into] { frame.push(v) }
     to = _passes(p, ps, q.w, q.h, from, null, _is_solid(q), frame, 0.0)
     free(from)
     if to == null { return false }
@@ -480,11 +483,11 @@ _treat(p: *Pack, ps: Param[], q: Picture, time: float, into: float) -> bool {
 }
 _strength(p: *Pack, ps: Param[]) -> float { if p.sort != Sort.Filter { return 1.0 } return _value_of(p, ps, "intensity") / 100.0 }
 
-_across(p: *Pack, ps: Param[], one: Picture, two: Picture, progress: float, time: float) -> ptr {
+_across(p: *Pack, ps: Param[], one: Picture, two: Picture, scale: float, progress: float, time: float) -> ptr {
     a = _lit(one)
     b = _lit(two)
     float[] frame = []
-    for v in [one.w * 1.0, one.h * 1.0, time, progress] { frame.push(v) }
+    for v in [_size(one.w, scale), _size(one.h, scale), time, progress] { frame.push(v) }
     to = _passes(p, ps, one.w, one.h, a, b, _is_solid(one) && _is_solid(two), frame, progress)
     free(a)
     free(b)
@@ -492,12 +495,14 @@ _across(p: *Pack, ps: Param[], one: Picture, two: Picture, progress: float, time
 }
 
 // The effect on a picture, `time` seconds into the timeline and `into` into its clip.
-treat(p: *Pack, e: Effect, q: Picture, time: float, into: float) { if e.on { _treat(p, e.params, q, time, into) } }
+// `scale` is how many of its pixels there are to one of the timeline's, so that a blur looks
+// the same in a small preview.
+treat(p: *Pack, e: Effect, q: Picture, scale: float, time: float, into: float) { if e.on { _treat(p, e.params, q, scale, time, into) } }
 
 // From one picture to another of its size, `progress` of the way.
-across(p: *Pack, e: Effect, one: Picture, two: Picture, progress: float, time: float) -> Picture {
+across(p: *Pack, e: Effect, one: Picture, two: Picture, scale: float, progress: float, time: float) -> Picture {
     out = picture.new_picture(one.w, one.h)
-    to = _across(p, e.params, one, two, progress, time)
+    to = _across(p, e.params, one, two, scale, progress, time)
     if to != null { _seen(to, out)  free(to) }
     return out
 }
