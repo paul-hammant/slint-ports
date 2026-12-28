@@ -1,0 +1,383 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+//
+// wide.ae: a drawing worked out for many pixels at a time. A program is a list of sums on
+// registers, and a register has a number for each of so many pixels, its lanes, so that
+// what sum it is has to be asked but once for all of them. engine/shader.ae writes them, and
+// has this twice: once for any processor, and once for those that do eight lanes in one go.
+
+exports ( Op, WORDS, Field, field, run, bits_of, lane_file, LANES )
+
+import std.lanes
+import std.lanes (load8, store8, splat8, select8, bits8, from_bits8, i32splat8, mask8_and, mask8_or, mask8_not, load4, store4, splat4, select4, bits4, from_bits4, i32splat)
+import std.math
+
+extern malloc(n: long) -> ptr
+
+const LANES: int = 128               // a whole number of eights
+const WORDS: int = 8                 // to a sum: what it is, where to, and up to six more
+
+// F are on numbers with a point, I on whole ones and U on those with no sign; a truth is a
+// whole number of all ones, or 0. `Pick` is the second where the first is true, else the third.
+enum Op {
+    Move, FAdd, FSub, FMul, FDiv, FMod, FNeg, FAbs, FSign, FFloor, FCeil, FRound, FTrunc, FFract, FSqrt, FExp, FLog, FSin, FCos, FTan, FAsin, FAcos, FAtan,
+    FSinh, FCosh, FTanh, FAtan2, FPow, FMin, FMax, FLt, FLe, FEq, FNe,
+    IAdd, ISub, IMul, IDiv, IMod, UDiv, UMod, INeg, IAbs, ISign, IMin, IMax, UMin, UMax, ILt, ILe, ULt, ULe, IEq, INe,
+    And, Or, Xor, Not, Left, IRight, URight, Pick, FToI, FToU, IToF, UToF, Element,
+    Sample, Load, Table, Skip, Back
+}
+
+// A picture a program reads: four numbers to a pixel, or three to a colour of a table that
+// is `deep` too.
+struct Field { w: int  h: int  deep: int  px: ptr }
+field(w: int, h: int, deep: int, px: @into ptr) -> Field { return Field { w: w, h: h, deep: deep, px: px } }
+
+lane_file(registers: int, lanes: int) -> ptr { long n = registers + 1  return malloc(n * lanes * 4) }
+
+bits_of(v: float) -> int {
+    f32[1] one = [0.0]
+    one[0] = v as f32
+    return (one[0..] as ptr as int[])[0]
+}
+
+_whole(v: f32) -> int {
+    if !(v > -2147483648.0) { return -2147483648 }
+    if v >= 2147483647.0 { return 2147483647 }
+    return v as int
+}
+_unsigned(v: f32) -> int {
+    if !(v > 0.0) { return 0 }
+    if v >= 4294967295.0 { return -1 }
+    long k = v as long
+    return k as int
+}
+_wide(v: int) -> long { long k = v  return k & 0xffffffff }
+
+// ── Eight at a time ────────────────────────────────────────────────────────
+
+const TWO23: float = 8388608.0
+const MAGIC: float = 12582912.0      // added and taken away again it leaves the nearest whole one
+
+_near8(v: f32x8) -> f32x8 { return select8(lanes.abs8(v) < TWO23, v + MAGIC - MAGIC, v) }
+_floor8(v: f32x8) -> f32x8 { r = _near8(v)  return select8(r > v, r - 1.0, r) }
+_trunc8(v: f32x8) -> f32x8 { return select8(v < 0.0, splat8(0.0) - _floor8(splat8(0.0) - v), _floor8(v)) }
+_picked8(m: i32x8, a: i32x8, b: i32x8) -> i32x8 { return bits8(select8(m, from_bits8(a), from_bits8(b))) }
+
+// By Cephes: right to a unit or two in the last place, which is as near as a graphics card is.
+_exp4(v: f32x4) -> f32x4 {
+    x = lanes.min4(lanes.max4(v, splat4(-104.0)), splat4(89.0))
+    n = x * 1.44269504088896341 + MAGIC - MAGIC
+    r = x - n * 0.693359375 + n * 0.000212194440
+    p = r * 0.00019875691500 + 0.0013981999507
+    p = p * r + 0.0083334519073
+    p = p * r + 0.041665795894
+    p = p * r + 0.16666665459
+    p = p * r + 0.50000001201
+    p = p * r * r + r + 1.0
+    // In two halves, so that the very small and the very large come out.
+    k = bits4(n + MAGIC) - 0x4b400000
+    half = lanes.i32shr(k, 1)
+    a = from_bits4(lanes.i32shl(half + 127, 23))
+    b = from_bits4(lanes.i32shl(k - half + 127, 23))
+    return select4(v == v, p * a * b, v)
+}
+_log4(v: f32x4) -> f32x4 {
+    // One too small to be written in full is made larger first.
+    tiny = v < 1.17549435e-38
+    x = select4(tiny, v * TWO23, v)
+    e = lanes.i32shr_u(bits4(x), 23) - 126
+    m = from_bits4(lanes.mask_or(lanes.mask_and(bits4(x), i32splat(0x007fffff)), i32splat(0x3f000000)))
+    n = from_bits4(e + 0x4b400000) - MAGIC
+    n = select4(tiny, n - 23.0, n)
+    low = m < 0.707106781186547524
+    n = select4(low, n - 1.0, n)
+    m = select4(low, m + m - 1.0, m - 1.0)
+    z = m * m
+    p = m * 0.070376836292 - 0.11514610310
+    p = p * m + 0.11676998740
+    p = p * m - 0.12420140846
+    p = p * m + 0.14249322787
+    p = p * m - 0.16668057665
+    p = p * m + 0.20000714765
+    p = p * m - 0.24999993993
+    p = p * m + 0.33333331174
+    y = p * m * z - n * 0.000212194440 - z * 0.5
+    y = m + y + n * 0.693359375
+    y = select4(v == 0.0, splat4(-1.0) / 0.0, y)
+    y = select4(v > 3.4028234e38, v, y)
+    return select4(v >= 0.0, y, splat4(0.0) / 0.0)
+}
+
+_move(f: ptr, d: int, a: int, n: int) { for (i = 0; i < n; i += 8) { store8(f, d + i, load8(f, a + i)) } }
+_fadd(f: ptr, d: int, a: int, b: int, n: int) { for (i = 0; i < n; i += 8) { store8(f, d + i, load8(f, a + i) + load8(f, b + i)) } }
+_fsub(f: ptr, d: int, a: int, b: int, n: int) { for (i = 0; i < n; i += 8) { store8(f, d + i, load8(f, a + i) - load8(f, b + i)) } }
+_fmul(f: ptr, d: int, a: int, b: int, n: int) { for (i = 0; i < n; i += 8) { store8(f, d + i, load8(f, a + i) * load8(f, b + i)) } }
+_fdiv(f: ptr, d: int, a: int, b: int, n: int) { for (i = 0; i < n; i += 8) { store8(f, d + i, load8(f, a + i) / load8(f, b + i)) } }
+_fmod(f: ptr, d: int, a: int, b: int, n: int) { for (i = 0; i < n; i += 8) { x = load8(f, a + i)  y = load8(f, b + i)  store8(f, d + i, x - y * _trunc8(x / y)) } }
+_fneg(f: ptr, d: int, a: int, n: int) { for (i = 0; i < n; i += 8) { store8(f, d + i, from_bits8(bits8(load8(f, a + i)) + i32splat8(-2147483648))) } }
+_fabs(f: ptr, d: int, a: int, n: int) { for (i = 0; i < n; i += 8) { store8(f, d + i, lanes.abs8(load8(f, a + i))) } }
+_fsign(f: ptr, d: int, a: int, n: int) { for (i = 0; i < n; i += 8) { x = load8(f, a + i)  store8(f, d + i, select8(x > 0.0, splat8(1.0), select8(x < 0.0, splat8(-1.0), splat8(0.0)))) } }
+_ffloor(f: ptr, d: int, a: int, n: int) { for (i = 0; i < n; i += 8) { store8(f, d + i, _floor8(load8(f, a + i))) } }
+_fceil(f: ptr, d: int, a: int, n: int) { for (i = 0; i < n; i += 8) { store8(f, d + i, splat8(0.0) - _floor8(splat8(0.0) - load8(f, a + i))) } }
+_fround(f: ptr, d: int, a: int, n: int) { for (i = 0; i < n; i += 8) { store8(f, d + i, _near8(load8(f, a + i))) } }
+_ftrunc(f: ptr, d: int, a: int, n: int) { for (i = 0; i < n; i += 8) { store8(f, d + i, _trunc8(load8(f, a + i))) } }
+_ffract(f: ptr, d: int, a: int, n: int) { for (i = 0; i < n; i += 8) { x = load8(f, a + i)  store8(f, d + i, x - _floor8(x)) } }
+_fsqrt(f: ptr, d: int, a: int, n: int) { for (i = 0; i < n; i += 8) { store8(f, d + i, lanes.sqrt8(load8(f, a + i))) } }
+_fexp(f: ptr, d: int, a: int, n: int) { for (i = 0; i < n; i += 4) { store4(f, d + i, _exp4(load4(f, a + i))) } }
+_flog(f: ptr, d: int, a: int, n: int) { for (i = 0; i < n; i += 4) { store4(f, d + i, _log4(load4(f, a + i))) } }
+_fpow(f: ptr, d: int, a: int, b: int, n: int) { for (i = 0; i < n; i += 4) { y = load4(f, b + i)  store4(f, d + i, select4(y == 0.0, splat4(1.0), _exp4(y * _log4(load4(f, a + i))))) } }
+_fmin(f: ptr, d: int, a: int, b: int, n: int) { for (i = 0; i < n; i += 8) { store8(f, d + i, lanes.min8(load8(f, a + i), load8(f, b + i))) } }
+_fmax(f: ptr, d: int, a: int, b: int, n: int) { for (i = 0; i < n; i += 8) { store8(f, d + i, lanes.max8(load8(f, a + i), load8(f, b + i))) } }
+_flt(f: ptr, d: int, a: int, b: int, n: int) { for (i = 0; i < n; i += 8) { store8(f, d + i, from_bits8(load8(f, a + i) < load8(f, b + i))) } }
+_fle(f: ptr, d: int, a: int, b: int, n: int) { for (i = 0; i < n; i += 8) { store8(f, d + i, from_bits8(load8(f, a + i) <= load8(f, b + i))) } }
+_feq(f: ptr, d: int, a: int, b: int, n: int) { for (i = 0; i < n; i += 8) { store8(f, d + i, from_bits8(load8(f, a + i) == load8(f, b + i))) } }
+_fne(f: ptr, d: int, a: int, b: int, n: int) { for (i = 0; i < n; i += 8) { store8(f, d + i, from_bits8(mask8_not(load8(f, a + i) == load8(f, b + i)))) } }
+_iadd(f: ptr, d: int, a: int, b: int, n: int) { for (i = 0; i < n; i += 8) { store8(f, d + i, from_bits8(bits8(load8(f, a + i)) + bits8(load8(f, b + i)))) } }
+_isub(f: ptr, d: int, a: int, b: int, n: int) { for (i = 0; i < n; i += 8) { store8(f, d + i, from_bits8(bits8(load8(f, a + i)) - bits8(load8(f, b + i)))) } }
+_imul(f: ptr, d: int, a: int, b: int, n: int) { for (i = 0; i < n; i += 8) { store8(f, d + i, from_bits8(bits8(load8(f, a + i)) * bits8(load8(f, b + i)))) } }
+_ilt(f: ptr, d: int, a: int, b: int, n: int) { for (i = 0; i < n; i += 8) { store8(f, d + i, from_bits8(bits8(load8(f, a + i)) < bits8(load8(f, b + i)))) } }
+_ile(f: ptr, d: int, a: int, b: int, n: int) { for (i = 0; i < n; i += 8) { store8(f, d + i, from_bits8(bits8(load8(f, a + i)) <= bits8(load8(f, b + i)))) } }
+_ieq(f: ptr, d: int, a: int, b: int, n: int) { for (i = 0; i < n; i += 8) { store8(f, d + i, from_bits8(bits8(load8(f, a + i)) == bits8(load8(f, b + i)))) } }
+_ine(f: ptr, d: int, a: int, b: int, n: int) { for (i = 0; i < n; i += 8) { store8(f, d + i, from_bits8(mask8_not(bits8(load8(f, a + i)) == bits8(load8(f, b + i))))) } }
+_ult(f: ptr, d: int, a: int, b: int, n: int) { for (i = 0; i < n; i += 8) { x = bits8(load8(f, a + i)) + i32splat8(-2147483648)  y = bits8(load8(f, b + i)) + i32splat8(-2147483648)  store8(f, d + i, from_bits8(x < y)) } }
+_ule(f: ptr, d: int, a: int, b: int, n: int) { for (i = 0; i < n; i += 8) { x = bits8(load8(f, a + i)) + i32splat8(-2147483648)  y = bits8(load8(f, b + i)) + i32splat8(-2147483648)  store8(f, d + i, from_bits8(x <= y)) } }
+_ineg(f: ptr, d: int, a: int, n: int) { for (i = 0; i < n; i += 8) { store8(f, d + i, from_bits8(i32splat8(0) - bits8(load8(f, a + i)))) } }
+_iabs(f: ptr, d: int, a: int, n: int) { for (i = 0; i < n; i += 8) { x = bits8(load8(f, a + i))  store8(f, d + i, from_bits8(_picked8(x < 0, i32splat8(0) - x, x))) } }
+_isign(f: ptr, d: int, a: int, n: int) { for (i = 0; i < n; i += 8) { x = bits8(load8(f, a + i))  store8(f, d + i, from_bits8(_picked8(x > 0, i32splat8(1), _picked8(x < 0, i32splat8(-1), i32splat8(0))))) } }
+_imin(f: ptr, d: int, a: int, b: int, n: int) { for (i = 0; i < n; i += 8) { x = bits8(load8(f, a + i))  y = bits8(load8(f, b + i))  store8(f, d + i, from_bits8(_picked8(x < y, x, y))) } }
+_imax(f: ptr, d: int, a: int, b: int, n: int) { for (i = 0; i < n; i += 8) { x = bits8(load8(f, a + i))  y = bits8(load8(f, b + i))  store8(f, d + i, from_bits8(_picked8(x > y, x, y))) } }
+_umin(f: ptr, d: int, a: int, b: int, n: int) { for (i = 0; i < n; i += 8) { x = bits8(load8(f, a + i)) + i32splat8(-2147483648)  y = bits8(load8(f, b + i)) + i32splat8(-2147483648)  store8(f, d + i, from_bits8(_picked8(x < y, x, y) + i32splat8(-2147483648))) } }
+_umax(f: ptr, d: int, a: int, b: int, n: int) { for (i = 0; i < n; i += 8) { x = bits8(load8(f, a + i)) + i32splat8(-2147483648)  y = bits8(load8(f, b + i)) + i32splat8(-2147483648)  store8(f, d + i, from_bits8(_picked8(x > y, x, y) + i32splat8(-2147483648))) } }
+_and(f: ptr, d: int, a: int, b: int, n: int) { for (i = 0; i < n; i += 8) { store8(f, d + i, from_bits8(mask8_and(bits8(load8(f, a + i)), bits8(load8(f, b + i))))) } }
+_or(f: ptr, d: int, a: int, b: int, n: int) { for (i = 0; i < n; i += 8) { store8(f, d + i, from_bits8(mask8_or(bits8(load8(f, a + i)), bits8(load8(f, b + i))))) } }
+_xor(f: ptr, d: int, a: int, b: int, n: int) { for (i = 0; i < n; i += 8) { x = bits8(load8(f, a + i))  y = bits8(load8(f, b + i))  store8(f, d + i, from_bits8(mask8_and(mask8_or(x, y), mask8_not(mask8_and(x, y))))) } }
+_not(f: ptr, d: int, a: int, n: int) { for (i = 0; i < n; i += 8) { store8(f, d + i, from_bits8(mask8_not(bits8(load8(f, a + i))))) } }
+_pick(f: ptr, d: int, a: int, b: int, c: int, n: int) { for (i = 0; i < n; i += 8) { store8(f, d + i, select8(bits8(load8(f, a + i)), load8(f, b + i), load8(f, c + i))) } }
+
+// By as much for every lane, which is as it nearly always is, or a lane at a time.
+_shift(f: ptr, how: int, d: int, a: int, b: int, n: int) {
+    m = f as int[]
+    alike = true
+    for (i = 1; i < n; i++) { if m[b + i] != m[b] { alike = false } }
+    long k = m[b] & 31
+    if alike {
+        for (i = 0; i < n; i += 4) {
+            x = lanes.i32load(f, a + i)
+            if how == 0 { lanes.i32store(f, d + i, lanes.i32shl(x, k)) }
+            if how == 1 { lanes.i32store(f, d + i, lanes.i32shr(x, k)) }
+            if how == 2 { lanes.i32store(f, d + i, lanes.i32shr_u(x, k)) }
+        }
+        return
+    }
+    for (i = 0; i < n; i++) {
+        by = m[b + i] & 31
+        if how == 1 { m[d + i] = m[a + i] >> by  continue }
+        long v = _wide(m[a + i])
+        if how == 0 { v = v << by } else { v = v >> by }
+        m[d + i] = v as int
+    }
+}
+
+// Those that are seldom met, a lane at a time.
+_seldom(f: ptr, op: Op, d: int, a: int, b: int, n: int) {
+    r = f as f32[]
+    m = f as int[]
+    for (i = 0; i < n; i++) {
+        x = r[a + i] as float
+        match op {
+            Op.FSin -> { r[d + i] = math.sin(x) as f32 }
+            Op.FCos -> { r[d + i] = math.cos(x) as f32 }
+            Op.FTan -> { r[d + i] = math.tan(x) as f32 }
+            Op.FAsin -> { r[d + i] = math.asin(x) as f32 }
+            Op.FAcos -> { r[d + i] = math.acos(x) as f32 }
+            Op.FAtan -> { r[d + i] = math.atan(x) as f32 }
+            Op.FSinh -> { r[d + i] = ((math.exp(x) - math.exp(-x)) / 2.0) as f32 }
+            Op.FCosh -> { r[d + i] = ((math.exp(x) + math.exp(-x)) / 2.0) as f32 }
+            Op.FTanh -> { r[d + i] = (1.0 - 2.0 / (math.exp(2.0 * x) + 1.0)) as f32 }
+            Op.FAtan2 -> { r[d + i] = math.atan2(x, r[b + i] as float) as f32 }
+            // By nothing, and the least by -1, leave a number as it is.
+            Op.IDiv -> { k = m[b + i]  if k == 0 { m[d + i] = m[a + i] } else if k == -1 { m[d + i] = 0 - m[a + i] } else { m[d + i] = m[a + i] / k } }
+            Op.IMod -> { k = m[b + i]  if k == 0 || k == -1 { m[d + i] = 0 } else { m[d + i] = m[a + i] % k } }
+            Op.UDiv -> { long k = _wide(m[b + i])  if k == 0 { m[d + i] = m[a + i] } else { m[d + i] = (_wide(m[a + i]) / k) as int } }
+            Op.UMod -> { long k = _wide(m[b + i])  if k == 0 { m[d + i] = 0 } else { m[d + i] = (_wide(m[a + i]) % k) as int } }
+            Op.FToI -> { m[d + i] = _whole(r[a + i]) }
+            Op.FToU -> { m[d + i] = _unsigned(r[a + i]) }
+            Op.IToF -> { r[d + i] = m[a + i] as f32 }
+            Op.UToF -> { r[d + i] = _wide(m[a + i]) as f32 }
+            _ -> { r[d + i] = 0.0 }
+        }
+    }
+}
+
+// The program over `n` lanes, eights of them, of a file with `n` to a register. False when a
+// loop went on for longer than `most` rounds. `pool` is where an Element's registers are listed.
+run(code: int[], file: ptr, n: int, pool: int[], fields: Field[], most: int) -> bool {
+    m = file as int[]
+    rounds = 0
+    at = 0
+    while at < code.len {
+        op = code[at] as Op
+        d = code[at + 1] * n
+        a = code[at + 2] * n
+        b = code[at + 3] * n
+        c = code[at + 4] * n
+        here = at
+        at = at + WORDS
+        match op {
+            Op.Move -> { _move(file, d, a, n) }
+            Op.FAdd -> { _fadd(file, d, a, b, n) }
+            Op.FSub -> { _fsub(file, d, a, b, n) }
+            Op.FMul -> { _fmul(file, d, a, b, n) }
+            Op.FDiv -> { _fdiv(file, d, a, b, n) }
+            Op.FMod -> { _fmod(file, d, a, b, n) }
+            Op.FNeg -> { _fneg(file, d, a, n) }
+            Op.FAbs -> { _fabs(file, d, a, n) }
+            Op.FSign -> { _fsign(file, d, a, n) }
+            Op.FFloor -> { _ffloor(file, d, a, n) }
+            Op.FCeil -> { _fceil(file, d, a, n) }
+            Op.FRound -> { _fround(file, d, a, n) }
+            Op.FTrunc -> { _ftrunc(file, d, a, n) }
+            Op.FFract -> { _ffract(file, d, a, n) }
+            Op.FSqrt -> { _fsqrt(file, d, a, n) }
+            Op.FExp -> { _fexp(file, d, a, n) }
+            Op.FLog -> { _flog(file, d, a, n) }
+            Op.FPow -> { _fpow(file, d, a, b, n) }
+            Op.FMin -> { _fmin(file, d, a, b, n) }
+            Op.FMax -> { _fmax(file, d, a, b, n) }
+            Op.FLt -> { _flt(file, d, a, b, n) }
+            Op.FLe -> { _fle(file, d, a, b, n) }
+            Op.FEq -> { _feq(file, d, a, b, n) }
+            Op.FNe -> { _fne(file, d, a, b, n) }
+            Op.IAdd -> { _iadd(file, d, a, b, n) }
+            Op.ISub -> { _isub(file, d, a, b, n) }
+            Op.IMul -> { _imul(file, d, a, b, n) }
+            Op.ILt -> { _ilt(file, d, a, b, n) }
+            Op.ILe -> { _ile(file, d, a, b, n) }
+            Op.IEq -> { _ieq(file, d, a, b, n) }
+            Op.INe -> { _ine(file, d, a, b, n) }
+            Op.ULt -> { _ult(file, d, a, b, n) }
+            Op.ULe -> { _ule(file, d, a, b, n) }
+            Op.INeg -> { _ineg(file, d, a, n) }
+            Op.IAbs -> { _iabs(file, d, a, n) }
+            Op.ISign -> { _isign(file, d, a, n) }
+            Op.IMin -> { _imin(file, d, a, b, n) }
+            Op.IMax -> { _imax(file, d, a, b, n) }
+            Op.UMin -> { _umin(file, d, a, b, n) }
+            Op.UMax -> { _umax(file, d, a, b, n) }
+            Op.And -> { _and(file, d, a, b, n) }
+            Op.Or -> { _or(file, d, a, b, n) }
+            Op.Xor -> { _xor(file, d, a, b, n) }
+            Op.Not -> { _not(file, d, a, n) }
+            Op.Pick -> { _pick(file, d, a, b, c, n) }
+            Op.Left -> { _shift(file, 0, d, a, b, n) }
+            Op.IRight -> { _shift(file, 1, d, a, b, n) }
+            Op.URight -> { _shift(file, 2, d, a, b, n) }
+            Op.Element -> { _element(m, d, a, pool, code[here + 3], code[here + 4], code[here + 5], n) }
+            Op.Sample -> { _sample(file, fields[code[here + 4]], a, b, d, code[here + 5] * n, code[here + 6] * n, code[here + 7] * n, n) }
+            Op.Load -> { _load(file as f32[], m, fields[code[here + 4]], a, b, d, code[here + 5] * n, code[here + 6] * n, code[here + 7] * n, n) }
+            Op.Table -> { _table(file as f32[], fields[code[here + 7]], a, b, c, d, code[here + 5] * n, code[here + 6] * n, n) }
+            // Past what no lane has a use for.
+            Op.Skip -> {
+                any = false
+                for (i = 0; i < n && !any; i += 8) { any = lanes.any8(bits8(load8(file, a + i))) }
+                if !any { at = code[here + 3] }
+            }
+            Op.Back -> {
+                rounds = rounds + 1
+                if rounds > most { return false }
+                at = code[here + 3]
+            }
+            _ -> { _seldom(file, op, d, a, b, n) }
+        }
+    }
+    return true
+}
+
+// One of `count` runs of registers, `stride` apart, by the lane's own whole number.
+_element(m: int[], d: int, a: int, pool: int[], from: int, count: int, stride: int, n: int) {
+    for (i = 0; i < n; i++) {
+        k = m[a + i]
+        if k < 0 { k = 0 }
+        if k >= count { k = count - 1 }
+        m[d + i] = m[pool[from + k * stride] * n + i]
+    }
+}
+
+_held(v: int, most: int) -> int { if v < 0 { return 0 } if v > most { return most } return v }
+// In pixels, held to where the edge goes on for ever; nothing at all is the first.
+_place(u: f32, w: int) -> float {
+    x = u * w - 0.5
+    if !(x > -1.0) { return 0.0 }
+    if x > w * 1.0 { return w * 1.0 }
+    if x < 0.0 { return 0.0 }
+    return x
+}
+
+// All four of a pixel's numbers at once.
+_sample(f: ptr, p: Field, u: int, v: int, d0: int, d1: int, d2: int, d3: int, n: int) {
+    r = f as f32[]
+    px = p.px
+    for (i = 0; i < n; i++) {
+        x = _place(r[u + i], p.w)
+        y = _place(r[v + i], p.h)
+        ix = x as int
+        iy = y as int
+        f32 fx = x - ix
+        f32 fy = y - iy
+        ax = _held(ix, p.w - 1) * 4
+        bx = _held(ix + 1, p.w - 1) * 4
+        up = _held(iy, p.h - 1) * p.w * 4
+        dn = _held(iy + 1, p.h - 1) * p.w * 4
+        a = load4(px, up + ax)
+        b = load4(px, dn + ax)
+        a = a + (load4(px, up + bx) - a) * splat4(fx)
+        b = b + (load4(px, dn + bx) - b) * splat4(fx)
+        a = a + (b - a) * splat4(fy)
+        r[d0 + i] = a.x
+        r[d1 + i] = a.y
+        r[d2 + i] = a.z
+        r[d3 + i] = a.w
+    }
+}
+
+_load(r: f32[], m: int[], p: Field, x: int, y: int, d0: int, d1: int, d2: int, d3: int, n: int) {
+    px = p.px as f32[]
+    for (i = 0; i < n; i++) {
+        at = (_held(m[y + i], p.h - 1) * p.w + _held(m[x + i], p.w - 1)) * 4
+        r[d0 + i] = px[at]
+        r[d1 + i] = px[at + 1]
+        r[d2 + i] = px[at + 2]
+        r[d3 + i] = px[at + 3]
+    }
+}
+
+_table(r: f32[], p: Field, u: int, v: int, w: int, d0: int, d1: int, d2: int, n: int) {
+    px = p.px as f32[]
+    for (i = 0; i < n; i++) {
+        x = _place(r[u + i], p.w)
+        y = _place(r[v + i], p.h)
+        z = _place(r[w + i], p.deep)
+        ix = x as int
+        iy = y as int
+        iz = z as int
+        f32 q0 = 0.0
+        f32 q1 = 0.0
+        f32 q2 = 0.0
+        for (k = 0; k < 8; k++) {
+            kx = k & 1
+            ky = (k >> 1) & 1
+            kz = k >> 2
+            f = 1.0
+            if kx == 1 { f = f * (x - ix) } else { f = f * (1.0 - (x - ix)) }
+            if ky == 1 { f = f * (y - iy) } else { f = f * (1.0 - (y - iy)) }
+            if kz == 1 { f = f * (z - iz) } else { f = f * (1.0 - (z - iz)) }
+            at = ((_held(iz + kz, p.deep - 1) * p.h + _held(iy + ky, p.h - 1)) * p.w + _held(ix + kx, p.w - 1)) * 3
+            q0 = (q0 + px[at] * f) as f32
+            q1 = (q1 + px[at + 1] * f) as f32
+            q2 = (q2 + px[at + 2] * f) as f32
+        }
+        r[d0 + i] = q0
+        r[d1 + i] = q1
+        r[d2 + i] = q2
+    }
+}
