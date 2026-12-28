@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// steadied.ae: the clips that are held steady: what has been measured of their files, which is
+// read when it is first wanted; the measuring of what has not been, one file at a time and a
+// little at a time; and each one's picture, which is as it was shot until that is done.
+
+exports ( Steadier, new_steadier, picture_of, fix_of, is_steadied, work, is_working, is_waiting, share_done, let_go )
+
+import core.model
+import core.model (Project, Timeline, Clip, Content, Media, MediaKind, Steady)
+import engine.picture (Picture)
+import engine.shake
+import engine.shake (Shake, Span, Measuring)
+import engine.steady
+import engine.steady (Fix)
+import std.math
+
+// `s` is what has been measured of the file, and nothing when nothing has.
+struct Held { path: string  s: *Shake  bad: bool }
+// What was worked out for a clip, and of what: it is again when any of that has changed.
+struct Known { clip: int  path: string  round: int  from: float  to: float  speed: float  how: Steady  fix: Fix }
+
+struct Steadier {
+    load: fn                 // |file: string| -> string, what was kept of it
+    save: fn                 // |file: string, text: string| { }
+    held: Held[]
+    known: Known[]
+    job: *Measuring
+    path: string             // the file that is being measured
+}
+
+new_steadier(load: @keep fn, save: @keep fn) -> *Steadier {
+    k = heap.new(Steadier)
+    k.load = load
+    k.save = save
+    k.path = ""
+    return k
+}
+
+is_steadied(p: *Project, c: Clip) -> bool {
+    if !c.steady.on || c.content != Content.Media || c.sound_only { return false }
+    i = model.media_index(p, c.media)
+    return i >= 0 && p.media[i].kind == MediaKind.Video
+}
+
+_held(k: *Steadier, path: string) -> int {
+    for (i = 0; i < k.held.len; i++) { if k.held[i].path == path { return i } }
+    f = k.load
+    string text = call(f, path)
+    s = shake.from_text(text)
+    if s == null { s = shake.new_shake(0.0) }
+    k.held.push(Held { path: path, s: s, bad: false })
+    return k.held.len - 1
+}
+
+// The seconds of its file that a clip shows.
+_shown(c: Clip) -> Span {
+    a = model.seconds(model.source_at(c, c.start))
+    b = model.seconds(model.source_at(c, model.clip_end(c)))
+    if b < a { return Span { from: b, to: a } }
+    return Span { from: a, to: b }
+}
+_alike(a: Steady, b: Steady) -> bool { return a.smoothness == b.smoothness && a.max_zoom == b.max_zoom && a.tripod == b.tripod && a.keep_rotation == b.keep_rotation }
+
+fix_of(k: *Steadier, path: string, c: Clip) -> Fix {
+    h = _held(k, path)
+    s = k.held[h].s
+    w = _shown(c)
+    speed = model.mean_speed(c)
+    at = -1
+    for (i = 0; i < k.known.len; i++) {
+        o = k.known[i]
+        if o.clip != c.id { continue }
+        if o.path == path && o.round == s.round && o.from == w.from && o.to == w.to && o.speed == speed && _alike(o.how, c.steady) { return o.fix }
+        at = i
+    }
+    f = steady.correct(s, w.from, w.to, speed, c.steady)
+    n = Known { clip: c.id, path: path, round: s.round, from: w.from, to: w.to, speed: speed, how: c.steady, fix: f }
+    if at >= 0 { k.known[at] = n } else { k.known.push(n) }
+    return f
+}
+
+// The clip's picture, whole and as shot at that second of its file, held steady.
+picture_of(k: *Steadier, path: string, c: Clip, second: float, p: Picture) -> Picture {
+    f = fix_of(k, path, c)
+    if p.w < 1 || f.times.len == 0 { return p }
+    return steady.drawn(p, steady.at(f, second))
+}
+
+// ── Measuring ──────────────────────────────────────────────────────────────
+
+// As much on either side as shows where the camera was going: more for a clip that is fast.
+_margin(speed: float) -> float { return math.min_float(1.5 * math.max_float(speed, 1.0), 10.0) }
+
+// What clips of `path` show, and that much more.
+_wanted(p: *Project, tl: Timeline, path: string, length: float) -> Span[] {
+    Span[] out = []
+    for l in tl.lanes {
+        for c in l.clips {
+            if !is_steadied(p, c) { continue }
+            if p.media[model.media_index(p, c.media)].path != path { continue }
+            w = _shown(c)
+            m = _margin(model.mean_speed(c))
+            out.push(Span { from: math.max_float(w.from - m, 0.0), to: math.min_float(w.to + m, length) })
+        }
+    }
+    return out
+}
+
+is_working(k: *Steadier, path: string) -> bool { return k.job != null && k.path == path }
+share_done(k: *Steadier) -> float { if k.job == null { return 1.0 } return shake.share_done(k.job) }
+// Whether any clip there has yet to be measured.
+is_waiting(k: *Steadier, p: *Project, tl: Timeline) -> bool {
+    if k.job != null { return true }
+    i, _w = _next(k, p, tl)
+    return i >= 0
+}
+_next(k: *Steadier, p: *Project, tl: Timeline) -> (int, Span[]) {
+    Span[] none_ = []
+    for l in tl.lanes {
+        for c in l.clips {
+            if !is_steadied(p, c) { continue }
+            i = model.media_index(p, c.media)
+            h = _held(k, p.media[i].path)
+            if k.held[h].bad { continue }
+            w = _wanted(p, tl, p.media[i].path, model.seconds(p.media[i].length))
+            if shake.missing(k.held[h].s, w).len > 0 { return i, w }
+        }
+    }
+    return -1, none_
+}
+
+// A frame more of whatever has yet to be measured; false when there is nothing.
+// `picture` is |path: string, second: float, w: int, h: int| -> Picture.
+work(k: *Steadier, p: *Project, tl: Timeline, picture: @keep fn) -> bool {
+    if k.job == null {
+        i, w = _next(k, p, tl)
+        if i < 0 { return false }
+        m = p.media[i]
+        string path = m.path
+        k.path = path
+        h = _held(k, path)
+        k.job = shake.measure(k.held[h].s, w, m.width, m.height, m.rate_den / (m.rate_num * 1.0), model.seconds(m.length), |at: float, pw: int, ph: int| { Picture q = call(picture, path, at, pw, ph)  return q })
+    }
+    // One that has been turned off, or taken away, is left where it is.
+    if _wanted(p, tl, k.path, 1e9).len == 0 { let_go(k)  return false }
+    shake.step(k.job)
+    if shake.is_done(k.job) { _over(k) }
+    return true
+}
+_over(k: *Steadier) {
+    h = _held(k, k.path)
+    s = k.held[h].s
+    // A file that shows nothing is not asked again.
+    if s.frames.len == 0 { k.held[h].bad = true } else { f = k.save  call(f, k.path, shake.to_text(s)) }
+    k.job = null
+    k.path = ""
+}
+// No more for now; what was measured is kept.
+let_go(k: *Steadier) { if k.job != null { shake.finish(k.job)  _over(k) } }

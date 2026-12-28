@@ -23,6 +23,7 @@ import engine.follow (Following)
 import engine.mask_frame
 import ui.editor
 import ui.editor (Editor)
+import ui.steadying
 
 // The clip chosen as it stands at the playhead, its keys still on it.
 posed(ed: *Editor) -> (Clip, bool) {
@@ -323,15 +324,16 @@ follow_mask(ed: *Editor) {
     if !one || !any || is_following(ed) { return }
     long t = editor.playhead(ed)
     if t < c.start || t >= model.clip_end(c) { editor.say(ed, "Put the playhead on the clip, where the mask is on what it is to follow")  return }
-    ed.following = follow.start(editor.project(ed), c, m.id, t, model.frame_len(editor.timeline(ed)), |media: int, at: long, w: int, h: int| { return editor.source_of(ed, media, at, w, h) })
+    ed.following = follow.start(editor.project(ed), c, m.id, t, model.frame_len(editor.timeline(ed)), |k: Clip, at: long, w: int, h: int| { return editor.source_of(ed, k, at, w, h) })
     ed.notice = ""
     editor.changed(ed)
 }
 is_following(ed: *Editor) -> bool { return ed.following != null }
-following_said(ed: *Editor) -> string { return "Following: ${(follow.share_done(ed.following) * 100.0) as int} %" }
+following_said(ed: *Editor) -> string { if steadying.is_waiting(ed) { return steadying.said(ed) } return "Following: ${(follow.share_done(ed.following) * 100.0) as int} %" }
 // For up to `ms` of the clock, so that the window answers between.
 follow_step(ed: *Editor, ms: int) {
-    if !is_following(ed) { return }
+    // What it is to follow is where it will be once the clip is steady.
+    if !is_following(ed) || steadying.is_waiting(ed) { return }
     long until = editor.now(ed) + ms
     follow.step(ed.following)
     while !follow.is_done(ed.following) && editor.now(ed) < until { follow.step(ed.following) }

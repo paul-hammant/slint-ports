@@ -18,6 +18,7 @@ import engine.fit
 import engine.fit (Move, Went)
 import engine.picture (Picture)
 import std.math
+import std.worker
 
 // How bright, 0 to 255, row by row.
 struct Gray { w: int  h: int  px: f32[] }
@@ -265,22 +266,25 @@ struct Tracker {
     each: int                // points to one
     apart: float             // pixels: no two nearer
     least: int               // so many have to agree
+    within: float            // pixels: as near as this to where the rest say it should be
+    waits: bool              // for what it follows to come back, when it is hidden
     was: Level[]             // the frame that others are held against
     spots: Spot[]            // in it
     since: Move              // from it to the last one that told
 }
-const AGREE: float = 0.8             // pixels from where the rest say it should be
 // Another frame is held to when this one is turned so far from it, in radians, or is so much
 // nearer or further: a patch is looked for as it is, and not turned.
 const TURNED: float = 0.15
 const GREW: float = 0.1
 
-new_tracker(cell: int, each: int, apart: float, least: int) -> *Tracker {
+new_tracker(cell: int, each: int, apart: float, least: int, within: float, waits: bool) -> *Tracker {
     t = heap.new(Tracker)
     t.cell = cell
     t.each = each
     t.apart = apart
     t.least = least
+    t.within = within
+    t.waits = waits
     t.since = fit.still()
     return t
 }
@@ -291,25 +295,41 @@ push(t: *Tracker, image: Gray, within: fn) -> Told {
     next = _levels(image)
     told = Told { kind: Kind.First, move: fit.still() }
     if t.was.len > 0 {
-        Went[] went = []
-        for s in t.spots {
+        // Each by itself, on whichever core has time.
+        n = t.spots.len
+        gone = make([]Went, n)
+        home = make([]bool, n)
+        worker.shares(n, |i: int| {
+            s = t.spots[i]
             gx, gy = fit.apply(t.since, s.x, s.y)
             x, y, ok = _flow(t.was, next, s.x, s.y, gx - s.x, gy - s.y)
-            if !ok { continue }
-            bx, by, home = _flow(next, t.was, x, y, s.x - x, s.y - y)
-            if home && (bx - s.x) * (bx - s.x) + (by - s.y) * (by - s.y) <= HOME * HOME { went.push(Went { x: s.x, y: s.y, u: x, v: y }) }
-        }
+            if ok {
+                bx, by, back = _flow(next, t.was, x, y, s.x - x, s.y - y)
+                gone[i] = Went { x: s.x, y: s.y, u: x, v: y }
+                home[i] = back && (bx - s.x) * (bx - s.x) + (by - s.y) * (by - s.y) <= HOME * HOME
+            }
+        })
+        Went[] went = []
+        for (i = 0; i < n; i++) { if home[i] { went.push(gone[i]) } }
         on = make([]bool, went.len)
-        m, ok = fit.most_agree(went, AGREE, t.least, on)
-        if !ok { told.kind = Kind.Flat  return told }
+        m, ok = fit.most_agree(went, t.within, t.least, on)
+        if !ok {
+            told.kind = Kind.Flat
+            if t.waits { return told }
+            _hold(t, next, within, told)
+            return told
+        }
         told = Told { kind: Kind.Moved, move: fit.then(fit.inverse(t.since), m) }
         t.since = m
-        n = 0
-        for o in on { if o { n = n + 1 } }
-        if n * 5 >= t.spots.len * 3 && math.abs_float(fit.turn_of(m)) < TURNED && math.abs_float(fit.size_of(m) - 1.0) < GREW { return told }
+        agreed = 0
+        for o in on { if o { agreed = agreed + 1 } }
+        if agreed * 5 >= t.spots.len * 3 && math.abs_float(fit.turn_of(m)) < TURNED && math.abs_float(fit.size_of(m) - 1.0) < GREW { return told }
     }
+    _hold(t, next, within, told)
+    return told
+}
+_hold(t: *Tracker, next: @keep Level[], within: fn, told: Told) {
+    t.spots = _corners(t, next[0], |x: float, y: float| { bool ok = call(within, x, y, told)  return ok })
     t.was = next
     t.since = fit.still()
-    t.spots = _corners(t, next[0], |x: float, y: float| { bool ok = call(within, x, y, told)  return ok })
-    return told
 }

@@ -20,7 +20,7 @@ exports (
     import_media, add_file, add_to_timeline, drop_media, drop_done, drop_at, add_title, add_shape, add_layer, add_adjustment, import_lut, import_effect, read_effects, effect_name, remove_media,
     lane_flag, lane_size, add_lane, remove_lane, move_lane, new_timeline, show_timeline, rename_timeline, remove_timeline,
     open_menu, close_menu, ask, ask_colour, ask_number, answer, cancel_ask, pick, new_project, adopt, open_project, open_named, save_project, save_as, title, is_dirty, leave, before_leaving,
-    open_export, close_export, pick_export_path, export_frame, is_exporting, start_export, export_step, cancel_export, set_frame, set_rate, set_ground, source_of, peaks, card_of,
+    open_export, close_export, pick_export_path, export_frame, is_exporting, start_export, export_step, cancel_export, set_frame, set_rate, set_ground, source_of, path_of, peaks, card_of,
     HEAD_W, RULER_H, RATE, FRAME_COUNT, frame_size, frame_name, frame_note, RATE_COUNT, rate_of, rate_name
 )
 
@@ -45,6 +45,8 @@ import engine.packs (Pack)
 import engine.looks (Library)
 import engine.exporter
 import engine.follow (Following)
+import engine.steadied
+import engine.steadied (Steadier)
 import engine.exporter (Encoder, Job, Settings)
 import engine.picture
 import engine.picture (Picture)
@@ -85,6 +87,8 @@ struct Host {
     keep_lut: fn         // |path| -> string, where it is kept, or "" when it cannot be
     packs: fn            // || -> string[], the folders of the effects brought in
     keep_pack: fn        // |file, id| -> string, the folder that one is kept in, "" when it cannot be
+    shake: fn            // |path| -> string, what was measured of a file's, "" for nothing
+    keep_shake: fn       // |path, text| { }
     encoder: Encoder
 }
 
@@ -172,6 +176,7 @@ struct Editor {
     export_size: int     // 0 the timeline's, then heights
     export_mbps: float
     job: *Job
+    steadier: *Steadier  // what is known of the shake of the files that are held steady
     following: *Following    // a mask that is being made to go with something
     export_said: string
 }
@@ -182,6 +187,7 @@ new_editor(p: @keep *Project, host: @keep Host, fonts: @keep Fonts, out: @keep O
     ed.host = host
     ed.fonts = fonts
     ed.looks = looks.new_library(host.load, host.assets)
+    ed.steadier = steadied.new_steadier(host.shake, host.keep_shake)
     kept = host.luts
     string[] files = call(kept)
     for f in files { looks.add(ed.looks, f, null) }
@@ -234,6 +240,8 @@ project(ed: *Editor) -> *Project { return ed.doc.project }
 timeline(ed: *Editor) -> Timeline { return ed.doc.project.timelines[model.current(ed.doc.project)] }
 length(ed: *Editor) -> long { return model.timeline_end(timeline(ed)) }
 
+// Of the file that the clip shows.
+path_of(ed: *Editor, c: Clip) -> string { return _media_path(ed, c.media) }
 _media_path(ed: *Editor, id: int) -> string {
     i = model.media_index(ed.doc.project, id)
     if i < 0 { return "" }
@@ -351,15 +359,17 @@ step_frames(ed: *Editor, n: int) { seek(ed, playhead(ed) + n * model.frame_len(t
 to_start(ed: *Editor) { ed.scroll = 0.0  seek(ed, 0) }
 to_end(ed: *Editor) { seek(ed, length(ed)) }
 
-// That moment of a file, for the compositor.
-source_of(ed: *Editor, media: int, at: long, w: int, h: int) -> Picture {
+// The picture of that moment of the clip's file, for the compositor: steady, if it is to be.
+source_of(ed: *Editor, c: Clip, at: long, w: int, h: int) -> Picture {
     f = ed.host.picture
-    Picture pic = call(f, _media_path(ed, media), (at / (model.SECOND / 1000)) as int, w, h)
-    return pic
+    string file = _media_path(ed, c.media)
+    Picture pic = call(f, file, (at / (model.SECOND / 1000)) as int, w, h)
+    if !steadied.is_steadied(ed.doc.project, c) { return pic }
+    return steadied.picture_of(ed.steadier, file, c, model.seconds(at), pic)
 }
 
 frame_at(ed: *Editor, t: long, w: int, h: int) -> Picture {
-    return compose.frame(ed.doc.project, timeline(ed), t, w, h, ed.fonts, ed.looks, |m: int, at: long, sw: int, sh: int| { return source_of(ed, m, at, sw, sh) })
+    return compose.frame(ed.doc.project, timeline(ed), t, w, h, ed.fonts, ed.looks, |c: Clip, at: long, sw: int, sh: int| { return source_of(ed, c, at, sw, sh) })
 }
 
 // What is under the playhead, to be shown `w` by `h`; made again only when it
@@ -1142,7 +1152,7 @@ start_export(ed: *Editor) {
     if ed.export_path == "" { return }
     w, h = export_frame(ed)
     ed.job = exporter.start(model.copy_project(ed.doc.project), Settings { path: ed.export_path, width: w, height: h, codec: ed.export_codec, mbps: ed.export_mbps },
-        ed.host.encoder, ed.fonts, ed.looks, |m: int, at: long, sw: int, sh: int| { return source_of(ed, m, at, sw, sh) }, |m: int| { return _sound(ed, m) })
+        ed.host.encoder, ed.fonts, ed.looks, |c: Clip, at: long, sw: int, sh: int| { return source_of(ed, c, at, sw, sh) }, |m: int| { return _sound(ed, m) })
     _export_over(ed)
     changed(ed)
 }

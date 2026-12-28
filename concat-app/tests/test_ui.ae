@@ -34,6 +34,7 @@ import ui.export_dialog (export_dialog)
 import ui.inspector (inspector)
 import ui.keyframes_pane (keyframes_pane)
 import ui.keying
+import ui.steadying
 import ui.media_pane (media_pane)
 import ui.preview_pane (preview_pane)
 import ui.start_screen (start_screen)
@@ -43,7 +44,7 @@ import ui.title_bar (title_bar)
 const S: long = 705600000
 
 // What the mock was asked for, a word each; and what it is to answer.
-struct World { asked: string  file: string  save_to: string  text: string  refuse: string  bad: string  recent: string[]  clock: long  played: int  held: int  frames: int  pack: string }
+struct World { asked: string  file: string  save_to: string  text: string  refuse: string  bad: string  recent: string[]  clock: long  played: int  held: int  frames: int  pack: string  shaken: string }
 
 world() -> *World {
     w = heap.new(World)
@@ -54,6 +55,7 @@ world() -> *World {
     w.refuse = ""
     w.bad = ""
     w.pack = ""
+    w.shaken = ""
     return w
 }
 
@@ -94,6 +96,8 @@ mock(w: @keep *World) -> Host {
         keep_lut: |file: string| { w.asked = "${w.asked}keep:${file} "  if w.refuse != "" { return "" } return "/kept/${file}" },
         packs: || { string[] out = []  if w.pack != "" { out.push(w.pack) }  return out },
         keep_pack: |file: string, id: string| { w.asked = "${w.asked}keep:${file} as ${id} "  if w.refuse != "" { return "" } w.pack = "examples/sweep"  return w.pack },
+        shake: |file: string| { w.asked = "${w.asked}shake:${file} "  return w.shaken },
+        keep_shake: |file: string, text: string| { w.asked = "${w.asked}keep-shake:${file} "  w.shaken = text },
         encoder: Encoder {
             begin: |s: Settings, num: int, den: int, _wav: string| { w.asked = "${w.asked}encode:${s.path}:${s.width}x${s.height}@${num}/${den} "  return w.refuse },
             frame: |_p: Picture| { w.frames = w.frames + 1  return "" },
@@ -149,6 +153,9 @@ clip_label(ed: *Editor, lane: int, i: int) -> string { cs = clips(ed, lane)  ret
 
 curve_of(ed: *Editor) -> SpeedPoint[] { c = clips(ed, 0)[0]  return retime.graph_of(c.ramp, c.offset, c.len) }
 set_to(ed: *Editor, i: int, key: string) -> float { c, _o = editor.one_selected(ed)  return effects.value_of(c.effects[i], key) }
+
+// All that a surface says, line after line.
+texts(s: *Surface) -> string { out = ""  for t in s.said { out = "${out}${t} " }  return out }
 
 main() {
     fw = spec.init()
@@ -1088,6 +1095,70 @@ main() {
             drag_to(s, "Scale", 60.0, 0.0)
             press(s, "Reset transform")
             spec.assert_true(ridden(ed, "scale") == 0 && now(ed, "scale") == 1.0, "as it was put")
+        }
+    }
+    spec.describe(fw, "a shaky film") {
+        spec.it("is measured a little at a time, drawn steady, and measured but once") callback {
+            w = world()
+            ed = with_clip(w)
+            // It jumps from side to side by twenty of its 1920 pixels.
+            hand = |_f: string, ms: int, pw: int, ph: int| {
+                p = picture.new_picture(pw, ph)
+                off = 10.0
+                if ((ms * 30 + 15) / 1000) % 2 == 1 { off = -10.0 }
+                for (y = 0; y < ph; y++) { for (x = 0; x < pw; x++) {
+                    u = x * 1920.0 / pw + off
+                    v = y * 1080.0 / ph
+                    z = 128.0 + 50.0 * math.sin(u * 0.021) * math.sin(v * 0.027) + 40.0 * math.sin(u * 0.011 + v * 0.017)
+                    for (k = 0; k < 3; k++) { p.px[(y * pw + x) * 4 + k] = z as int as byte }
+                    p.px[(y * pw + x) * 4 + 3] = 255 as byte
+                } }
+                return p
+            }
+            ed.host.picture = hand
+            c = clips(ed, 0)[0]
+            editor.change(ed, "Shorter", |k: Clip| { n = k  n.len = S / 2  return n })
+            s = side_of(ed)
+            steps = ed.doc.past.len
+            press(s, "Tripod")
+            differ = || { a = editor.frame_at(ed, 0, 192, 108)  b = editor.frame_at(ed, S / 30, 192, 108)  n = 0  for (i = 0; i < a.px.len; i++) { d = (a.px[i] as int) - (b.px[i] as int)  n = n + d * d }  return n }
+            shaky = call(differ) as int
+            press(s, "Stabilize")
+            spec.assert_eq(ed.doc.past.len, steps + 1, "one step")
+            spec.assert_true(steadying.is_waiting(ed) && (call(differ) as int) == shaky, "as shot until it is measured")
+            steadying.step(ed, 0)
+            spec.assert_contains(texts(s), "Measuring the shake", "said")
+            for (i = 0; i < 200 && steadying.is_waiting(ed); i++) { steadying.step(ed, 0) }
+            spec.assert_true(!steadying.is_waiting(ed) && string.contains(w.asked, "keep-shake:") == 1, "done, and kept")
+            still = call(differ) as int
+            spec.assert_true(still * 5 < shaky, "${still} where it was ${shaky}")
+            spec.assert_contains(texts(s), "Zoomed to 101 %", "")
+            drag_to(s, "Max zoom", -400.0, 0.0)
+            spec.assert_contains(texts(s), "would take 101 %", "less, and why")
+            spec.assert_false(steadying.is_waiting(ed), "and not measured again")
+            // The same film in another window, with what was kept.
+            v = world()
+            v.shaken = w.shaken
+            other = with_clip(v)
+            other.host.picture = hand
+            editor.change(other, "Shorter", |k: Clip| { n = k  n.len = S / 2  n.steady.on = true  return n })
+            spec.assert_false(steadying.is_waiting(other), "")
+        }
+        spec.it("is measured before it is exported or followed, and a file that cannot be read is let be") callback {
+            w = world()
+            ed = with_clip(w)
+            editor.change(ed, "Shorter", |k: Clip| { n = k  n.len = S / 2  n.steady.on = true  return n })
+            s = side_of(ed)
+            press(s, "Add mask Circle")
+            press(s, "Follow with mask")
+            keying.follow_step(ed, 0)
+            spec.assert_true(keying.is_following(ed) && string.contains(keying.following_said(ed), "shake") == 1, "waits")
+            ed.host.picture = |_f: string, _ms: int, _w: int, _h: int| { return picture.new_picture(0, 0) }
+            for (i = 0; i < 10; i++) { steadying.step(ed, 0) }
+            spec.assert_false(steadying.is_waiting(ed), "given up")
+            spec.assert_eq(string.contains(w.asked, "keep-shake:"), 0, "with nothing to keep")
+            editor.change(ed, "Off", |k: Clip| { n = k  n.steady.on = false  return n })
+            spec.assert_str_eq(steadying.note(ed, clips(ed, 0)[0]), "", "")
         }
     }
     spec.describe(fw, "masks") {

@@ -1,0 +1,280 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// steady.ae: the camera's shake taken out. Its movement from frame to frame makes a path, of a
+// shift, a turn and a zoom; the path is smoothed, over as many seconds as are asked for, or
+// held still; and each frame is drawn as the smooth camera would have had it. That moves the
+// frame's edges into view, so the picture is made larger, by as much for every frame and no
+// more than is allowed; where that does not hide them, those frames are steadied less.
+
+exports ( Fix, correct, at, zoom_needed, smoothed, drawn )
+
+import core.model (Steady)
+import engine.fit
+import engine.fit (Move)
+import engine.picture
+import engine.picture (Picture)
+import engine.shake
+import engine.shake (Shake)
+import std.math
+import std.worker
+
+// Of each frame, where in it as shot is what is drawn at a place. `zoom` is by how much it is
+// made larger, `needed` by how much it would have to be, and `shake` how far off the smooth
+// path the frames are, as a mean, in shares of the height. No frames for nothing to go by.
+struct Fix { times: float[]  maps: Move[]  every: float  zoom: float  needed: float  shake: float }
+
+_none() -> Fix { float[] ts = []  Move[] ms = []  return Fix { times: ts, maps: ms, every: 1.0 / 30.0, zoom: 1.0, needed: 1.0, shake: 0.0 } }
+
+// How many frames are at or before that.
+_until(ts: float[], v: float) -> int {
+    lo = 0
+    hi = ts.len
+    while lo < hi { k = (lo + hi) / 2  if ts[k] <= v { lo = k + 1 } else { hi = k } }
+    return lo
+}
+
+// For the frame on screen at that second of the file; as shot where nothing was measured.
+at(f: Fix, second: float) -> Move {
+    i = _until(f.times, second + 0.0001) - 1
+    if i < 0 { return fit.still() }
+    if second - f.times[i] > 2.5 * f.every { return fit.still() }
+    return f.maps[i]
+}
+
+// ── The path ───────────────────────────────────────────────────────────────
+
+// The zoom as a logarithm, which is fair to one in and one out.
+struct Pose { tx: float  ty: float  turn: float  zoom: float }
+
+const ROUND: float = 6.283185307179586
+_pose(m: Move, before: float) -> Pose {
+    t = fit.turn_of(m)
+    // Past half way round it goes on, and does not jump back.
+    t = t + math.floor((before - t) / ROUND + 0.5) * ROUND
+    return Pose { tx: m.tx, ty: m.ty, turn: t, zoom: math.log(math.max_float(fit.size_of(m), 1e-9)) }
+}
+_part(a: Pose, b: Pose, t: float) -> Move {
+    return fit.moved(a.turn + (b.turn - a.turn) * t, math.exp(a.zoom + (b.zoom - a.zoom) * t), a.tx + (b.tx - a.tx) * t, a.ty + (b.ty - a.ty) * t)
+}
+
+// The least that the picture can be made larger by, about its middle, for all of it to be
+// inside the frame, `aspect` wide and one high. Past all measure when nothing would do.
+const ENDLESS: float = 1e30
+zoom_needed(m: Move, aspect: float) -> float {
+    out = 1.0
+    for (i = 0; i < 4; i++) {
+        cx = aspect / 2.0
+        cy = 0.5
+        if i % 2 == 0 { cx = -cx }
+        if i < 2 { cy = -cy }
+        for (k = 0; k < 2; k++) {
+            reach = m.a * cx - m.b * cy
+            shift = m.tx
+            half = aspect / 2.0
+            if k == 1 { reach = m.b * cx + m.a * cy  shift = m.ty  half = 0.5 }
+            if math.abs_float(reach) <= 1e-12 { if math.abs_float(shift) > half { return ENDLESS }  continue }
+            room = half + shift
+            if reach > 0.0 { room = half - shift }
+            if room <= 0.0 { return ENDLESS }
+            out = math.max_float(out, math.abs_float(reach) / room)
+        }
+    }
+    return out
+}
+
+// By a Gaussian so many samples wide: three means in a row, which are within a few in a
+// hundred of one and as quick at any width. Past its ends it goes on as it was going.
+smoothed(vs: float[], wide: float) -> float[] {
+    n = vs.len
+    if n < 2 || !(wide >= 0.5) { out = make([]float, n)  for (i = 0; i < n; i++) { out[i] = vs[i] }  return out }
+    radius = math.max_float(math.floor((math.sqrt(4.0 * wide * wide + 1.0) - 1.0) / 2.0 + 0.5), 1.0) as int
+    pad = 3 * radius + 1
+    // About a line laid through each end, and not the end itself, which may be a shaky frame.
+    some = radius * 2 + 1
+    if some > n { some = n }
+    first = _line_at(vs, 0, some, 0.0)
+    last = _line_at(vs, n - some, some, some - 1.0)
+    long_ = make([]float, n + pad * 2)
+    for (i = 0; i < long_.len; i++) { long_[i] = _beyond(vs, first, last, i - pad) }
+    for (k = 0; k < 3; k++) { long_ = _means(long_, radius) }
+    out = make([]float, n)
+    for (i = 0; i < n; i++) { out[i] = long_[pad + i] }
+    return out
+}
+_beyond(vs: float[], first: float, last: float, i_: int) -> float {
+    i = i_
+    end = vs.len - 1
+    sign = 1.0
+    more = 0.0
+    while i < 0 || i > end {
+        if i < 0 { more = more + sign * 2.0 * first  i = -i } else { more = more + sign * 2.0 * last  i = 2 * end - i }
+        sign = -sign
+    }
+    return more + sign * vs[i]
+}
+// The line nearest to `n` of them from `from`, at `x`.
+_line_at(vs: float[], from: int, n: int, x: float) -> float {
+    mx = (n - 1) / 2.0
+    my = 0.0
+    for (i = 0; i < n; i++) { my = my + vs[from + i] / n }
+    xy = 0.0
+    xx = 0.0
+    for (i = 0; i < n; i++) { xy = xy + (i - mx) * (vs[from + i] - my)  xx = xx + (i - mx) * (i - mx) }
+    return my + xy / xx * (x - mx)
+}
+_means(vs: float[], radius: int) -> float[] {
+    n = vs.len
+    sums = make([]float, n + 1)
+    for (i = 0; i < n; i++) { sums[i + 1] = sums[i] + vs[i] }
+    out = make([]float, n)
+    for (i = 0; i < n; i++) {
+        a = i - radius
+        b = i + radius + 1
+        if a < 0 { a = 0 }
+        if b > n { b = n }
+        out[i] = (sums[b] - sums[a]) / (b - a)
+    }
+    return out
+}
+_leasts(vs: float[], radius: int) -> float[] {
+    out = make([]float, vs.len)
+    for (i = 0; i < vs.len; i++) {
+        out[i] = vs[i]
+        for (k = i - radius; k <= i + radius; k++) { if k >= 0 && k < vs.len && vs[k] < out[i] { out[i] = vs[k] } }
+    }
+    return out
+}
+
+// For what is shown of a file from one second of it to another, at `speed` seconds of it to
+// one of the timeline's.
+correct(s: *Shake, from: float, to: float, speed_: float, how: Steady) -> Fix {
+    every = shake.interval(s)
+    speed = math.max_float(math.abs_float(speed_), 0.0625)
+    // From a tenth of a second, which takes the jitter alone, to three.
+    seconds = 0.1 * math.pow(30.0, math.min_float(math.max_float(how.smoothness, 0.0), 1.0)) * speed
+    wide = seconds / every
+    // What is shown and as much on either side as the smoothing reads.
+    reach = 3.0 * seconds + every
+    float[] ts = []
+    Move[] path = []
+    camera = fit.still()
+    for f in s.frames {
+        if f.at < from - reach - 0.000001 || f.at > to + reach + 0.000001 { continue }
+        if ts.len > 0 { camera = fit.then(camera, shake.movement(f)) }
+        ts.push(f.at)
+        path.push(camera)
+    }
+    n = ts.len
+    if n < 2 { return _none() }
+    poses = make([]Pose, n)
+    turn = 0.0
+    for (i = 0; i < n; i++) { poses[i] = _pose(path[i], turn)  turn = poses[i].turn }
+    // Those on screen say how large it has to be and how shaky it was.
+    a = _until(ts, from + 0.0001) - 1
+    b = _until(ts, to + 0.0001)
+    if a < 0 { a = 0 }
+    if b < a + 1 { b = a + 1 }
+
+    goal = make([]Pose, n)
+    if how.tripod {
+        mean = Pose { tx: 0.0, ty: 0.0, turn: 0.0, zoom: 0.0 }
+        for (i = a; i < b; i++) { mean.tx = mean.tx + poses[i].tx / (b - a)  mean.ty = mean.ty + poses[i].ty / (b - a)  mean.turn = mean.turn + poses[i].turn / (b - a)  mean.zoom = mean.zoom + poses[i].zoom / (b - a) }
+        for (i = 0; i < n; i++) { goal[i] = mean }
+    } else {
+        v = make([]float, n)
+        for (k = 0; k < 4; k++) {
+            for (i = 0; i < n; i++) { p = poses[i]  if k == 0 { v[i] = p.tx } if k == 1 { v[i] = p.ty } if k == 2 { v[i] = p.turn } if k == 3 { v[i] = p.zoom } }
+            q = smoothed(v, wide)
+            for (i = 0; i < n; i++) { if k == 0 { goal[i].tx = q[i] } if k == 1 { goal[i].ty = q[i] } if k == 2 { goal[i].turn = q[i] } if k == 3 { goal[i].zoom = q[i] } }
+        }
+    }
+    if how.keep_rotation { for (i = 0; i < n; i++) { goal[i].turn = poses[i].turn } }
+
+    maps = make([]Move, n)
+    needed = 1.0
+    for (i = 0; i < n; i++) { maps[i] = _map(poses, goal, path, i, 1.0)  if i >= a && i < b { needed = math.max_float(needed, zoom_needed(maps[i], s.aspect)) } }
+    zoom = math.min_float(needed, math.max_float(how.max_zoom, 1.0))
+    if needed > zoom + 0.000000001 {
+        // As far as each can go by itself, found by halving: no way at all always can.
+        far = make([]float, n)
+        for (i = 0; i < n; i++) {
+            far[i] = 1.0
+            if zoom_needed(maps[i], s.aspect) <= zoom { continue }
+            lo = 0.0
+            hi = 1.0
+            for (k = 0; k < 14; k++) { mid = (lo + hi) / 2.0  if zoom_needed(_map(poses, goal, path, i, mid), s.aspect) <= zoom { lo = mid } else { hi = mid } }
+            far[i] = lo
+        }
+        // And that smoothed, and none past its own, so that it does not jerk.
+        radius = math.max_float(math.floor(wide + 0.5), 1.0) as int
+        calm = _means(_leasts(far, radius), radius)
+        for (i = 0; i < n; i++) {
+            if zoom_needed(_map(poses, goal, path, i, calm[i]), s.aspect) <= zoom + 0.000000001 { far[i] = calm[i] }
+            maps[i] = _map(poses, goal, path, i, far[i])
+        }
+    }
+    squares = 0.0
+    for (i = a; i < b; i++) { squares = squares + maps[i].tx * maps[i].tx + maps[i].ty * maps[i].ty }
+    larger = fit.moved(0.0, 1.0 / zoom, 0.0, 0.0)
+    for (i = 0; i < n; i++) { maps[i] = fit.then(larger, maps[i]) }
+    return Fix { times: ts, maps: maps, every: every, zoom: zoom, needed: needed, shake: math.sqrt(squares / (b - a)) }
+}
+// Where in the frame as shot is what the camera has there when it is `far` of the way to its goal.
+_map(poses: Pose[], goal: Pose[], path: Move[], i: int, far: float) -> Move { return fit.then(fit.inverse(_part(poses[i], goal[i], far)), path[i]) }
+
+// ── The picture ────────────────────────────────────────────────────────────
+
+// The frame, whole and as shot, as it is to be seen.
+drawn(p: Picture, m: Move) -> Picture {
+    if math.abs_float(m.a - 1.0) + math.abs_float(m.b) + math.abs_float(m.tx) + math.abs_float(m.ty) < 0.000001 { return p }
+    out = picture.new_picture(p.w, p.h)
+    n = p.h / 16 + 1
+    worker.shares(n, |k: int| { _rows(p, m, out, p.h * k / n, p.h * (k + 1) / n) })
+    return out
+}
+// Each pixel from between the four nearest to where it was shot; at an edge, the edge's own.
+_rows(p: Picture, m: Move, out: Picture, from: int, past: int) {
+    px = p.px
+    to = out.px
+    wide = p.w - 1
+    high = p.h - 1
+    du = (m.a * 256.0 * 256.0) as int
+    dv = (m.b * 256.0 * 256.0) as int
+    for (y = from; y < past; y++) {
+        x0, y0 = fit.apply(m, (0.5 - p.w / 2.0) / p.h, (y + 0.5 - p.h / 2.0) / p.h)
+        // In 65536ths of a pixel, stepped along the row.
+        long u = ((x0 * p.h + p.w / 2.0 - 0.5) * 65536.0) as long
+        long v = ((y0 * p.h + p.h / 2.0 - 0.5) * 65536.0) as long
+        at = y * p.w * 4
+        for (x = 0; x < p.w; x++) {
+            ix = (u >> 16) as int
+            iy = (v >> 16) as int
+            fx = ((u >> 8) & 255) as int
+            fy = ((v >> 8) & 255) as int
+            jx = ix + 1
+            jy = iy + 1
+            if ix < 0 { ix = 0 }
+            if iy < 0 { iy = 0 }
+            if jx < 0 { jx = 0 }
+            if jy < 0 { jy = 0 }
+            if ix > wide { ix = wide }
+            if iy > high { iy = high }
+            if jx > wide { jx = wide }
+            if jy > high { jy = high }
+            a = (iy * p.w + ix) * 4
+            b = (iy * p.w + jx) * 4
+            c = (jy * p.w + ix) * 4
+            d = (jy * p.w + jx) * 4
+            for (k = 0; k < 4; k++) {
+                top = (px[a + k] as int) * (256 - fx) + (px[b + k] as int) * fx
+                low = (px[c + k] as int) * (256 - fx) + (px[d + k] as int) * fx
+                to[at + k] = ((top * (256 - fy) + low * fy + 32768) >> 16) as byte
+            }
+            u = u + du
+            v = v + dv
+            at = at + 4
+        }
+    }
+}

@@ -1,0 +1,241 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// The camera's shake: measured from pictures, kept as text, smoothed as the original's own
+// tests have it, and taken out of the picture.
+
+import core.model
+import core.model (Steady)
+import engine.fit
+import engine.fit (Move)
+import engine.picture
+import engine.picture (Picture)
+import engine.shake
+import engine.shake (Shake, Shown, Span, Step, Measuring)
+import engine.steady
+import engine.steady (Fix)
+import std.math
+import std.spec
+import std.string
+
+const WIDE: float = 1.7777777777777777
+const H: float = 1080.0
+near(a: float, b: float, by: float, what: string) { spec.assert_true(math.abs_float(a - b) <= by, "${what}: ${a} is about ${b}") }
+how(smoothness: float, max_zoom: float) -> Steady { s = model.new_steady()  s.on = true  s.smoothness = smoothness  s.max_zoom = max_zoom  return s }
+shift(x: float, y: float) -> Move { return fit.moved(0.0, 1.0, x, y) }
+is_still(m: Move, by: float) -> bool { return math.abs_float(m.a - 1.0) <= by && math.abs_float(m.b) <= by && math.abs_float(m.tx) <= by && math.abs_float(m.ty) <= by }
+
+// So many frames at thirty a second, whose camera moved by |i: int| -> Move between them.
+shot(n: int, moved: fn) -> *Shake {
+    s = shake.new_shake(WIDE)
+    Shown[] run = []
+    for (i = 0; i < n; i++) {
+        Move m = call(moved, i)
+        k = Step.Tracked
+        if i == 0 { k = Step.Start }
+        run.push(Shown { at: i / 30.0, step: k, move: m })
+    }
+    shake.merge(s, run, Span { from: 0.0, to: n / 30.0 })
+    return s
+}
+spans(vs: float[]) -> Span[] { Span[] out = []  for (i = 0; i < vs.len; i += 2) { out.push(Span { from: vs[i], to: vs[i + 1] }) }  return out }
+
+// A place with something to see everywhere, by a camera that is `x` pixels off, of 480 wide.
+place(w: int, h: int, x: float, y: float) -> Picture {
+    p = picture.new_picture(w, h)
+    k = 480.0 / w
+    for (v = 0; v < h; v++) {
+        for (u = 0; u < w; u++) {
+            a = u * k + x
+            b = v * k + y
+            z = 128.0 + 40.0 * math.sin(a * 0.071 + b * 0.023) + 30.0 * math.sin(b * 0.083 - a * 0.031) + 25.0 * math.sin(a * 0.11 + b * 0.097) + 20.0 * math.sin(a * 0.19) * math.sin(b * 0.17)
+            i = (v * w + u) * 4
+            for (n = 0; n < 3; n++) { p.px[i + n] = z as int as byte }
+            p.px[i + 3] = 255 as byte
+        }
+    }
+    return p
+}
+// Up and down by two pixels, and back and forth by three.
+hand(at: float) -> (float, float) { i = math.floor(at * 10.0 + 0.001)  return 3.0 * math.sin(i * 2.1), 2.0 * math.sin(i * 1.3 + 1.0) }
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "smoothing") {
+        spec.it("leaves a line as it is, to its ends, and flattens a wobble") callback {
+            line = make([]float, 50)
+            for (i = 0; i < 50; i++) { line[i] = 0.3 + 0.01 * i }
+            q = steady.smoothed(line, 6.0)
+            off = 0.0
+            for (i = 0; i < 50; i++) { off = math.max_float(off, math.abs_float(q[i] - line[i])) }
+            near(off, 0.0, 1e-9, "the line")
+            w = make([]float, 200)
+            for (i = 0; i < 200; i++) { w[i] = 1.0 - i % 2 * 2.0 }
+            q = steady.smoothed(w, 4.0)
+            for (i = 20; i < 180; i++) { off = math.max_float(off, math.abs_float(q[i])) }
+            near(off, 0.0, 0.02, "the wobble")
+        }
+        spec.it("goes far past the ends of a short one") callback {
+            q = steady.smoothed([1.0, 2.0, 3.0][..], 30.0)
+            near(q[0], 1.0, 0.000001, "")
+            near(q[2], 3.0, 0.000001, "")
+        }
+    }
+    spec.describe(fw, "a correction") {
+        spec.it("needs so much zoom for a shift or a turn") callback {
+            near(steady.zoom_needed(fit.still(), WIDE), 1.0, 1e-12, "none for none")
+            // A tenth down leaves 0.4 for 0.5.
+            near(steady.zoom_needed(shift(0.0, 0.1), WIDE), 1.25, 1e-9, "down")
+            left = steady.zoom_needed(fit.moved(0.02, 1.0, 0.0, 0.0), WIDE)
+            near(left, steady.zoom_needed(fit.moved(-0.02, 1.0, 0.0, 0.0), WIDE), 1e-9, "either way round")
+            spec.assert_true(left > 1.01 && steady.zoom_needed(shift(2.0, 0.0), WIDE) > 1000.0, "and past all measure for one out of view")
+        }
+        spec.it("undoes a shake") callback {
+            f = steady.correct(shot(90, |i: int| { if i % 2 == 1 { return shift(4.0 / H, 0.0) } return shift(-4.0 / H, 0.0) }), 0.0, 3.0, 1.0, how(0.5, 1.3))
+            spec.assert_true(f.zoom > 1.0 && f.zoom < 1.01 && f.zoom == f.needed, "for hardly any zoom: ${f.zoom}")
+            for (i = 10; i < 80; i++) {
+                want = -2.0
+                if i % 2 == 1 { want = 2.0 }
+                near(steady.at(f, i / 30.0).tx * H, want, 0.2, "frame ${i}")
+            }
+            near(f.shake * H, 2.0, 0.2, "and says how much there was")
+        }
+        spec.it("leaves a steady pan alone, but for a tripod") callback {
+            f = steady.correct(shot(120, |_i: int| { return shift(0.005, 0.0) }), 0.5, 3.5, 1.0, how(0.8, 1.3))
+            spec.assert_true(f.zoom < 1.000001 && is_still(steady.at(f, 2.0), 1e-9), "")
+            t = how(0.5, 1.5)
+            t.tripod = true
+            f = steady.correct(shot(60, |_i: int| { return shift(0.001, 0.0) }), 0.0, 2.0, 1.0, t)
+            near(steady.at(f, 59.0 / 30.0).tx - steady.at(f, 0.0).tx, 0.059, 1e-6, "all of the way it went")
+        }
+        spec.it("leaves the roll when asked to, and a turn that goes right round is no jump") callback {
+            s = shot(90, |i: int| { return fit.moved(0.1, 1.0, 0.0, 0.0) })
+            f = steady.correct(s, 0.5, 2.5, 1.0, how(0.3, 1.3))
+            spec.assert_true(is_still(steady.at(f, 1.5), 1e-6), "a steady turn is a pan of a kind")
+            t = how(1.0, 4.0)
+            t.keep_rotation = true
+            f = steady.correct(shot(90, |i: int| { return fit.moved(0.02 * math.sin(i * 1.7), 1.0, 0.0, 0.0) }), 0.0, 3.0, 1.0, t)
+            near(fit.turn_of(steady.at(f, 1.5)), 0.0, 1e-9, "")
+        }
+        spec.it("does less where the zoom allowed would show an edge") callback {
+            f = steady.correct(shot(90, |i: int| { if i == 45 { return shift(0.15, 0.0) } return fit.still() }), 0.0, 3.0, 1.0, how(1.0, 1.05))
+            spec.assert_true(f.needed > 1.05, "")
+            near(f.zoom, 1.05, 1e-12, "no more than it may")
+            for (i = 0; i < 90; i++) { spec.assert_true(steady.zoom_needed(steady.at(f, i / 30.0), WIDE) <= 1.000001, "no edge at ${i}") }
+        }
+        spec.it("reads more of a file that is played faster") callback {
+            s = shot(600, |i: int| { return shift(0.002 * math.sin(i * 0.15), 0.0) })
+            spec.assert_true(steady.correct(s, 5.0, 15.0, 4.0, how(0.3, 1.5)).needed > steady.correct(s, 5.0, 15.0, 1.0, how(0.3, 1.5)).needed, "")
+        }
+        spec.it("is none outside what was measured") callback {
+            f = steady.correct(shot(30, |_i: int| { return fit.moved(0.01, 1.0, 0.003, 0.0) }), 0.0, 5.0, 1.0, how(0.5, 1.2))
+            spec.assert_true(is_still(steady.at(f, 4.0), 0.0) && is_still(steady.at(f, -1.0), 0.0), "")
+            f = steady.correct(shake.new_shake(WIDE), 0.0, 5.0, 1.0, how(0.5, 1.2))
+            spec.assert_true(f.times.len == 0 && f.zoom == 1.0 && is_still(steady.at(f, 1.0), 0.0), "nor with nothing measured")
+        }
+    }
+    spec.describe(fw, "what was measured") {
+        spec.it("is asked for only where it is not there") callback {
+            s = shake.new_shake(WIDE)
+            for c in spans([2.0, 4.0, 6.0, 8.0][..]) { Shown[] none_ = []  shake.merge(s, none_, c) }
+            m = shake.missing(s, spans([5.0, 7.0, 1.0, 5.02][..]))
+            spec.assert_true(m.len == 2 && m[0].from == 1.0 && m[0].to == 2.0 && m[1].from == 4.0 && m[1].to == 6.0, "two gaps")
+            spec.assert_eq(shake.missing(s, spans([2.5, 4.04][..])).len, 0, "a seam is no gap")
+        }
+        spec.it("joins up, a frame that began a run giving way to how it was come to") callback {
+            s = shake.new_shake(WIDE)
+            Shown[] a = []
+            a.push(Shown { at: 1.0, step: Step.Start, move: fit.still() })
+            a.push(Shown { at: 1.1, step: Step.Tracked, move: shift(0.1, 0.0) })
+            Shown[] b = []
+            b.push(Shown { at: 0.9, step: Step.Start, move: fit.still() })
+            b.push(Shown { at: 1.0, step: Step.Tracked, move: shift(0.2, 0.0) })
+            shake.merge(s, a, Span { from: 1.0, to: 1.1 })
+            shake.merge(s, b, Span { from: 0.9, to: 1.0 })
+            spec.assert_true(s.frames.len == 3 && s.covered.len == 1 && s.frames[1].step == Step.Tracked && s.frames[1].move.tx == 0.2, "")
+            near(shake.interval(s), 0.1, 0.000001, "a tenth apart")
+        }
+        spec.it("is the same read back, and is not anything else") callback {
+            s = shot(5, |i: int| { return fit.moved(0.001 * i, 1.0 + 0.0001 * i, -0.0123456, 0.5) })
+            s.frames[3].step = Step.Flat
+            text = shake.to_text(s)
+            spec.assert_contains(text, "concat-stabilize 1\naspect 1.777777778\ncovered 0.000000 0.166667\nf 0.000000 s 1.000000000", "as the original writes it")
+            q = shake.from_text(text)
+            spec.assert_str_eq(shake.to_text(q), text, "")
+            spec.assert_true(shake.from_text("concat-stabilize 2\naspect 1.7\n") == null && shake.from_text("") == null && shake.from_text("concat-stabilize 1\n") == null, "")
+        }
+    }
+    spec.describe(fw, "measuring") {
+        spec.it("finds how the camera went, for what is asked and no more, and picks up from there") callback {
+            asked = 0
+            film = |at: float, w: int, h: int| { asked = asked + 1  x, y = hand(at)  return place(w, h, x, y) }
+            s = shake.new_shake(0.0)
+            m = shake.measure(s, spans([0.5, 1.5][..]), 1920, 1080, 0.1, 4.0, film)
+            spec.assert_true(m.w == 480 && m.h == 270 && !shake.is_done(m), "small")
+            while !shake.is_done(m) { shake.step(m) }
+            spec.assert_true(asked == 12 && s.frames.len == 12, "from a little before: ${asked}")
+            for f in s.frames {
+                if f.step == Step.Start { continue }
+                x, y = hand(f.at)
+                u, v = hand(f.at - 0.1)
+                near(f.move.tx * 270.0, u - x, 0.12, "across at ${f.at}")
+                near(f.move.ty * 270.0, v - y, 0.12, "down at ${f.at}")
+            }
+            m = shake.measure(s, spans([0.5, 1.7][..]), 1920, 1080, 0.1, 4.0, film)
+            while !shake.is_done(m) { shake.step(m) }
+            spec.assert_true(asked <= 17 && s.covered.len == 1 && s.frames[s.frames.len - 1].at > 1.65, "the two tenths more: ${asked}")
+            m = shake.measure(s, spans([0.5, 1.7][..]), 1920, 1080, 0.1, 4.0, film)
+            spec.assert_true(shake.is_done(m) && shake.share_done(m) == 1.0, "and nothing the next time")
+        }
+        spec.it("keeps what it has when it is given up, and goes by a cut or a bare wall") callback {
+            film = |at: float, w: int, h: int| {
+                x = 0.0
+                if at >= 0.5 { x = 9000.0 }
+                p = place(w, h, x, 0.0)
+                if at >= 0.8 && at < 0.9 { picture.fill(p, 0x808080) }
+                return p
+            }
+            s = shake.new_shake(0.0)
+            m = shake.measure(s, spans([0.0, 3.0][..]), 480, 270, 0.1, 3.0, film)
+            for (i = 0; i < 12; i++) { shake.step(m) }
+            near(shake.share_done(m), 0.4, 0.01, "so far")
+            shake.finish(m)
+            spec.assert_true(shake.is_done(m) && s.frames.len == 12 && s.covered[0].to < 1.2, "")
+            flat = ""
+            for (i = 0; i < 12; i++) { if s.frames[i].step == Step.Flat { flat = "${flat} ${i}" } }
+            spec.assert_str_eq(flat, " 5 8 9", "nothing said across them, and no more than that")
+        }
+    }
+    spec.describe(fw, "a picture") {
+        spec.it("of a shaky film is where that of a still one is") callback {
+            film = |at: float, w: int, h: int| { x, y = hand(at)  return place(w, h, x, y) }
+            s = shake.new_shake(0.0)
+            m = shake.measure(s, spans([0.0, 3.0][..]), 480, 270, 0.1, 3.0, film)
+            while !shake.is_done(m) { shake.step(m) }
+            t = how(0.5, 1.3)
+            t.tripod = true
+            f = steady.correct(s, 0.0, 3.0, 1.0, t)
+            // From one frame to the next, in the middle, and to the very corners.
+            off = |a: Picture, b: Picture| { n = 0.0  for (y = 40; y < 230; y++) { for (x = 40; x < 440; x++) { i = (y * 480 + x) * 4  d = (a.px[i] as int) - (b.px[i] as int)  n = n + d * d } }  return math.sqrt(n / (190 * 400)) }
+            worst = 0.0
+            shaky = 0.0
+            for (i = 1; i < 28; i++) {
+                x, y = hand(i / 10.0)
+                u, v = hand((i + 1) / 10.0)
+                a = place(480, 270, x, y)
+                b = place(480, 270, u, v)
+                shaky = shaky + (call(off, a, b) as float) / 27.0
+                c = steady.drawn(a, steady.at(f, i / 10.0))
+                d = steady.drawn(b, steady.at(f, (i + 1) / 10.0))
+                worst = math.max_float(worst, call(off, c, d) as float)
+                _hex, o = picture.pixel(c, 0, 0)
+                spec.assert_eq(o, 255, "to its corner")
+            }
+            spec.assert_true(shaky > 8.0 && worst < 2.0, "${worst} at the most, where it was ${shaky}")
+            still = place(480, 270, 0.0, 0.0)
+            spec.assert_true(steady.drawn(still, fit.still()).px as ptr == still.px as ptr, "one that does not move is itself")
+        }
+    }
+    return spec.run_summary(fw)
+}

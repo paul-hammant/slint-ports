@@ -32,6 +32,7 @@ import ui.keying
 import ui.numbers
 import ui.numbers (Number, shown, from_shown, percent, fine)
 import ui.speed_graph (speed_graph)
+import ui.steadying
 import ui.tokens
 import ui.widgets (icon, icon_button, button, choice, switch_, rail, value_box, segments, swatch, key_cluster, unit, near, KEY_W)
 
@@ -198,7 +199,7 @@ _look(_ctx: ptr, ed: *Editor, c: Clip) {
         gap(_ctx, 6.0)
         button(stacked(_ctx, 30.0), 0.0, 0.0, 110.0, 28.0, "Reset", icons.RESET, false, "Reset transform") callback { keying.reset_place(ed) }
     }
-    if c.content == Content.Media { _crop(_ctx, ed, c)  _masks(_ctx, ed, c) }
+    if c.content == Content.Media { _crop(_ctx, ed, c)  if _timed(ed, c) { _steady(_ctx, ed, c) }  _masks(_ctx, ed, c) }
     if _timed(ed, c) { _speed(_ctx, ed, c) }
     if c.cut_len > 0 {
         _section(_ctx, "Transition")
@@ -226,6 +227,22 @@ _crop(_ctx: ptr, ed: *Editor, c: Clip) {
     _number(_ctx, ed, "Bottom", k.bottom, fine(0.0, (MOST_CUT - k.top) * 100.0)) callback |v: float| { _cut(ed, |n: Crop| { m = n  m.bottom = v  return m }) }
 }
 _cut(ed: *Editor, f: @keep fn) { editor.drag_change(ed, "Crop", |k: Clip| { n = k  Crop to = call(f, k.crop)  n.crop = to  return n }) }
+
+// The camera's shake taken out. The knobs are there whether it is on or off, for them to be set
+// before it is.
+_steady(_ctx: ptr, ed: *Editor, c: Clip) {
+    _section(_ctx, "Stabilize")
+    s = c.steady
+    _toggle(_ctx, "Stabilize", s.on) callback { steadying.turn_on(ed) }
+    _number(_ctx, ed, "Smoothness", s.smoothness, percent(0.0, 100.0)) callback |v: float| { steadying.set_smoothness(ed, v) }
+    _number(_ctx, ed, "Max zoom", s.max_zoom, percent(100.0, 150.0)) callback |v: float| { steadying.set_zoom(ed, v) }
+    _toggle(_ctx, "Tripod", s.tripod) callback { steadying.turn_tripod(ed) }
+    if !s.on { return }
+    said = steadying.note(ed, c)
+    if said == "" { return }
+    r = stacked(_ctx, 0.0)
+    for line in scene.lines_of(r, said, tokens.FS_SM, width_of(r)) { text_at(stacked(_ctx, 17.0), 0.0, 8.0, line, tokens.FS_SM, paint.REGULAR, tokens.MUTED) }
+}
 
 // ── Masks ──────────────────────────────────────────────────────────────────
 

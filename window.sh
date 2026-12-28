@@ -9,7 +9,7 @@ in_window() (
     export FONTCONFIG_FILE="$ROOT/$1/assets/fonts.conf" SPEC_OUT="$3"
     export XDG_CONFIG_HOME="$SPEC_OUT/config" FIXTURES="$ROOT/$1/tests/fixtures"
     rm -rf "$SPEC_OUT"; mkdir -p "$SPEC_OUT"
-    export XDG_DATA_HOME="$SPEC_OUT/data"
+    export XDG_DATA_HOME="$SPEC_OUT/data" XDG_CACHE_HOME="$SPEC_OUT/cache"
     # A keyboard for it to hear: ALSA's place taken by a stand-in fed from a fifo.
     local midi="$ROOT/vendor/aether/contrib/midi/fake_seq.c" pulse=""
     if cc -shared -fPIC "$midi" -o "$SPEC_OUT/fake_seq.so" 2>/dev/null && mkfifo "$SPEC_OUT/keys"; then

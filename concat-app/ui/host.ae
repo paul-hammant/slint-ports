@@ -55,6 +55,8 @@ desktop() -> Host {
         keep_lut: |file: string| { return _keep_lut(kept, file) },
         packs: || { return _packs(own) },
         keep_pack: |file: string, id: string| { return _keep_pack(own, file, id) },
+        shake: |file: string| { t, _e = fs.read("${_shake_at(file)}/motion")  return t },
+        keep_shake: |file: string, text: string| { _keep_shake(file, text) },
         encoder: exporter.ffmpeg()
     }
 }
@@ -67,6 +69,29 @@ _own(name: string) -> string {
     home = os_getenv("HOME")
     if home == null { return "" }
     return "${home}/.config/concat-aether/${name}"
+}
+
+// $XDG_CACHE_HOME/concat-aether/stabilize has a folder to a file, by a sum of its path, as the
+// original has in its project's: it can all be thrown away, and is measured again.
+_shake_at(file: string) -> string {
+    dir = os_getenv("XDG_CACHE_HOME")
+    if dir == null {
+        home = os_getenv("HOME")
+        if home == null { return "" }
+        dir = "${home}/.cache"
+    }
+    // FNV-1a.
+    by = string.bytes(file)
+    long sum = -3750763034362895579
+    for (i = 0; i < string.length(file); i++) { sum = (sum ^ (by[i] as int)) * 1099511628211 }
+    name = ""
+    for (s = 60; s >= 0; s = s - 4) { k = ((sum >> s) & 15) as int  name = "${name}${string.substring("0123456789abcdef", k, k + 1)}" }
+    return "${dir}/concat-aether/stabilize/${name}-v1"
+}
+_keep_shake(file: string, text: string) {
+    to = _shake_at(file)
+    if to == "" || fs.mkdir_p(to) != "" { return }
+    fs.write_atomic("${to}/motion", string.bytes(text))
 }
 
 _luts(dir: string) -> string[] {

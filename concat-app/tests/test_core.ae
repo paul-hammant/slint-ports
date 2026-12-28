@@ -295,11 +295,25 @@ main() {
             string bare = over("concat.push", S * 3)
             spec.assert_contains(project_file.left_out(bare), "a transition over no cut", "so is one that has no cut")
         }
+        spec.it("keeps how a clip is held steady, as the original does, and says nothing of one that is not") callback {
+            p, v, _t = cut()
+            int[] ids = []
+            ids.push(v)
+            edits.change_clips(p, ids, |c: Clip| { n = c  n.steady.smoothness = 0.8  return n })
+            spec.assert_eq(string.contains(project_file.to_text(p), "stabilize"), 0, "off")
+            edits.change_clips(p, ids, |c: Clip| { n = c  n.steady.on = true  n.steady.max_zoom = 1.35  n.steady.tripod = true  n.steady.keep_rotation = true  return n })
+            text = project_file.to_text(p)
+            spec.assert_contains(text, "\"stabilize\":{\"smoothness\":0.8,\"max_zoom\":1.35,\"keep_rotation\":true,\"tripod\":true}", "")
+            q, _e = project_file.from_text(text)
+            spec.assert_str_eq(project_file.to_text(q), text, "")
+            spec.assert_str_eq(project_file.left_out(text), "", "all of it")
+            spec.assert_true(edits.change_clips(p, ids, |c: Clip| { n = c  n.steady.max_zoom = 0.9  return n }) == "" && model.check(p) != "", "never smaller")
+        }
         spec.it("names what it does not keep") callback {
             p, _v, _t = cut()
-            text = string.replace_all(project_file.to_text(p), "\"items\":{\n", "\"fonts\":[1],\n\"items\":{\n\"c900\":{\"lane\":\"t2\",\"start\":0,\"len\":1,\"content\":{\"nest\":{}},\"masks\":[],\"picture\":{\"stabilize\":{},\"blend\":\"dodge\"},\"effects\":[{\"package\":\"someone.elses\"}]},\n")
+            text = string.replace_all(project_file.to_text(p), "\"items\":{\n", "\"fonts\":[1],\n\"items\":{\n\"c900\":{\"lane\":\"t2\",\"start\":0,\"len\":1,\"content\":{\"nest\":{}},\"masks\":[],\"picture\":{\"cutout\":{},\"blend\":\"dodge\"},\"effects\":[{\"package\":\"someone.elses\"}]},\n")
             lost = project_file.left_out(text)
-            for w in ["fonts", "stabilize", "the blend dodge", "a nest clip", "someone.elses"] { spec.assert_contains(lost, w, w) }
+            for w in ["fonts", "cutout", "the blend dodge", "a nest clip", "someone.elses"] { spec.assert_contains(lost, w, w) }
         }
     }
     return spec.run_summary(fw)

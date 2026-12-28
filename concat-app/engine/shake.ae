@@ -1,0 +1,256 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// shake.ae: how the camera moved, from each frame of a file to the next: measured once, a frame
+// at a time, for as much of the file as is shown, and kept as the original keeps it. What is
+// done about it is in engine/steady.ae. Places are in shares of the picture's height, from its
+// middle, so that a turn is a turn whatever its shape.
+
+exports ( Shake, Shown, Span, Step, Measuring, new_shake, movement, interval, missing, merge, to_text, from_text, measure, step, is_done, share_done, finish )
+
+import engine.fit
+import engine.fit (Move)
+import engine.flow
+import engine.flow (Tracker, Kind)
+import engine.picture (Picture)
+import std.math
+import std.strbuilder
+import std.string
+
+// Seconds of the file.
+struct Span { from: float  to: float }
+// The first of a run, which nothing is known to have come before; one that was measured; and
+// one with too little in it to say, which is taken not to have moved.
+enum Step { Start, Tracked, Flat }
+struct Shown { at: float  step: Step  move: Move }
+
+// `aspect` is the picture's width over its height, `covered` what has been measured.
+struct Shake { aspect: float  covered: Span[]  frames: Shown[]  round: int }
+
+const HEAD: string = "concat-stabilize 1"
+const SAME: float = 0.0001           // seconds: two so near are one frame
+const SEAM: float = 0.05             // and a gap no wider than this is none
+
+new_shake(aspect: float) -> *Shake { s = heap.new(Shake)  s.aspect = aspect  return s }
+
+movement(f: Shown) -> Move { if f.step == Step.Tracked { return f.move } return fit.still() }
+
+// Sorted, and joined where they meet.
+_joined(spans: Span[]) -> Span[] {
+    ks = make([]Span, spans.len)
+    for (i = 0; i < spans.len; i++) {
+        ks[i] = spans[i]
+        for (k = i; k > 0 && ks[k].from < ks[k - 1].from; k--) { held = ks[k]  ks[k] = ks[k - 1]  ks[k - 1] = held }
+    }
+    Span[] out = []
+    for s in ks {
+        if s.to <= s.from { continue }
+        n = out.len - 1
+        if n >= 0 && s.from <= out[n].to + SEAM { out[n].to = math.max_float(out[n].to, s.to) } else { out.push(s) }
+    }
+    return out
+}
+
+// What of these has not been measured.
+missing(s: *Shake, wanted: Span[]) -> Span[] {
+    left = _joined(wanted)
+    for c in s.covered {
+        Span[] next = []
+        for w in left {
+            if w.to <= c.from || w.from >= c.to { next.push(w)  continue }
+            if w.from < c.from { next.push(Span { from: w.from, to: c.from }) }
+            if w.to > c.to { next.push(Span { from: c.to, to: w.to }) }
+        }
+        left = next
+    }
+    Span[] out = []
+    for w in left { if w.to - w.from > SEAM { out.push(w) } }
+    return out
+}
+
+// A run of frames, and what of the file it covers. A frame that is there already stays, unless
+// it began a run and this says how it was come to.
+merge(s: *Shake, run: Shown[], span: Span) {
+    Shown[] out = []
+    i = 0
+    for f in run {
+        while i < s.frames.len && s.frames[i].at < f.at - SAME { out.push(s.frames[i])  i = i + 1 }
+        if i < s.frames.len && math.abs_float(s.frames[i].at - f.at) <= SAME {
+            if s.frames[i].step == Step.Start && f.step != Step.Start { out.push(f) } else { out.push(s.frames[i]) }
+            i = i + 1
+        } else { out.push(f) }
+    }
+    while i < s.frames.len { out.push(s.frames[i])  i = i + 1 }
+    s.frames = out
+    Span[] all = []
+    for c in s.covered { all.push(c) }
+    all.push(span)
+    s.covered = _joined(all)
+    s.round = s.round + 1
+}
+
+// The usual time between frames: the middle one of them all, which a seam or a frame that was
+// dropped does not change.
+interval(s: *Shake) -> float {
+    float[] gaps = []
+    for (i = 1; i < s.frames.len; i++) { g = s.frames[i].at - s.frames[i - 1].at  if g > SAME { gaps.push(g) } }
+    if gaps.len == 0 { return 1.0 / 30.0 }
+    // Of a hundred of them at most, which is enough to say.
+    by = gaps.len / 100 + 1
+    float[] some = []
+    for (i = 0; i < gaps.len; i += by) {
+        some.push(gaps[i])
+        for (k = some.len - 1; k > 0 && some[k] < some[k - 1]; k--) { held = some[k]  some[k] = some[k - 1]  some[k - 1] = held }
+    }
+    return some[some.len / 2]
+}
+
+// ── As text ────────────────────────────────────────────────────────────────
+
+const LETTERS[] = ["s", "t", "f"]
+const STEP_OF[] = [Step.Start, Step.Tracked, Step.Flat]
+
+to_text(s: *Shake) -> string {
+    sb = strbuilder.new(256)
+    strbuilder.append(sb, "${HEAD}\naspect ")
+    strbuilder.append_format(sb, "%.9f\n", s.aspect)
+    for c in s.covered {
+        strbuilder.append_format(sb, "covered %.6f", c.from)
+        strbuilder.append_format(sb, " %.6f\n", c.to)
+    }
+    for f in s.frames {
+        strbuilder.append_format(sb, "f %.6f", f.at)
+        strbuilder.append(sb, " ${LETTERS[f.step as int]}")
+        for v in [f.move.a, f.move.b, f.move.tx, f.move.ty] { strbuilder.append_format(sb, " %.9f", v) }
+        strbuilder.append(sb, "\n")
+    }
+    return strbuilder.finish(sb)
+}
+
+// null for what is not one of these, or is of another kind of measuring.
+from_text(text: string) -> *Shake {
+    s = new_shake(0.0)
+    first = true
+    at = 0
+    n = string.length(text)
+    while at < n {
+        end = string.index_of_from(text, "\n", at)
+        if end < 0 { end = n }
+        line = string.substring(text, at, end)
+        at = end + 1
+        if first { if line != HEAD { return null }  first = false  continue }
+        w = string.split(line, " ")
+        many = string.array_size(w)
+        kind = ""
+        if many > 0 { kind = string.copy(string.array_get(w, 0)) }
+        num = |i: int| { v, _e = string.to_float(string.array_get(w, i))  return v }
+        if kind == "aspect" && many > 1 { s.aspect = call(num, 1) as float }
+        if kind == "covered" && many > 2 { s.covered.push(Span { from: call(num, 1) as float, to: call(num, 2) as float }) }
+        if kind == "f" && many > 6 {
+            how = -1
+            for (i = 0; i < LETTERS.len; i++) { if string.copy(string.array_get(w, 2)) == LETTERS[i] { how = i } }
+            if how >= 0 { s.frames.push(Shown { at: call(num, 1) as float, step: STEP_OF[how], move: Move { a: call(num, 3) as float, b: call(num, 4) as float, tx: call(num, 5) as float, ty: call(num, 6) as float } }) }
+        }
+        string.array_free(w)
+    }
+    if first || !(s.aspect > 0.0) { return null }
+    return s
+}
+
+// ── Measuring ──────────────────────────────────────────────────────────────
+
+const LONGEST: float = 480.0         // pixels: shake is a pixel or more of that
+const CELL: int = 60
+const EACH: int = 5
+const APART: float = 8.0
+const LEAST: int = 10
+const AGREE: float = 1.5
+const LEAD: float = 0.1              // seconds before a stretch, for it to join what is there
+
+struct Measuring {
+    shake: *Shake
+    picture: fn
+    spans: Span[]
+    w: int
+    h: int
+    every: float             // seconds to a frame
+    length: float            // of the file
+    span: int                // which of them it is at
+    at: int                  // and which frame of the file
+    run: Shown[]
+    tracker: *Tracker
+    done: float              // seconds
+    whole: float
+}
+
+_even(v: float) -> int { k = (v / 2.0 + 0.5) as int * 2  if k < 16 { return 16 } return k }
+
+// What of `spans` is not measured yet, of a file so large and so long. `picture` is |at: float, w: int, h: int| -> Picture: the
+// frame that shows at that second.
+measure(s: *Shake, spans: Span[], w: int, h: int, every: float, length: float, picture: @keep fn) -> *Measuring {
+    m = heap.new(Measuring)
+    m.shake = s
+    m.picture = picture
+    m.spans = missing(s, spans)
+    k = math.min_float(LONGEST / math.max_float(w * 1.0, h * 1.0), 1.0)
+    m.w = _even(w * k)
+    m.h = _even(h * k)
+    m.every = every
+    m.length = length
+    if s.aspect <= 0.0 { s.aspect = m.w / (m.h * 1.0) }
+    for c in m.spans { m.whole = m.whole + c.to - c.from }
+    _begin(m)
+    return m
+}
+_begin(m: *Measuring) {
+    if m.span >= m.spans.len { return }
+    from = math.max_float(m.spans[m.span].from - LEAD, 0.0)
+    m.at = math.floor(from / m.every + 0.001) as int
+    m.tracker = flow.new_tracker(CELL, EACH, APART, LEAST, AGREE, false)
+    Shown[] none_ = []
+    m.run = none_
+}
+is_done(m: *Measuring) -> bool { return m.span >= m.spans.len }
+share_done(m: *Measuring) -> float {
+    if m.whole <= 0.0 || is_done(m) { return 1.0 }
+    return (m.done + math.max_float(m.at * m.every - m.spans[m.span].from, 0.0)) / m.whole
+}
+
+// One frame more.
+step(m: *Measuring) {
+    if is_done(m) { return }
+    s = m.spans[m.span]
+    at = m.at * m.every
+    if at >= m.length || at > s.to + SAME { _end(m, s.to)  return }
+    f = m.picture
+    // In the middle of its time, to be sure of which it is.
+    Picture p = call(f, at + m.every * 0.5, m.w, m.h)
+    if p.w < 1 { _end(m, s.to)  return }
+    told = flow.push(m.tracker, flow.gray_of(p), |_x: float, _y: float, _t: flow.Told| { return true })
+    k = Shown { at: at, step: Step.Start, move: fit.still() }
+    if told.kind == Kind.Flat { k.step = Step.Flat }
+    if told.kind == Kind.Moved { k.step = Step.Tracked  k.move = _shares(told.move, m.w, m.h) }
+    m.run.push(k)
+    m.at = m.at + 1
+}
+// From pixels off the corner to shares of the height off the middle.
+_shares(v: Move, w: int, h: int) -> Move {
+    cx = w / 2.0 - 0.5
+    cy = h / 2.0 - 0.5
+    x, y = fit.apply(v, cx, cy)
+    return Move { a: v.a, b: v.b, tx: (x - cx) / h, ty: (y - cy) / h }
+}
+_end(m: *Measuring, to: float) {
+    from = m.spans[m.span].from
+    if m.run.len > 0 { from = math.min_float(from, m.run[0].at) }
+    merge(m.shake, m.run, Span { from: from, to: to })
+    m.done = m.done + m.spans[m.span].to - m.spans[m.span].from
+    m.span = m.span + 1
+    _begin(m)
+}
+// Given up part of the way: what was measured is kept.
+finish(m: *Measuring) {
+    if !is_done(m) && m.run.len > 1 { merge(m.shake, m.run, Span { from: m.run[0].at, to: m.run[m.run.len - 1].at }) }
+    m.span = m.spans.len
+}

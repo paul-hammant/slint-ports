@@ -9,8 +9,8 @@
 // sample rate divides it, so a cut on a frame is exactly on it.
 
 exports (
-    SECOND, MediaKind, Content, ShapeKind, Align, LaneSize, Media, Title, Shape, Effect, Param, Key, Track, Mask, MaskShape, MaskMode, Blend, Crop, Clip, Lane, Timeline, Project,
-    new_project, new_clip, new_title, new_shape, new_mask, new_lane, new_timeline, mint, copy_project, copy_lane, copy_clip, copy_tracks, current,
+    SECOND, MediaKind, Content, ShapeKind, Align, LaneSize, Media, Title, Shape, Effect, Param, Key, Track, Mask, MaskShape, MaskMode, Blend, Crop, Steady, Clip, Lane, Timeline, Project,
+    new_project, new_clip, new_steady, new_title, new_shape, new_mask, new_lane, new_timeline, mint, copy_project, copy_lane, copy_clip, copy_tracks, current,
     media_index, timeline_index, find_clip, clip_end, lane_end, timeline_end, overlaps, source_at, has_ramp, mean_speed, first_free, before_of, cut_at, cut_id, CUT_IDS,
     seconds, ticks, frame_len, to_frame, timecode, from_timecode, has_picture, has_sound, clip_name, check, lanes_of, MIN_LEN, MAX_SPEED, MIN_SPEED
 )
@@ -119,6 +119,11 @@ struct Mask {
 // What is cut off each edge of a file's picture before it is fitted, as shares of it.
 struct Crop { left: float  top: float  right: float  bottom: float }
 
+// A film's shake taken out: how much of the camera's movement is smoothed away, 0 to 1; the
+// most that the picture may be made larger to hide its edges, 1 or more; or held as still as on
+// a tripod. `keep_rotation` leaves its roll as shot.
+struct Steady { on: bool  smoothness: float  max_zoom: float  tripod: bool  keep_rotation: bool }
+
 struct Clip {
     id: int
     name: string
@@ -141,6 +146,7 @@ struct Clip {
     opacity: float
     blend: Blend
     crop: Crop
+    steady: Steady
     flip_h: bool
     flip_v: bool
     volume: float
@@ -172,6 +178,7 @@ new_shape(kind: ShapeKind) -> Shape {
     return Shape { kind: kind, width: 0.35, height: 0.0, radius: 0.0, sides: 6, points: 5, inner: 0.45, fill: 0xffffff, stroke: -1, stroke_width: 0.012 }
 }
 
+new_steady() -> Steady { return Steady { on: false, smoothness: 0.5, max_zoom: 1.2, tripod: false, keep_rotation: false } }
 new_clip(id: int, content: Content, start: long, len: long) -> Clip {
     Effect[] none_ = []
     Mask[] no_masks = []
@@ -180,7 +187,7 @@ new_clip(id: int, content: Content, start: long, len: long) -> Clip {
     return Clip {
         id: id, name: "", start: start, len: len, offset: 0, content: content, media: 0, sound_only: false, speed: 1.0, ramp: retime.no_ramp(),
         title: new_title(), shape: new_shape(ShapeKind.Square), x: 0.0, y: 0.0, scale: 1.0, stretch_x: 1.0, stretch_y: 1.0, rotation: 0.0, opacity: 1.0,
-        blend: Blend.Normal, crop: Crop { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 },
+        blend: Blend.Normal, crop: Crop { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 }, steady: new_steady(),
         flip_h: false, flip_v: false, volume: 1.0, fade_in: 0, fade_out: 0, muted: false, effects: none_, masks: no_masks, tracks: no_keys, cut: Effect { id: 0, package: "concat.dissolve", on: true, params: no_params, tracks: no_keys, mask: 0 }, cut_len: 0
     }
 }
@@ -465,6 +472,7 @@ _check_clip(p: *Project, c: Clip) -> string {
     if c.speed < MIN_SPEED || c.speed > MAX_SPEED { return "a speed is a sixteenth to sixteen times" }
     if c.scale <= 0.0 || c.stretch_x <= 0.0 || c.stretch_y <= 0.0 { return "a scale is more than nothing" }
     if c.crop.left < 0.0 || c.crop.top < 0.0 || c.crop.right < 0.0 || c.crop.bottom < 0.0 || c.crop.left + c.crop.right >= 1.0 || c.crop.top + c.crop.bottom >= 1.0 { return "a crop leaves something" }
+    if !_share(c.steady.smoothness) || !(c.steady.max_zoom >= 1.0) { return "how smooth is 0 to 1, and the zoom that may take 1 or more" }
     if c.opacity < 0.0 || c.opacity > 1.0 { return "an opacity is 0 to 1" }
     for t in c.tracks { why = _check_track(t)  if why != "" { return why } }
     for e in c.effects { for t in e.tracks { why = _check_track(t)  if why != "" { return why } } }

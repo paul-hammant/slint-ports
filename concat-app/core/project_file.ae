@@ -14,7 +14,7 @@ exports ( to_text, from_text, left_out, save, EXTENSION )
 import core.model
 import core.retime
 import core.retime (Ramp, TimeKey, SpeedPoint)
-import core.model (Blend, Crop, Project, Media, MediaKind, Content, ShapeKind, Align, Clip, Lane, Timeline, Title, Shape, Effect, Param, Key, Track, Mask, MaskShape, MaskMode)
+import core.model (Steady, Blend, Crop, Project, Media, MediaKind, Content, ShapeKind, Align, Clip, Lane, Timeline, Title, Shape, Effect, Param, Key, Track, Mask, MaskShape, MaskMode)
 import core.animate
 import core.curve
 import core.effect_table (Knob)
@@ -256,6 +256,14 @@ _clip(lane: int, c: Clip) -> ptr {
         json.set(cut, "right", json.num(c.crop.right))
         json.set(cut, "bottom", json.num(c.crop.bottom))
         json.set(pic, "crop", cut)
+    }
+    if c.steady.on {
+        st = json.obj()
+        json.set(st, "smoothness", json.num(c.steady.smoothness))
+        json.set(st, "max_zoom", json.num(c.steady.max_zoom))
+        json.set(st, "keep_rotation", _flag(c.steady.keep_rotation))
+        json.set(st, "tripod", _flag(c.steady.tripod))
+        json.set(pic, "stabilize", st)
     }
     _moving(pic, "opacity", c.opacity, 1.0, c.tracks)
     _bool(pic, "flip_h", c.flip_h, false)
@@ -571,6 +579,8 @@ _read_clip(id: int, o: ptr) -> Clip! {
         for (i = 0; i < BLENDS.len; i++) { if _str(p, "blend", "normal") == BLENDS[i] { c.blend = BLEND_OF[i] } }
         cut = _get(p, "crop")
         if cut != null { c.crop = Crop { left: _float(cut, "left", 0.0), top: _float(cut, "top", 0.0), right: _float(cut, "right", 0.0), bottom: _float(cut, "bottom", 0.0) } }
+        st = _get(p, "stabilize")
+        if st != null { c.steady = Steady { on: true, smoothness: _float(st, "smoothness", 0.5), max_zoom: _float(st, "max_zoom", 1.2), tripod: _true(st, "tripod", false), keep_rotation: _true(st, "keep_rotation", false) } }
         c.flip_h = _true(p, "flip_h", false)
         c.flip_v = _true(p, "flip_v", false)
     }
@@ -759,7 +769,7 @@ const MEDIA: string = " path name kind length rate size has_sound streams video_
 const SEQUENCE: string = " name frame linkage "
 const LANE: string = " sequence order visible muted "
 const ITEM: string = " lane start len offset name content picture sound effects masks cut_in link "
-const PICTURE: string = " offset_x offset_y scale rotation stretch_x stretch_y opacity flip_h flip_v blend crop "
+const PICTURE: string = " offset_x offset_y scale rotation stretch_x stretch_y opacity flip_h flip_v blend crop stabilize "
 const EFFECT: string = " id package enabled params mask "
 const MASK: string = " id name mode invert source x y scale rotation feather expand opacity "
 const SOUND: string = " volume fade_in fade_out muted keep_pitch "
@@ -822,6 +832,7 @@ left_out(text: string) -> string {
         k, o, _e = json.object_entry(cs, i)
         out = _strangers(o, ITEM, out)
         out = _strangers(_get(o, "picture"), PICTURE, out)
+        out = _strangers(_get(_get(o, "picture"), "stabilize"), " smoothness max_zoom keep_rotation tripod ", out)
         out = _strangers(_get(o, "sound"), SOUND, out)
         b_ = _str(_get(o, "picture"), "blend", "normal")
         known_ = false

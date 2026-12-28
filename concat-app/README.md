@@ -47,6 +47,9 @@ keyframes, and a film at the end of it. It is a port of
 *A film with a circle for a mask, and the grips that move, size, turn and soften it. It can be
 made to follow what it is on, which the original has not got.*
 
+![A film held steady](screenshots/stabilize.png)
+*A film shot by an unsteady hand, held steady, and how much larger that had to make it.*
+
 ![Adjust held to a heart](screenshots/effect-mask.png)
 *An effect held to a mask: most of the colour is gone, inside the heart alone.*
 

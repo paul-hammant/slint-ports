@@ -50,7 +50,7 @@ card(x: float, y: float, turn: float, size: float) -> Card { return Card { x: x,
 // wall that has a pattern of its own. `where` is |s: float| -> Card: its middle, its turn in
 // degrees and how large, in pixels of a picture 480 wide.
 film(where: @keep fn) -> fn {
-    return |_m: int, at: long, w: int, h: int| {
+    return |_c: Clip, at: long, w: int, h: int| {
         s = at / (S * 1.0)
         Card c = call(where, s)
         k = 480.0 / w
@@ -130,12 +130,12 @@ main() {
     }
     spec.describe(fw, "from one picture to the next") {
         spec.it("a shift, a turn and a zoom are found") callback {
-            t = flow.new_tracker(60, 5, 8.0, 10)
+            t = flow.new_tracker(60, 5, 8.0, 10, 1.5, false)
             spec.assert_true(all_over(t, frame(320, 180, fit.still())).kind == Kind.First, "")
             told = all_over(t, frame(320, 180, fit.moved(0.0, 1.0, 3.4, -2.2)))
             near(told.move.tx, 3.4, 0.05, "across")
             near(told.move.ty, -2.2, 0.05, "down")
-            t = flow.new_tracker(60, 5, 8.0, 10)
+            t = flow.new_tracker(60, 5, 8.0, 10, 1.5, false)
             all_over(t, frame(320, 180, fit.still()))
             m = middled(all_over(t, frame(320, 180, fit.moved(0.02618, 1.02, -4.0, 1.0))).move, 320, 180)
             near(fit.turn_of(m), 0.02618, 0.001, "turned")
@@ -143,7 +143,7 @@ main() {
             near(m.tx, -4.0, 0.2, "and across")
         }
         spec.it("a fast one is, and the points go on into the one after") callback {
-            t = flow.new_tracker(60, 5, 8.0, 10)
+            t = flow.new_tracker(60, 5, 8.0, 10, 1.5, false)
             all_over(t, frame(320, 180, fit.still()))
             near(all_over(t, frame(320, 180, fit.moved(0.0, 1.0, 20.0, 6.0))).move.tx, 20.0, 0.15, "twenty pixels")
             told = all_over(t, frame(320, 180, fit.moved(0.0, 1.0, 26.0, 2.0)))
@@ -151,7 +151,7 @@ main() {
             near(told.move.ty, -4.0, 0.15, "and up")
         }
         spec.it("a wall tells nothing") callback {
-            t = flow.new_tracker(60, 5, 8.0, 10)
+            t = flow.new_tracker(60, 5, 8.0, 10, 1.5, false)
             all_over(t, flow.new_gray(200, 120))
             spec.assert_true(all_over(t, flow.new_gray(200, 120)).kind == Kind.Flat, "")
         }
@@ -201,9 +201,9 @@ main() {
         spec.it("finds it again when it was hidden for a moment, or there was a bad frame") callback {
             p, v, id = set()
             real = film(|s: float| { return card(200.0 + s * 60.0, 135.0, 0.0, 1.0) })
-            c, j = followed(p, v, id, 200.0 / 480.0 - 0.5, 0.0, 0, |m: int, at: long, w: int, h: int| {
+            c, j = followed(p, v, id, 200.0 / 480.0 - 0.5, 0.0, 0, |c: Clip, at: long, w: int, h: int| {
                 if at >= S && at < S * 13 / 10 { q = picture.new_picture(w, h)  picture.fill(q, 0x202020)  return q }
-                Picture q = call(real, m, at, w, h)
+                Picture q = call(real, c, at, w, h)
                 return q
             })
             spec.assert_true(!j.lost && j.seen.len == 17, "all but the three: ${j.seen.len}")
@@ -213,8 +213,8 @@ main() {
         spec.it("stops where there is no more to go by, and keeps what it has") callback {
             p, v, id = set()
             real = film(|s: float| { return card(240.0 + s * 40.0, 135.0, 0.0, 1.0) })
-            c, j = followed(p, v, id, 0.0, 0.0, 0, |m: int, at: long, w: int, h: int| {
-                if at < S { Picture q = call(real, m, at, w, h)  return q }
+            c, j = followed(p, v, id, 0.0, 0.0, 0, |c: Clip, at: long, w: int, h: int| {
+                if at < S { Picture q = call(real, c, at, w, h)  return q }
                 q = picture.new_picture(w, h)
                 picture.fill(q, 0x808080)
                 return q
@@ -222,7 +222,7 @@ main() {
             spec.assert_true(j.lost && j.seen.len == 10, "a second of it")
             near(animate.posed(c, S * 19 / 10).masks[0].x, 36.0 / 480.0, 0.008, "and stays where it was last seen")
             q, w, k = set()
-            d, bad = followed(q, w, k, 0.0, 0.0, 0, |_m: int, _at: long, _w: int, _h: int| { return picture.new_picture(0, 0) })
+            d, bad = followed(q, w, k, 0.0, 0.0, 0, |_c: Clip, _at: long, _w: int, _h: int| { return picture.new_picture(0, 0) })
             spec.assert_true(bad.lost && !animate.has_keys(d), "nothing from a file that is not there")
         }
     }

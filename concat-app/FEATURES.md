@@ -29,6 +29,9 @@ Back to [the README](README.md).
   against all of its own reference values for them. A filter goes on a layer over the lanes, as much of it
   as you like; its card shows it on a small view drawn here, where the original has
   photographs.
+- Stabilize: a film's shake is measured once, as it waits, and taken out from then on by how
+  smooth it is to be, or as if on a tripod, with no more zoom than is allowed. What was measured
+  is kept, in `~/.cache/concat-aether/stabilize`, as the original writes it.
 - Adjust, a page for every clip with a picture: temperature and tint, light and its tones,
   sharpness, fade and vignette, three wheels and four curves, all with keys but the curves.
 - Effects, filters and transitions from folders, as the original keeps its own: a manifest and a
@@ -45,7 +48,7 @@ Back to [the README](README.md).
 
 ## Not ported
 
-Stabilizing a shaken film; cutting people out by a model; effects a project carries with it, and those from the original's Hub; captions, speech, voices, transcripts and every
+Cutting people out by a model; effects a project carries with it, and those from the original's Hub; captions, speech, voices, transcripts and every
 AI feature; voiceover recording; stickers, templates and nested timelines; the audio page, pitch and loudness;
 HDR; the GPU renderer; movable panels, themes, languages and accounts.
 

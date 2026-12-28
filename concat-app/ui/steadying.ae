@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// steadying.ae: what can be asked of the selected clip's stabilizing, what is said of it, and the
+// measuring that it waits for, a little at a time.
+
+exports ( turn_on, set_smoothness, set_zoom, turn_tripod, said, note, is_waiting, share, step )
+
+import core.model (Clip, Project, Steady)
+import engine.picture (Picture)
+import engine.steadied
+import std.math
+import ui.editor
+import ui.editor (Editor)
+
+_set(ed: *Editor, f: @keep fn) { editor.change(ed, "Stabilize", |c: Clip| { n = c  Steady to = call(f, c.steady)  n.steady = to  return n }) }
+_drag(ed: *Editor, f: @keep fn) { editor.drag_change(ed, "Stabilize", |c: Clip| { n = c  Steady to = call(f, c.steady)  n.steady = to  return n }) }
+
+turn_on(ed: *Editor) { _set(ed, |s: Steady| { n = s  n.on = !s.on  return n }) }
+turn_tripod(ed: *Editor) { _set(ed, |s: Steady| { n = s  n.tripod = !s.tripod  return n }) }
+set_smoothness(ed: *Editor, v: float) { _drag(ed, |s: Steady| { n = s  n.smoothness = v  return n }) }
+set_zoom(ed: *Editor, v: float) { _drag(ed, |s: Steady| { n = s  n.max_zoom = v  return n }) }
+
+_whole(v: float) -> int { return math.floor(v * 100.0 + 0.5) as int }
+// What there is to say of a clip that is held steady.
+note(ed: *Editor, c: Clip) -> string {
+    string path = editor.path_of(ed, c)
+    if steadied.is_working(ed.steadier, path) { return "Measuring the shake… ${_whole(steadied.share_done(ed.steadier))} %" }
+    f = steadied.fix_of(ed.steadier, path, c)
+    if f.times.len == 0 { return "" }
+    if f.needed > f.zoom + 0.005 { return "Zoomed to ${_whole(f.zoom)} %. Steadying every frame would take ${_whole(f.needed)} %, so the shakiest moments are steadied less; raise Max zoom to steady them fully." }
+    return "Zoomed to ${_whole(f.zoom)} % to hide the edges."
+}
+
+is_waiting(ed: *Editor) -> bool { return steadied.is_waiting(ed.steadier, editor.project(ed), editor.timeline(ed)) }
+said(ed: *Editor) -> string { return "Measuring the shake… ${_whole(share(ed))} %" }
+share(ed: *Editor) -> float { return steadied.share_done(ed.steadier) }
+
+// For up to `ms` of the clock, so that the window answers between; not while it plays.
+step(ed: *Editor, ms: int) {
+    if editor.is_playing(ed) || !is_waiting(ed) { return }
+    long until = editor.now(ed) + ms
+    f = ed.host.picture
+    more = true
+    while more {
+        more = steadied.work(ed.steadier, editor.project(ed), editor.timeline(ed), |path: string, at: float, w: int, h: int| { Picture p = call(f, path, (at * 1000.0) as int, w, h)  return p })
+        if editor.now(ed) >= until { more = false }
+    }
+    // What is on the stage was drawn as shot.
+    if !is_waiting(ed) { ed.shown_mark = -1 }
+    editor.changed(ed)
+}
