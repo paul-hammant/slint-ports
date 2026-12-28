@@ -7,9 +7,17 @@ Two desktop apps, a music studio and a video editor, written in
 neither is the C++ of the studio's engine. Each is the core of its original and not all
 of it.
 
+| Upstream | Its port here | Licence, of both |
+|---|---|---|
+| **[github.com/jub0t/Concat](https://github.com/jub0t/Concat)**, © 2026 Jareer Abdullah and Concat contributors | [`concat-app/`](concat-app/README.md) | **GNU Affero GPL**, [AGPL-3.0-or-later](concat-app/LICENSE) |
+| **[github.com/devicedaw/device](https://github.com/devicedaw/device)**, © 2026 Chris Laupama and the Device DAW contributors | [`daw-app/`](daw-app/README.md) | **GNU Affero GPL**, [AGPL-3.0-or-later](daw-app/LICENSE) |
+
+The Affero GPL asks that whoever passes on a changed version, or lets people use one over a
+network, offers them its source under the same licence.
+
 What the originals are, and what each is for, is best read from their authors:
-[Device DAW](https://github.com/devicedaw/device/blob/2988be7fbffcc00a51604752149894da3efd2ad3/README.md) and [Concat](https://github.com/jub0t/Concat/blob/06ae7e561e48d07a0c448d37b9db7037ec70e9dd/README.md). The links here go to the commits
-that were ported. Neither author has a part in these ports or endorses them.
+[Device DAW](https://github.com/devicedaw/device/blob/2988be7fbffcc00a51604752149894da3efd2ad3/README.md) and [Concat](https://github.com/jub0t/Concat/blob/06ae7e561e48d07a0c448d37b9db7037ec70e9dd/README.md). The links from here on go to the
+commits that were ported. Neither author has a part in these ports or endorses them.
 
 | Port | Screenshots | Uses | Tests | Original |
 |---|---|---|---|---|
@@ -94,9 +102,11 @@ Nobody has judged the sound by ear, nor set the ports beside the originals runni
 
 ## Branches and licence
 
-Everything is on one branch. The originals are in their own repositories and no file of
-theirs is here.
+Everything is on one branch. The originals are in their own repositories. Of their files,
+Concat's effects are here as it has them, in
+[`concat-app/assets/effects`](concat-app/assets/effects/README.md), and so are the shader functions
+those use, in [`shader_library.ae`](concat-app/engine/shader_library.ae).
 
-Both apps stay under AGPL-3.0-or-later, as their originals are, and so is `scene-kit`.
-Copyright in the originals stays with their authors, named at the head of each file and in
-each app's README. Aether, aether-ui and ae2d are MIT.
+Both apps stay under the GNU Affero General Public License, AGPL-3.0-or-later, as their
+originals are, and so is `scene-kit`. Copyright in the originals stays with their authors,
+named at the head of each file and in each app's README. Aether, aether-ui and ae2d are MIT.

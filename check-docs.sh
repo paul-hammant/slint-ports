@@ -36,7 +36,7 @@ for page in $pages; do
 done
 
 for app in daw-app concat-app; do
-    row="$(grep -F "| [\`$app/\`]" README.md | head -1)"
+    row="$(grep "^| \[\`$app/\`\]" README.md | head -1)"
     pictures=$(grep -c '^!\[' "$app/README.md"); tests=$(cat "$app"/tests/*.ae | grep -c 'spec\.it(')
     [ "$(echo "$row" | cut -d'|' -f3 | tr -d ' ')" = "$pictures" ] || say "README.md: $app has $pictures screenshots"
     [ "$(echo "$row" | cut -d'|' -f5 | tr -d ' ')" = "$tests" ] || say "README.md: $app has $tests tests"
