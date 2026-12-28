@@ -96,7 +96,7 @@ _tabs(ed: *Editor, c: Clip) -> (string[], int[]) {
         names.push(name)
         kinds.push(LOOK)
     }
-    if model.has_sound(p, c) { names.push("Audio")  kinds.push(SOUND) }
+    if editor.takes_sound(ed, c) { names.push("Audio")  kinds.push(SOUND) }
     if model.has_picture(p, c) { names.push("Adjust")  kinds.push(ADJUST)  names.push("Effects")  kinds.push(EFFECTS) }
     return names, kinds
 }
@@ -465,6 +465,7 @@ _shape(_ctx: ptr, ed: *Editor, c: Clip) {
 // ── Sound ──────────────────────────────────────────────────────────────────
 
 _sound(_ctx: ptr, ed: *Editor, c: Clip) {
+    if c.content == Content.SoundLayer { _sound_layer(_ctx, ed, c)  return }
     _section(_ctx, "Volume")
     _ride(_ctx, ed, c, animate.of_clip("volume"))
     r = stacked(_ctx, 30.0)
@@ -485,6 +486,19 @@ _sound(_ctx: ptr, ed: *Editor, c: Clip) {
         gap(_ctx, 6.0)
         button(stacked(_ctx, 30.0), 0.0, 0.0, 130.0, 28.0, "Detach audio", icons.WAVEFORM, false, "Detach audio") callback { editor.detach(ed, c.id) }
     } else { _speed(_ctx, ed, c) }
+}
+
+// What has its effects done to all that is heard.
+_sound_layer(_ctx: ptr, ed: *Editor, c: Clip) {
+    _section(_ctx, "Sound layer")
+    r = stacked(_ctx, 0.0)
+    for line in scene.lines_of(r, "It treats everything you hear for as long as it runs. Trim it on the timeline to change what it covers.", tokens.FS_SM, width_of(r)) { text_at(stacked(_ctx, 17.0), 0.0, 8.0, line, tokens.FS_SM, paint.REGULAR, tokens.MUTED) }
+    _number(_ctx, ed, "Strength", c.opacity, percent(0.0, 100.0)) callback |v: float| { editor.drag_change(ed, "Strength", |k: Clip| { n = k  n.opacity = v  return n }) }
+    _toggle(_ctx, "Mute", c.muted) callback { editor.change(ed, "Mute", |k: Clip| { n = k  n.muted = !k.muted  return n }) }
+    secs = Number { scale: 1.0, step: 0.02, lo: 0.0, hi: model.seconds(c.len), places: 2, mark: "s" }
+    _number(_ctx, ed, "Fade in", model.seconds(c.fade_in), secs) callback |v: float| { editor.set_fade(ed, c.id, false, model.ticks(v)) }
+    _number(_ctx, ed, "Fade out", model.seconds(c.fade_out), secs) callback |v: float| { editor.set_fade(ed, c.id, true, model.ticks(v)) }
+    _effects(_ctx, ed, c, true)
 }
 
 // ── Effects ────────────────────────────────────────────────────────────────

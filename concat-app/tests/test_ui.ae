@@ -1105,6 +1105,23 @@ main() {
             spec.assert_true(ridden(ed, "scale") == 0 && now(ed, "scale") == 1.0, "as it was put")
         }
     }
+    spec.describe(fw, "letting go") {
+        spec.it("is of the points on a speed graph first, and of the clip when it has no such graph now") callback {
+            ed = with_clip(world())
+            s = side_of(ed)
+            press(s, "Curve")
+            c, _o = editor.one_selected(ed)
+            editor.choose_point(ed, 0, 1)
+            editor.select_none(ed)
+            spec.assert_true(ed.points.len == 0 && ed.selected.len == 1, "the point")
+            editor.choose_point(ed, 0, 1)
+            press(s, "Constant")
+            c, _o = editor.one_selected(ed)
+            spec.assert_false(model.has_ramp(c), "")
+            editor.select_none(ed)
+            spec.assert_eq(ed.selected.len, 0, "the clip, at once")
+        }
+    }
     spec.describe(fw, "effects on sound") {
         spec.it("go on the clip that is chosen, are set in its Audio tab, and are heard") callback {
             w = world()
@@ -1137,13 +1154,24 @@ main() {
             editor.treat_sounds(ed)
             spec.assert_contains(texts(s), "Heard without its effects: it would not", "")
         }
-        spec.it("need a clip with sound, and are done before a film is written") callback {
+        spec.it("go on a layer over all when no clip is chosen, and are done before a film is written") callback {
             w = world()
             ed = fresh(w)
             b = bin_of(ed)
             press(b, "Audio page")
             press(b, "Add Radio")
-            spec.assert_contains(ed.notice, "Choose a clip that has sound", "")
+            l, one = editor.one_selected(ed)
+            spec.assert_true(one && l.content == Content.SoundLayer && l.effects[0].package == "concat.radio", "on a layer, with none chosen")
+            s = side_of(ed)
+            spec.assert_true(has_touch(s, "Strength") && has_touch(s, "Noise") && !has_touch(s, "Stabilize"), "with settings of its own")
+            press(b, "Tone")
+            press(b, "Add Bright")
+            l, one = editor.one_selected(ed)
+            spec.assert_true(l.effects.len == 2, "and the next goes on it too")
+            drag_to(s, "Strength", -80.0, 0.0)
+            l, one = editor.one_selected(ed)
+            spec.assert_true(l.opacity > 0.3 && l.opacity < 0.9, "${l.opacity}")
+            spec.assert_true(has_touch(timeline_of(ed), "Clip Radio ${l.id}"), "on the timeline")
             ed = with_clip(w)
             editor.add_effect(ed, clips(ed, 0)[0].id, "concat.radio")
             ed.export_path = "/x/out.mp4"

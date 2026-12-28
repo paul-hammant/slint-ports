@@ -32,6 +32,7 @@ Back to [the README](README.md).
 - All 25 of the original's effects on sound, by FFmpeg's own filters as the original has them: each
   comes to the very chain the original says it does. A clip's are worked out once, out of the
   way, and it sounds as it did until then. A setting is one thing for all of the clip.
+- Sound layers: effects on the sum of all that is heard while one runs, by a strength and fades.
 - Stabilize: a film's shake is measured once, as it waits, and taken out from then on by how
   smooth it is to be, or as if on a tripod, with no more zoom than is allowed. What was measured
   is kept, in `~/.cache/concat-aether/stabilize`, as the original writes it.
@@ -51,7 +52,7 @@ Back to [the README](README.md).
 
 ## Not ported
 
-Sound layers, which put effects on all that is under them; cutting people out by a model; effects a project carries with it, and those from the original's Hub; captions, speech, voices, transcripts and every
+Cutting people out by a model; effects a project carries with it, and those from the original's Hub; captions, speech, voices, transcripts and every
 AI feature; voiceover recording; stickers, templates and nested timelines; the audio page, pitch and loudness;
 HDR; the GPU renderer; movable panels, themes, languages and accounts.
 

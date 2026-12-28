@@ -9,6 +9,7 @@ import core.edits
 import core.effect_table (Sort)
 import core.effects
 import core.model
+import core.project_file
 import core.model (Project, Media, MediaKind, Clip, Param)
 import engine.looks
 import engine.looks (Library)
@@ -277,8 +278,87 @@ main() {
             spec.assert_true(math.abs_float(b.samples[0] - 1.0) < 0.0001 && math.abs_float(b.samples[48000] - 2.0) < 0.0001, "${b.samples[0]} ${b.samples[48000]}")
         }
     }
+    spec.describe(fw, "a layer over all that is heard") {
+        // A file that is a half everywhere, a clip of it, and a layer from one second to three.
+        spec.it("is done to the sum of it, takes its place while it runs, and by as much as it is strong") callback {
+            p, v = film()
+            edits.place_media(p, p.media[0].id, 1, 0)
+            half = |_m: int| { return level(0.25, 48000 * 4) }
+            given = 0.0
+            runs = 0
+            k = treated.new_treater(|_w: @keep fn, _d: @keep fn| { return false }, |_c: string, s: Sound| { runs = runs + 1  given = s.samples[48000]  return Done { sound: level(0.1, s.frames), why: "" } })
+            id = edits.place_layer(p, 2, S, "concat.hall")
+            edits.trim_end(p, id, S * 3)
+            at = |t: float| { return heard_at(p, (t * 48000.0) as long, half, |c: Clip| { return treated.sound_of(k, p, kept, c) }) }
+            near_(call(at, 2.0) as float, 0.5, "as it was")
+            treated.settle(k, p, kept, half)
+            near_(given, 0.5, "both of them, and not each")
+            near_(call(at, 2.0) as float, 0.1, "in their place")
+            near_(call(at, 0.5) as float, 0.5, "not before it")
+            near_(call(at, 3.5) as float, 0.5, "nor after")
+            edits.change_clips(p, [id][..], |c: Clip| { n = c  n.opacity = 0.5  n.fade_in = S  return n })
+            near_(call(at, 2.5) as float, 0.3, "half and half")
+            near_(call(at, 1.5) as float, 0.4, "and half of that on its way in, in a straight line")
+            spec.assert_eq(runs, 1, "none of which is done again for")
+            edits.change_clips(p, [v][..], |c: Clip| { n = c  n.volume = 0.5  return n })
+            treated.settle(k, p, kept, half)
+            spec.assert_eq(runs, 2, "but it is when what is under it changes")
+            near_(given, 0.375, "")
+            edits.change_clips(p, [id][..], |c: Clip| { n = c  n.muted = true  return n })
+            near_(call(at, 2.5) as float, 0.375, "muted")
+        }
+        spec.it("comes after the clips' own effects, and after the layers in the lanes below") callback {
+            p, v = film()
+            edits.add_effect(p, v, "concat.echo")
+            low = edits.place_layer(p, 1, 0, "concat.radio")
+            top = edits.place_layer(p, 2, 0, "concat.hall")
+            order = ""
+            k = treated.new_treater(|_w: @keep fn, _d: @keep fn| { return false }, |c: string, s: Sound| {
+                order = "${order}${string.substring(c, 0, 5)}:${(s.samples[48000] * 100.0 + 0.5) as int} "
+                xs = make([]float, s.samples.len)
+                for (i = 0; i < xs.len; i++) { xs[i] = s.samples[i] + 0.1 }
+                return Done { sound: Sound { rate: 48000, channels: 2, frames: s.frames, samples: xs }, why: "" }
+            })
+            treated.settle(k, p, kept, |_m: int| { return level(0.25, 48000 * 4) })
+            spec.assert_str_eq(order, "aecho:25 highp:35 aecho:45 ", "each has what the one before made")
+            spec.assert_true(low > 0 && top > 0 && sound.layers(p.timelines[0]).len == 2, "")
+        }
+        spec.it("is a clip like any other, with no picture, and is kept in the file as the original has it") callback {
+            p, _v = film()
+            id = edits.place_layer(p, 1, 0, "concat.hall")
+            i, j = model.find_clip(p, id)
+            c = p.timelines[0].lanes[i].clips[j]
+            spec.assert_true(!model.has_picture(p, c) && !model.has_sound(p, c) && model.clip_name(p, c) == "Hall", "")
+            spec.assert_str_eq(edits.add_effect(p, id, "concat.radio"), "", "one more on it")
+            spec.assert_contains(edits.add_effect(p, id, "concat.mono"), "no picture", "")
+            text = project_file.to_text(p)
+            spec.assert_contains(text, "\"content\":\"sound_layer\"", "")
+            spec.assert_str_eq(project_file.left_out(text), "", "")
+            q, _e = project_file.from_text(text)
+            spec.assert_str_eq(project_file.to_text(q), text, "")
+        }
+        spec.it("is done on a thread, with what was there when that began") callback {
+            p, v = film()
+            edits.place_layer(p, 1, 0, "concat.hall")
+            k = treated.new_treater(|work: @keep fn, done: @keep fn| { return worker.run(work, done) }, |c: string, s: Sound| { return treating.by_ffmpeg(c, s) })
+            came = 0
+            heard = |_m: int| { return tone(440.0, 48000 * 4) }
+            treated.work(k, p, kept, heard, || { came = came + 1 })
+            for (i = 0; i < 4000 && came == 0; i++) { edits.change_clips(p, [v][..], |c: Clip| { n = c  n.volume = 0.5 + i % 2 * 0.1  return n })  sleep(1)  worker.drain(0) }
+            edits.change_clips(p, [v][..], |c: Clip| { n = c  n.volume = 1.0  return n })
+            l = p.timelines[0].lanes[1].clips[0]
+            spec.assert_eq(came, 1, "come")
+            treated.settle(k, p, kept, heard)
+            spec.assert_true(treated.sound_of(k, p, kept, l).frames >= (model.seconds(l.len) * 48000.0) as int, "all of it")
+        }
+    }
     return spec.run_summary(fw)
 }
+level(v: float, n: int) -> Sound { xs = make([]float, n * 2)  for (i = 0; i < n * 2; i++) { xs[i] = v }  return Sound { rate: 48000, channels: 2, frames: n, samples: xs } }
+near_(a: float, b: float, what: string) { spec.assert_true(math.abs_float(a - b) < 0.002, "${what}: ${a} is about ${b}") }
+
+// What the first side of a mix is at some frame.
+heard_at(p: *Project, from: long, sound_: fn, treated_: fn) -> float { l = make([]float, 8)  r = make([]float, 8)  sound.mix(p, p.timelines[0], from, 8, 48000, l, r, sound_, treated_)  return l[4] }
 
 struct Later { work: fn  done: fn  any: bool }
 held_go(h: *Later) { w = h.work  d = h.done  h.any = false  ptr v = call(w)  call(d, v) }

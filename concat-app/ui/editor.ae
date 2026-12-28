@@ -20,7 +20,7 @@ exports (
     import_media, add_file, add_to_timeline, drop_media, drop_done, drop_at, add_title, add_shape, add_layer, add_adjustment, import_lut, import_effect, read_effects, effect_name, remove_media,
     lane_flag, lane_size, add_lane, remove_lane, move_lane, new_timeline, show_timeline, rename_timeline, remove_timeline,
     open_menu, close_menu, ask, ask_colour, ask_number, answer, cancel_ask, pick, new_project, adopt, open_project, open_named, save_project, save_as, title, is_dirty, leave, before_leaving,
-    open_export, close_export, pick_export_path, export_frame, is_exporting, start_export, export_step, cancel_export, set_frame, set_rate, set_ground, source_of, path_of, add_sound_effect, treat_sounds, treating_said, peaks, card_of,
+    open_export, close_export, pick_export_path, export_frame, is_exporting, start_export, export_step, cancel_export, set_frame, set_rate, set_ground, source_of, path_of, add_sound_effect, takes_sound, treat_sounds, treating_said, peaks, card_of,
     HEAD_W, RULER_H, RATE, FRAME_COUNT, frame_size, frame_name, frame_note, RATE_COUNT, rate_of, rate_name
 )
 
@@ -313,8 +313,13 @@ select(ed: *Editor, id: int, more: bool) {
 select_only(ed: *Editor, id: int) { select(ed, id, false) }
 // The points of a speed curve first, and then the clips.
 select_none(ed: *Editor) {
-    if ed.points.len > 0 { choose_point(ed, 0, -1)  return }
-    int[] none_ = []  ed.selected = none_  changed(ed) }
+    // Those on the clip's speed graph first, while it has one.
+    c, one = one_selected(ed)
+    if ed.points.len > 0 { choose_point(ed, 0, -1)  if one && model.has_ramp(c) { return } }
+    int[] none_ = []
+    ed.selected = none_
+    changed(ed)
+}
 
 // The one clip chosen, and true; false with none or several.
 one_selected(ed: *Editor) -> (Clip, bool) {
@@ -725,12 +730,13 @@ cut_for(ed: *Editor) -> (Clip, bool) {
 
 add_effect(ed: *Editor, id: int, package: string) { run(ed, "Add effect", |p: *Project| { return edits.add_effect(p, id, package) }) }
 
-// An effect on sound, on the clip that is chosen.
+// An effect on sound, on the clip that is chosen; on a layer over all that is heard when there
+// is none, or it has no sound.
 add_sound_effect(ed: *Editor, package: string) {
     c, ok = one_selected(ed)
-    if !ok || !model.has_sound(ed.doc.project, c) { say(ed, "Choose a clip that has sound first, for it to go on")  return }
-    add_effect(ed, c.id, package)
+    if ok && takes_sound(ed, c) { add_effect(ed, c.id, package) } else { add_layer(ed, package) }
 }
+takes_sound(ed: *Editor, c: Clip) -> bool { return c.content == Content.SoundLayer || model.has_sound(ed.doc.project, c) }
 // The next clip whose sound is to be done, if none is; the window does not wait for it.
 treat_sounds(ed: *Editor) { treated.work(ed.treater, ed.doc.project, ed.looks, |m: int| { return _sound(ed, m) }, || { changed(ed) }) }
 // What there is to say of what a clip's effects make of its sound; "" for nothing.

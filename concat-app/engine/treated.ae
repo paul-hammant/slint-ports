@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
 //
-// treated.ae: clips whose sound has effects on it. FFmpeg does each, as the original has it do,
-// to all of a clip at once and away from the window; what comes of it is kept for as long as
-// the clip is as it was. Until then the clip sounds as it did.
+// treated.ae: clips whose sound has effects on it, and layers that have them on all that is
+// heard. FFmpeg does each, as the original has it do, to all of it at once and away from the
+// window; what comes of it is kept for as long as what it was made of is as it was. Until then
+// it sounds as it did.
 
 exports ( Treater, Done, new_treater, sound_of, is_waiting, trouble, work, settle )
 
+import core.animate
 import core.effects
 import core.model
-import core.model (Project, Clip, Content)
+import core.model (Project, Timeline, Clip, Content)
 import engine.looks
 import engine.looks (Library)
 import engine.packs
@@ -61,12 +63,44 @@ _key(path: string, c: Clip, chain: string) -> string {
     strbuilder.append(sb, "|${chain}")
     return strbuilder.finish(sb)
 }
-_asked(p: *Project, kept: *Library, c: Clip) -> (string, string) {
-    if c.effects.len == 0 || !model.has_sound(p, c) { return "", "" }
+// What it is known by and its chain, both "" for one with nothing to be done.
+_asked(p: *Project, tl: Timeline, kept: *Library, c: Clip) -> (string, string) {
+    layer = c.content == Content.SoundLayer
+    if c.effects.len == 0 || (!layer && !model.has_sound(p, c)) || (layer && c.opacity <= 0.0) { return "", "" }
     chain = _chain(kept, c)
     if chain == "" { return "", "" }
+    if layer { return _key_beneath(p, tl, kept, c, chain), chain }
     return _key(p.media[model.media_index(p, c.media)].path, c, chain), chain
 }
+// A layer is known by every clip that is heard in it: what it is, where and how loud; and by
+// each layer that is done before it.
+_key_beneath(p: *Project, tl: Timeline, kept: *Library, c: Clip, chain: string) -> string {
+    sb = strbuilder.new(512)
+    strbuilder.append(sb, "layer|${c.len}|${chain}")
+    for lane in tl.lanes {
+        if lane.muted { continue }
+        for k in lane.clips {
+            if k.muted || k.start >= model.clip_end(c) || !model.has_sound(p, k) { continue }
+            // One that is over may still ring.
+            if model.clip_end(k) <= c.start && k.effects.len == 0 { continue }
+            strbuilder.append(sb, "\n${k.start - c.start}|${k.fade_in}|${k.fade_out}|")
+            strbuilder.append_format(sb, "%.9g|", k.volume)
+            for q in animate.keys_of(k, animate.of_clip("volume")) { strbuilder.append(sb, "${q.at}")  for v in [q.value, q.x1, q.y1, q.x2, q.y2] { strbuilder.append_format(sb, ":%.6g", v) } }
+            strbuilder.append(sb, _key(p.media[model.media_index(p, k.media)].path, k, _chain(kept, k)))
+        }
+    }
+    for k in sound.layers(tl) {
+        if k.id == c.id { break }
+        if k.start >= model.clip_end(c) || model.clip_end(k) <= c.start { continue }
+        key, _c = _asked(p, tl, kept, k)
+        if key == "" { continue }
+        strbuilder.append(sb, "\n${k.start - c.start}|${k.fade_in}|${k.fade_out}")
+        strbuilder.append_format(sb, "|%.9g|", k.opacity)
+        strbuilder.append(sb, key)
+    }
+    return strbuilder.finish(sb)
+}
+_showing(p: *Project) -> Timeline { return p.timelines[model.current(p)] }
 _find(k: *Treater, key: string) -> int {
     for (i = 0; i < k.made.len; i++) { if k.made[i].key == key { return i } }
     return -1
@@ -75,16 +109,16 @@ _none() -> Sound { float[] none_ = []  return Sound { rate: 0, channels: 0, fram
 
 // No frames for one that has no effects on it, or that they are not done with.
 sound_of(k: *Treater, p: *Project, kept: *Library, c: Clip) -> Sound {
-    key, _chain = _asked(p, kept, c)
+    key, _chain = _asked(p, _showing(p), kept, c)
     if key == "" { return _none() }
     i = _find(k, key)
     if i < 0 { return _none() }
     return k.made[i].done.sound
 }
 // Whether that is still to come; and why it will not, "" when there is nothing wrong.
-is_waiting(k: *Treater, p: *Project, kept: *Library, c: Clip) -> bool { key, _chain = _asked(p, kept, c)  return key != "" && _find(k, key) < 0 }
+is_waiting(k: *Treater, p: *Project, kept: *Library, c: Clip) -> bool { key, _chain = _asked(p, _showing(p), kept, c)  return key != "" && _find(k, key) < 0 }
 trouble(k: *Treater, p: *Project, kept: *Library, c: Clip) -> string {
-    key, _chain = _asked(p, kept, c)
+    key, _chain = _asked(p, _showing(p), kept, c)
     if key == "" { return "" }
     i = _find(k, key)
     if i < 0 { return "" }
@@ -93,7 +127,7 @@ trouble(k: *Treater, p: *Project, kept: *Library, c: Clip) -> string {
 
 _keep(k: *Treater, p: *Project, kept: *Library, key: string, d: Done) {
     string[] used = []
-    for t in p.timelines { for l in t.lanes { for c in l.clips { one, _chain = _asked(p, kept, c)  if one != "" { used.push(one) } } } }
+    for t in p.timelines { for l in t.lanes { for c in l.clips { one, _chain = _asked(p, t, kept, c)  if one != "" { used.push(one) } } } }
     // The last few that no clip has now, and every one that some clip has.
     Made[] out = []
     spare = 0
@@ -109,21 +143,56 @@ _keep(k: *Treater, p: *Project, kept: *Library, key: string, d: Done) {
     k.made = back
 }
 
+// What was there of each when one was begun, for the thread that it is done on: nothing of the
+// project's or the library's, which go on being changed here.
+struct Heard { id: int  s: Sound }
+struct Task { p: *Project  c: Clip  chain: string  files: Heard[]  done: Heard[] }
+_of(hs: Heard[], id: int) -> Sound { for h in hs { if h.id == id { return h.s } }  return _none() }
+
+_task(k: *Treater, p: *Project, kept: *Library, c: Clip, chain: string, heard: fn) -> *Task {
+    t = heap.new(Task)
+    t.chain = chain
+    t.c = model.copy_clip(c)
+    if c.content != Content.SoundLayer {
+        Sound s = call(heard, c.media)
+        t.files.push(Heard { id: c.media, s: s })
+        return t
+    }
+    t.p = model.copy_project(p)
+    for l in _showing(p).lanes {
+        for q in l.clips {
+            if q.effects.len > 0 { t.done.push(Heard { id: q.id, s: sound_of(k, p, kept, q) }) }
+            if q.start >= model.clip_end(c) || model.clip_end(q) <= c.start || !model.has_sound(p, q) { continue }
+            has = false
+            for h in t.files { if h.id == q.media { has = true } }
+            if !has { Sound s = call(heard, q.media)  t.files.push(Heard { id: q.media, s: s }) }
+        }
+    }
+    return t
+}
+_did(t: *Task, treat: fn) -> Done {
+    raw = _none()
+    if t.c.content == Content.SoundLayer {
+        raw = sound.beneath(t.p, _showing(t.p), t.c, RATE, |m: int| { return _of(t.files, m) }, |c: Clip| { return _of(t.done, c.id) })
+    } else if t.files[0].s.frames > 0 { raw = sound.bare(t.c, t.files[0].s, RATE) }
+    if raw.frames < 1 { return Done { sound: _none(), why: "" } }
+    Done d = call(treat, t.chain, raw)
+    return d
+}
+
 // Starts on one that has yet to be done, if none is being. `heard` is |media: int| -> Sound,
 // and `after` || { } once it has come.
 work(k: *Treater, p: *Project, kept: *Library, heard: fn, after: @keep fn) {
     if k.busy != "" { return }
     c, key, chain, any = _next(k, p, kept)
     if !any { return }
-    Sound s = call(heard, c.media)
-    if s.frames < 1 { _keep(k, p, kept, key, Done { sound: _none(), why: "" })  return }
-    raw = sound.bare(c, s, RATE)
+    t = _task(k, p, kept, c, chain, heard)
     k.busy = key
     treat = k.treat
     apart = k.apart
     bool gone = call(apart, || {
         d = heap.new(Done)
-        Done r = call(treat, chain, raw)
+        r = _did(t, treat)
         d.sound = r.sound
         d.why = r.why
         return d as ptr
@@ -135,25 +204,28 @@ work(k: *Treater, p: *Project, kept: *Library, heard: fn, after: @keep fn) {
     })
     if !gone { k.busy = ""  _keep(k, p, kept, key, Done { sound: _none(), why: "no thread to do it on" }) }
 }
+// The clips first, and then the layers over them, each when all that it is made of is there.
 _next(k: *Treater, p: *Project, kept: *Library) -> (Clip, string, string, bool) {
-    for l in p.timelines[model.current(p)].lanes {
+    tl = _showing(p)
+    for l in tl.lanes {
         for c in l.clips {
-            key, chain = _asked(p, kept, c)
+            if c.content == Content.SoundLayer { continue }
+            key, chain = _asked(p, tl, kept, c)
             if key != "" && _find(k, key) < 0 { return c, key, chain, true }
         }
+    }
+    for c in sound.layers(tl) {
+        key, chain = _asked(p, tl, kept, c)
+        if key != "" && _find(k, key) < 0 { return c, key, chain, true }
     }
     return model.new_clip(0, Content.Layer, 0, model.SECOND), "", "", false
 }
 
 // All that are left, here and now: for a film that is to be written.
 settle(k: *Treater, p: *Project, kept: *Library, heard: fn) {
-    treat = k.treat
     while true {
         c, key, chain, any = _next(k, p, kept)
         if !any { return }
-        Sound s = call(heard, c.media)
-        d = Done { sound: _none(), why: "" }
-        if s.frames > 0 { Done r = call(treat, chain, sound.bare(c, s, RATE))  d = r }
-        _keep(k, p, kept, key, d)
+        _keep(k, p, kept, key, _did(_task(k, p, kept, c, chain, heard), k.treat))
     }
 }

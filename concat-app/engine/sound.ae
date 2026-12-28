@@ -5,11 +5,11 @@
 // sound.ae: what a timeline sounds like, a block at a time: for the speakers as
 // it plays, and for the file it is exported to.
 
-exports ( mix, bare, as_it_is, clip_gain )
+exports ( mix, bare, beneath, layers, strength_at, as_it_is, clip_gain )
 
 import core.animate
 import core.model
-import core.model (Project, Timeline, Clip, Track)
+import core.model (Project, Timeline, Clip, Content, Track)
 import soundkit.wav (Sound)
 
 // The square of how far through it is, as the original has it: that is heard as even, where a
@@ -30,27 +30,95 @@ clip_gain(c: Clip, t: long) -> float {
 // `r`. `sound` is |media: int| -> Sound, and `treated` |c: Clip| -> Sound: all that the clip
 // sounds like once its effects are done with it, from its start and past its end when it rings
 // on, at `rate`; no frames for one that is as it is.
+//
+// And then what each sound layer makes of all that, one after another.
 mix(p: *Project, tl: Timeline, from: long, n: int, rate: int, l: float[], r: float[], sound: fn, treated: fn) {
+    _mixed(p, tl, from, n, rate, l, r, sound, treated, -1)
+}
+// With the layers up to the one of that id, and not that one; all of them for -1.
+_mixed(p: *Project, tl: Timeline, from: long, n: int, rate: int, l: float[], r: float[], sound: fn, treated: fn, upto: int) {
     for (i = 0; i < n; i++) { l[i] = 0.0  r[i] = 0.0 }
     long tick = model.SECOND / rate
     long a = from * tick
     long b = a + n * tick
     for lane in tl.lanes {
-        if !lane.muted {
-            for (k = 0; k < lane.clips.len; k++) {
-                c = lane.clips[k]
-                if c.start >= b || c.muted || !model.has_sound(p, c) { continue }
-                if c.effects.len > 0 {
-                    Sound done = call(treated, c)
-                    if done.frames > 0 { _add_treated(c, done, a, tick, n, l, r)  continue }
-                }
-                if model.clip_end(c) > a {
-                    Sound s = call(sound, c.media)
-                    if s.frames > 0 { _add(c, s, a, tick, n, l, r) }
-                }
+        if lane.muted { continue }
+        for (k = 0; k < lane.clips.len; k++) {
+            c = lane.clips[k]
+            if c.start >= b || c.muted || !model.has_sound(p, c) { continue }
+            if c.effects.len > 0 {
+                Sound done = call(treated, c)
+                if done.frames > 0 { _add_treated(c, done, a, tick, n, l, r)  continue }
+            }
+            if model.clip_end(c) > a {
+                Sound s = call(sound, c.media)
+                if s.frames > 0 { _add(c, s, a, tick, n, l, r) }
             }
         }
     }
+    for c in layers(tl) {
+        if c.id == upto { return }
+        if c.start >= b || model.clip_end(c) <= a { continue }
+        Sound done = call(treated, c)
+        if done.frames < 1 { continue }
+        long first = (a - c.start) / tick
+        for (i = 0; i < n; i++) {
+            long t = a + i * tick
+            if t < c.start || t >= model.clip_end(c) { continue }
+            k = (first + i) as int
+            if t < c.start + k * tick { k = k - 1 }
+            wet = strength_at(c, t)
+            x = 0.0
+            y = 0.0
+            if k >= 0 && k < done.frames { x = done.samples[k * 2]  y = done.samples[k * 2 + 1] }
+            l[i] = l[i] + (x - l[i]) * wet
+            r[i] = r[i] + (y - r[i]) * wet
+        }
+    }
+}
+
+// The sound layers that do anything, in the order that they are done: the lowest lane's first,
+// and along each.
+layers(tl: Timeline) -> Clip[] {
+    Clip[] out = []
+    for lane in tl.lanes {
+        if lane.muted { continue }
+        from = out.len
+        for c in lane.clips {
+            if c.content != Content.SoundLayer || c.muted || c.opacity <= 0.0 { continue }
+            out.push(c)
+            for (k = out.len - 1; k > from && out[k].start < out[k - 1].start; k--) { held = out[k]  out[k] = out[k - 1]  out[k - 1] = held }
+        }
+    }
+    return out
+}
+
+// How much of what a layer makes takes the place of what was there. It comes in and goes out
+// in a straight line, and never at once, which would click.
+const EDGE: long = 1411200           // two thousandths of a second
+strength_at(c: Clip, t: long) -> float { return c.opacity * _along(t - c.start, c.fade_in) * _along(model.clip_end(c) - t, c.fade_out) }
+_along(far: long, over_: long) -> float {
+    long over = over_
+    if over < EDGE { over = EDGE }
+    if far >= over { return 1.0 }
+    if far <= 0 { return 0.0 }
+    return far / (over * 1.0)
+}
+
+// All that is heard while a layer runs, with the layers before it, for it to be done to.
+beneath(p: *Project, tl: Timeline, c: Clip, rate: int, sound: fn, treated: fn) -> Sound {
+    long tick = model.SECOND / rate
+    n = (c.len / tick) as int
+    l = make([]float, n)
+    r = make([]float, n)
+    _mixed(p, tl, c.start / tick, n, rate, l, r, sound, treated, c.id)
+    xs = make([]float, n * 2)
+    for (i = 0; i < n; i++) {
+        g = _along(i * tick, EDGE) * _along((n - i) * tick, EDGE)
+        xs[i * 2] = l[i] * g
+        xs[i * 2 + 1] = r[i] * g
+    }
+    return Sound { rate: rate, channels: 2, frames: n, samples: xs }
 }
 
 as_it_is() -> fn { return |_c: Clip| { float[] none_ = []  return Sound { rate: 0, channels: 0, frames: 0, samples: none_ } } }

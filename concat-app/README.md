@@ -48,7 +48,7 @@ keyframes, and a film at the end of it. It is a port of
 made to follow what it is on, which the original has not got.*
 
 ![Effects on a clip's sound](screenshots/sound.png)
-*An echo and a telephone line on a clip's sound.*
+*A clip with effects on its sound, and a layer that puts all that is heard in a hall.*
 
 ![A film held steady](screenshots/stabilize.png)
 *A film shot by an unsteady hand, held steady, and how much larger that had to make it.*
