@@ -46,6 +46,20 @@ at(p: *Pack, from: string, over: string) -> Param[] {
     return out
 }
 
+// Forty by twenty, with some of its middle as clear as `clear` is less than 255.
+patterned(clear: int) -> Picture {
+    q = picture.new_picture(40, 20)
+    for (i = 0; i < 800; i++) {
+        q.px[i * 4] = ((i * 37) % 256) as byte
+        q.px[i * 4 + 1] = ((i * 11) % 256) as byte
+        q.px[i * 4 + 2] = ((i * 5) % 256) as byte
+        q.px[i * 4 + 3] = 255 as byte
+        if i % 40 < 20 { q.px[i * 4 + 3] = clear as byte }
+    }
+    return q
+}
+apart(a: Picture, b: Picture) -> int { n = 0  for (i = 0; i < a.px.len; i++) { if a.px[i] != b.px[i] { n = n + 1 } }  return n }
+
 const TOP: string = "format = 2\n[effect]\nid = \"me.mine\"\nname = \"Mine\"\nkind = \"effect\"\n"
 const DRAWN: string = "[wgsl]\nentry = \"e.wgsl\"\n"
 const SAME: string = "fn effect(uv: vec2<f32>) -> vec4<f32> { return sample(uv); }"
@@ -125,6 +139,22 @@ main() {
             wrong = 0
             for (y = 0; y < 250; y++) { for (x = 0; x < 200; x++) { if colour(q, x, y) != ((x << 16) | (y << 8) | x) { wrong = wrong + 1 } } }
             spec.assert_eq(wrong, 0, "every pixel knows its place")
+        }
+        spec.it("is drawn the same by the shorter way, which is for a picture that nothing shows through") callback {
+            for id in ["concat.halation", "concat.chroma-key"] {
+                p = kept(id)
+                a = patterned(255)
+                b = patterned(255)
+                packs.treat(p, fx(at(p, "", "")), a, 0.4, 0.4)
+                for (k = 0; k < p.passes.len; k++) { p.passes[k].solid = p.passes[k].prog }
+                packs.treat(p, fx(at(p, "", "")), b, 0.4, 0.4)
+                spec.assert_eq(apart(a, b), 0, id)
+                // One with a hole in it does not go that way: it would be filled.
+                p = kept(id)
+                a = patterned(0)
+                packs.treat(p, fx(at(p, "", "")), a, 0.4, 0.4)
+                spec.assert_eq(a.px[(5 * 40 + 5) * 4 + 3] as int, 0, "${id} keeps the hole")
+            }
         }
         spec.it("may draw in passes, each smaller, and read the pixels beside it") callback {
             p, why = mine("${TOP}${DRAWN}[[wgsl.pass]]\ntarget = \"small\"\nshrink = [\"if(by < 2, 1, by * 2)\", \"4\"]\n[[param]]\nkey = \"by\"\nlabel = \"By\"\nmin = 0\nmax = 8\ndefault = 4\n", "struct Params { by: f32 }\nfn small(uv: vec2<f32>) -> vec4<f32> { return vec4(vec3(1.0 / small_size().x), 1.0); }\nfn small_size() -> vec2<f32> { return ceil(frame.size / vec2(params.by * 2.0, 4.0)); }\nfn effect(uv: vec2<f32>) -> vec4<f32> { let t = small_texel(); return vec4(vec3(select(0.0, 1.0, abs(t.x - small_at(uv).x) < 0.0001 && abs(t.y - 0.2) < 0.0001)), 1.0); }")

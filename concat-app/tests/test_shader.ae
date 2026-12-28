@@ -109,6 +109,25 @@ main() {
             gives("var v = vec3(uv, 1.0); v = v.zxy * 2.0 + v; let s = v.x * 100.0 + v.y * 10.0 + v.z;", 267.0)
             gives("var a = uv.x; let m = a * 2.0; if (uv.y > 0.4) { a = 3.0; } let s = m + a;", 4.0)
         }
+        spec.it("are of a variable as it was then, whatever it is made later") callback {
+            gives("var a = 1.0; let b = a; a = 2.0; let s = a * 10.0 + b;", 21.0)
+            gives("var v = vec2(1.0, 2.0); v = v.yx; v.x += 5.0; let s = v.x * 10.0 + v.y;", 71.0)
+            gives("var a = 1.0; for (var i = 0; i < 100; i++) { if (i == 3) { a = a + uv.x * 2.0; } } a = a * 3.0; let b = a; a = 0.0; let s = b + a;", 6.0)
+            gives("var n = 4; var s = 0.0; for (var i = 0; i < n; i++) { n = 2; s += 1.0; }", 2.0)
+            gives("var t = array<f32, 3>(1.0, 2.0, 3.0); let i = i32(uv.x * 4.0); let was = t[i]; t[i] = 9.0; let s = was * 10.0 + t[2] + t[1];", 41.0)
+        }
+        spec.it("come out alike from a branch that is jumped and one that is not worth it") callback {
+            much = "a = sin(a) + cos(a) + sin(a * 2.0) * 0.0 - sin(a) - cos(a) + 3.0;"
+            for (k = 0; k < 2; k++) {
+                more = ""
+                if k == 1 { more = much }
+                gives("var a = 1.0; if (uv.x > 0.4) { ${more} a = a + 4.0; } else { ${more} a = 100.0; } if (uv.x > 0.6) { ${more} a = 50.0; } let s = a - ${k * 2}.0;", 5.0)
+                got = at_mid("fn f(x: f32) -> f32 { var a = x; if (x > 1.0) { ${more} return a + 1.0; } a = a * 2.0; if (x > 0.4) { ${more} return a; } return 7.0; }", "let s = f(uv.x * 0.2) * 100.0 + f(uv.x) * 10.0;")
+                want = 710.0
+                if k == 1 { want = 730.0 }
+                spec.assert_true(math.abs_float(got - want) < 0.001, "${got} for ${want}")
+            }
+        }
         spec.it("in a loop that all go round alike are as in any other") callback {
             gives("var s = 0.0; if (uv.x > 0.9) { for (var i = 0; i < 4; i++) { s += 1.0; } } else { for (var i = 6; i > 0; i -= 2) { if (uv.y > 0.4) { s += f32(i); } } }", 12.0)
             got = at_mid("fn f(x: f32) -> f32 { if (x > 0.4) { return 7.0; } var t = 0.0; for (var i = 0; i < 9; i++) { t += x; } return t; }", "let s = f(uv.x) + f(uv.x * 0.1) * 100.0;")

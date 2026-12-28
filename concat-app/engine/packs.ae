@@ -33,8 +33,12 @@ import std.worker
 const MAKERS_OWN: string = "concat."
 
 
+// What the shaders call the pictures that come from outside.
+const SOLID[] = ["source", "from_texture", "to_texture"]
+
 // One picture on the way: `across` and `down` say how many times smaller it is.
-struct Pass { name: string  prog: *Program  across: *Program  down: *Program }
+// `solid` is `prog` for a picture that nothing shows through, as nearly all are.
+struct Pass { name: string  prog: *Program  solid: *Program  across: *Program  down: *Program }
 
 struct Pack {
     id: string
@@ -275,7 +279,8 @@ _read(r: *Reader, o: ptr, load: fn) {
         if entry == "effect" { entry = "drawn_whole" }
         prog, bad = shader.compile(t, entry)
         if bad != "" { _no(r, "${file}, ${bad}")  return }
-        one = Pass { name: r.names[i], prog: prog, across: null, down: null }
+        full, _e = shader.compile_for(t, entry, SOLID)
+        one = Pass { name: r.names[i], prog: prog, solid: full, across: null, down: null }
         if i < r.names.len - 1 { one.across = _shrink(r, words, r.shrinks[i * 2])  one.down = _shrink(r, words, r.shrinks[i * 2 + 1]) }
         p.passes.push(one)
         // Each reads only those before it.
@@ -379,7 +384,7 @@ _smaller(by: *Program, params: float[]) -> int {
 
 // The passes over pictures in light, `one` and for a transition `two`, all `w` by `h`; what
 // comes of the last, to be let go of, or null when it did not end.
-_passes(p: *Pack, ps: Param[], w: int, h: int, one: ptr, two: ptr, frame: @keep float[], progress: float) -> ptr {
+_passes(p: *Pack, ps: Param[], w: int, h: int, one: ptr, two: ptr, solid: bool, frame: @keep float[], progress: float) -> ptr {
     params = _filled(p, ps)
     ptr[] made = []
     int[] ws = []
@@ -389,12 +394,14 @@ _passes(p: *Pack, ps: Param[], w: int, h: int, one: ptr, two: ptr, frame: @keep 
     bad = false
     for (i = 0; i < n; i++) {
         k = p.passes[i]
+        prog = k.prog
+        if solid { prog = k.solid }
         a = _smaller(k.across, params)
         d = _smaller(k.down, params)
         pw = (w + a - 1) / a
         ph = (h + d - 1) / d
         Field[] fields = []
-        for s in k.prog.pics {
+        for s in prog.pics {
             f = Field { w: 1, h: 1, deep: 0, px: nothing[0..] as ptr }
             if s == "source" || s == "from_texture" { f = Field { w: w, h: h, deep: 0, px: one } }
             if s == "to_texture" { f = Field { w: w, h: h, deep: 0, px: two } }
@@ -406,8 +413,8 @@ _passes(p: *Pack, ps: Param[], w: int, h: int, one: ptr, two: ptr, frame: @keep 
         made.push(to)
         ws.push(pw)
         hs.push(ph)
-        pics = k.prog.pics
-        if !shader.draw(k.prog, pw, ph, to, fields, |g: string, off: int| {
+        pics = prog.pics
+        if !shader.draw(prog, pw, ph, to, fields, |g: string, off: int| {
             if g == "params" { return params[off] }
             if g == "frame" { return frame[off] }
             if g == "transition" { return progress }
@@ -438,6 +445,11 @@ _lit_rows(p: Picture, to: ptr, from: int, past: int) {
         f[i + 3] = (px[i + 3] as int) / 255.0
     }
 }
+_is_solid(p: Picture) -> bool {
+    px = p.px
+    for (i = 3; i < p.w * p.h * 4; i += 4) { if px[i] as int != 255 { return false } }
+    return true
+}
 _seen(from: ptr, p: Picture) {
     n = shader.bands(p.h)
     worker.shares(n, |k: int| { _seen_rows(from, p, p.h * k / n, p.h * (k + 1) / n) })
@@ -459,7 +471,7 @@ _treat(p: *Pack, ps: Param[], q: Picture, time: float, into: float) -> bool {
     from = _lit(q)
     float[] frame = []
     for v in [q.w * 1.0, q.h * 1.0, time, _strength(p, ps), into] { frame.push(v) }
-    to = _passes(p, ps, q.w, q.h, from, null, frame, 0.0)
+    to = _passes(p, ps, q.w, q.h, from, null, _is_solid(q), frame, 0.0)
     free(from)
     if to == null { return false }
     _seen(to, q)
@@ -473,7 +485,7 @@ _across(p: *Pack, ps: Param[], one: Picture, two: Picture, progress: float, time
     b = _lit(two)
     float[] frame = []
     for v in [one.w * 1.0, one.h * 1.0, time, progress] { frame.push(v) }
-    to = _passes(p, ps, one.w, one.h, a, b, frame, progress)
+    to = _passes(p, ps, one.w, one.h, a, b, _is_solid(one) && _is_solid(two), frame, progress)
     free(a)
     free(b)
     return to
@@ -503,7 +515,7 @@ through(p: *Pack, ps: Param[], n: int, from: float[], to: float[], progress: flo
     if p.sort == Sort.Transition { fourth = progress }
     for v in [n * 1.0, n * 1.0, 0.0, fourth, 0.0] { frame.push(v) }
     float[] out = []
-    z = _passes(p, ps, n, n, a, b, frame, progress)
+    z = _passes(p, ps, n, n, a, b, from[3] == 1.0 && (to.len < 4 || to[3] == 1.0), frame, progress)
     if z != null { r = z as f32[]  for (k = 0; k < 4; k++) { out.push(r[((n / 2) * n + n / 2) * 4 + k] as float) }  free(z) }
     free(a)
     free(b)

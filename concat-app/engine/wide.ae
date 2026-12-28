@@ -64,8 +64,8 @@ _trunc8(v: f32x8) -> f32x8 { return select8(v < 0.0, splat8(0.0) - _floor8(splat
 _picked8(m: i32x8, a: i32x8, b: i32x8) -> i32x8 { return bits8(select8(m, from_bits8(a), from_bits8(b))) }
 
 // By Cephes: right to a unit or two in the last place, which is as near as a graphics card is.
-_exp4(v: f32x4) -> f32x4 {
-    x = lanes.min4(lanes.max4(v, splat4(-104.0)), splat4(89.0))
+_exp8(v: f32x8) -> f32x8 {
+    x = lanes.min8(lanes.max8(v, splat8(-104.0)), splat8(89.0))
     n = x * 1.44269504088896341 + MAGIC - MAGIC
     r = x - n * 0.693359375 + n * 0.000212194440
     p = r * 0.00019875691500 + 0.0013981999507
@@ -75,23 +75,30 @@ _exp4(v: f32x4) -> f32x4 {
     p = p * r + 0.50000001201
     p = p * r * r + r + 1.0
     // In two halves, so that the very small and the very large come out.
-    k = bits4(n + MAGIC) - 0x4b400000
-    half = lanes.i32shr(k, 1)
-    a = from_bits4(lanes.i32shl(half + 127, 23))
-    b = from_bits4(lanes.i32shl(k - half + 127, 23))
-    return select4(v == v, p * a * b, v)
+    half = _near8(n * 0.5)
+    a = from_bits8((_int8(half) + 127) * 8388608)
+    b = from_bits8((_int8(n - half) + 127) * 8388608)
+    return select8(v == v, p * a * b, v)
 }
-_log4(v: f32x4) -> f32x4 {
-    // One too small to be written in full is made larger first.
+
+// Which power of two each number of a register is at, as a number, less that of 1/2; from
+// one too small to be written in full, which is made larger first. Four at a time, as eight
+// whole numbers cannot be shifted.
+_powers(f: ptr, a: int, to: ptr, n: int) {
+    for (i = 0; i < n; i += 4) {
+        v = load4(f, a + i)
+        x = select4(v < 1.17549435e-38, v * TWO23, v)
+        store4(to, i, from_bits4(lanes.i32shr_u(bits4(x), 23) + (0x4b400000 - 126)) - MAGIC)
+    }
+}
+_log8(v: f32x8, e: f32x8) -> f32x8 {
     tiny = v < 1.17549435e-38
-    x = select4(tiny, v * TWO23, v)
-    e = lanes.i32shr_u(bits4(x), 23) - 126
-    m = from_bits4(lanes.mask_or(lanes.mask_and(bits4(x), i32splat(0x007fffff)), i32splat(0x3f000000)))
-    n = from_bits4(e + 0x4b400000) - MAGIC
-    n = select4(tiny, n - 23.0, n)
+    x = select8(tiny, v * TWO23, v)
+    m = from_bits8(mask8_or(mask8_and(bits8(x), i32splat8(0x007fffff)), i32splat8(0x3f000000)))
+    n = select8(tiny, e - 23.0, e)
     low = m < 0.707106781186547524
-    n = select4(low, n - 1.0, n)
-    m = select4(low, m + m - 1.0, m - 1.0)
+    n = select8(low, n - 1.0, n)
+    m = select8(low, m + m - 1.0, m - 1.0)
     z = m * m
     p = m * 0.070376836292 - 0.11514610310
     p = p * m + 0.11676998740
@@ -103,10 +110,11 @@ _log4(v: f32x4) -> f32x4 {
     p = p * m + 0.33333331174
     y = p * m * z - n * 0.000212194440 - z * 0.5
     y = m + y + n * 0.693359375
-    y = select4(v == 0.0, splat4(-1.0) / 0.0, y)
-    y = select4(v > 3.4028234e38, v, y)
-    return select4(v >= 0.0, y, splat4(0.0) / 0.0)
+    y = select8(v == 0.0, splat8(-1.0) / 0.0, y)
+    y = select8(v > 3.4028234e38, v, y)
+    return select8(v >= 0.0, y, splat8(0.0) / 0.0)
 }
+_int8(v: f32x8) -> i32x8 { return bits8(v + MAGIC) - 0x4b400000 }
 
 _move(f: ptr, d: int, a: int, n: int) { for (i = 0; i < n; i += 8) { store8(f, d + i, load8(f, a + i)) } }
 _fadd(f: ptr, d: int, a: int, b: int, n: int) { for (i = 0; i < n; i += 8) { store8(f, d + i, load8(f, a + i) + load8(f, b + i)) } }
@@ -124,9 +132,51 @@ _fround(f: ptr, d: int, a: int, n: int) { for (i = 0; i < n; i += 8) { store8(f,
 _ftrunc(f: ptr, d: int, a: int, n: int) { for (i = 0; i < n; i += 8) { store8(f, d + i, _trunc8(load8(f, a + i))) } }
 _ffract(f: ptr, d: int, a: int, n: int) { for (i = 0; i < n; i += 8) { x = load8(f, a + i)  store8(f, d + i, x - _floor8(x)) } }
 _fsqrt(f: ptr, d: int, a: int, n: int) { for (i = 0; i < n; i += 8) { store8(f, d + i, lanes.sqrt8(load8(f, a + i))) } }
-_fexp(f: ptr, d: int, a: int, n: int) { for (i = 0; i < n; i += 4) { store4(f, d + i, _exp4(load4(f, a + i))) } }
-_flog(f: ptr, d: int, a: int, n: int) { for (i = 0; i < n; i += 4) { store4(f, d + i, _log4(load4(f, a + i))) } }
-_fpow(f: ptr, d: int, a: int, b: int, n: int) { for (i = 0; i < n; i += 4) { y = load4(f, b + i)  store4(f, d + i, select4(y == 0.0, splat4(1.0), _exp4(y * _log4(load4(f, a + i))))) } }
+_fexp(f: ptr, d: int, a: int, n: int) { for (i = 0; i < n; i += 8) { store8(f, d + i, _exp8(load8(f, a + i))) } }
+_flog(f: ptr, d: int, a: int, n: int) {
+    f32[LANES] e
+    _powers(f, a, e, n)
+    for (i = 0; i < n; i += 8) { store8(f, d + i, _log8(load8(f, a + i), load8(e, i))) }
+}
+// Nearly all are of an ordinary number to a small power, which takes half as long: the number
+// is cut in two, a power of two and what that is to be made larger by, about 1; and both logs
+// and what comes of them are to base two. Eight with another among them are done with care.
+_fpow(f: ptr, d: int, a: int, b: int, n: int) {
+    f32[LANES] e
+    f32[LANES] m
+    for (i = 0; i < n; i += 4) {
+        x = bits4(load4(f, a + i))
+        k = lanes.i32shr(x - 0x3f3504f3, 23)
+        store4(e, i, from_bits4(k + 0x4b400000) - MAGIC)
+        store4(m, i, from_bits4(x - lanes.i32shl(k, 23)))
+    }
+    ready = false
+    f32[LANES] care
+    for (i = 0; i < n; i += 8) {
+        x = load8(f, a + i)
+        y = load8(f, b + i)
+        w = load8(m, i)
+        s = (w - 1.0) / (w + 1.0)
+        z = s * s
+        z = y * (load8(e, i) + s * ((z * 0.5989738800 + 0.9614708092) * z + 2.8853912894))
+        // The dark is not odd, there is a lot of it.
+        dark = x == 0.0
+        odd = mask8_not(mask8_or(mask8_and(mask8_and(x > 1.17549435e-38, x < 3.4e38), lanes.abs8(z) < 16.0), mask8_and(dark, y > 0.0)))
+        if lanes.any8(odd) {
+            if !ready { _powers(f, a, care, n)  ready = true }
+            store8(f, d + i, select8(y == 0.0, splat8(1.0), _exp8(y * _log8(x, load8(care, i)))))
+            continue
+        }
+        k = z + MAGIC
+        z = z - (k - MAGIC)
+        p = z * 0.0013276466792 + 0.0096755412927
+        p = p * z + 0.0555071328958
+        p = p * z + 0.2402211971988
+        p = p * z + 0.6931469670549
+        p = p * z + 1.0000000716544
+        store8(f, d + i, select8(dark, splat8(0.0), from_bits8(bits8(p) + bits8(k) * 8388608)))
+    }
+}
 _fmin(f: ptr, d: int, a: int, b: int, n: int) { for (i = 0; i < n; i += 8) { store8(f, d + i, lanes.min8(load8(f, a + i), load8(f, b + i))) } }
 _fmax(f: ptr, d: int, a: int, b: int, n: int) { for (i = 0; i < n; i += 8) { store8(f, d + i, lanes.max8(load8(f, a + i), load8(f, b + i))) } }
 _flt(f: ptr, d: int, a: int, b: int, n: int) { for (i = 0; i < n; i += 8) { store8(f, d + i, from_bits8(load8(f, a + i) < load8(f, b + i))) } }
@@ -317,7 +367,6 @@ _place(u: f32, w: int) -> float {
 
 // In pixels from the first one's middle, held to the picture; nothing at all is the first.
 _spot8(u: f32x8, w: int) -> f32x8 { return lanes.min8(lanes.max8(u * w - 0.5, splat8(0.0)), splat8((w - 1) as f32)) }
-_int8(v: f32x8) -> i32x8 { return bits8(v + MAGIC) - 0x4b400000 }
 
 // Between the four nearest. Where they are is worked out for eight lanes at a time, and all
 // four of a pixel's numbers are mixed at once, which are then turned to go by lanes, four at a
