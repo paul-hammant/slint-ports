@@ -9,7 +9,9 @@ Back to [the README](README.md).
   the magnetic timeline, several timelines, lanes hidden, muted, locked and sized.
 - Film strips and waves; volume and fades set on the clip.
 - Titles, ten shapes, adjustment layers; position, scale, rotation and opacity by
-  handles in the preview or by number; speed; detached audio.
+  handles in the preview or by number; detached audio.
+- Speed, one or one that changes: a curve through points on a graph of doublings, eased or
+  straight, or one of six ready-made shapes. The film strip, the wave and the sound follow it.
 - Keyframes on place, size, turn, opacity, volume, every number of a mask and every
   setting of an effect: diamonds in the inspector and on the ruler, and a pane with
   the dopesheet and the curves. Eases are CSS's cubic timings, as in the original.
@@ -31,7 +33,7 @@ Back to [the README](README.md).
 
 ## Not ported
 
-Speed curves, masks an effect is held to, mask tracking, LUTs and
+Masks an effect is held to, mask tracking, LUTs and
 custom effects; captions, speech, voices, transcripts and every AI feature; voiceover
 recording; stickers, templates and nested timelines; the audio page, pitch and loudness;
 HDR; the GPU renderer; movable panels, themes, languages and accounts.

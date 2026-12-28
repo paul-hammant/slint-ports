@@ -11,6 +11,7 @@ import core.model (Project, Clip, Media, MediaKind)
 import core.project_file
 import core.retime
 import core.retime (SpeedPoint)
+import core.shaping
 import engine.sound
 import soundkit.wav (Sound)
 import std.math
@@ -150,10 +151,61 @@ main() {
             edits.set_speed(p, v, 1.0)
             spec.assert_true(!model.has_ramp(clip(p, v)) && clip(p, v).len == S * 10, "one speed again")
         }
+        spec.it("comes back from any curve to the length it was, and still opens") callback {
+            p, v = cut(6)
+            edits.set_speed_curve(p, v, shaping.shape(1))
+            edits.set_speed_curve(p, v, [])
+            q, err = project_file.from_text(project_file.to_text(p))
+            spec.assert_true(err == "" && model.check(q) == "", "its file, at a speed that is no round number")
+            edits.set_speed(p, v, 1.0)
+            about(clip(p, v).len, S * 6, 16, "all of it")
+        }
         spec.it("is not for a still") callback {
             p = model.new_project(1920, 1080, 30, 1)
             m = edits.add_media(p, Media { id: 0, path: "a.png", name: "a.png", kind: MediaKind.Image, length: 0, rate_num: 30, rate_den: 1, width: 10, height: 10, sound: false })
             spec.assert_str_eq(edits.set_speed_curve(p, edits.place_media(p, m, 0, 0), three()), "a still has no speed", "")
+        }
+    }
+    spec.describe(fw, "its graph") {
+        spec.it("goes up by doublings, 1x half way") callback {
+            near(shaping.height_for(1.0), 0.5, 0.000001, "")
+            near(shaping.height_for(16.0), 1.0, 0.000001, "")
+            near(shaping.speed_at_height(0.625), 2.0, 0.000001, "an eighth up is twice")
+            near(shaping.speed_at_height(-3.0), 0.0625, 0.000001, "held at the foot")
+        }
+        spec.it("knows its ready-made shapes, and one made by hand") callback {
+            for (i = 0; i < shaping.SHAPES.len; i++) { spec.assert_eq(shaping.shape_of(shaping.bent(shaping.shape(i), false)), i, shaping.SHAPES[i]) }
+            spec.assert_eq(shaping.shape_of(shaping.level(1.0)), -1, "")
+            spec.assert_true(shaping.shape(2).len == 4 && shaping.shape(2)[1].speed == 0.3, "Bullet's")
+        }
+        spec.it("puts a point in its place, as bent as the rest") callback {
+            ps, n = shaping.placed(shaping.bent(shaping.shape(1), false), 0.4, 0.5)
+            spec.assert_true(n == 2 && ps.len == 6 && !ps[2].eased, "between, and straight")
+            qs, m = shaping.placed(shaping.level(1.0), 0.0, 0.5)
+            spec.assert_true(m == 1 && qs[1].at == shaping.GAP, "never on an end")
+            spec.assert_eq(shaping.without(ps, [0, 2, 5]).len, 5, "the ends stay")
+        }
+        spec.it("moves points together, up to those that stay") callback {
+            a, _n = shaping.placed(shaping.level(1.0), 0.2, 0.5)
+            b, _m = shaping.placed(a, 0.4, 0.5)
+            ps, _k = shaping.placed(b, 0.6, 0.5)
+            to = shaping.moved(ps, [2, 3], 0.1, 0.125)
+            near(to[2].at, 0.5, 0.000001, "")
+            near(to[3].speed, 2.0, 0.000001, "")
+            spec.assert_true(to[1].at == 0.2 && to[1].speed == ps[1].speed, "not the other")
+            far = shaping.moved(ps, [2, 3], 5.0, 0.0)
+            near(far[3].at, 1.0 - shaping.GAP, 0.000001, "stopped by the end")
+            near(far[3].at - far[2].at, 0.2, 0.000001, "as far apart")
+            spec.assert_true(shaping.moved(ps, [0], 0.3, -0.125)[0].at == 0.0, "an end only up and down")
+            spec.assert_eq(shaping.inside(ps, 0.7, 0.6, 0.1, 0.4).len, 3, "those in a box")
+        }
+        spec.it("brings one side of 1x in or out, and leaves the other") callback {
+            ps = shaping.shape(0)
+            to = shaping.stretched(ps, true, 9.0)
+            near(shaping.extreme_of(to, true), 9.0, 0.000001, "")
+            spec.assert_true(to[2].speed == 0.5 && to[0].speed == 1.0, "as they were")
+            near(shaping.stretched(ps, false, 5.0)[2].speed, 0.9, 0.000001, "never to 1x")
+            spec.assert_true(shaping.extreme_of(shaping.level(1.0), false) == 0.0, "no slow side")
         }
     }
     spec.describe(fw, "its file") {

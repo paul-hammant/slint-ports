@@ -31,6 +31,9 @@ keyframes, and a film at the end of it. It is a port of
 ![The Transitions page, and a page curl in the preview](screenshots/transitions.png)
 *Night turned over like a page, to dawn.*
 
+![A speed curve in the inspector](screenshots/speed.png)
+*A film slowed to a quarter in its middle, and its speed on a graph of doublings.*
+
 ![A film seen through a round mask](screenshots/mask.png)
 *A film with a circle for a mask, and the grips that move, size, turn and soften it.*
 

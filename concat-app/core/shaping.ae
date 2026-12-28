@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// shaping.ae: what is done to a speed curve on its graph, as numbers. Up the graph is
+// speed by doublings: a sixteenth at the foot, 1x half way, sixteen times at the top.
+
+exports ( GAP, SHAPES, height_for, speed_at_height, level, shape, shape_of, placed, without, moved, inside, extreme_of, stretched, bent, is_bent )
+
+import core.retime
+import core.retime (SpeedPoint)
+import std.math
+
+// The least a point keeps from its neighbours across the clip.
+const GAP: float = 0.002
+const OCTAVES: float = 4.0
+
+height_for(speed: float) -> float { return _held((math.log(speed) / math.log(2.0) + OCTAVES) / (2.0 * OCTAVES), 0.0, 1.0) }
+speed_at_height(h: float) -> float { return _held(math.pow(2.0, h * 2.0 * OCTAVES - OCTAVES), retime.SLOWEST, retime.FASTEST) }
+_held(v: float, lo: float, hi: float) -> float { if v < lo { return lo } if v > hi { return hi } return v }
+
+_point(at: float, speed: float) -> SpeedPoint { return SpeedPoint { at: at, speed: _held(speed, retime.SLOWEST, retime.FASTEST), slope: 0.0, eased: true } }
+
+// What a clip starts with: nothing changes until a point is moved.
+level(speed: float) -> SpeedPoint[] {
+    SpeedPoint[] out = []
+    out.push(_point(0.0, speed))
+    out.push(_point(1.0, speed))
+    return out
+}
+
+// The ready-made ones, and their places and speeds one after another, from where each starts.
+const SHAPES[] = ["Montage", "Hero", "Bullet", "Jump cut", "Flash in", "Flash out"]
+const FIRST[] = [0, 5, 10, 14, 19, 23, 27]
+const ATS[] = [0.0, 0.25, 0.5, 0.75, 1.0, 0.0, 0.35, 0.5, 0.65, 1.0, 0.0, 0.4, 0.6, 1.0, 0.0, 0.45, 0.5, 0.55, 1.0, 0.0, 0.25, 0.5, 1.0, 0.0, 0.5, 0.75, 1.0]
+const SPEEDS[] = [1.0, 3.0, 0.5, 3.0, 1.0, 2.5, 1.0, 0.5, 1.0, 2.5, 4.0, 0.3, 0.3, 4.0, 1.0, 1.0, 8.0, 1.0, 1.0, 8.0, 4.0, 1.0, 1.0, 1.0, 1.0, 4.0, 8.0]
+
+shape(n: int) -> SpeedPoint[] {
+    SpeedPoint[] out = []
+    for (i = FIRST[n]; i < FIRST[n + 1]; i++) { out.push(_point(ATS[i], SPEEDS[i])) }
+    return out
+}
+// Which of them it still is, bent or straight; -1 for one made by hand.
+shape_of(ps: SpeedPoint[]) -> int {
+    for (n = 0; n < SHAPES.len; n++) {
+        if FIRST[n + 1] - FIRST[n] != ps.len { continue }
+        same = true
+        for (i = 0; i < ps.len; i++) { if !_near(ps[i].at, ATS[FIRST[n] + i]) || !_near(ps[i].speed, SPEEDS[FIRST[n] + i]) { same = false } }
+        if same { return n }
+    }
+    return -1
+}
+_near(a: float, b: float) -> bool { return math.abs_float(a - b) < 0.000001 }
+
+is_bent(ps: SpeedPoint[]) -> bool { for p in ps { if !p.eased { return false } } return ps.len > 0 }
+
+// With one more, and which that is. It is never as far out as an end.
+placed(ps: SpeedPoint[], across: float, height: float) -> (SpeedPoint[], int) {
+    p = _point(_held(across, GAP, 1.0 - GAP), speed_at_height(height))
+    p.eased = is_bent(ps)
+    SpeedPoint[] out = []
+    n = -1
+    for q in ps {
+        if n < 0 && q.at > p.at { n = out.len  out.push(p) }
+        out.push(q)
+    }
+    return out, n
+}
+
+// Without those; the two ends stay.
+without(ps: SpeedPoint[], these: int[]) -> SpeedPoint[] {
+    SpeedPoint[] out = []
+    for (i = 0; i < ps.len; i++) { if i == 0 || i == ps.len - 1 || !_among(these, i) { out.push(ps[i]) } }
+    return out
+}
+_among(these: int[], i: int) -> bool { for n in these { if n == i { return true } } return false }
+
+// Those moved together, `dx` across and `dy` up. The ends move in speed alone, and the
+// rest keep their order and how far apart they are.
+moved(ps: SpeedPoint[], these: int[], dx: float, dy: float) -> SpeedPoint[] {
+    z = ps.len - 1
+    lo = -2.0
+    hi = 2.0
+    for i in these {
+        if i <= 0 || i >= z { continue }
+        a = i - 1
+        while a > 0 && _among(these, a) { a = a - 1 }
+        b = i + 1
+        while b < z && _among(these, b) { b = b + 1 }
+        lo = math.max_float(lo, ps[a].at + GAP * (i - a) - ps[i].at)
+        hi = math.min_float(hi, ps[b].at - GAP * (b - i) - ps[i].at)
+    }
+    by = 0.0
+    if lo <= hi { by = _held(dx, lo, hi) }
+    SpeedPoint[] out = []
+    for (i = 0; i <= z; i++) {
+        p = ps[i]
+        if _among(these, i) {
+            if i > 0 && i < z { p.at = p.at + by }
+            p.speed = speed_at_height(height_for(p.speed) + dy)
+        }
+        out.push(p)
+    }
+    return out
+}
+
+// Those in a box on the graph, whichever way it was dragged.
+inside(ps: SpeedPoint[], x0: float, y0: float, x1: float, y1: float) -> int[] {
+    int[] out = []
+    for (i = 0; i < ps.len; i++) {
+        h = height_for(ps[i].speed)
+        if ps[i].at >= math.min_float(x0, x1) && ps[i].at <= math.max_float(x0, x1) && h >= math.min_float(y0, y1) && h <= math.max_float(y0, y1) { out.push(i) }
+    }
+    return out
+}
+
+// The fastest it goes above 1x, or the slowest below; 0 when it does not.
+extreme_of(ps: SpeedPoint[], fast: bool) -> float {
+    most = 0.0
+    for p in ps {
+        if fast && p.speed > 1.000001 && p.speed > most { most = p.speed }
+        if !fast && p.speed < 0.999999 && (most == 0.0 || p.speed < most) { most = p.speed }
+    }
+    return most
+}
+
+// That extreme brought to `target`, and all on its side of 1x with it: each to one power,
+// which keeps the shape of that side on the graph.
+stretched(ps: SpeedPoint[], fast: bool, target: float) -> SpeedPoint[] {
+    SpeedPoint[] out = []
+    was = extreme_of(ps, fast)
+    to = _held(target, retime.SLOWEST, 0.9)
+    if fast { to = _held(target, 1.1, retime.FASTEST) }
+    power = 1.0
+    if was > 0.0 { power = math.log(to) / math.log(was) }
+    for q in ps {
+        p = q
+        if was > 0.0 && ((fast && q.speed > 1.0) || (!fast && q.speed < 1.0)) {
+            p.speed = _held(math.pow(q.speed, power), retime.SLOWEST, retime.FASTEST)
+            p.slope = q.slope * power * math.pow(q.speed, power - 1.0)
+        }
+        out.push(p)
+    }
+    return out
+}
+
+// Easing in and out of every point, or straight from each to the next.
+bent(ps: SpeedPoint[], bends: bool) -> SpeedPoint[] {
+    SpeedPoint[] out = []
+    for q in ps { out.push(SpeedPoint { at: q.at, speed: q.speed, slope: 0.0, eased: bends }) }
+    return out
+}

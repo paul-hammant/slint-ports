@@ -13,6 +13,9 @@ import core.edits
 import core.effects
 import core.effect_table (Setting, Knob)
 import core.model
+import core.retime
+import core.retime (SpeedPoint)
+import core.shaping
 import core.model (Blend, Crop, Project, Clip, Content, ShapeKind, Align, Effect, MediaKind, Mask, MaskShape, MaskMode)
 import scenekit.menu
 import scenekit.menu (MenuItem)
@@ -28,6 +31,7 @@ import ui.grading_panel
 import ui.keying
 import ui.numbers
 import ui.numbers (Number, shown, from_shown, percent, fine)
+import ui.speed_graph (speed_graph)
 import ui.tokens
 import ui.widgets (icon, icon_button, button, choice, switch_, rail, value_box, segments, swatch, key_cluster, unit, near, KEY_W)
 
@@ -292,11 +296,59 @@ const SPEED_NAMES[] = ["0.25x", "0.5x", "1x", "1.5x", "2x", "4x"]
 
 _speed(_ctx: ptr, ed: *Editor, c: Clip) {
     _section(_ctx, "Speed")
+    curved = model.has_ramp(c)
+    mode = 0
+    if curved { mode = 1 }
+    segments(stacked(_ctx, 32.0), 0.0, 2.0, width_of(_ctx), PACES[..], mode) callback |i: int| {
+        if i == 1 && !curved { editor.set_points(ed, c.id, shaping.level(c.speed)) }
+        if i == 0 && curved { SpeedPoint[] none_ = []  editor.set_points(ed, c.id, none_) }
+    }
+    if curved { _speed_curve(_ctx, ed, c)  return }
     _number(_ctx, ed, "Rate", c.speed, Number { scale: 1.0, step: 0.01, lo: model.MIN_SPEED, hi: model.MAX_SPEED, places: 2, mark: "x" }) callback |v: float| { editor.set_speed(ed, v) }
     at = -1
     for (i = 0; i < SPEEDS.len; i++) { if near(SPEEDS[i], c.speed) { at = i } }
     r = stacked(_ctx, 32.0)
     segments(r, 0.0, 2.0, width_of(r), SPEED_NAMES[..], at) callback |i: int| { editor.set_speed(ed, SPEEDS[i]) }
+}
+
+const PACES[] = ["Constant", "Curve"]
+const BENDS[] = ["Smooth", "Straight"]
+
+_speed_curve(_ctx: ptr, ed: *Editor, c: Clip) {
+    ps = retime.graph_of(c.ramp, c.offset, c.len)
+    now = shaping.shape_of(ps)
+    name = "Custom"
+    if now >= 0 { name = shaping.SHAPES[now] }
+    r = _row(_ctx, "Shape")
+    choice(r, width_of(r) - 150.0, 3.0, 150.0, 28.0, name, "Speed shape") callback |x: float, y: float| {
+        MenuItem[] m = []
+        for (i = 0; i < shaping.SHAPES.len; i++) { m.push(menu.item(i, shaping.SHAPES[i], "", i == now)) }
+        editor.open_menu(ed, m, x, y) callback |i: int| { editor.set_points(ed, c.id, shaping.shape(i))  editor.choose_point(ed, c.id, -1) }
+    }
+    gap(_ctx, 4.0)
+    speed_graph(_ctx, ed, c)
+    bends = 1
+    if shaping.is_bent(ps) { bends = 0 }
+    r = _row(_ctx, "Bends")
+    segments(r, width_of(r) - 150.0, 4.0, 150.0, BENDS[..], bends) callback |i: int| { editor.set_points(ed, c.id, shaping.bent(retime.graph_of(c.ramp, c.offset, c.len), i == 0)) }
+    _extreme(_ctx, ed, c, "Fastest", true, 1.1, model.MAX_SPEED, 2.0)
+    _extreme(_ctx, ed, c, "Slowest", false, model.MIN_SPEED, 0.9, 0.5)
+}
+
+// How far that side of 1x goes, the rest of the side with it.
+_extreme(_ctx: ptr, ed: *Editor, c: Clip, name: string, fast: bool, lo: float, hi: float, start: float) {
+    v = shaping.extreme_of(retime.graph_of(c.ramp, c.offset, c.len), fast)
+    if v == 0.0 { return }
+    r = stacked(_ctx, 46.0)
+    w = width_of(r)
+    text_at(r, 0.0, 10.0, name, tokens.FS, paint.REGULAR, tokens.MUTED)
+    element(r, 0.0, 0.0, w, 20.0) { text_in("${shown(v, Number { scale: 1.0, step: 0.01, lo: lo, hi: hi, places: 2, mark: "" })}x", tokens.FS, paint.REGULAR, paint.RIGHT, tokens.FG) }
+    set = |to: float| { editor.drag_points(ed, c.id, shaping.stretched(retime.graph_of(c.ramp, c.offset, c.len), fast, to)) }
+    rail(r, 0.0, 19.0, w, (v - lo) / (hi - lo), name, |pos: float, phase: int| {
+        if phase == scene.DRAG_START { editor.begin_drag(ed) }
+        call(set, lo + pos * (hi - lo))
+        if phase == scene.DRAG_END { editor.end_drag(ed) }
+    }, || { editor.begin_drag(ed)  call(set, start)  editor.end_drag(ed) })
 }
 
 const ALIGNS[] = ["Left", "Centre", "Right"]

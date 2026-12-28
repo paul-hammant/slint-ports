@@ -1,0 +1,157 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// speed_graph.ae: a clip's speed over its length, with its points to drag. A click puts
+// one down; a drag across chooses those in the box; shift adds to them; one that is
+// chosen takes the others with it. A double click, or a drag well outside, takes them off.
+
+exports ( speed_graph )
+
+import core.model (Clip)
+import core.retime
+import core.shaping
+import scenekit.paint
+import scenekit.scene
+import scenekit.scene (element, stacked, gap, touch_area, double_clicked, dragged, hovering, wash, bordered, line_at, text_in, width_of, surface_of, modifiers_of)
+import std.math
+import ui.editor
+import ui.editor (Editor, SpeedBox)
+import ui.tokens
+
+const DOUBLINGS[] = ["16x", "8x", "4x", "2x", "1x", "1/2x", "1/4x", "1/8x", "1/16x"]
+const QUARTERS[] = ["0%", "25%", "50%", "75%", "100%"]
+const LABELS: float = 34.0
+const PAD: float = 9.0
+const BENDS: int = 16
+const ADDING: int = 11           // shift, control or command
+
+speed_graph(_ctx: ptr, ed: *Editor, c: Clip) {
+    w = width_of(_ctx) - LABELS - 6.0 - 2.0 * PAD
+    h = w * 0.8                  // sixteen rows of a half doubling by twenty columns, all square
+    left = LABELS + 6.0 + PAD
+    r = stacked(_ctx, h + 2.0 * PAD)
+    for (i = 0; i < 9; i++) {
+        ink = tokens.DIM
+        if i == 4 { ink = tokens.FG }
+        element(r, 0.0, PAD + h * i / 8.0 - 7.0, LABELS, 14.0) { text_in(DOUBLINGS[i], tokens.FS_SM, paint.REGULAR, paint.RIGHT, ink) }
+    }
+    wash(r, left - PAD, 0.0, w + 2.0 * PAD, h + 2.0 * PAD, tokens.R_SM, tokens.WELL, 1.0)
+    g = element(r, left, PAD, w, h)
+    for (i = 0; i < 17; i++) {
+        seen = 0.15
+        if i % 2 == 0 { seen = 0.4 }
+        if i == 8 { seen = 1.0 }
+        line_at(g, 0.0, h * i / 16.0, w, h * i / 16.0, 1.0, tokens.WHITE, seen * tokens.STRONG)
+    }
+    for (i = 0; i < 21; i++) {
+        seen = 0.15
+        if i % 5 == 0 { seen = 0.4 }
+        line_at(g, w * i / 20.0, 0.0, w * i / 20.0, h, 1.0, tokens.WHITE, seen * tokens.STRONG)
+    }
+    _ground(g, ed, c, w, h)
+    long head = editor.playhead(ed) - c.start
+    if head >= 0 && head <= c.len { x = w * head / (c.len * 1.0)  line_at(g, x, 0.0, x, h, 1.0, tokens.FG, 0.6) }
+    ps = retime.graph_of(c.ramp, c.offset, c.len)
+    _line(g, retime.paces_of(ps), w, h)
+    b = ed.speed_box
+    if b.on { wash(g, w * math.min_float(b.x0, b.x1), h * (1.0 - math.max_float(b.y0, b.y1)), w * math.abs_float(b.x1 - b.x0), h * math.abs_float(b.y1 - b.y0), 0.0, tokens.ACCENT, 0.2) }
+    for (i = 0; i < ps.len; i++) { element(g, ps[i].at * w - 8.0, (1.0 - shaping.height_for(ps[i].speed)) * h - 8.0, 16.0, 16.0) { _point(ed, c, i, ps[i].at, shaping.height_for(ps[i].speed), i == 0 || i == ps.len - 1, w, h) } }
+    foot = stacked(_ctx, 16.0)
+    for (i = 0; i < 5; i++) {
+        align = paint.CENTER
+        x = left + w * i / 4.0 - 20.0
+        if i == 0 { align = paint.LEFT  x = left }
+        if i == 4 { align = paint.RIGHT  x = left + w - 40.0 }
+        element(foot, x, 0.0, 40.0, 14.0) { text_in(QUARTERS[i], tokens.FS_SM, paint.REGULAR, align, tokens.DIM) }
+    }
+    gap(_ctx, 6.0)
+}
+
+// As it is played, bends and all.
+_line(_ctx: ptr, p: retime.Paces, w: float, h: float) {
+    steps = 1
+    if p.smooth { steps = BENDS }
+    for (i = 1; i < p.knots.len; i++) {
+        a = p.knots[i - 1]
+        b = p.knots[i]
+        x0 = a.x
+        y0 = shaping.height_for(a.v)
+        for (n = 1; n <= steps; n++) {
+            x1 = a.x + (b.x - a.x) * n / steps
+            y1 = shaping.height_for(b.v)
+            if n < steps { y1 = shaping.height_for(retime.speed_at(p, x1)) }
+            line_at(_ctx, x0 * w, (1.0 - y0) * h, x1 * w, (1.0 - y1) * h, 2.0, tokens.ACCENT, 1.0)
+            x0 = x1
+            y0 = y1
+        }
+    }
+}
+
+_share(v: float) -> float { if v < 0.0 { return 0.0 } if v > 1.0 { return 1.0 } return v }
+
+// The graph away from its points.
+_ground(_ctx: ptr, ed: *Editor, c: Clip, w: float, h: float) {
+    s = surface_of(_ctx)
+    x0 = 0.0
+    y0 = 0.0
+    adding = false
+    touch_area(_ctx, "Speed graph") {
+        dragged() callback |phase: int, mx: float, my: float| {
+            if phase == scene.DRAG_START { x0 = mx  y0 = my  adding = (modifiers_of(s) & ADDING) != 0  return }
+            on = ed.speed_box.on || math.abs_float(mx - x0) > 4.0 || math.abs_float(my - y0) > 4.0
+            b = SpeedBox { on: on, x0: _share(x0 / w), y0: _share(1.0 - y0 / h), x1: _share(mx / w), y1: _share(1.0 - my / h) }
+            if phase != scene.DRAG_END { ed.speed_box = b  editor.changed(ed)  return }
+            ed.speed_box = SpeedBox { on: false, x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 }
+            ps = retime.graph_of(c.ramp, c.offset, c.len)
+            if on { editor.choose_points(ed, c.id, shaping.inside(ps, b.x0, b.y0, b.x1, b.y1), adding)  return }
+            if adding { return }
+            more, n = shaping.placed(ps, b.x0, b.y0)
+            editor.set_points(ed, c.id, more)
+            editor.choose_point(ed, c.id, n)
+        }
+    }
+}
+
+_point(_ctx: ptr, ed: *Editor, c: Clip, n: int, px: float, py: float, end: bool, w: float, h: float) {
+    name = "Speed point ${n}"
+    chosen = editor.is_point_chosen(ed, c.id, n)
+    fill = tokens.PANEL
+    if chosen || hovering(name) { fill = tokens.ACCENT }
+    if chosen { wash(0.0, 0.0, 16.0, 16.0, 8.0, tokens.ACCENT, 0.3) }
+    wash(3.0, 3.0, 10.0, 10.0, 5.0, fill, 1.0)
+    bordered(3.0, 3.0, 10.0, 10.0, 5.0, 2.0, tokens.ACCENT, 1.0)
+    s = surface_of(_ctx)
+    x0 = 0.0
+    y0 = 0.0
+    adding = false
+    off = false
+    touch_area(name) {
+        dragged() callback |phase: int, mx: float, my: float| {
+            if phase == scene.DRAG_START {
+                x0 = mx
+                y0 = my
+                off = false
+                adding = (modifiers_of(s) & ADDING) != 0
+                editor.press_point(ed, c.id, n, adding)
+                editor.begin_drag(ed)
+                return
+            }
+            if !adding && phase != scene.DRAG_END {
+                dx = (mx - x0) / w
+                dy = (y0 - my) / h
+                off = !end && (px + dx < -0.08 || px + dx > 1.08 || py + dy < -0.08 || py + dy > 1.08)
+                editor.drag_points(ed, c.id, shaping.moved(retime.graph_of(c.ramp, c.offset, c.len), ed.points, dx, dy))
+            }
+            if phase == scene.DRAG_END {
+                if off { editor.drag_points(ed, c.id, shaping.without(retime.graph_of(c.ramp, c.offset, c.len), ed.points))  editor.choose_point(ed, c.id, -1) }
+                editor.end_drag(ed)
+            }
+        }
+        double_clicked() callback {
+            if end { return }
+            editor.set_points(ed, c.id, shaping.without(retime.graph_of(c.ramp, c.offset, c.len), [n]))
+            editor.choose_point(ed, c.id, -1)
+        }
+    }
+}

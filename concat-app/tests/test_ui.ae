@@ -8,6 +8,9 @@ import core.curve (Point)
 import core.document
 import core.effects
 import core.model
+import core.retime
+import core.retime (SpeedPoint)
+import core.shaping
 import core.model (Blend, Project, Clip, Media, MediaKind, Content, ShapeKind, LaneSize, MaskShape, MaskMode)
 import core.project_file
 import engine.compose (Fonts)
@@ -132,6 +135,7 @@ shape_at(ed: *Editor, i: int) -> MaskShape { c, _o = editor.one_selected(ed)  re
 
 clip_label(ed: *Editor, lane: int, i: int) -> string { cs = clips(ed, lane)  return "Clip ${model.clip_name(editor.project(ed), cs[i])} ${cs[i].id}" }
 
+curve_of(ed: *Editor) -> SpeedPoint[] { c = clips(ed, 0)[0]  return retime.graph_of(c.ramp, c.offset, c.len) }
 set_to(ed: *Editor, i: int, key: string) -> float { c, _o = editor.one_selected(ed)  return effects.value_of(c.effects[i], key) }
 
 main() {
@@ -738,6 +742,70 @@ main() {
             s = side_of(ed)
             press(s, "2x")
             near(long_(ed, 0, 0), 5.0, 0.01, "half as long")
+        }
+        spec.it("draws a speed that changes, and takes it back to one") callback {
+            ed = with_clip(world())
+            s = side_of(ed)
+            press(s, "Curve")
+            spec.assert_eq(curve_of(ed).len, 2, "level, from end to end")
+            near(long_(ed, 0, 0), 10.0, 0.001, "and nothing has changed")
+            press(s, "Speed shape")
+            press(menu_of(ed), "Menu Montage")
+            spec.assert_true(curve_of(ed).len == 5 && shows(s, "3.00x") && shows(s, "0.50x"), "five, and its extremes")
+            steps = ed.doc.past.len
+            press(s, "Straight")
+            spec.assert_true(!curve_of(ed)[2].eased, "straight")
+            drag_to(s, "Fastest", 900.0, 0.0)
+            near(curve_of(ed)[1].speed, 16.0, 0.001, "as fast as there is")
+            spec.assert_eq(ed.doc.past.len, steps + 2, "a step each")
+            press(s, "Constant")
+            spec.assert_true(!has_touch(s, "Speed graph") && has_touch(s, "2x"), "one speed again")
+        }
+        spec.it("puts speed points down, drags them, chooses several and takes them off") callback {
+            ed = with_clip(world())
+            s = side_of(ed)
+            press(s, "Curve")
+            press(s, "Speed graph")
+            spec.assert_true(curve_of(ed).len == 3 && ed.points.len == 1 && ed.points[0] == 1, "one put down, and chosen")
+            steps = ed.doc.past.len
+            drag_to(s, "Speed point 1", 0.0, -30.0)
+            up = curve_of(ed)[1]
+            spec.assert_true(up.speed > 1.5 && ed.doc.past.len == steps + 1, "faster, in one step")
+            near(up.at, 0.5, 0.01, "where it was")
+            near(long_(ed, 0, 0), 10.0 / model.mean_speed(clips(ed, 0)[0]), 0.01, "and the clip shorter")
+            s.mods = 1
+            press(s, "Speed point 0")
+            s.mods = 0
+            spec.assert_eq(ed.points.len, 2, "another with shift")
+            drag_to(s, "Speed point 0", 0.0, 20.0)
+            spec.assert_true(curve_of(ed)[0].speed < 1.0 && curve_of(ed)[1].speed < up.speed, "both slower")
+            editor.delete_selected(ed)
+            spec.assert_true(curve_of(ed).len == 2 && clips(ed, 0).len == 1, "the point goes, and not the clip")
+            press(s, "Speed graph")
+            drag_to(s, "Speed point 1", 0.0, -900.0)
+            spec.assert_eq(curve_of(ed).len, 2, "dragged off")
+            press(s, "Speed graph")
+            press_double(s, "Speed point 1")
+            spec.assert_eq(curve_of(ed).len, 2, "or pressed twice")
+            press(s, "Speed graph")
+            x, y, _w, h = touch_box(s, "Speed graph")
+            pointer_down(s, x + 40.0, y + h - 5.0)
+            pointer_move(s, x - 20.0, y + 5.0)
+            pointer_up(s, x - 20.0, y + 5.0)
+            spec.assert_true(edits.holds(ed.points, 0) && !edits.holds(ed.points, 2), "those in a box")
+            editor.select_none(ed)
+            spec.assert_true(ed.points.len == 0 && ed.selected.len == 1, "Escape lets the points go first")
+        }
+        spec.it("lets back what a longer clip pushed along, when it is dragged shorter again") callback {
+            ed = with_clip(world())
+            id = clips(ed, 0)[0].id
+            editor.run(ed, "Add clip", |p: *Project| { edits.place_media(p, p.media[0].id, 0, S * 10)  return "" })
+            editor.begin_drag(ed)
+            editor.drag_points(ed, id, shaping.level(0.5))
+            near(at(ed, 0, 1), 20.0, 0.001, "pushed")
+            editor.drag_points(ed, id, shaping.level(1.0))
+            near(at(ed, 0, 1), 10.0, 0.001, "and back")
+            editor.end_drag(ed)
         }
         spec.it("adds an effect, sets it, turns it off and takes it out") callback {
             ed = with_clip(world())

@@ -6,7 +6,7 @@
 // a copy it may do anything to. If the draft then keeps every rule it is the
 // project and the one before it is a step of undo; if not, nothing happened.
 
-exports ( Document, new_document, edit, undo, redo, can_undo, can_redo, undo_label, redo_label, is_dirty, mark_saved, end_gesture, COALESCE_MS )
+exports ( Document, new_document, edit, edit_afresh, undo, redo, can_undo, can_redo, undo_label, redo_label, is_dirty, mark_saved, end_gesture, COALESCE_MS )
 
 import core.model
 import core.model (Project)
@@ -34,14 +34,22 @@ new_document(p: @keep *Project) -> *Document {
 
 // `change` is |draft: *Project| -> string, "" or why it cannot be done. Edits of
 // one `key` close together are one step: the positions of a drag. "" stands alone.
-edit(d: *Document, label: string, key: string, now: long, change: fn) -> string {
-    draft = model.copy_project(d.project)
-    string why = call(change, draft)
-    if why == "" { why = model.check(draft) }
-    if why != "" { heap.free(draft)  return why }
+edit(d: *Document, label: string, key: string, now: long, change: fn) -> string { return _edit(d, label, key, now, false, change) }
+
+// The same, but each edit that joins a step starts from where the step did, and not from
+// the edit before it: for one that says how all of it is to be, and moves what is near.
+edit_afresh(d: *Document, label: string, key: string, now: long, change: fn) -> string { return _edit(d, label, key, now, true, change) }
+
+_edit(d: *Document, label: string, key: string, now: long, afresh: bool, change: fn) -> string {
     n = d.past.len
     joined = false
     if key != "" && n > 0 { joined = d.past[n - 1].key == key && now - d.past[n - 1].at <= COALESCE_MS }
+    from = d.project
+    if joined && afresh { from = d.past[n - 1].before }
+    draft = model.copy_project(from)
+    string why = call(change, draft)
+    if why == "" { why = model.check(draft) }
+    if why != "" { heap.free(draft)  return why }
     if joined {
         d.past[n - 1].at = now
         heap.free(d.project)         // a position passed on the way

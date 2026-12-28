@@ -16,7 +16,7 @@ exports (
     playhead, seek, toggle_play, is_playing, tick, step_frames, to_start, to_end, frame_at, preview,
     lane_height, lane_top, lanes_height, lane_at_y, x_of, t_of, zoom_by, fit, scroll_to, scroll_lanes,
     snap, hold, drag_clip, drag_start_edge, drag_end_edge, split_at_playhead, split_at, delete_selected, duplicate_selected,
-    detach, set_volume, set_fade, set_cut_len, toggle_dissolve, add_transition, cut_for, change, drag_change, run_change, set_speed, add_effect, add_effect_or_layer,
+    set_points, drag_points, press_point, choose_point, choose_points, is_point_chosen, SpeedBox, detach, set_volume, set_fade, set_cut_len, toggle_dissolve, add_transition, cut_for, change, drag_change, run_change, set_speed, add_effect, add_effect_or_layer,
     import_media, add_file, add_to_timeline, drop_media, drop_done, drop_at, add_title, add_shape, add_layer, add_adjustment, remove_media,
     lane_flag, lane_size, add_lane, remove_lane, move_lane, new_timeline, show_timeline, rename_timeline, remove_timeline,
     open_menu, close_menu, ask, ask_colour, ask_number, answer, cancel_ask, pick, new_project, adopt, open_project, open_named, save_project, save_as, title, is_dirty, leave, before_leaving,
@@ -30,6 +30,9 @@ import core.document (Document)
 import core.edits
 import core.effects
 import core.model
+import core.retime
+import core.retime (SpeedPoint)
+import core.shaping
 import core.model (Project, Timeline, Lane, Clip, Media, MediaKind, Content, ShapeKind, LaneSize)
 import core.project_file
 import engine.compose
@@ -83,6 +86,9 @@ const SNAP_PX: float = 8.0
 const MIN_PX: float = 2.0            // to a second
 const MAX_PX: float = 1200.0
 
+// What is being dragged out on the speed graph, in shares of it.
+struct SpeedBox { on: bool  x0: float  y0: float  x1: float  y1: float }
+
 struct Editor {
     doc: *Document
     host: Host
@@ -135,6 +141,9 @@ struct Editor {
     bin_y: float
     inspect_y: float
     inspect_h: float
+    points: int[]        // those chosen on the speed graph
+    points_of: int       // and of which clip
+    speed_box: SpeedBox
     quality: int         // the preview's size: 1 full, 2 half, 4 a quarter
     // The preview as last made
     shown: Picture
@@ -223,7 +232,9 @@ peaks(ed: *Editor, media: int, file: string) -> float[] { return thumbs.peaks_of
 run(ed: *Editor, label: string, edit: fn) -> bool { return _run(ed, label, "", now(ed), edit) }
 
 _run(ed: *Editor, label: string, key: string, at: long, edit: fn) -> bool {
-    why = document.edit(ed.doc, label, key, at, edit)
+    return _ran(ed, document.edit(ed.doc, label, key, at, edit))
+}
+_ran(ed: *Editor, why: string) -> bool {
     ed.notice = why
     if why == "" { forget_gone(ed) }
     changed(ed)
@@ -256,11 +267,16 @@ select(ed: *Editor, id: int, more: bool) {
     if more { for k in ed.selected { if k != id { out.push(k) } } }
     if !more || !had { out.push(id) }
     if !had { ed.inspect_y = 0.0 }
+    int[] no_points = []
+    ed.points = no_points
     ed.selected = out
     changed(ed)
 }
 select_only(ed: *Editor, id: int) { select(ed, id, false) }
-select_none(ed: *Editor) { int[] none_ = []  ed.selected = none_  changed(ed) }
+// The points of a speed curve first, and then the clips.
+select_none(ed: *Editor) {
+    if ed.points.len > 0 { choose_point(ed, 0, -1)  return }
+    int[] none_ = []  ed.selected = none_  changed(ed) }
 
 // The one clip chosen, and true; false with none or several.
 one_selected(ed: *Editor) -> (Clip, bool) {
@@ -526,6 +542,10 @@ split_at_playhead(ed: *Editor) {
 
 // On a magnetic timeline what follows closes the gap.
 delete_selected(ed: *Editor) {
+    if ed.points.len > 0 {
+        c, one = one_selected(ed)
+        if one && c.id == ed.points_of && model.has_ramp(c) { set_points(ed, c.id, shaping.without(retime.graph_of(c.ramp, c.offset, c.len), ed.points))  choose_point(ed, c.id, -1)  return }
+    }
     ids = ed.selected
     if ids.len == 0 { return }
     close = ed.magnetic
@@ -593,7 +613,38 @@ set_fade(ed: *Editor, id: int, out: bool, len: long) {
 set_speed(ed: *Editor, speed: float) {
     if ed.selected.len != 1 { return }
     id = ed.selected[0]
-    _run(ed, "Speed", "Speed", now(ed), |p: *Project| { return edits.set_speed(p, id, speed) })
+    _ran(ed, document.edit_afresh(ed.doc, "Speed", "Speed ${id}", now(ed), |p: *Project| { return edits.set_speed(p, id, speed) }))
+}
+
+// ── A speed that changes ───────────────────────────────────────────────────
+
+// None for one speed.
+set_points(ed: *Editor, id: int, ps: @keep SpeedPoint[]) { run(ed, "Speed curve", |p: *Project| { return edits.set_speed_curve(p, id, ps) }) }
+// From a drag: what a longer clip pushed along comes back when it is shorter again.
+drag_points(ed: *Editor, id: int, ps: @keep SpeedPoint[]) { _ran(ed, document.edit_afresh(ed.doc, "Speed curve", "Speed curve", ed.drag_now, |p: *Project| { return edits.set_speed_curve(p, id, ps) })) }
+
+is_point_chosen(ed: *Editor, id: int, n: int) -> bool { return ed.points_of == id && edits.holds(ed.points, n) }
+// -1 for none.
+choose_point(ed: *Editor, id: int, n: int) { int[] these = []  if n >= 0 { these.push(n) }  ed.points = these  ed.points_of = id  changed(ed) }
+// One pressed is the one chosen, unless it is among several: they are dragged together.
+// With `more` it joins them, or leaves them.
+press_point(ed: *Editor, id: int, n: int, more: bool) {
+    had = is_point_chosen(ed, id, n)
+    if !more { if !had { choose_point(ed, id, n) }  return }
+    int[] these = []
+    if ed.points_of == id { for k in ed.points { if k != n { these.push(k) } } }
+    if !had { these.push(n) }
+    ed.points = these
+    ed.points_of = id
+    changed(ed)
+}
+choose_points(ed: *Editor, id: int, ns: int[], more: bool) {
+    int[] these = []
+    if more && ed.points_of == id { for k in ed.points { these.push(k) } }
+    for n in ns { if !edits.holds(these, n) { these.push(n) } }
+    ed.points = these
+    ed.points_of = id
+    changed(ed)
 }
 
 set_cut_len(ed: *Editor, c: Clip, len: long) { _run(ed, "Transition", "Transition", now(ed), |p: *Project| { return edits.set_cut(p, c.id, c.cut.package, len) }) }
