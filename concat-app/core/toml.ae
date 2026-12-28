@@ -1,0 +1,478 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+//
+// toml.ae: the TOML that effect manifests are written in, read into a std.json tree.
+// Dates, inf and nan are refused: JSON has no way to hold them.
+
+exports ( parse )
+
+import std.json
+import std.strbuilder
+import std.string
+
+// What made a table or an array, which says what may still add to it. One that is not
+// listed was written whole as a value, `{…}` or `[…]`, and nothing may add to it.
+const CLOSED: int = 0
+const IMPLIED: int = 1       // named on the way to another header
+const HEADED: int = 2        // by `[x]` or `[[x]]`
+const DOTTED: int = 3        // by `a.b = 1`
+const LISTED: int = 4        // an array that `[[x]]` adds to
+// Deeper than any manifest, and short of running out of stack.
+const DEEPEST: int = 64
+
+struct Reader { b: byte[]  at: int  line: int  err: string  made: ptr[]  how: int[] }
+
+// The byte `k` on from here; -1 past the end.
+_peek(r: *Reader, k: int) -> int { if r.at + k >= r.b.len { return -1 } return r.b[r.at + k] as int }
+_fail(r: *Reader, what: string) { _fail_at(r, r.line, what) }
+// Only the first thing wrong is kept: what follows from it says less.
+_fail_at(r: *Reader, line: int, what: string) { if r.err == "" { r.err = "line ${line}: ${what}" } }
+
+// A CR ends a line only with its LF.
+_newline(r: *Reader) -> bool {
+    c = _peek(r, 0)
+    if c == 10 { r.at = r.at + 1  r.line = r.line + 1  return true }
+    if c == 13 && _peek(r, 1) == 10 { r.at = r.at + 2  r.line = r.line + 1  return true }
+    return false
+}
+_blanks(r: *Reader) { while _peek(r, 0) == 32 || _peek(r, 0) == 9 { r.at = r.at + 1 } }
+_control(c: int) -> bool { return (c >= 0 && c < 32 && c != 9) || c == 127 }
+
+_comment(r: *Reader) {
+    if _peek(r, 0) != 35 { return }
+    while r.at < r.b.len {
+        c = _peek(r, 0)
+        if c == 10 || (c == 13 && _peek(r, 1) == 10) { return }
+        if _control(c) { _fail(r, "a control character in a comment")  return }
+        r.at = r.at + 1
+    }
+}
+
+// Blank space, comments and line ends, as between the values of an array.
+_gap(r: *Reader) {
+    while r.err == "" {
+        _blanks(r)
+        _comment(r)
+        if !_newline(r) { return }
+    }
+}
+
+_end_of_line(r: *Reader) {
+    _blanks(r)
+    _comment(r)
+    if r.err == "" && r.at < r.b.len && !_newline(r) { _fail(r, "unexpected text after the value or header") }
+}
+
+// ── Strings ────────────────────────────────────────────────────────────────
+
+_hex(c: int) -> int {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    return -1
+}
+
+// What follows a backslash.
+_escape(r: *Reader, out: ptr) {
+    c = _peek(r, 0)
+    r.at = r.at + 1
+    if c == 110 { strbuilder.append_byte(out, 10)  return }
+    if c == 116 { strbuilder.append_byte(out, 9)  return }
+    if c == 114 { strbuilder.append_byte(out, 13)  return }
+    if c == 98 { strbuilder.append_byte(out, 8)  return }
+    if c == 102 { strbuilder.append_byte(out, 12)  return }
+    if c == 34 || c == 92 { strbuilder.append_byte(out, c)  return }
+    if c != 117 && c != 85 { _fail(r, "an unknown escape in a string")  return }
+    digits = 4
+    if c == 85 { digits = 8 }
+    code = 0
+    for (k = 0; k < digits; k++) {
+        d = _hex(_peek(r, 0))
+        if d < 0 { _fail(r, "a \\u or \\U escape is short of hex digits")  return }
+        // Stops growing once out of range, so eight digits cannot wrap round.
+        if code <= 0x10ffff { code = code * 16 + d }
+        r.at = r.at + 1
+    }
+    if code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff) { _fail(r, "an escape that is not a character")  return }
+    strbuilder.append_codepoint(out, code)
+}
+
+// A backslash that ends its line takes the line end and all blank space after it.
+_joined(r: *Reader) -> bool {
+    k = 0
+    while _peek(r, k) == 32 || _peek(r, k) == 9 { k = k + 1 }
+    if !(_peek(r, k) == 10 || (_peek(r, k) == 13 && _peek(r, k + 1) == 10)) { return false }
+    r.at = r.at + k
+    while _newline(r) { _blanks(r) }
+    return true
+}
+
+// The string that starts here, of any of the four kinds.
+_string(r: *Reader) -> string {
+    q = _peek(r, 0)
+    long_ = _peek(r, 1) == q && _peek(r, 2) == q
+    started = r.line
+    if long_ { r.at = r.at + 3  _newline(r) } else { r.at = r.at + 1 }
+    out = strbuilder.new(32)
+    closed = false
+    while r.err == "" && !closed {
+        c = _peek(r, 0)
+        if c < 0 { break }
+        if c == q {
+            if !long_ { r.at = r.at + 1  closed = true  continue }
+            // One or two quotes are text, even right before the closing three.
+            n = 0
+            while _peek(r, n) == q { n = n + 1 }
+            r.at = r.at + n
+            if n >= 3 { n = n - 3  closed = true }
+            if n > 2 { _fail(r, "too many quotes at the end of a string") }
+            for (k = 0; k < n; k++) { strbuilder.append_byte(out, q) }
+            continue
+        }
+        if c == 10 || (c == 13 && _peek(r, 1) == 10) {
+            if !long_ { break }
+            _newline(r)
+            strbuilder.append_byte(out, 10)
+            continue
+        }
+        if c == 92 && q == 34 {
+            r.at = r.at + 1
+            if !(long_ && _joined(r)) { _escape(r, out) }
+            continue
+        }
+        if _control(c) { _fail(r, "a control character in a string")  continue }
+        strbuilder.append_byte(out, c)
+        r.at = r.at + 1
+    }
+    if !closed { _fail_at(r, started, "unterminated string") }
+    s = strbuilder.finish(out)
+    return s
+}
+
+// ── Keys ───────────────────────────────────────────────────────────────────
+
+_bare(c: int) -> bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 45
+}
+
+// One part of a key.
+_word(r: *Reader) -> string {
+    c = _peek(r, 0)
+    if c == 34 || c == 39 {
+        if _peek(r, 1) == c && _peek(r, 2) == c { _fail(r, "a key cannot be a multi-line string")  return "" }
+        return _string(r)
+    }
+    from = r.at
+    while _bare(_peek(r, 0)) { r.at = r.at + 1 }
+    if r.at == from { _fail(r, "expected a key")  return "" }
+    out = strbuilder.new(r.at - from)
+    strbuilder.append_slice(out, r.b[from..r.at])
+    return strbuilder.finish(out)
+}
+
+// A key with its dots taken apart.
+_key(r: *Reader) -> string[] {
+    string[] parts = []
+    while r.err == "" {
+        _blanks(r)
+        parts.push(_word(r))
+        _blanks(r)
+        if _peek(r, 0) != 46 { break }
+        r.at = r.at + 1
+        if parts.len >= DEEPEST { _fail(r, "a key with too many parts") }
+    }
+    return parts
+}
+
+// ── Tables ─────────────────────────────────────────────────────────────────
+
+_how(r: *Reader, v: ptr) -> int {
+    for (i = r.made.len - 1; i >= 0; i--) { if r.made[i] == v { return r.how[i] } }
+    return CLOSED
+}
+_mark(r: *Reader, v: ptr, how: int) {
+    for (i = r.made.len - 1; i >= 0; i--) { if r.made[i] == v { r.how[i] = how  return } }
+    r.made.push(v)
+    r.how.push(how)
+}
+
+_under(t: ptr, k: string) -> ptr { v, _why = json.object_get(t, k)  return v }
+_last(a: ptr) -> ptr { v, _why = json.array_get(a, json.json_array_size(a) - 1)  return v }
+
+_add_table(r: *Reader, t: ptr, k: string, how: int) -> ptr {
+    json.set(t, k, json.obj())
+    v = _under(t, k)
+    _mark(r, v, how)
+    return v
+}
+
+// The table that `[parts]`, or `[[parts]]` when `many`, opens; null when it may not.
+_header(r: *Reader, root: ptr, parts: string[], many: bool) -> ptr {
+    t = root
+    for (i = 0; i < parts.len - 1; i++) {
+        k = parts[i]
+        if json.json_object_has(t, k) == 0 { t = _add_table(r, t, k, IMPLIED)  continue }
+        v = _under(t, k)
+        how = _how(r, v)
+        if how == CLOSED { _fail(r, "'${k}' is already defined, and cannot be added to")  return null }
+        if how == LISTED { t = _last(v) } else { t = v }
+    }
+    k = parts[parts.len - 1]
+    there = json.json_object_has(t, k) == 1
+    v = null
+    if there { v = _under(t, k) }
+    if many {
+        if !there {
+            json.set(t, k, json.arr())
+            v = _under(t, k)
+            _mark(r, v, LISTED)
+        } else if _how(r, v) != LISTED {
+            _fail(r, "'${k}' is already defined, and is not an array of tables")
+            return null
+        }
+        json.push(v, json.obj())
+        one = _last(v)
+        _mark(r, one, HEADED)
+        return one
+    }
+    if !there { return _add_table(r, t, k, HEADED) }
+    if _how(r, v) != IMPLIED { _fail(r, "table '${k}' is defined twice")  return null }
+    _mark(r, v, HEADED)
+    return v
+}
+
+// `key = value` into the table `t`.
+_pair(r: *Reader, t_: ptr, depth: int) {
+    parts = _key(r)
+    if r.err != "" { return }
+    t = t_
+    for (i = 0; i < parts.len - 1; i++) {
+        k = parts[i]
+        if json.json_object_has(t, k) == 0 { t = _add_table(r, t, k, DOTTED)  continue }
+        v = _under(t, k)
+        how = _how(r, v)
+        if how != DOTTED && how != IMPLIED { _fail(r, "'${k}' is already defined, and cannot be added to")  return }
+        _mark(r, v, DOTTED)
+        t = v
+    }
+    k = parts[parts.len - 1]
+    if json.json_object_has(t, k) == 1 { _fail(r, "key '${k}' is defined twice")  return }
+    if _peek(r, 0) != 61 { _fail(r, "expected '=' after a key")  return }
+    r.at = r.at + 1
+    _blanks(r)
+    v = _value(r, depth)
+    if v != null { json.set(t, k, v) }
+}
+
+// ── Values ─────────────────────────────────────────────────────────────────
+
+// The value here, the caller's to keep; null, with why, when there is none.
+_value(r: *Reader, depth: int) -> ptr {
+    if depth >= DEEPEST { _fail(r, "nested too deeply")  return null }
+    c = _peek(r, 0)
+    if c == 34 || c == 39 {
+        s = _string(r)
+        if r.err != "" { return null }
+        return json.str(s)
+    }
+    if c == 91 { return _array(r, depth + 1) }
+    if c == 123 { return _inline(r, depth + 1) }
+    return _scalar(r)
+}
+
+_array(r: *Reader, depth: int) -> ptr {
+    started = r.line
+    r.at = r.at + 1
+    a = json.arr()
+    while r.err == "" {
+        _gap(r)
+        if r.at >= r.b.len { _fail_at(r, started, "unterminated array")  break }
+        if _peek(r, 0) == 93 { r.at = r.at + 1  return a }
+        v = _value(r, depth)
+        if v == null { break }
+        json.push(a, v)
+        _gap(r)
+        if _peek(r, 0) == 44 { r.at = r.at + 1  continue }
+        if r.at >= r.b.len { _fail_at(r, started, "unterminated array") }
+        else if _peek(r, 0) != 93 { _fail(r, "expected ',' or ']' in an array") }
+    }
+    json.free(a)
+    return null
+}
+
+// All on one line, and with no comma after the last.
+_inline(r: *Reader, depth: int) -> ptr {
+    r.at = r.at + 1
+    t = json.obj()
+    // What its dotted keys make stays listed, but out of reach: it is not listed itself.
+    _blanks(r)
+    if _peek(r, 0) == 125 { r.at = r.at + 1  return t }
+    while r.err == "" {
+        _pair(r, t, depth)
+        if r.err != "" { break }
+        _blanks(r)
+        c = _peek(r, 0)
+        if c == 125 { r.at = r.at + 1  return t }
+        if c != 44 { _fail(r, "expected ',' or '}' in an inline table")  break }
+        r.at = r.at + 1
+    }
+    json.free(t)
+    return null
+}
+
+_digit_in(c: int, base: int) -> bool { d = _hex(c)  return d >= 0 && d < base }
+
+// Digits of `base` from `i`, each `_` between two of them, added to `out`; where they
+// end, or -1 when there are none or a `_` is astray.
+_digits(s: byte[], i_: int, base: int, out: ptr) -> int {
+    i = i_
+    if i >= s.len || !_digit_in(s[i] as int, base) { return -1 }
+    while i < s.len {
+        c = s[i] as int
+        if c == 95 {
+            if i + 1 >= s.len || !_digit_in(s[i + 1] as int, base) { return -1 }
+        } else if _digit_in(c, base) { strbuilder.append_byte(out, c) }
+        else { break }
+        i = i + 1
+    }
+    return i
+}
+
+// The whole number that `digits` spell, which must fit in 64 bits.
+_whole(r: *Reader, digits: string, base: int, minus: bool) -> ptr {
+    s = string.bytes(digits)
+    // Gathered below zero, where there is room for one more than above it.
+    long least = -9223372036854775807 - 1
+    long n = 0
+    for (i = 0; i < s.len; i++) {
+        d = _hex(s[i] as int)
+        if n < (least + d) / base { _fail(r, "a whole number too large")  return null }
+        n = n * base - d
+    }
+    if !minus {
+        if n == least { _fail(r, "a whole number too large")  return null }
+        n = 0 - n
+    }
+    return json.from_int(n)
+}
+
+// The number that the word `s` spells.
+_number(r: *Reader, s: byte[], word: string) -> ptr {
+    i = 0
+    minus = false
+    if s[0] as int == 43 || s[0] as int == 45 { minus = s[0] as int == 45  i = 1 }
+    rest = string.substring(word, i, s.len)
+    if rest == "inf" || rest == "nan" { _fail(r, "inf and nan are not supported")  return null }
+    base = 10
+    if i == 0 && s.len > 2 && s[0] as int == 48 {
+        c = s[1] as int
+        if c == 120 { base = 16 }
+        if c == 111 { base = 8 }
+        if c == 98 { base = 2 }
+        if base != 10 { i = 2 }
+    }
+    out = strbuilder.new(s.len + 1)
+    if base == 10 && minus { strbuilder.append_byte(out, 45) }
+    first = i
+    i = _digits(s, i, base, out)
+    ok = i >= 0
+    // A decimal number does not start with a spare 0.
+    if ok && base == 10 && s[first] as int == 48 && i > first + 1 { ok = false }
+    real = false
+    if ok && base == 10 && i < s.len && s[i] as int == 46 {
+        real = true
+        strbuilder.append_byte(out, 46)
+        i = _digits(s, i + 1, 10, out)
+        ok = i >= 0
+    }
+    if ok && base == 10 && i < s.len && (s[i] as int == 101 || s[i] as int == 69) {
+        real = true
+        strbuilder.append_byte(out, 101)
+        i = i + 1
+        if i < s.len && (s[i] as int == 43 || s[i] as int == 45) { strbuilder.append_byte(out, s[i] as int)  i = i + 1 }
+        i = _digits(s, i, 10, out)
+        ok = i >= 0
+    }
+    text = strbuilder.finish(out)
+    if !ok || i != s.len { _fail(r, "expected a value, found '${word}'")  return null }
+    if real {
+        v, why = string.to_float(text)
+        // Past the largest a float holds comes back as infinity.
+        if why != "" || v - v != 0.0 { _fail(r, "a number out of range")  return null }
+        return json.num(v)
+    }
+    if base != 10 { return _whole(r, text, base, false) }
+    if minus { return _whole(r, string.substring(text, 1, string.string_length(text)), 10, true) }
+    return _whole(r, text, 10, false)
+}
+
+_decimal(s: byte[], i: int) -> bool { return i < s.len && _digit_in(s[i] as int, 10) }
+
+// A number, true or false: all that is written without quotes or brackets.
+_scalar(r: *Reader) -> ptr {
+    from = r.at
+    while r.at < r.b.len {
+        c = _peek(r, 0)
+        if c <= 32 || c == 44 || c == 93 || c == 125 || c == 35 { break }
+        r.at = r.at + 1
+    }
+    if r.at == from { _fail(r, "expected a value")  return null }
+    s = r.b[from..r.at]
+    out = strbuilder.new(s.len)
+    strbuilder.append_slice(out, s)
+    word = strbuilder.finish(out)
+    if word == "true" { return json.boolean(1) }
+    if word == "false" { return json.boolean(0) }
+    // `1979-05-27` or `07:32:00`.
+    year = s.len > 4 && _decimal(s, 0) && _decimal(s, 1) && _decimal(s, 2) && _decimal(s, 3) && s[4] as int == 45
+    clock = s.len > 2 && _decimal(s, 0) && _decimal(s, 1) && s[2] as int == 58
+    if year || clock { _fail(r, "dates and times are not supported")  return null }
+    c = s[0] as int
+    if _digit_in(c, 10) || c == 43 || c == 45 || word == "inf" || word == "nan" { return _number(r, s, word) }
+    _fail(r, "expected a value, found '${word}'")
+    return null
+}
+
+// ── The document ───────────────────────────────────────────────────────────
+
+// The document as a tree the caller frees with json.free, and ""; or null and what is
+// wrong, with its line.
+parse(text: string) -> (ptr, string) {
+    r = heap.new(Reader)
+    r.b = string.bytes(text)
+    r.at = 0
+    r.line = 1
+    r.err = ""
+    ptr[] made = []
+    int[] how = []
+    r.made = made
+    r.how = how
+    if _peek(r, 0) == 0xef && _peek(r, 1) == 0xbb && _peek(r, 2) == 0xbf { r.at = 3 }
+    root = json.obj()
+    t = root
+    while r.err == "" {
+        _gap(r)
+        if r.err != "" || r.at >= r.b.len { break }
+        if _peek(r, 0) == 91 {
+            many = _peek(r, 1) == 91
+            r.at = r.at + 1
+            if many { r.at = r.at + 1 }
+            parts = _key(r)
+            if r.err != "" { break }
+            if _peek(r, 0) != 93 || (many && _peek(r, 1) != 93) { _fail(r, "expected ']' to close a table header")  break }
+            r.at = r.at + 1
+            if many { r.at = r.at + 1 }
+            t = _header(r, root, parts, many)
+        } else {
+            _pair(r, t, 0)
+        }
+        if r.err == "" { _end_of_line(r) }
+    }
+    why = r.err
+    heap.free(r)
+    if why != "" {
+        json.free(root)
+        return null, why
+    }
+    return root, ""
+}

@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+//
+// The language that effects are written in, a little at a time: what each piece of it comes to.
+
+import engine.lanes
+import engine.lanes (Field)
+import engine.shader
+import engine.wgsl
+import std.math
+import std.spec
+import std.string
+
+// The first number of the pixel in the middle of three by three: `s` after `body`.
+at_mid(before: string, body: string) -> float {
+    t, why = wgsl.parse("${before}\nfn effect(uv: vec2<f32>) -> vec4<f32> { ${body} return vec4<f32>(s, 0.0, 0.0, 1.0); }")
+    spec.assert_str_eq(why, "", body)
+    p, wrong = shader.compile(t, "effect")
+    spec.assert_str_eq(wrong, "", body)
+    if why != "" || wrong != "" { return 0.0 }
+    file = lanes.lane_file(9, 4)
+    Field[] none_ = []
+    spec.assert_true(shader.draw(p, 3, 3, file, none_, |_g: string, off: int| { return off + 1.0 }), "ends")
+    return (file as f32[])[16] as float
+}
+gives(body: string, want: float) { got = at_mid("", body)  spec.assert_true(math.abs_float(got - want) < 0.0001, "${body} is ${want}, not ${got}") }
+says(text: string, want: string) {
+    t, why = wgsl.parse(text)
+    said = why
+    if why == "" { _p, wrong = shader.compile(t, "effect")  said = wrong }
+    spec.assert_contains(said, want, text)
+}
+whole(body: string) -> string { return "fn effect(uv: vec2<f32>) -> vec4<f32> {\n${body}\n}" }
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "sums") {
+        spec.it("go by rank, by kind, and a number to each of a vector's") callback {
+            gives("let s = 1.0 + 2.0 * 3.0 - 8.0 / 4.0;", 5.0)
+            gives("let s = f32(7 / 2) + f32(-7 % 4) + f32((1 << 4u) | 3) + f32(~0);", 18.0)
+            gives("let s = dot(vec3<f32>(1.0, 2.0, 3.0) * 2.0, vec3(1, 0, 1));", 8.0)
+            gives("let v = uv.xyxy; let s = v.zw.y + v.a;", 1.0)
+            gives("let s = f32(0xffu >> 4u) + f32(4294967295u / 1073741824u);", 18.0)
+        }
+        spec.it("have the language's own functions") callback {
+            gives("let s = mix(1.0, 3.0, 0.25) + clamp(5.0, 0.0, 1.0) + step(0.4, uv.x) + smoothstep(0.0, 1.0, uv.x);", 4.0)
+            gives("let s = round(2.5) + round(3.5) + fract(-0.25) + trunc(-1.5) + sign(-3.0) + ceil(0.1);", 5.75)
+            gives("let s = length(vec2(3.0, 4.0)) + distance(uv, vec2(0.5, 1.5)) + exp2(3.0) + log2(8.0) + pow(2.0, 0.5) * sqrt(2.0);", 19.0)
+            gives("let s = select(1.0, 2.0, uv.x > 0.4) + f32(all(uv == vec2(0.5))) + f32(any(uv > vec2(0.9)));", 3.0)
+            gives("let s = f32(bitcast<u32>(1.0) >> 23u) + cross(vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0)).z;", 128.0)
+        }
+        spec.it("have matrices, by columns") callback {
+            gives("let m = mat2x2<f32>(vec2(1.0, 2.0), vec2(3.0, 4.0)); let v = m * vec2(1.0, 1.0); let w = vec2(1.0, 1.0) * m; let s = v.x * 100.0 + v.y * 10.0 + w.x + m[1].x;", 466.0)
+            gives("let m = mat2x2<f32>(1.0, 2.0, 3.0, 4.0); let s = (m * m)[1].y + transpose(m)[0].y;", 25.0)
+        }
+    }
+    spec.describe(fw, "ways through") {
+        spec.it("are taken by the pixels they are for") callback {
+            gives("var s = 0.0; if (uv.x > 0.9) { s = 1.0; } else if (uv.y > 0.4) { s = 2.0; } else { s = 3.0; }", 2.0)
+            gives("var s = 0.0; switch (i32(uv.x * 4.0)) { case 1, 2: { s = 5.0; if (uv.y < 0.9) { break; } s = 6.0; } case 3 { s = 7.0; } default: { s = 8.0; } }", 5.0)
+        }
+        spec.it("go round, on to the next and out") callback {
+            gives("var s = 0.0; for (var i = 0; i < 10; i++) { if (i == 7) { break; } if (i % 2 == 0) { continue; } s += f32(i); }", 9.0)
+            gives("var s = 0.0; var k = 3; while (k > 0) { k--; for (var j = 0; j < 4; j++) { if (j > k) { break; } s += 1.0; } }", 6.0)
+            gives("var s = 1.0; loop { s *= 2.0; continuing { break if s > 30.0; } }", 32.0)
+            gives("var s = 0.0; for (var i = 0; i < 40; i++) { if (f32(i) > uv.x * 20.0) { break; } s = f32(i); }", 10.0)
+        }
+        spec.it("come back early from a function, each pixel when it does") callback {
+            got = at_mid("fn f(x: f32) -> f32 { if (x > 0.9) { return 1.0; } for (var i = 0; i < 5; i++) { if (f32(i) * 0.2 > x) { return f32(i); } } return 9.0; }", "let s = f(uv.x) + 10.0 * f(1.0) + 100.0 * f(0.85);")
+            spec.assert_true(got == 913.0, "${got}")
+        }
+    }
+    spec.describe(fw, "what holds a value") {
+        spec.it("is as it was when it was taken, whatever is set after") callback {
+            gives("var a = 1.0; let b = a; a = 5.0; let s = b * 10.0 + a;", 15.0)
+            gives("var a = array<f32, 4>(1.0, 2.0, 3.0, 4.0); let i = i32(uv.x * 4.0); a[i] = 9.0; a[0] += 1.0; let s = a[i] + a[0] + a[3];", 15.0)
+            gives("var v = vec3(1.0, 2.0, 3.0); v.y = 7.0; v[2] = 1.0; v *= 2.0; let s = v.x + v.y + v.z;", 18.0)
+        }
+        spec.it("may be a struct, or a number for the whole file") callback {
+            got = at_mid("struct P { a: f32, b: vec2<f32>, c: array<f32, 2> }\nconst N: i32 = 2 + 1;\nconst H = f32(N) * 0.5;\nfn p() -> P { return P(H, vec2(f32(N), 1), array(4.0, 5.0)); }", "var q = p(); q.b.x += 1.0; let s = q.a + q.b.x + q.c[1];")
+            spec.assert_true(got == 10.5, "${got}")
+        }
+        spec.it("may be what the host gives") callback {
+            got = at_mid("struct G { a: f32, b: vec2<f32> }\n@group(1) @binding(0) var<uniform> g: G;", "let s = g.a * 100.0 + g.b.y;")
+            spec.assert_true(got == 103.0, "${got}")
+        }
+    }
+    spec.describe(fw, "what is wrong") {
+        spec.it("is said, with its line") callback {
+            says(whole("let a = 1.0\nreturn vec4(a);"), "line 3: expected `;`")
+            says(whole("return vec4<f32>(b);"), "line 2: there is no `b`")
+            says(whole("let i: i32 = 1.5;\nreturn vec4(0.0);"), "line 2: expected i32")
+            says(whole("let x = 1.0 + vec2(1.0) * vec3(1.0);\nreturn vec4(0.0);"), "`*` of vec2")
+            says(whole("let x = 1.0; x = 2.0;\nreturn vec4(0.0);"), "`x` is not a `var`")
+            says(whole("return vec4<f32>(uv.z);"), "has no `z`")
+            says(whole("return vec4(1.0, 2.0);"), "4 numbers, not 2")
+            says(whole("return f(1.0);"), "there is no `f`")
+            says(whole("return uv;"), "expected vec4<f32>, not vec2<f32>")
+            says(whole("loop { }\nreturn vec4(0.0);"), "no way out")
+            says("fn f(x: f32) -> f32 { return f(x); }\n${whole("return vec4(f(1.0));")}", "calls itself")
+            says("fn effect(x: f32) -> f32 { return x; }", "expected")
+            says("fn nothing() { }", "there is no `fn effect")
+            says("@fragment fn effect() { }", "entry point")
+        }
+        spec.it("may be that it never ends, which is found out by running it") callback {
+            t, _w = wgsl.parse(whole("var i = 0; while (i < 10) { i = 0; }\nreturn vec4(0.0);"))
+            p, wrong = shader.compile(t, "effect")
+            spec.assert_str_eq(wrong, "", "")
+            file = lanes.lane_file(1, 4)
+            Field[] none_ = []
+            spec.assert_false(shader.draw(p, 1, 1, file, none_, |_g: string, _o: int| { return 0.0 }), "given up")
+        }
+    }
+    return spec.run_summary(fw)
+}

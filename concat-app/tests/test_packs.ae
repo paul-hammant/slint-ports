@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+//
+// Effects kept in folders: six of the original's against its own reference values, one drawn
+// on a picture, and what is said of a folder that is wrong.
+
+import core.effect_table (Knob, Sort)
+import core.model (Effect, Param, Track)
+import engine.packs
+import engine.packs (Pack)
+import engine.picture
+import engine.picture (Picture)
+import std.fs
+import std.math
+import std.spec
+import std.string
+
+const DIR: string = "tests/effects"
+
+pieces(s: string, by: string) -> string[] {
+    a = string.split(s, by)
+    string[] out = []
+    for (i = 0; i < string.array_size(a); i++) { out.push(string.copy(string.array_get(a, i))) }
+    string.array_free(a)
+    return out
+}
+num(s: string) -> float { v, _e = string.to_float(s)  return v }
+four(s: string) -> float[] { float[] out = []  for w in pieces(s, " ") { out.push(num(w)) }  return out }
+
+kept(id: string) -> *Pack {
+    text, _e = fs.read("${DIR}/${id}/effect.toml")
+    p, why = packs.read(text, |file: string| { b, _q = fs.read("${DIR}/${id}/${file}")  return b })
+    spec.assert_str_eq(why, "", id)
+    return p
+}
+// At its least, its most or where it starts, with some settings over those.
+at(p: *Pack, from: string, over: string) -> Param[] {
+    Param[] out = []
+    for s in p.settings {
+        v = s.start
+        puck = string.ends_with(s.key, ".x") == 1 || string.ends_with(s.key, ".y") == 1
+        if s.key != "intensity" && !puck { if from == "min" { v = s.lo }  if from == "max" { v = s.hi } }
+        if s.kind != Knob.Curve && string.index_of(" ${over}", " ${s.key}=") < 0 { out.push(Param { key: s.key, value: v }) }
+    }
+    for one in pieces(over, " ") { kv = pieces(one, "=")  if kv.len == 2 { out.push(Param { key: kv[0], value: num(kv[1]) }) } }
+    return out
+}
+
+const TOP: string = "format = 2\n[effect]\nid = \"me.mine\"\nname = \"Mine\"\nkind = \"effect\"\n"
+const DRAWN: string = "[wgsl]\nentry = \"e.wgsl\"\n"
+const SAME: string = "fn effect(uv: vec2<f32>) -> vec4<f32> { return sample(uv); }"
+mine(toml: string, wgsl: string) -> (*Pack, string) { return packs.read(toml, |file: string| { if file == "e.wgsl" { return wgsl } return "" }) }
+refused(toml: string, wgsl: string, want: string) { _p, why = mine(toml, wgsl)  spec.assert_contains(why, want, want) }
+
+fx(ps: Param[]) -> Effect {
+    Param[] own = []
+    for p in ps { own.push(p) }
+    Track[] none_ = []
+    return Effect { id: 1, package: "me.mine", on: true, params: own, tracks: none_, mask: 0 }
+}
+grey(hex: int) -> Picture { p = picture.new_picture(40, 20)  picture.fill(p, hex)  return p }
+colour(p: Picture, x: int, y: int) -> int { c, _a = picture.pixel(p, x, y)  return c }
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "the original's own, by their own shaders") {
+        spec.it("come to what it says they come to") callback {
+            text, err = fs.read("tests/probes.txt")
+            spec.assert_str_eq(err, "", "")
+            tried = 0
+            for id in ["concat.exposure", "concat.chroma-key", "concat.curves", "concat.golden-hour", "concat.page-curl", "concat.halation"] {
+                p = kept(id)
+                for line in pieces(text, "\n") {
+                    if string.starts_with(line, "${id} |") == 0 { continue }
+                    f = pieces(line, " | ")
+                    float[] to = []
+                    progress = 0.0
+                    if f.len > 6 { to = four(f[6])  progress = num(f[7]) }
+                    got = packs.through(p, at(p, f[1], f[2]), 8, four(f[3]), to, progress, 1.0)
+                    want = four(f[4])
+                    spec.assert_eq(got.len, 4, "${line} is drawn")
+                    for (k = 0; k < got.len; k++) {
+                        most = num(f[5]) * math.max_float(math.abs_float(want[k]), 0.01) + 0.00002
+                        spec.assert_true(math.abs_float(got[k] - want[k]) <= most, "${line}: ${got[k]} for ${want[k]}")
+                    }
+                    tried = tried + 1
+                }
+            }
+            spec.assert_true(tried > 25, "${tried} of them")
+        }
+        spec.it("say what they are and what may be set") callback {
+            p = kept("concat.chroma-key")
+            spec.assert_true(p.name == "Chroma Key" && p.sort == Sort.Effect && p.shelf == "Cutout", "")
+            spec.assert_true(p.settings[0].kind == Knob.Colour && p.passes.len > 3, "in passes")
+            spec.assert_true(p.screen == 0x00b140, "its card before a screen")
+            q = kept("concat.golden-hour")
+            spec.assert_true(q.sort == Sort.Filter && q.settings[0].key == "intensity", "how much of it there is comes first")
+            spec.assert_true(kept("concat.page-curl").sort == Sort.Transition, "")
+        }
+    }
+    spec.describe(fw, "one of a person's") {
+        spec.it("is drawn on a picture, by its settings and where it is") callback {
+            p, why = mine("${TOP}${DRAWN}[[param]]\nkey = \"stops\"\nlabel = \"Stops\"\nmin = -4\nmax = 4\n", "struct Params { stops: f32 }\nfn effect(uv: vec2<f32>) -> vec4<f32> { let c = sample(uv); if (uv.x < 0.5) { return c; } return vec4(exposure(c.rgb, params.stops), c.a); }")
+            spec.assert_str_eq(why, "", "read")
+            q = grey(0x404040)
+            packs.treat(p, fx(at(p, "", "stops=2.4")), q, 0.0, 0.0)
+            spec.assert_eq(colour(q, 5, 10), 0x404040, "left alone")
+            spec.assert_eq(colour(q, 30, 10), 0x808080, "2.4 stops is twice the level")
+            q.px[(10 * 40 + 30) * 4 + 3] = 0 as byte
+        }
+        spec.it("may draw in passes, each smaller, and read the pixels beside it") callback {
+            p, why = mine("${TOP}${DRAWN}[[wgsl.pass]]\ntarget = \"small\"\nshrink = [\"if(by < 2, 1, by * 2)\", \"4\"]\n[[param]]\nkey = \"by\"\nlabel = \"By\"\nmin = 0\nmax = 8\ndefault = 4\n", "struct Params { by: f32 }\nfn small(uv: vec2<f32>) -> vec4<f32> { return vec4(vec3(1.0 / small_size().x), 1.0); }\nfn small_size() -> vec2<f32> { return ceil(frame.size / vec2(params.by * 2.0, 4.0)); }\nfn effect(uv: vec2<f32>) -> vec4<f32> { let t = small_texel(); return vec4(vec3(select(0.0, 1.0, abs(t.x - small_at(uv).x) < 0.0001 && abs(t.y - 0.2) < 0.0001)), 1.0); }")
+            spec.assert_str_eq(why, "", "read")
+            q = grey(0)
+            packs.treat(p, fx(at(p, "", "")), q, 0.0, 0.0)
+            spec.assert_eq(colour(q, 20, 10), 0xffffff, "a fifth of a side of 40 by 8, and of 20 by 4")
+        }
+        spec.it("may be a cut, a table, a choice, a point or a colour") callback {
+            cut = string.replace_all(string.replace_all("${TOP}${DRAWN}", "\"effect\"", "\"transition\""), "[wgsl]", "[transition]")
+            p, why = mine(cut, "fn transition(uv: vec2<f32>, progress: f32) -> vec4<f32> { return select(from_at(uv), to_at(uv), uv.x < progress); }")
+            spec.assert_str_eq(why, "", "a wipe")
+            f = packs.across(p, fx(at(p, "", "")), grey(0xff0000), grey(0x0000ff), 0.5, 0.0)
+            spec.assert_true(colour(f, 5, 5) == 0x0000ff && colour(f, 30, 5) == 0xff0000, "half way")
+            k, wrong = mine("${TOP}${DRAWN}[[param]]\nkey = \"how\"\nlabel = \"How\"\ntype = \"enum\"\nvalues = [0, 1]\nlabels = [\"One\", \"Other\"]\nmax = 1\n[[param]]\nkey = \"at\"\nlabel = \"At\"\ntype = \"point\"\n[[param]]\nkey = \"ink\"\nlabel = \"Ink\"\ntype = \"color\"\nmax = 4294967295\ndefault = 4278190335\n",
+                "struct Params { ink: vec4<f32>, at: vec2<f32>, how: f32 }\nfn effect(uv: vec2<f32>) -> vec4<f32> { if (params.how > 0.5 && distance(uv, params.at) < 0.2) { return params.ink; } return vec4(lut(vec3(0.0)), 1.0); }")
+            spec.assert_str_eq(wrong, "", "read")
+            spec.assert_true(k.settings[0].choices == "One|Other" && k.settings[1].key == "at.x" && k.settings[2].key == "at.y", "")
+            q = grey(0x808080)
+            packs.treat(k, fx(at(k, "", "how=1 at.x=0.25")), q, 0.0, 0.0)
+            spec.assert_true(colour(q, 10, 10) == 0xff0000 && colour(q, 30, 10) == 0, "red where it is said to be")
+        }
+        spec.it("that is wrong is refused, and said why") callback {
+            ok = "${TOP}${DRAWN}"
+            _p, why = mine(ok, SAME)
+            spec.assert_str_eq(why, "", "this much is right")
+            refused("format = 2\nformat = 2\n", SAME, "effect.toml, line 2")
+            refused(string.replace_all(ok, "me.mine", "Mine"), SAME, "author.name")
+            refused(string.replace_all(ok, "format = 2", "format = 1"), SAME, "format = 2")
+            refused(string.replace_all(ok, "format = 2", "format = 3"), SAME, "up to 2")
+            refused(string.replace_all(ok, "\"effect\"", "\"audio\""), SAME, "sound")
+            refused(TOP, SAME, "names no shader")
+            refused(string.replace_all(ok, "e.wgsl", "f.wgsl"), SAME, "cannot be read")
+            refused(ok, "fn effect(uv: vec2<f32>) -> vec4<f32> {\n return simple(uv); }", "e.wgsl, line 2: there is no `simple`")
+            refused("${ok}[[param]]\nkey = \"k\"\nlabel = \"K\"\n", SAME, "`Params` has no `k`")
+            refused("${ok}[[param]]\nkey = \"k\"\nlabel = \"K\"\n", "struct Params { k: vec2<f32> }\n${SAME}", "has to be f32")
+            refused("${ok}[[param]]\nkey = \"k\"\nlabel = \"K\"\nmin = 2\nmax = 1\n", "struct Params { k: f32 }\n${SAME}", "starts at")
+            refused("${ok}[[param]]\nkey = \"intensity\"\nlabel = \"K\"\n", SAME, "not a name")
+            refused("${ok}[[wgsl.pass]]\ntarget = \"a\"\n[[wgsl.pass]]\ntarget = \"b\"\n", "fn a(uv: vec2<f32>) -> vec4<f32> { return b_at(uv); }\nfn b(uv: vec2<f32>) -> vec4<f32> { return a_at(uv); }\nfn effect(uv: vec2<f32>) -> vec4<f32> { return b_at(uv); }", "not drawn yet")
+            refused(ok, "fn effect(uv: vec2<f32>) -> vec4<f32> { var i = 0.0; while (i < 1.0) { i *= 1.0; } return vec4(i); }", "on and on")
+            refused("${ok}[card]\nparams = { k = 1 }\n", SAME, "which it has not")
+        }
+    }
+    return spec.run_summary(fw)
+}

@@ -1,0 +1,502 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// packs.ae: an effect as the original keeps one, a folder with an `effect.toml` that says
+// what it is and a shader that draws it, in one go or in several, each into a picture that
+// those after it read. All of it is in light, by floats, whatever the picture came in.
+
+exports ( Pack, read, treat, across, through, MAKERS_OWN )
+
+import core.cube
+import core.cube (Table)
+import core.curve
+import core.effect_table (Setting, Sort, Knob)
+import core.model (Effect, Param)
+import core.toml
+import engine.lanes
+import engine.lanes (Field)
+import engine.light
+import engine.picture
+import engine.picture (Picture)
+import engine.shader
+import engine.shader (Program, Slot)
+import engine.shader_library
+import engine.wgsl
+import engine.wgsl (Tree)
+import std.json
+import std.math
+import std.string
+
+// What starts the name of the original's own, which another's may not.
+const MAKERS_OWN: string = "concat."
+
+
+// One picture on the way: `across` and `down` say how many times smaller it is.
+struct Pass { name: string  prog: *Program  across: *Program  down: *Program }
+
+struct Pack {
+    id: string
+    name: string
+    sort: Sort
+    shelf: string
+    note: string
+    settings: Setting[]
+    slots: Slot[]            // the settings that the shader reads, and where
+    kinds: int[]             // of each: PLAIN and the rest
+    size: int                // of all of them, in numbers
+    passes: Pass[]           // the last is the one that is seen
+    table: *Table
+    deep: ptr                // its numbers, for the shader
+    card: Param[]            // what its card is shown with, over how it starts
+    moment: float
+    progress: float
+    screen: int
+}
+
+const PLAIN: int = 0
+const COLOUR: int = 1
+const POINT: int = 2
+const WHEEL: int = 3
+const CURVE: int = 4
+
+// ── Reading one ────────────────────────────────────────────────────────────
+
+struct Reader { p: *Pack  err: string  names: string[]  shrinks: string[] }
+_no(r: *Reader, why: string) { if r.err == "" { r.err = why } }
+
+_get(o: ptr, k: string) -> ptr { if o == null { return null } v, _e = json.object_get(o, k)  return v }
+_text(o: ptr, k: string, or_: string) -> string {
+    v = _get(o, k)
+    if v == null || json.type(v) != json.JSON_STRING { return or_ }
+    return json.get_string(v) or or_
+}
+_num(o: ptr, k: string, or_: float) -> float {
+    v = _get(o, k)
+    if v == null || json.type(v) != json.JSON_NUMBER { return or_ }
+    return json.get_number(v)
+}
+_length(a: ptr) -> int { if a == null || json.type(a) != json.JSON_ARRAY { return 0 } return json.array_size(a) }
+_item(a: ptr, i: int) -> ptr { v, _e = json.array_get(a, i)  return v }
+_string(v: ptr) -> string { if v == null || json.type(v) != json.JSON_STRING { return "" } return json.get_string(v) or "" }
+
+// Small letters, numbers and `extra`, with a letter or `_` first if it is a `name`.
+_spelt(s: string, extra: int, name: bool) -> bool {
+    n = string.length(s)
+    for (i = 0; i < n; i++) {
+        c = string.char_at(s, i) & 255
+        low = c >= 97 && c <= 122
+        if !low && c != extra && !(c >= 48 && c <= 57) { return false }
+        if i == 0 && name && !low && c != 95 { return false }
+    }
+    return n > 0
+}
+_is_id(s: string) -> bool {
+    dot = string.index_of(s, ".")
+    if dot < 1 { return false }
+    return _spelt(string.substring(s, 0, dot), 45, false) && _spelt(string.substring(s, dot + 1, string.length(s)), 45, false)
+}
+
+_setting(r: *Reader, key: string, label: string, lo: float, hi: float, start: float, step: float, unit: string, kind: Knob, choices: string) {
+    by = step
+    if by <= 0.0 { by = (hi - lo) / 200.0 }
+    r.p.settings.push(Setting { key: key, label: label, lo: lo, hi: hi, start: start, step: by, unit: unit, kind: kind, choices: choices })
+}
+
+const TYPES[] = ["float", "int", "bool", "enum", "color", "point", "wheel", "curve"]
+const WANTS[] = ["f32", "f32", "f32", "f32", "vec4<f32>", "vec2<f32>", "vec3<f32>", "array<vec4<f32>, 8>"]
+const KIND_OF[] = [PLAIN, PLAIN, PLAIN, PLAIN, COLOUR, POINT, WHEEL, CURVE]
+
+_param(r: *Reader, o: ptr, given: Slot[]) {
+    key = _text(o, "key", "")
+    label = _text(o, "label", "")
+    unit = _text(o, "unit", "")
+    what = "`${key}`"
+    if !_spelt(key, 95, true) { _no(r, "the name of a setting, ${what}, is small letters, numbers and `_`") }
+    if key == "index" || key == "intensity" { _no(r, "${what} is not a name that a setting may have") }
+    if string.trim(label) == "" { _no(r, "${what} has no label") }
+    for k in r.p.slots { if k.name == key { _no(r, "${what} is there twice") } }
+    lo = _num(o, "min", 0.0)
+    hi = _num(o, "max", 1.0)
+    start = _num(o, "default", 0.0)
+    step = _num(o, "step", 0.0)
+    if lo > hi || start < lo || start > hi { _no(r, "${what} goes from ${lo} to ${hi} and starts at ${start}") }
+    type = _text(o, "type", "float")
+    k = -1
+    for (i = 0; i < TYPES.len; i++) { if TYPES[i] == type { k = i } }
+    if k < 0 { _no(r, "${what} is of a kind that this does not know, `${type}`")  return }
+    if type == "float" { _setting(r, key, label, lo, hi, start, step, unit, Knob.Number, "") }
+    if type == "int" { if step < 1.0 { step = 1.0 }  _setting(r, key, label, lo, hi, start, step, unit, Knob.Number, "") }
+    if type == "bool" { _setting(r, key, label, 0.0, 1.0, start, 1.0, "", Knob.Switch, "") }
+    if type == "color" { _setting(r, key, label, 0.0, 4294967295.0, start, 1.0, "", Knob.Colour, "") }
+    if type == "point" { _setting(r, "${key}.x", "${label} across", 0.0, 1.0, 0.5, 0.01, "", Knob.Number, "")  _setting(r, "${key}.y", "${label} down", 0.0, 1.0, 0.5, 0.01, "", Knob.Number, "") }
+    if type == "wheel" { _setting(r, "${key}.x", label, -1.0, 1.0, 0.0, 0.01, "", Knob.Wheel, "")  _setting(r, "${key}.y", label, -1.0, 1.0, 0.0, 0.01, "", Knob.Part, "")  _setting(r, "${key}.m", label, lo, hi, start, 0.01, "", Knob.Part, "") }
+    if type == "curve" { _setting(r, key, label, 0.0, 1.0, 0.0, 0.01, "", Knob.Curve, "") }
+    if type == "enum" {
+        vs = _get(o, "values")
+        ls = _get(o, "labels")
+        if _length(vs) == 0 || _length(vs) != _length(ls) { _no(r, "${what} has ${_length(vs)} values and ${_length(ls)} labels") }
+        names = ""
+        for (i = 0; i < _length(vs); i++) {
+            if json.get_number(_item(vs, i)) != i * 1.0 { _no(r, "${what} has values other than 0, 1, 2 and on, which this does not do") }
+            if i > 0 { names = "${names}|" }
+            names = "${names}${_string(_item(ls, i))}"
+        }
+        _setting(r, key, label, 0.0, _length(vs) - 1.0, start, 1.0, "", Knob.Choice, names)
+    }
+    for s in given {
+        if s.name != key { continue }
+        if s.type != WANTS[k] { _no(r, "`Params.${key}` is ${s.type}, and has to be ${WANTS[k]}")  return }
+        r.p.slots.push(s)
+        r.p.kinds.push(KIND_OF[k])
+        return
+    }
+    _no(r, "the shader's `Params` has no `${key}`")
+}
+
+// The host's half and the shader's, as one.
+_whole(body: string, transition: bool, space: int, names: string[]) -> string {
+    out = body
+    if string.index_of(body, "struct Params") < 0 { out = "struct Params { _unused: f32 } ${body}" }
+    if transition { return "${out}\n${shader_library.transition_head()}\n${shader_library.transition_sample()}\n${shader_library.basics()}\n${shader_library.format2_basics()}\n${shader_library.linear_library()}\n" }
+    sample = shader_library.sample_linear()
+    lib = shader_library.linear_library()
+    back = "treated"
+    if space == 1 { sample = shader_library.sample_display()  lib = shader_library.display_library()  back = "vec4<f32>(from_display(treated.rgb), treated.a)" }
+    if space == 2 { sample = shader_library.sample_log()  back = "vec4<f32>(from_log(treated.rgb), treated.a)" }
+    out = "${out}\n${shader_library.effect_head()}\n${sample}\n${shader_library.premultiplied()}\n${shader_library.basics()}\n${shader_library.format2_basics()}\n${lib}\n"
+    for (i = 0; i < names.len - 1; i++) {
+        s = names[i]
+        out = "${out}@group(0) var ${s}_picture: texture_2d<f32>;\nfn ${s}_at(uv: vec2<f32>) -> vec4<f32> { return textureSampleLevel(${s}_picture, source_sampler, uv, 0.0); }\nfn ${s}_texel() -> vec2<f32> { return vec2<f32>(1.0) / vec2<f32>(textureDimensions(${s}_picture)); }\n"
+    }
+    return "${out}fn drawn_whole(uv: vec2<f32>) -> vec4<f32> { let base = textureSampleLevel(source, source_sampler, uv, 0.0); let treated = effect(uv); return held(mix(base, ${back}, clamp(frame.intensity, 0.0, 1.0))); }\n"
+}
+
+// How many times smaller a picture is, by a sum on the settings, written as a shader would
+// have it but for its `if`.
+_shrink(r: *Reader, params: string, sum: string) -> *Program {
+    if sum == "" { return null }
+    lets = ""
+    for (i = 0; i < r.p.slots.len; i++) { if r.p.kinds[i] == PLAIN { lets = "${lets}let ${r.p.slots[i].name} = params.${r.p.slots[i].name}; " } }
+    said = string.replace_all(sum, "if(", "choose(")
+    t, why = wgsl.parse("${params}\nvar<uniform> params: Params;\nfn choose(c: bool, a: f32, b: f32) -> f32 { return select(b, a, c); }\nfn shrink(uv: vec2<f32>) -> vec4<f32> { ${lets}return vec4<f32>(f32(${said}), 0.0, 0.0, 0.0); }")
+    if why != "" { _no(r, "shrink `${sum}`: ${why}")  return null }
+    p, wrong = shader.compile(t, "shrink")
+    if wrong != "" { _no(r, "shrink `${sum}`: ${wrong}")  return null }
+    return p
+}
+// The shader's own words for its settings.
+_params_of(body: string) -> string {
+    at = string.index_of(body, "struct Params")
+    if at < 0 { return "struct Params { _unused: f32 }" }
+    end = string.index_of_from(body, "}", at)
+    if end < 0 { return "" }
+    return string.substring(body, at, end + 1)
+}
+
+// The effect that these are, and "" or why it is none. `load` is |name: string| -> string,
+// a file beside the `toml`, "" when it cannot be read.
+read(text: string, load: fn) -> (*Pack, string) {
+    r = heap.new(Reader)
+    r.err = ""
+    r.p = heap.new(Pack)
+    o, why = toml.parse(text)
+    if why != "" { return r.p, "effect.toml, ${why}" }
+    _read(r, o, load)
+    json.free(o)
+    return r.p, r.err
+}
+
+_read(r: *Reader, o: ptr, load: fn) {
+    p = r.p
+    e = _get(o, "effect")
+    p.id = _text(e, "id", "")
+    p.name = _text(e, "name", "")
+    p.shelf = _text(e, "category", "")
+    p.note = _text(e, "description", "")
+    if p.shelf == "" { p.shelf = "Custom" }
+    format = _num(o, "format", 1.0) as int
+    kind = _text(e, "kind", "")
+    if !_is_id(p.id) { _no(r, "its id is to be `author.name`, small letters, numbers and dashes, not `${p.id}`") }
+    if string.trim(p.name) == "" { _no(r, "it has no name") }
+    if kind == "audio" { _no(r, "it is an effect on sound, which this port does not have") }
+    if format < 2 { _no(r, "it is written for format ${format}, whose pictures are drawn no longer: it needs `format = 2`") }
+    if format > 2 { _no(r, "it is written for format ${format}, and this reads up to 2") }
+    if kind == "effect" { p.sort = Sort.Effect } else if kind == "filter" { p.sort = Sort.Filter } else if kind == "transition" { p.sort = Sort.Transition } else { _no(r, "it is of a kind that this does not draw, `${kind}`") }
+    cut = p.sort == Sort.Transition
+    from = _get(o, "wgsl")
+    if cut { from = _get(o, "transition") }
+    file = _text(from, "entry", "")
+    if file == "" || string.index_of(file, "/") >= 0 { _no(r, "it names no shader beside it") }
+    if r.err != "" { return }
+    string body = call(load, file)
+    if body == "" { _no(r, "its shader, ${file}, cannot be read")  return }
+
+    space = 0
+    if _text(from, "space", "linear") == "display" { space = 1 }
+    if _text(from, "space", "linear") == "log" { space = 2 }
+    ps = _get(from, "pass")
+    if _length(ps) > 8 { _no(r, "it draws in ${_length(ps)} passes before the last, and may in 8") }
+    for (i = 0; i < _length(ps); i++) {
+        s = _text(_item(ps, i), "target", "")
+        if !_spelt(s, 95, true) || s == "effect" || s == "main" { _no(r, "a pass may not be called `${s}`") }
+        for k in r.names { if k == s { _no(r, "the pass `${s}` is there twice") } }
+        r.names.push(s)
+        by = _get(_item(ps, i), "shrink")
+        if _length(by) == 2 { r.shrinks.push(_string(_item(by, 0)))  r.shrinks.push(_string(_item(by, 1))) } else { r.shrinks.push("")  r.shrinks.push("") }
+    }
+    if cut { r.names.push("transition") } else { r.names.push("effect") }
+    if r.err != "" { return }
+
+    whole = _whole(body, cut, space, r.names)
+    t, why = wgsl.parse(whole)
+    if why != "" { _no(r, "${file}, ${why}")  return }
+    given, wrong = shader.layout(t, "Params")
+    if wrong != "" { _no(r, "${file}, ${wrong}")  return }
+    for g in given { p.size = p.size + g.n }
+    if p.sort == Sort.Filter { _setting(r, "intensity", "Intensity", 0.0, 100.0, 100.0, 1.0, "%", Knob.Number, "") }
+    settings = _get(o, "param")
+    for (i = 0; i < _length(settings); i++) { _param(r, _item(settings, i), given) }
+
+    lut = _text(_get(o, "lut"), "file", "")
+    if lut != "" {
+        string rows = call(load, lut)
+        table, bad = cube.parse(rows, lut)
+        if bad != "" { _no(r, "${lut}: ${bad}")  return }
+        p.table = table
+    }
+    p.deep = _deep(p.table)
+    _card(r, _get(o, "card"))
+    if r.err != "" { return }
+    words = _params_of(body)
+    for (i = 0; i < r.names.len; i++) {
+        entry = r.names[i]
+        if entry == "effect" { entry = "drawn_whole" }
+        prog, bad = shader.compile(t, entry)
+        if bad != "" { _no(r, "${file}, ${bad}")  return }
+        one = Pass { name: r.names[i], prog: prog, across: null, down: null }
+        if i < r.names.len - 1 { one.across = _shrink(r, words, r.shrinks[i * 2])  one.down = _shrink(r, words, r.shrinks[i * 2 + 1]) }
+        p.passes.push(one)
+        // Each reads only those before it.
+        for s in prog.pics { for (k = i; k < r.names.len - 1; k++) { if s == "${r.names[k]}_picture" && _reads(prog, s) { _no(r, "the pass `${r.names[i]}` reads `${r.names[k]}`, which is not drawn yet") } } }
+    }
+    if r.err == "" { _try(r) }
+}
+_reads(p: *Program, name: string) -> bool {
+    for (i = 0; i < p.code.len; i += lanes.WORDS) {
+        op = p.code[i]
+        if (op == lanes.Op.Sample as int || op == lanes.Op.Load as int) && p.pics[p.code[i + 4]] == name { return true }
+    }
+    return false
+}
+
+_card(r: *Reader, o: ptr) {
+    p = r.p
+    p.moment = -1.0
+    p.progress = -1.0
+    p.screen = -1
+    if o == null { return }
+    ps = _get(o, "params")
+    for (i = 0; i < json.object_size(ps); i++) {
+        k, v, _e = json.object_entry(ps, i)
+        known = false
+        for s in p.settings { if s.key == k || (s.kind == Knob.Curve && string.starts_with(k, "${s.key}.") == 1) { known = true } }
+        if !known { _no(r, "its card sets `${k}`, which it has not") }
+        p.card.push(Param { key: string.copy(k), value: json.get_number(v) })
+    }
+    p.moment = _num(o, "moment", -1.0)
+    p.progress = _num(o, "progress", -1.0)
+    s = _text(o, "screen", "")
+    if s != "" { hex = string.to_int_radix(string.replace_all(s, "#", ""), 16) or -1  p.screen = hex }
+}
+
+// One small picture, so that a loop that does not end is found out now.
+_try(r: *Reader) {
+    q = picture.new_picture(32, 32)
+    picture.fill(q, 0x808080)
+    Param[] ps = []
+    for s in r.p.settings { if s.kind != Knob.Curve { ps.push(Param { key: s.key, value: s.start }) } }
+    ok = true
+    if r.p.sort == Sort.Transition { ok = _across(r.p, ps, q, q, 0.5, 0.0) != null } else { ok = _treat(r.p, ps, q, 0.0, 0.0) }
+    if !ok { _no(r, "its shader has a loop that goes on and on") }
+}
+
+// ── What a shader is given ─────────────────────────────────────────────────
+
+_value_of(p: *Pack, ps: Param[], key: string) -> float {
+    for v in ps { if v.key == key { return v.value } }
+    for s in p.settings { if s.key == key { return s.start } }
+    return 0.0
+}
+
+// All the settings, as `Params` has them.
+_filled(p: *Pack, ps: Param[]) -> float[] {
+    out = make([]float, p.size + 1)
+    for (i = 0; i < p.slots.len; i++) {
+        s = p.slots[i]
+        kind = p.kinds[i]
+        if kind == PLAIN { out[s.at] = _value_of(p, ps, s.name) }
+        if kind == POINT { out[s.at] = _value_of(p, ps, "${s.name}.x")  out[s.at + 1] = _value_of(p, ps, "${s.name}.y") }
+        if kind == WHEEL { out[s.at] = _value_of(p, ps, "${s.name}.x")  out[s.at + 1] = _value_of(p, ps, "${s.name}.y")  out[s.at + 2] = _value_of(p, ps, "${s.name}.m") }
+        if kind == COLOUR { long v = _value_of(p, ps, s.name) as long  for (k = 0; k < 4; k++) { long part = (v >> (24 - 8 * k)) & 255  out[s.at + k] = part / 255.0 } }
+        if kind == CURVE {
+            b = curve.bend(ps, s.name)
+            for (k = 0; k < b.xs.len; k++) { out[s.at + k * 4] = b.xs[k]  out[s.at + k * 4 + 1] = b.ys[k]  out[s.at + k * 4 + 2] = b.slopes[k]  out[s.at + k * 4 + 3] = b.xs.len * 1.0 }
+        }
+    }
+    return out
+}
+
+extern malloc(n: long) -> ptr
+extern free(p: ptr)
+
+_room(w: int, h: int) -> ptr { long n = w * h  return malloc(n * 16) }
+
+// Its table for the shader, or one that changes nothing.
+_deep(t: *Table) -> ptr {
+    n = 2
+    if t != null { n = t.size }
+    long many = n * n * n * 3
+    p = malloc(many * 4)
+    f = p as f32[]
+    if t != null { for (i = 0; i < t.v.len; i++) { f[i] = t.v[i] / (cube.ONE * 1.0) }  return p }
+    for (i = 0; i < 8; i++) { f[i * 3] = (i & 1) * 1.0  f[i * 3 + 1] = ((i >> 1) & 1) * 1.0  f[i * 3 + 2] = (i >> 2) * 1.0 }
+    return p
+}
+_side(p: *Pack) -> int { if p.table == null { return 2 } return p.table.size }
+
+// How many times smaller, a power of two up to 64.
+_smaller(by: *Program, params: float[]) -> int {
+    if by == null { return 1 }
+    f32[4] out = [0.0, 0.0, 0.0, 0.0]
+    Field[] none_ = []
+    shader.draw(by, 1, 1, out[0..] as ptr, none_, |_g: string, i: int| { return params[i] })
+    n = 1
+    while n < 64 && out[0] >= n * 2.0 { n = n * 2 }
+    return n
+}
+
+// The passes over pictures in light, `one` and for a transition `two`, all `w` by `h`; what
+// comes of the last, to be let go of, or null when it did not end.
+_passes(p: *Pack, ps: Param[], w: int, h: int, one: ptr, two: ptr, frame: @keep float[], progress: float) -> ptr {
+    params = _filled(p, ps)
+    ptr[] made = []
+    int[] ws = []
+    int[] hs = []
+    n = p.passes.len
+    f32[4] nothing = [0.0, 0.0, 0.0, 0.0]
+    bad = false
+    for (i = 0; i < n; i++) {
+        k = p.passes[i]
+        a = _smaller(k.across, params)
+        d = _smaller(k.down, params)
+        pw = (w + a - 1) / a
+        ph = (h + d - 1) / d
+        Field[] fields = []
+        for s in k.prog.pics {
+            f = Field { w: 1, h: 1, deep: 0, px: nothing[0..] as ptr }
+            if s == "source" || s == "from_texture" { f = Field { w: w, h: h, deep: 0, px: one } }
+            if s == "to_texture" { f = Field { w: w, h: h, deep: 0, px: two } }
+            if s == "lut_texture" { f = Field { w: _side(p), h: _side(p), deep: _side(p), px: p.deep } }
+            for (j = 0; j < i; j++) { if s == "${p.passes[j].name}_picture" { f = Field { w: ws[j], h: hs[j], deep: 0, px: made[j] } } }
+            fields.push(f)
+        }
+        to = _room(pw, ph)
+        made.push(to)
+        ws.push(pw)
+        hs.push(ph)
+        pics = k.prog.pics
+        if !shader.draw(k.prog, pw, ph, to, fields, |g: string, off: int| {
+            if g == "params" { return params[off] }
+            if g == "frame" { return frame[off] }
+            if g == "transition" { return progress }
+            for (q = 0; q < pics.len; q++) { if pics[q] == g { if off == 0 { return fields[q].w * 1.0 } if off == 1 { return fields[q].h * 1.0 } return fields[q].deep * 1.0 } }
+            return 0.0
+        }) { bad = true  break }
+    }
+    for (i = 0; i < made.len - 1; i++) { free(made[i]) }
+    if bad { free(made[made.len - 1])  return null }
+    return made[made.len - 1]
+}
+
+// ── A picture of bytes ─────────────────────────────────────────────────────
+
+_lit(p: Picture) -> ptr {
+    to = _room(p.w, p.h)
+    f = to as f32[]
+    px = p.px
+    for (i = 0; i < p.w * p.h * 4; i += 4) {
+        f[i] = light.LIGHT[px[i] as int]
+        f[i + 1] = light.LIGHT[px[i + 1] as int]
+        f[i + 2] = light.LIGHT[px[i + 2] as int]
+        f[i + 3] = (px[i + 3] as int) / 255.0
+    }
+    return to
+}
+_seen(from: ptr, p: Picture) {
+    f = from as f32[]
+    px = p.px
+    for (i = 0; i < p.w * p.h * 4; i += 4) {
+        for (k = 0; k < 3; k++) { px[i + k] = _level(f[i + k]) }
+        a = f[i + 3] as float
+        if !(a > 0.0) { a = 0.0 }
+        if a > 1.0 { a = 1.0 }
+        px[i + 3] = (a * 255.0 + 0.5) as int as byte
+    }
+}
+_level(v: f32) -> byte { if !(v > 0.0) { return 0 as byte } if v >= 1.0 { return 255 as byte } return light.level_of(v as float) as byte }
+
+_treat(p: *Pack, ps: Param[], q: Picture, time: float, into: float) -> bool {
+    from = _lit(q)
+    float[] frame = []
+    for v in [q.w * 1.0, q.h * 1.0, time, _strength(p, ps), into] { frame.push(v) }
+    to = _passes(p, ps, q.w, q.h, from, null, frame, 0.0)
+    free(from)
+    if to == null { return false }
+    _seen(to, q)
+    free(to)
+    return true
+}
+_strength(p: *Pack, ps: Param[]) -> float { if p.sort != Sort.Filter { return 1.0 } return _value_of(p, ps, "intensity") / 100.0 }
+
+_across(p: *Pack, ps: Param[], one: Picture, two: Picture, progress: float, time: float) -> ptr {
+    a = _lit(one)
+    b = _lit(two)
+    float[] frame = []
+    for v in [one.w * 1.0, one.h * 1.0, time, progress] { frame.push(v) }
+    to = _passes(p, ps, one.w, one.h, a, b, frame, progress)
+    free(a)
+    free(b)
+    return to
+}
+
+// The effect on a picture, `time` seconds into the timeline and `into` into its clip.
+treat(p: *Pack, e: Effect, q: Picture, time: float, into: float) { if e.on { _treat(p, e.params, q, time, into) } }
+
+// From one picture to another of its size, `progress` of the way.
+across(p: *Pack, e: Effect, one: Picture, two: Picture, progress: float, time: float) -> Picture {
+    out = picture.new_picture(one.w, one.h)
+    to = _across(p, e.params, one, two, progress, time)
+    if to != null { _seen(to, out)  free(to) }
+    return out
+}
+
+// A colour in light through it, for checking one by what it says of itself: a picture of `n`
+// a side, all of that, and what its middle comes to. `to` is for a transition.
+through(p: *Pack, ps: Param[], n: int, from: float[], to: float[], progress: float, strength: float) -> float[] {
+    a = _room(n, n)
+    b = _room(n, n)
+    x = a as f32[]
+    y = b as f32[]
+    for (i = 0; i < n * n * 4; i++) { x[i] = from[i % 4]  if to.len == 4 { y[i] = to[i % 4] } }
+    float[] frame = []
+    fourth = strength
+    if p.sort == Sort.Transition { fourth = progress }
+    for v in [n * 1.0, n * 1.0, 0.0, fourth, 0.0] { frame.push(v) }
+    float[] out = []
+    z = _passes(p, ps, n, n, a, b, frame, progress)
+    if z != null { r = z as f32[]  for (k = 0; k < 4; k++) { out.push(r[((n / 2) * n + n / 2) * 4 + k] as float) }  free(z) }
+    free(a)
+    free(b)
+    return out
+}

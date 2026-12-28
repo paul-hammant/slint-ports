@@ -1,0 +1,1354 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+//
+// shader.ae: a tree from engine/wgsl.ae made into a program for engine/lanes.ae. Every call
+// is written out where it is made, as the language has no recursion, so that it is one run of
+// sums. A branch is taken by all the lanes, and what it sets only by those it is for: there is
+// a `mask` of them. What is the same for every pixel is worked out once, before the rest.
+
+exports ( Program, compile, draw, layout, Slot )
+
+import engine.lanes
+import engine.lanes (Op, Field, WORDS, LANES)
+import engine.wgsl
+import engine.wgsl (Tree, Node, Fn, Kind)
+import std.math
+import std.string
+
+// ── Types ──────────────────────────────────────────────────────────────────
+
+// Those of one number are at these places in the list of them. LOOSE is a whole number
+// written with no type, and LOOSER one with a point: they are whatever is wanted of them.
+const NONE: int = 0
+const F32: int = 1
+const I32: int = 2
+const U32: int = 3
+const BOOL: int = 4
+const LOOSE: int = 5
+const LOOSER: int = 6
+const VEC: int = 7
+const MAT: int = 8
+const ARR: int = 9
+const STRUCT: int = 10
+const FLAT: int = 11         // a picture
+const DEEP: int = 12         // a table
+const OTHER: int = 13
+
+// `n` of `sub`; a struct's are `n` Params at `from` of the tree's kids. `size` is in numbers.
+struct Type { k: int  n: int  sub: int  size: int  from: int  name: string }
+
+// A value: its registers are `n` of the pool from `at`. A picture's `at` is which it is.
+struct Val { type: int  at: int  n: int }
+// Somewhere to put one: `at` is where the pool has the places in the pool that its registers
+// are at; and, when which of `count` it is depends on a register `by`, how far apart they are.
+struct Spot { type: int  at: int  n: int  by: int  count: int  stride: int }
+struct Name { s: string  v: Val  sets: bool }
+// A number that the host gives: the `off`th of that global.
+struct Given { global: string  off: int  reg: int }
+
+struct Maker {
+    t: *Tree
+    err: string
+    line: int
+    types: Type[]
+    pool: int[]
+    // Of each register: whether it is the same for all, and known already, and as what.
+    even: bool[]
+    known: bool[]
+    num: float[]
+    bits: int[]
+    vars: bool[]
+    knowns: int[]
+    code: int[]
+    first: int[]             // what is the same for all
+    names: Name[]
+    floor: int               // where this function's names begin
+    consts: Val[]
+    done: bool[]
+    given: Given[]
+    globals: Name[]
+    pics: string[]
+    deep: int
+    // Who is still in it: `base` when the branch began, less those that have left since.
+    mask: int                // -1 for all
+    base: int
+    live: int[]
+    back: int                // of this function, the lanes that have not returned; -1 when none can early
+    gives: Val
+    out_of: int              // of this loop or switch, those that have not broken out
+    on: int                  // of this loop's round, those that have not gone on to the next
+}
+
+_bad(c: *Maker, why: string) -> Val {
+    if c.err == "" { c.err = "line ${c.line}: ${why}" }
+    return _one(c, F32, _figure(c, 0.0, 0))
+}
+
+_add_type(c: *Maker, k: int, n: int, sub: int, size: int, from: int, name: string) -> int {
+    for (i = 0; i < c.types.len; i++) { if c.types[i].k == k && c.types[i].n == n && c.types[i].sub == sub && c.types[i].name == name { return i } }
+    c.types.push(Type { k: k, n: n, sub: sub, size: size, from: from, name: name })
+    return c.types.len - 1
+}
+_vec(c: *Maker, n: int, sub: int) -> int { if n == 1 { return sub } return _add_type(c, VEC, n, sub, n, 0, "") }
+_kind(c: *Maker, type: int) -> int { return c.types[type].k }
+_size(c: *Maker, type: int) -> int { return c.types[type].size }
+_is_loose(s: int) -> bool { return s == LOOSE || s == LOOSER }
+_is_float(s: int) -> bool { return s == F32 || s == LOOSER }
+// What a vector's numbers are, or the number itself.
+_elem(c: *Maker, type: int) -> int { if _kind(c, type) == VEC { return c.types[type].sub } return type }
+_plain(c: *Maker, type: int) -> bool { k = _kind(c, type)  return k >= F32 && k <= VEC }
+
+_said(c: *Maker, type: int) -> string {
+    ty = c.types[type]
+    if ty.k == VEC { return "vec${ty.n}<${_said(c, ty.sub)}>" }
+    if ty.k == MAT { return "mat${ty.n}x${c.types[ty.sub].n}<f32>" }
+    if ty.k == ARR { return "array<${_said(c, ty.sub)}, ${ty.n}>" }
+    return ty.name
+}
+
+_letter(s: string, i: int) -> int { return string.char_at(s, i) & 255 }
+
+_type_of(c: *Maker, node: int) -> int {
+    nd = c.t.nodes[node]
+    s = nd.s
+    c.line = nd.line
+    for (i = F32; i <= BOOL; i++) { if c.types[i].name == s { return i } }
+    n = string.length(s)
+    if string.starts_with(s, "vec") == 1 && n >= 4 {
+        many = _letter(s, 3) - 48
+        if many < 2 || many > 4 { _bad(c, "there is no `${s}`")  return F32 }
+        sub = F32
+        if n == 5 { if _letter(s, 4) == 105 { sub = I32 }  if _letter(s, 4) == 117 { sub = U32 } } else if nd.kind == Kind.Type && nd.n > 0 { sub = _type_of(c, c.t.kids[nd.from]) } else { sub = LOOSER }
+        return _vec(c, many, sub)
+    }
+    if string.starts_with(s, "mat") == 1 && n >= 6 {
+        cols = _letter(s, 3) - 48
+        rows = _letter(s, 5) - 48
+        return _add_type(c, MAT, cols, _vec(c, rows, F32), cols * rows, 0, "")
+    }
+    if s == "array" {
+        if nd.n < 1 || nd.a < 0 { _bad(c, "an array says what it is of and how many")  return F32 }
+        sub = _type_of(c, c.t.kids[nd.from])
+        many = _whole(c, nd.a)
+        if many < 1 || many > 4096 { _bad(c, "an array of ${many}")  return F32 }
+        return _add_type(c, ARR, many, sub, many * _size(c, sub), 0, "")
+    }
+    if s == "texture_2d" { return FLAT }
+    if s == "texture_3d" { return DEEP }
+    for k in c.t.structs {
+        if k.name == s {
+            for (i = 0; i < c.types.len; i++) { if c.types[i].k == STRUCT && c.types[i].name == s { return i } }
+            size = 0
+            for (i = 0; i < k.n; i++) { size = size + _size(c, _type_of(c, c.t.nodes[c.t.kids[k.from + i]].a)) }
+            return _add_type(c, STRUCT, k.n, 0, size, k.from, s)
+        }
+    }
+    if s == "sampler" { return OTHER }
+    _bad(c, "there is no type `${s}`")
+    return F32
+}
+// A whole number that is known now.
+_whole(c: *Maker, node: int) -> int {
+    v = _value(c, node)
+    r = _reg(c, v, 0)
+    if v.n != 1 || !c.known[r] { _bad(c, "this has to be a number that is known")  return 1 }
+    return c.num[r] as int
+}
+
+// ── Registers ──────────────────────────────────────────────────────────────
+
+_new(c: *Maker, even: bool, var_: bool) -> int {
+    c.even.push(even)
+    c.known.push(false)
+    c.num.push(0.0)
+    c.bits.push(0)
+    c.vars.push(var_)
+    return c.even.len - 1
+}
+_figure(c: *Maker, num: float, bits: int) -> int {
+    for k in c.knowns { if c.bits[k] == bits && c.num[k] == num { return k } }
+    r = _new(c, true, false)
+    c.known[r] = true
+    c.num[r] = num
+    c.bits[r] = bits
+    c.knowns.push(r)
+    return r
+}
+_real(c: *Maker, v: float) -> int { return _figure(c, v, lanes.bits_of(v)) }
+_int(c: *Maker, v: int) -> int { return _figure(c, v * 1.0, v) }
+_yes(c: *Maker) -> int { return _int(c, 1) }
+
+_one(c: *Maker, type: int, reg: int) -> Val { c.pool.push(reg)  return Val { type: type, at: c.pool.len - 1, n: 1 } }
+_reg(c: *Maker, v: Val, i: int) -> int { if i >= v.n { return c.pool[v.at] } return c.pool[v.at + i] }
+// The same for each of a vector's when it is one number.
+_each(c: *Maker, v: Val, i: int) -> int { if v.n == 1 { return c.pool[v.at] } return _reg(c, v, i) }
+_pooled(c: *Maker, type: int, regs: int[]) -> Val {
+    at = c.pool.len
+    for r in regs { c.pool.push(r) }
+    return Val { type: type, at: at, n: regs.len }
+}
+
+_write(c: *Maker, first: bool, op: Op, d: int, x: int, y: int, z: int, e: int, f: int, g: int) {
+    if first { for w in [op as int, d, x, y, z, e, f, g] { c.first.push(w) } } else { for w in [op as int, d, x, y, z, e, f, g] { c.code.push(w) } }
+}
+// Up to three registers, -1 for none, made into a new one.
+_op(c: *Maker, op: Op, x: int, y: int, z: int) -> int {
+    even = c.even[x]
+    if y >= 0 && !c.even[y] { even = false }
+    if z >= 0 && !c.even[z] { even = false }
+    d = _new(c, even, false)
+    if y < 0 { y = 0 }
+    if z < 0 { z = 0 }
+    _write(c, even, op, d, x, y, z, 0, 0, 0)
+    return d
+}
+_and(c: *Maker, a: int, b: int) -> int { if a < 0 { return b } if b < 0 || a == b { return a } return _op(c, Op.And, a, b, -1) }
+
+// Into a variable, for the lanes that are here.
+_store(c: *Maker, var_: int, from: int) {
+    if c.mask < 0 { _write(c, false, Op.Move, var_, from, 0, 0, 0, 0, 0) } else { _write(c, false, Op.Pick, var_, c.mask, from, var_, 0, 0, 0) }
+}
+_variable(c: *Maker, from: int) -> int {
+    r = _new(c, false, true)
+    _write(c, false, Op.Move, r, from, 0, 0, 0, 0, 0)
+    return r
+}
+// As it is now, whatever its variables come to be.
+_kept(c: *Maker, v: Val) -> Val {
+    any = false
+    for (i = 0; i < v.n; i++) { if c.vars[_reg(c, v, i)] { any = true } }
+    if !any || _kind(c, v.type) >= FLAT { return v }
+    int[] out = []
+    for (i = 0; i < v.n; i++) { r = _reg(c, v, i)  if c.vars[r] { out.push(_op(c, Op.Move, r, -1, -1)) } else { out.push(r) } }
+    return _pooled(c, v.type, out)
+}
+
+// ── One kind of number to another ──────────────────────────────────────────
+
+_cast(c: *Maker, r: int, from: int, to: int) -> int {
+    if from == to { return r }
+    if c.known[r] && from != BOOL && (_is_loose(from) || to == F32) {
+        v = c.num[r]
+        if to == F32 || to == LOOSER { return _real(c, v) }
+        if to == BOOL { if v != 0.0 { return _int(c, 1) } return _int(c, 0) }
+        long k = v as long
+        return _figure(c, v, k as int)
+    }
+    if (from == LOOSER && to == F32) || (from == F32 && to == LOOSER) { return r }
+    if from == BOOL { if to == F32 { return _op(c, Op.Pick, r, _real(c, 1.0), _real(c, 0.0)) } return r }
+    if to == BOOL { if from == F32 { return _op(c, Op.FNe, r, _real(c, 0.0), -1) } return _op(c, Op.INe, r, _int(c, 0), -1) }
+    if from == F32 { if to == U32 { return _op(c, Op.FToU, r, -1, -1) } return _op(c, Op.FToI, r, -1, -1) }
+    if to == F32 { if from == U32 { return _op(c, Op.UToF, r, -1, -1) } return _op(c, Op.IToF, r, -1, -1) }
+    return r
+}
+_cast_all(c: *Maker, v: Val, to: int) -> Val {
+    from = _elem(c, v.type)
+    if from == to { return v }
+    int[] out = []
+    for (i = 0; i < v.n; i++) { out.push(_cast(c, _reg(c, v, i), from, to)) }
+    return _pooled(c, _vec(c, v.n, to), out)
+}
+// As that type, which only a number of no type of its own can be made into without a word.
+_as(c: *Maker, v: Val, type: int) -> Val {
+    if v.type == type { return v }
+    if _plain(c, v.type) && _plain(c, type) && v.n == _size(c, type) {
+        from = _elem(c, v.type)
+        to = _elem(c, type)
+        if from == to { return v }
+        if (from == LOOSE && to != BOOL) || (from == LOOSER && to == F32) { return _cast_all(c, v, to) }
+    }
+    return _bad(c, "expected ${_said(c, type)}, not ${_said(c, v.type)}")
+}
+// With a type of its own.
+_firm(c: *Maker, v: Val) -> Val {
+    if !_plain(c, v.type) { return v }
+    s = _elem(c, v.type)
+    if s == LOOSE { return _cast_all(c, v, I32) }
+    if s == LOOSER { return _cast_all(c, v, F32) }
+    return v
+}
+// What both are to be, and -1 when they cannot be one thing.
+_common(a: int, b: int) -> int {
+    if a == b { return a }
+    if a == LOOSE && b != BOOL { return b }
+    if b == LOOSE && a != BOOL { return a }
+    if a == LOOSER && b == F32 { return b }
+    if b == LOOSER && a == F32 { return a }
+    return -1
+}
+
+// ── Sums ───────────────────────────────────────────────────────────────────
+
+// One each of f32's, i32's and u32's; `Skip` where there is none.
+struct Sum { s: string  f: Op  i: Op  u: Op }
+const SUMS[] = [
+    Sum { s: "+", f: Op.FAdd, i: Op.IAdd, u: Op.IAdd }, Sum { s: "-", f: Op.FSub, i: Op.ISub, u: Op.ISub }, Sum { s: "*", f: Op.FMul, i: Op.IMul, u: Op.IMul },
+    Sum { s: "/", f: Op.FDiv, i: Op.IDiv, u: Op.UDiv }, Sum { s: "%", f: Op.FMod, i: Op.IMod, u: Op.UMod }, Sum { s: "&", f: Op.Skip, i: Op.And, u: Op.And },
+    Sum { s: "|", f: Op.Skip, i: Op.Or, u: Op.Or }, Sum { s: "^", f: Op.Skip, i: Op.Xor, u: Op.Xor }, Sum { s: "<<", f: Op.Skip, i: Op.Left, u: Op.Left },
+    Sum { s: ">>", f: Op.Skip, i: Op.IRight, u: Op.URight }, Sum { s: "min", f: Op.FMin, i: Op.IMin, u: Op.UMin }, Sum { s: "max", f: Op.FMax, i: Op.IMax, u: Op.UMax },
+    Sum { s: "<", f: Op.FLt, i: Op.ILt, u: Op.ULt }, Sum { s: "<=", f: Op.FLe, i: Op.ILe, u: Op.ULe }, Sum { s: "==", f: Op.FEq, i: Op.IEq, u: Op.IEq },
+    Sum { s: "!=", f: Op.FNe, i: Op.INe, u: Op.INe }
+]
+const COMPARES: int = 12     // from here on the answer is a truth
+
+_sum(c: *Maker, s: string, a: int, b: int, kind: int) -> int {
+    if c.known[a] && c.known[b] && kind != BOOL {
+        x = c.num[a]
+        y = c.num[b]
+        v = 0.0
+        ok = true
+        if s == "+" { v = x + y } else if s == "-" { v = x - y } else if s == "*" { v = x * y } else if s == "/" && y != 0.0 { v = x / y  if !_is_float(kind) { if v < 0.0 { v = math.ceil(v) } else { v = math.floor(v) } } } else { ok = false }
+        if ok && _is_float(kind) { return _real(c, v) }
+        if ok && math.abs_float(v) < 2000000000.0 { return _int(c, v as int) }
+    }
+    for k in SUMS {
+        if k.s == s {
+            op = k.i
+            if _is_float(kind) { op = k.f }
+            if kind == U32 { op = k.u }
+            if op == Op.Skip || (kind == BOOL && op != Op.And && op != Op.Or && op != Op.IEq && op != Op.INe) { _bad(c, "`${s}` is not for ${c.types[kind].name}")  return a }
+            return _op(c, op, a, b, -1)
+        }
+    }
+    _bad(c, "there is no `${s}`")
+    return a
+}
+
+_binary(c: *Maker, s: string, x_: Val, y_: Val) -> Val {
+    x = x_
+    y = y_
+    if s == ">" || s == ">=" { t = "<"  if s == ">=" { t = "<=" }  return _binary(c, t, y, x) }
+    if _kind(c, x.type) == MAT || _kind(c, y.type) == MAT { return _matrix(c, s, x, y) }
+    if !_plain(c, x.type) || !_plain(c, y.type) { return _bad(c, "`${s}` is for numbers, not ${_said(c, x.type)} and ${_said(c, y.type)}") }
+    if x.n != y.n && x.n != 1 && y.n != 1 { return _bad(c, "`${s}` of ${_said(c, x.type)} and ${_said(c, y.type)}") }
+    from = _elem(c, x.type)
+    if s == "<<" || s == ">>" {
+        if from == LOOSE { x = _cast_all(c, x, I32)  from = I32 }
+        y = _cast_all(c, y, U32)
+    } else {
+        both = _common(from, _elem(c, y.type))
+        if both < 0 { return _bad(c, "`${s}` of ${_said(c, x.type)} and ${_said(c, y.type)}") }
+        x = _cast_all(c, x, both)
+        y = _cast_all(c, y, both)
+        from = both
+    }
+    n = x.n
+    if y.n > n { n = y.n }
+    int[] out = []
+    for (i = 0; i < n; i++) { out.push(_sum(c, s, _each(c, x, i), _each(c, y, i), from)) }
+    gives = from
+    for (i = COMPARES; i < SUMS.len; i++) { if SUMS[i].s == s { gives = BOOL } }
+    return _pooled(c, _vec(c, n, gives), out)
+}
+
+_dot(c: *Maker, a: int[], b: int[], kind: int) -> int {
+    r = _sum(c, "*", a[0], b[0], kind)
+    for (i = 1; i < a.len; i++) { r = _sum(c, "+", r, _sum(c, "*", a[i], b[i], kind), kind) }
+    return r
+}
+_part(c: *Maker, v: Val, from: int, n: int, stride: int) -> int[] {
+    int[] out = []
+    for (i = 0; i < n; i++) { out.push(_reg(c, v, from + i * stride)) }
+    return out
+}
+// A matrix is its columns, one after another.
+_matrix(c: *Maker, s: string, x: Val, y: Val) -> Val {
+    a = c.types[x.type]
+    b = c.types[y.type]
+    int[] out = []
+    if x.type == y.type && (s == "+" || s == "-") {
+        for (i = 0; i < x.n; i++) { out.push(_sum(c, s, _reg(c, x, i), _reg(c, y, i), F32)) }
+        return _pooled(c, x.type, out)
+    }
+    if s != "*" { return _bad(c, "`${s}` of ${_said(c, x.type)} and ${_said(c, y.type)}") }
+    if a.k == MAT && y.n == 1 { k = _reg(c, _as(c, y, F32), 0)  for (i = 0; i < x.n; i++) { out.push(_sum(c, "*", _reg(c, x, i), k, F32)) }  return _pooled(c, x.type, out) }
+    if b.k == MAT && x.n == 1 { return _matrix(c, s, y, x) }
+    if a.k == MAT && b.k == VEC && b.n == a.n {
+        rows = _size(c, a.sub)
+        v = _as(c, y, _vec(c, b.n, F32))
+        for (r = 0; r < rows; r++) { out.push(_dot(c, _part(c, x, r, a.n, rows), _part(c, v, 0, a.n, 1), F32)) }
+        return _pooled(c, _vec(c, rows, F32), out)
+    }
+    if b.k == MAT && a.k == VEC && a.n == _size(c, b.sub) {
+        v = _as(c, x, _vec(c, a.n, F32))
+        for (k = 0; k < b.n; k++) { out.push(_dot(c, _part(c, v, 0, a.n, 1), _part(c, y, k * a.n, a.n, 1), F32)) }
+        return _pooled(c, _vec(c, b.n, F32), out)
+    }
+    if a.k == MAT && b.k == MAT && a.n == _size(c, b.sub) {
+        rows = _size(c, a.sub)
+        for (k = 0; k < b.n; k++) { for (r = 0; r < rows; r++) { out.push(_dot(c, _part(c, x, r, a.n, rows), _part(c, y, k * a.n, a.n, 1), F32)) } }
+        return _pooled(c, _add_type(c, MAT, b.n, a.sub, b.n * rows, 0, ""), out)
+    }
+    return _bad(c, "`*` of ${_said(c, x.type)} and ${_said(c, y.type)}")
+}
+
+// ── Values ─────────────────────────────────────────────────────────────────
+
+_look(c: *Maker, s: string) -> (Name, bool) {
+    for (i = c.names.len - 1; i >= c.floor; i--) { if c.names[i].s == s { return c.names[i], true } }
+    for (i = 0; i < c.t.consts.len; i++) { if c.t.consts[i].name == s { return Name { s: s, v: _const(c, i), sets: false }, true } }
+    for g in c.globals { if g.s == s { return g, true } }
+    return Name { s: s, v: Val { type: NONE, at: 0, n: 0 }, sets: false }, false
+}
+_const(c: *Maker, i: int) -> Val {
+    if c.done[i] { return c.consts[i] }
+    c.deep = c.deep + 1
+    if c.deep > 60 { return _bad(c, "`${c.t.consts[i].name}` is made of itself") }
+    floor = c.floor
+    c.floor = c.names.len
+    v = _value(c, c.t.consts[i].init)
+    if c.t.consts[i].type >= 0 { v = _as(c, v, _type_of(c, c.t.consts[i].type)) }
+    c.floor = floor
+    c.deep = c.deep - 1
+    c.consts[i] = v
+    c.done[i] = true
+    return v
+}
+
+_value(c: *Maker, node: int) -> Val {
+    nd = c.t.nodes[node]
+    c.line = nd.line
+    if c.err != "" { return _bad(c, "") }
+    if nd.kind == Kind.Num {
+        if nd.a == 1 { return _one(c, LOOSER, _real(c, nd.v)) }
+        if nd.a == 4 { return _one(c, F32, _real(c, nd.v)) }
+        long k = nd.v as long
+        type = LOOSE
+        if nd.a == 2 { type = I32 }
+        if nd.a == 3 { type = U32 }
+        return _one(c, type, _figure(c, nd.v, k as int))
+    }
+    if nd.kind == Kind.Bool { return _one(c, BOOL, _int(c, nd.a)) }
+    if nd.kind == Kind.Name {
+        n, found = _look(c, nd.s)
+        if !found { return _bad(c, "there is no `${nd.s}`") }
+        return n.v
+    }
+    if nd.kind == Kind.Bin {
+        x = _value(c, nd.a)
+        y = _value(c, nd.b)
+        c.line = nd.line
+        if nd.s == "&&" { return _binary(c, "&", x, y) }
+        if nd.s == "||" { return _binary(c, "|", x, y) }
+        return _binary(c, nd.s, x, y)
+    }
+    if nd.kind == Kind.Un {
+        x = _value(c, nd.a)
+        s = _elem(c, x.type)
+        if nd.s == "!" { if s != BOOL { return _bad(c, "`!` is for a truth") } return _map(c, x, Op.IsNot) }
+        if nd.s == "~" { return _map(c, x, Op.Not) }
+        if c.known[_reg(c, x, 0)] && x.n == 1 { v = -c.num[_reg(c, x, 0)]  if _is_float(s) { return _one(c, s, _real(c, v)) } return _one(c, s, _int(c, v as int)) }
+        if _is_float(s) { return _map(c, x, Op.FNeg) }
+        return _map(c, x, Op.INeg)
+    }
+    if nd.kind == Kind.Member { return _member(c, _value(c, nd.a), nd.s) }
+    if nd.kind == Kind.Index { return _index(c, _value(c, nd.a), _value(c, nd.b)) }
+    if nd.kind == Kind.Call { return _call(c, node) }
+    return _bad(c, "expected a value")
+}
+_map(c: *Maker, x: Val, op: Op) -> Val {
+    int[] out = []
+    for (i = 0; i < x.n; i++) { out.push(_op(c, op, _reg(c, x, i), -1, -1)) }
+    return _pooled(c, x.type, out)
+}
+
+// Which of a vector's each letter is; empty for no such thing.
+_swizzle(s: string, n: int) -> int[] {
+    int[] out = []
+    int[] none_ = []
+    for (i = 0; i < string.length(s); i++) {
+        k = -1
+        for (j = 0; j < 4; j++) { if _letter(s, i) == _letter("xyzw", j) || _letter(s, i) == _letter("rgba", j) { k = j } }
+        if k < 0 || k >= n || i > 3 { return none_ }
+        out.push(k)
+    }
+    return out
+}
+// Where in a struct that is, and its type; -1 for no such thing.
+_field(c: *Maker, type: int, s: string) -> (int, int) {
+    ty = c.types[type]
+    at = 0
+    for (i = 0; i < ty.n; i++) {
+        p = c.t.nodes[c.t.kids[ty.from + i]]
+        k = _type_of(c, p.a)
+        if p.s == s { return at, k }
+        at = at + _size(c, k)
+    }
+    return -1, NONE
+}
+_member(c: *Maker, v: Val, s: string) -> Val {
+    k = _kind(c, v.type)
+    if k == STRUCT {
+        at, type = _field(c, v.type, s)
+        if at < 0 { return _bad(c, "`${_said(c, v.type)}` has no `${s}`") }
+        return Val { type: type, at: v.at + at, n: _size(c, type) }
+    }
+    if k == VEC {
+        which = _swizzle(s, v.n)
+        if which.len == 0 { return _bad(c, "${_said(c, v.type)} has no `${s}`") }
+        int[] out = []
+        for w in which { out.push(_reg(c, v, w)) }
+        return _pooled(c, _vec(c, which.len, _elem(c, v.type)), out)
+    }
+    return _bad(c, "${_said(c, v.type)} has no `${s}`")
+}
+// What one of several is, and how many there are; NONE for what has none.
+_inside(c: *Maker, type: int) -> (int, int) {
+    ty = c.types[type]
+    if ty.k == VEC || ty.k == MAT || ty.k == ARR { return ty.sub, ty.n }
+    return NONE, 0
+}
+_index(c: *Maker, v: Val, i: Val) -> Val {
+    sub, many = _inside(c, v.type)
+    kind = _elem(c, i.type)
+    if sub == NONE || i.n != 1 || (kind != I32 && kind != U32 && kind != LOOSE) { return _bad(c, "${_said(c, v.type)} by ${_said(c, i.type)}") }
+    size = _size(c, sub)
+    r = _reg(c, i, 0)
+    if c.known[r] {
+        k = c.num[r] as int
+        if k < 0 || k >= many { return _bad(c, "${k} of ${_said(c, v.type)}") }
+        return Val { type: sub, at: v.at + k * size, n: size }
+    }
+    even = c.even[r]
+    for (k = 0; k < v.n; k++) { if !c.even[_reg(c, v, k)] { even = false } }
+    int[] out = []
+    for (k = 0; k < size; k++) {
+        d = _new(c, even, false)
+        _write(c, even, Op.Element, d, r, v.at + k, many, size, 0, 0)
+        out.push(d)
+    }
+    return _pooled(c, sub, out)
+}
+
+// ── Calls ──────────────────────────────────────────────────────────────────
+
+_call(c: *Maker, node: int) -> Val {
+    nd = c.t.nodes[node]
+    s = nd.s
+    Val[] args = []
+    for (i = 0; i < nd.n; i++) { args.push(_value(c, c.t.kids[nd.from + i])) }
+    c.line = nd.line
+    if c.err != "" { return _bad(c, "") }
+    for f in c.t.fns { if f.name == s && nd.a < 0 { return _inline(c, f, args) } }
+    if s == "bitcast" && nd.a >= 0 && args.len == 1 {
+        x = _firm(c, args[0])
+        to = _type_of(c, c.t.kids[c.t.nodes[nd.a].from])
+        return Val { type: to, at: x.at, n: x.n }
+    }
+    type = -1
+    if nd.a >= 0 { if s == "array" && c.t.nodes[nd.a].a < 0 { return _bad(c, "an array says how many it is of") }  type = _type_of(c, nd.a) } else if _names_a_type(c, s) { type = _type_of(c, node) }
+    if s == "array" && type < 0 && args.len > 0 {
+        a = _firm(c, args[0])
+        type = _add_type(c, ARR, args.len, a.type, args.len * a.n, 0, "")
+    }
+    c.line = nd.line
+    if type >= 0 { return _made(c, type, args, s) }
+    return _built_in(c, s, args)
+}
+_names_a_type(c: *Maker, s: string) -> bool {
+    for (i = F32; i <= BOOL; i++) { if c.types[i].name == s { return true } }
+    if (string.starts_with(s, "vec") == 1 || string.starts_with(s, "mat") == 1) && wgsl.is_word_of_type(string.substring(s, 0, _least(string.length(s), _head(s)))) { return true }
+    for k in c.t.structs { if k.name == s { return true } }
+    return false
+}
+_least(a: int, b: int) -> int { if a < b { return a } return b }
+_head(s: string) -> int { if string.starts_with(s, "vec") == 1 { return 4 } return 6 }
+
+_made(c: *Maker, type: int, args: Val[], s: string) -> Val {
+    ty = c.types[type]
+    int[] out = []
+    if ty.k == STRUCT || ty.k == ARR {
+        if args.len == 0 { for (i = 0; i < ty.size; i++) { out.push(_int(c, 0)) }  return _pooled(c, type, out) }
+        if args.len != ty.n { return _bad(c, "`${s}` is made of ${ty.n}, not ${args.len}") }
+        for (i = 0; i < ty.n; i++) {
+            part = ty.sub
+            if ty.k == STRUCT { part = _type_of(c, c.t.nodes[c.t.kids[ty.from + i]].a) }
+            v = _as(c, args[i], part)
+            for (k = 0; k < v.n; k++) { out.push(_reg(c, v, k)) }
+        }
+        return _pooled(c, type, out)
+    }
+    to = _elem(c, type)
+    if ty.k == MAT { to = F32 }
+    if _is_loose(to) {
+        // As its parts are.
+        to = LOOSE
+        for a in args { to = _common(to, _elem(c, a.type))  if to < 0 { return _bad(c, "`${s}` of numbers that are not alike") } }
+        type = _vec(c, ty.n, to)
+    }
+    if args.len == 0 { for (i = 0; i < ty.size; i++) { out.push(_cast(c, _figure(c, 0.0, 0), LOOSE, to)) }  return _pooled(c, type, out) }
+    for a in args {
+        from = _elem(c, a.type)
+        if !_plain(c, a.type) && _kind(c, a.type) != MAT { return _bad(c, "`${s}` of ${_said(c, a.type)}") }
+        if _kind(c, a.type) == MAT { from = F32 }
+        for (k = 0; k < a.n; k++) { out.push(_cast(c, _reg(c, a, k), from, to)) }
+    }
+    if out.len == 1 && ty.size > 1 && ty.k == VEC { k = out[0]  for (i = 1; i < ty.size; i++) { out.push(k) } }
+    if out.len != ty.size { return _bad(c, "`${s}` is made of ${ty.size} numbers, not ${out.len}") }
+    return _pooled(c, type, out)
+}
+
+struct Shape1 { s: string  op: Op }
+const FLOATS[] = [
+    Shape1 { s: "floor", op: Op.FFloor }, Shape1 { s: "ceil", op: Op.FCeil }, Shape1 { s: "round", op: Op.FRound }, Shape1 { s: "trunc", op: Op.FTrunc }, Shape1 { s: "fract", op: Op.FFract },
+    Shape1 { s: "sqrt", op: Op.FSqrt }, Shape1 { s: "exp", op: Op.FExp }, Shape1 { s: "log", op: Op.FLog }, Shape1 { s: "sin", op: Op.FSin }, Shape1 { s: "cos", op: Op.FCos },
+    Shape1 { s: "tan", op: Op.FTan }, Shape1 { s: "asin", op: Op.FAsin }, Shape1 { s: "acos", op: Op.FAcos }, Shape1 { s: "atan", op: Op.FAtan }, Shape1 { s: "sinh", op: Op.FSinh },
+    Shape1 { s: "cosh", op: Op.FCosh }, Shape1 { s: "tanh", op: Op.FTanh }
+]
+const LN2: float = 0.6931471805599453
+
+_reals(c: *Maker, v: Val) -> Val { return _as(c, _firm_float(c, v), _vec(c, v.n, F32)) }
+_firm_float(c: *Maker, v: Val) -> Val { if _is_loose(_elem(c, v.type)) { return _cast_all(c, v, F32) } return v }
+_by(c: *Maker, v: Val, k: float) -> Val { return _binary(c, "*", v, _one(c, F32, _real(c, k))) }
+_less(c: *Maker, k: float, v: Val) -> Val { return _binary(c, "-", _one(c, F32, _real(c, k)), v) }
+_length(c: *Maker, v: Val) -> Val {
+    if v.n == 1 { return _map(c, v, Op.FAbs) }
+    p = _part(c, v, 0, v.n, 1)
+    return _one(c, F32, _op(c, Op.FSqrt, _dot(c, p, p, F32), -1, -1))
+}
+_clamped(c: *Maker, v: Val, lo: Val, hi: Val) -> Val { return _binary(c, "min", _binary(c, "max", v, lo), hi) }
+_known(c: *Maker, v: float) -> Val { return _one(c, F32, _real(c, v)) }
+
+_built_in(c: *Maker, s: string, a: Val[]) -> Val {
+    n = a.len
+    if n == 0 { return _bad(c, "there is no `${s}()`") }
+    x = a[0]
+    if _kind(c, x.type) >= FLAT { return _picture(c, s, a) }
+    if _kind(c, x.type) == MAT {
+        if s != "transpose" { return _bad(c, "`${s}` of ${_said(c, x.type)}") }
+        ty = c.types[x.type]
+        rows = _size(c, ty.sub)
+        int[] out = []
+        for (r = 0; r < rows; r++) { for (k = 0; k < ty.n; k++) { out.push(_reg(c, x, k * rows + r)) } }
+        return _pooled(c, _add_type(c, MAT, rows, _vec(c, ty.n, F32), x.n, 0, ""), out)
+    }
+    if !_plain(c, x.type) { return _bad(c, "`${s}` of ${_said(c, x.type)}") }
+    if n == 1 {
+        kind = _elem(c, x.type)
+        if s == "all" || s == "any" {
+            r = _reg(c, x, 0)
+            for (i = 1; i < x.n; i++) { if s == "all" { r = _op(c, Op.And, r, _reg(c, x, i), -1) } else { r = _op(c, Op.Or, r, _reg(c, x, i), -1) } }
+            return _one(c, BOOL, r)
+        }
+        if s == "abs" || s == "sign" {
+            if kind == U32 { return x }
+            if kind == I32 || kind == LOOSE { v = _firm(c, x)  if s == "abs" { return _map(c, v, Op.IAbs) } return _map(c, v, Op.ISign) }
+            v = _reals(c, x)
+            if s == "abs" { return _map(c, v, Op.FAbs) }
+            return _map(c, v, Op.FSign)
+        }
+        v = _reals(c, x)
+        if c.err != "" { return v }
+        for f in FLOATS { if f.s == s { return _map(c, v, f.op) } }
+        if s == "exp2" { return _map(c, _by(c, v, LN2), Op.FExp) }
+        if s == "log2" { return _by(c, _map(c, v, Op.FLog), 1.0 / LN2) }
+        if s == "inverseSqrt" { return _binary(c, "/", _known(c, 1.0), _map(c, v, Op.FSqrt)) }
+        if s == "radians" { return _by(c, v, 0.017453292519943295) }
+        if s == "degrees" { return _by(c, v, 57.29577951308232) }
+        if s == "saturate" { return _clamped(c, v, _known(c, 0.0), _known(c, 1.0)) }
+        if s == "length" { return _length(c, v) }
+        if s == "normalize" { return _binary(c, "/", v, _length(c, v)) }
+        return _bad(c, "there is no `${s}` of one")
+    }
+    y = a[1]
+    if !_plain(c, y.type) { return _bad(c, "`${s}` of ${_said(c, y.type)}") }
+    if n == 2 {
+        if s == "min" || s == "max" { return _binary(c, s, x, y) }
+        if s == "dot" {
+            kind = _common(_elem(c, x.type), _elem(c, y.type))
+            if x.n != y.n || kind < 0 { return _bad(c, "`dot` of ${_said(c, x.type)} and ${_said(c, y.type)}") }
+            p = _cast_all(c, x, kind)
+            q = _cast_all(c, y, kind)
+            return _one(c, kind, _dot(c, _part(c, p, 0, p.n, 1), _part(c, q, 0, q.n, 1), kind))
+        }
+        p = _reals(c, x)
+        q = _reals(c, y)
+        if p.n != q.n { return _bad(c, "`${s}` of ${_said(c, x.type)} and ${_said(c, y.type)}") }
+        if s == "distance" { return _length(c, _binary(c, "-", p, q)) }
+        if s == "step" { return _cast_all(c, _binary(c, "<=", p, q), F32) }
+        if s == "reflect" { return _binary(c, "-", p, _binary(c, "*", q, _by(c, _built_in(c, "dot", [q, p]), 2.0))) }
+        if s == "cross" && p.n == 3 {
+            int[] out = []
+            for (i = 0; i < 3; i++) {
+                j = (i + 1) % 3
+                k = (i + 2) % 3
+                out.push(_sum(c, "-", _sum(c, "*", _reg(c, p, j), _reg(c, q, k), F32), _sum(c, "*", _reg(c, p, k), _reg(c, q, j), F32), F32))
+            }
+            return _pooled(c, p.type, out)
+        }
+        op = Op.Skip
+        if s == "pow" { op = Op.FPow }
+        if s == "atan2" { op = Op.FAtan2 }
+        if op != Op.Skip {
+            int[] out = []
+            for (i = 0; i < p.n; i++) { out.push(_op(c, op, _reg(c, p, i), _reg(c, q, i), -1)) }
+            return _pooled(c, p.type, out)
+        }
+        return _bad(c, "there is no `${s}` of two")
+    }
+    z = a[2]
+    if n == 3 && _plain(c, z.type) {
+        if s == "clamp" { return _clamped(c, x, y, z) }
+        if s == "select" {
+            kind = _common(_elem(c, x.type), _elem(c, y.type))
+            if x.n != y.n || (z.n != 1 && z.n != x.n) || _elem(c, z.type) != BOOL || kind < 0 { return _bad(c, "`select` of ${_said(c, x.type)}, ${_said(c, y.type)} and ${_said(c, z.type)}") }
+            p = _firm(c, _cast_all(c, x, kind))
+            q = _firm(c, _cast_all(c, y, kind))
+            int[] out = []
+            for (i = 0; i < p.n; i++) { out.push(_op(c, Op.Pick, _each(c, z, i), _reg(c, q, i), _reg(c, p, i))) }
+            return _pooled(c, p.type, out)
+        }
+        p = _reals(c, x)
+        q = _reals(c, y)
+        w = _reals(c, z)
+        if s == "mix" { return _binary(c, "+", _binary(c, "*", p, _less(c, 1.0, w)), _binary(c, "*", q, w)) }
+        if s == "fma" { return _binary(c, "+", _binary(c, "*", p, q), w) }
+        if s == "smoothstep" {
+            t = _clamped(c, _binary(c, "/", _binary(c, "-", w, p), _binary(c, "-", q, p)), _known(c, 0.0), _known(c, 1.0))
+            return _binary(c, "*", _binary(c, "*", t, t), _less(c, 3.0, _by(c, t, 2.0)))
+        }
+    }
+    return _bad(c, "there is no `${s}` of ${n}")
+}
+
+_picture(c: *Maker, s: string, a: Val[]) -> Val {
+    p = a[0]
+    deep = _kind(c, p.type) == DEEP
+    int[] out = []
+    if s == "textureDimensions" {
+        sides = 2
+        if deep { sides = 3 }
+        for (i = 0; i < sides; i++) { r = _new(c, true, false)  c.given.push(Given { global: c.pics[p.at], off: i, reg: r })  out.push(r) }
+        return _pooled(c, _vec(c, sides, U32), out)
+    }
+    at = 2
+    if s == "textureLoad" { at = 1 } else if s != "textureSample" && s != "textureSampleLevel" { return _bad(c, "there is no `${s}`") }
+    if a.len <= at || _kind(c, p.type) == OTHER { return _bad(c, "`${s}` of a picture says where") }
+    where = a[at]
+    if s == "textureLoad" {
+        if deep || where.n != 2 { return _bad(c, "`textureLoad` is of a flat picture") }
+        where = _cast_all(c, where, I32)
+    } else { where = _reals(c, where) }
+    even = true
+    for (i = 0; i < where.n; i++) { if !c.even[_reg(c, where, i)] { even = false } }
+    for (i = 0; i < 4; i++) { out.push(_new(c, even, false)) }
+    if deep {
+        if where.n != 3 { return _bad(c, "a table is by three numbers") }
+        out[3] = _real(c, 1.0)
+        _write(c, even, Op.Table, out[0], _reg(c, where, 0), _reg(c, where, 1), _reg(c, where, 2), out[1], out[2], p.at)
+    } else {
+        if where.n != 2 { return _bad(c, "a picture is by two numbers") }
+        op = Op.Sample
+        if s == "textureLoad" { op = Op.Load }
+        _write(c, even, op, out[0], _reg(c, where, 0), _reg(c, where, 1), p.at, out[1], out[2], out[3])
+    }
+    return _pooled(c, _vec(c, 4, F32), out)
+}
+
+// How many ways out a statement has: by `return`, or out of the loop it is in.
+_leaves(c: *Maker, node: int) -> bool {
+    if node < 0 { return false }
+    nd = c.t.nodes[node]
+    if nd.kind == Kind.Return || nd.kind == Kind.Break || nd.kind == Kind.Next || nd.kind == Kind.BreakIf { return true }
+    if nd.kind == Kind.Block || nd.kind == Kind.Switch || nd.kind == Kind.For { for (i = 0; i < nd.n; i++) { if _leaves(c, c.t.kids[nd.from + i]) { return true } } }
+    if nd.kind == Kind.If { return _leaves(c, nd.b) || _leaves(c, nd.c) }
+    if nd.kind == Kind.Case { return _leaves(c, nd.a) }
+    if nd.kind == Kind.Loop { return _leaves(c, nd.a) || _leaves(c, nd.b) }
+    if nd.kind == Kind.While { return _leaves(c, nd.b) }
+    return false
+}
+_returns(c: *Maker, node: int) -> int {
+    if node < 0 { return 0 }
+    nd = c.t.nodes[node]
+    if nd.kind == Kind.Return { return 1 }
+    n = 0
+    if nd.kind == Kind.Block || nd.kind == Kind.Switch || nd.kind == Kind.For { for (i = 0; i < nd.n; i++) { n = n + _returns(c, c.t.kids[nd.from + i]) } }
+    if nd.kind == Kind.If { n = _returns(c, nd.b) + _returns(c, nd.c) }
+    if nd.kind == Kind.Case { n = _returns(c, nd.a) }
+    if nd.kind == Kind.Loop { n = _returns(c, nd.a) + _returns(c, nd.b) }
+    if nd.kind == Kind.While { n = _returns(c, nd.b) }
+    return n
+}
+
+_inline(c: *Maker, f: Fn, args: Val[]) -> Val {
+    if args.len != f.n { return _bad(c, "`${f.name}` takes ${f.n}, not ${args.len}") }
+    c.deep = c.deep + 1
+    if c.deep > 60 { return _bad(c, "`${f.name}` calls itself") }
+    line = c.line
+    from = c.names.len
+    for (i = 0; i < f.n; i++) {
+        p = c.t.nodes[c.t.kids[f.from + i]]
+        type = _type_of(c, p.a)
+        c.line = line
+        c.names.push(Name { s: p.s, v: _kept(c, _as(c, args[i], type)), sets: false })
+    }
+    // What this one does must not be seen by whoever called it.
+    floor = c.floor
+    mask = c.mask
+    base = c.base
+    back = c.back
+    out_of = c.out_of
+    on = c.on
+    gives = c.gives
+    int[] live = []
+    for k in c.live { live.push(k) }
+    int[] none_ = []
+    c.live = none_
+    c.floor = from
+    c.base = mask
+    c.out_of = -1
+    c.on = -1
+    body = c.t.nodes[f.body]
+    last = -1
+    if body.n > 0 { last = c.t.kids[body.from + body.n - 1] }
+    early = _returns(c, f.body)
+    if last >= 0 && c.t.nodes[last].kind == Kind.Return { early = early - 1 }
+    v = Val { type: NONE, at: 0, n: 0 }
+    c.back = -1
+    if early > 0 {
+        c.back = _variable(c, _yes(c))
+        c.live.push(c.back)
+        c.gives = v
+        if f.gives >= 0 {
+            type = _type_of(c, f.gives)
+            int[] regs = []
+            for (i = 0; i < _size(c, type); i++) { regs.push(_variable(c, _int(c, 0))) }
+            c.gives = _pooled(c, type, regs)
+        }
+        _statement(c, f.body)
+        v = c.gives
+    } else {
+        for (i = 0; i < body.n - 1; i++) { _statement(c, c.t.kids[body.from + i]) }
+        if last >= 0 && c.t.nodes[last].kind == Kind.Return {
+            if c.t.nodes[last].a >= 0 && f.gives >= 0 { v = _kept(c, _as(c, _value(c, c.t.nodes[last].a), _type_of(c, f.gives))) }
+        } else if last >= 0 { _statement(c, last) }
+    }
+    if f.gives >= 0 && v.n == 0 { c.line = f.line  _bad(c, "`${f.name}` ends with nothing to give") }
+    c.floor = floor
+    c.mask = mask
+    c.base = base
+    c.back = back
+    c.out_of = out_of
+    c.on = on
+    c.gives = gives
+    c.live = live
+    _forget(c, from)
+    c.deep = c.deep - 1
+    c.line = line
+    return v
+}
+_forget(c: *Maker, from: int) {
+    if c.names.len == from { return }
+    Name[] out = []
+    for (i = 0; i < from; i++) { out.push(c.names[i]) }
+    c.names = out
+}
+
+// ── Statements ─────────────────────────────────────────────────────────────
+
+_remask(c: *Maker) {
+    m = c.base
+    for k in c.live { m = _and(c, m, k) }
+    // A variable is not a mask: it may change while the mask is in use.
+    if m >= 0 && c.vars[m] { m = _op(c, Op.Move, m, -1, -1) }
+    c.mask = m
+}
+// On past the next statements when no lane is here for them; for `_land` to say how far.
+_skip(c: *Maker) -> int {
+    if c.mask < 0 { return -1 }
+    _write(c, false, Op.Skip, 0, c.mask, 0, 0, 0, 0, 0)
+    return c.code.len - WORDS
+}
+_land(c: *Maker, at: int) { if at >= 0 { c.code[at + 3] = c.code.len } }
+// The lanes that are here leave `who`.
+_leave(c: *Maker, who: int) {
+    if c.mask < 0 { _write(c, false, Op.Move, who, _int(c, 0), 0, 0, 0, 0, 0) } else { _write(c, false, Op.And, who, who, _op(c, Op.IsNot, c.mask, -1, -1), 0, 0, 0, 0) }
+    _remask(c)
+}
+
+_truth(c: *Maker, node: int) -> int {
+    v = _value(c, node)
+    if v.type != BOOL { _bad(c, "expected a truth, not ${_said(c, v.type)}") }
+    return _reg(c, v, 0)
+}
+
+_statement(c: *Maker, node: int) {
+    if node < 0 || c.err != "" { return }
+    nd = c.t.nodes[node]
+    c.line = nd.line
+    if nd.kind == Kind.Block {
+        from = c.names.len
+        for (i = 0; i < nd.n; i++) { _statement(c, c.t.kids[nd.from + i]) }
+        _forget(c, from)
+        return
+    }
+    if nd.kind == Kind.Let {
+        v = _value(c, nd.b)
+        if nd.a >= 0 { v = _as(c, v, _type_of(c, nd.a)) }
+        c.names.push(Name { s: nd.s, v: _kept(c, _firm(c, v)), sets: false })
+        return
+    }
+    if nd.kind == Kind.Var {
+        v = Val { type: NONE, at: 0, n: 0 }
+        type = -1
+        if nd.a >= 0 { type = _type_of(c, nd.a) }
+        if nd.b >= 0 { v = _firm(c, _value(c, nd.b))  if type >= 0 { v = _as(c, v, type) }  type = v.type }
+        if type < 0 || _kind(c, type) >= FLAT { _bad(c, "`${nd.s}` has no type")  return }
+        int[] regs = []
+        for (i = 0; i < _size(c, type); i++) { if nd.b >= 0 { regs.push(_variable(c, _reg(c, v, i))) } else { regs.push(_variable(c, _int(c, 0))) } }
+        c.names.push(Name { s: nd.s, v: _pooled(c, type, regs), sets: true })
+        return
+    }
+    if nd.kind == Kind.Set {
+        v = _value(c, nd.b)
+        if nd.s != "" { v = _binary(c, nd.s, _value(c, nd.a), v) }
+        c.line = nd.line
+        to = _spot(c, nd.a)
+        if c.err != "" { return }
+        v = _kept(c, _as(c, v, to.type))
+        mask = c.mask
+        for (j = 0; j < to.count; j++) {
+            if to.by >= 0 { c.mask = _and(c, mask, _op(c, Op.IEq, to.by, _int(c, j), -1)) }
+            for (i = 0; i < to.n; i++) { _store(c, c.pool[c.pool[to.at + i] + j * to.stride], _reg(c, v, i)) }
+        }
+        c.mask = mask
+        return
+    }
+    if nd.kind == Kind.Do { _value(c, nd.a)  return }
+    if nd.kind == Kind.Return {
+        if nd.a >= 0 && c.gives.n > 0 { v = _as(c, _value(c, nd.a), c.gives.type)  for (i = 0; i < c.gives.n; i++) { _store(c, _reg(c, c.gives, i), _reg(c, v, i)) } }
+        if c.back >= 0 { _leave(c, c.back) }
+        return
+    }
+    if nd.kind == Kind.If {
+        when_ = _truth(c, nd.a)
+        was = c.mask
+        base = c.base
+        _branch(c, _and(c, was, when_), nd.b)
+        if nd.c >= 0 { _branch(c, _and(c, was, _op(c, Op.IsNot, when_, -1, -1)), nd.c) }
+        c.base = base
+        c.mask = was
+        if _leaves(c, node) { _remask(c) }
+        return
+    }
+    if nd.kind == Kind.Break { if c.out_of < 0 { _bad(c, "a `break` that is in nothing") } else { _leave(c, c.out_of) }  return }
+    if nd.kind == Kind.BreakIf {
+        was = c.mask
+        c.mask = _and(c, was, _truth(c, nd.a))
+        if c.out_of >= 0 { _leave(c, c.out_of) }
+        return
+    }
+    if nd.kind == Kind.Next { if c.on < 0 { _bad(c, "a `continue` that is in no loop") } else { _leave(c, c.on) }  return }
+    if nd.kind == Kind.Switch { _switched(c, nd)  return }
+    if nd.kind == Kind.For {
+        from = c.names.len
+        _statement(c, nd.a)
+        _round(c, node, nd.b, c.t.kids[nd.from], nd.c)
+        _forget(c, from)
+        return
+    }
+    if nd.kind == Kind.While { _round(c, node, nd.a, nd.b, -1)  return }
+    if nd.kind == Kind.Loop {
+        if !_leaves(c, nd.a) && !_leaves(c, nd.b) { _bad(c, "a loop with no way out of it")  return }
+        _round(c, node, -1, nd.a, nd.b)
+        return
+    }
+    _bad(c, "expected a statement")
+}
+
+_branch(c: *Maker, mask: int, body: int) {
+    c.base = mask
+    c.mask = mask
+    if mask >= 0 && c.vars[mask] { _remask(c) }
+    at = _skip(c)
+    _statement(c, body)
+    _land(c, at)
+}
+
+// A loop of any kind: `until` is true while it goes on, -1 for always, and `step` is done
+// after `body` each time.
+_round(c: *Maker, node: int, until: int, body: int, step: int) {
+    was = c.mask
+    base = c.base
+    out_of = c.out_of
+    on = c.on
+    int[] live = []
+    for k in c.live { live.push(k) }
+    from = was
+    if from < 0 { from = _yes(c) }
+    here = _variable(c, from)
+    going = _variable(c, _yes(c))
+    c.out_of = here
+    c.on = going
+    c.base = -1
+    top = c.code.len
+    int[] mine = []
+    if c.back >= 0 { mine.push(c.back) }
+    mine.push(here)
+    c.live = mine
+    _remask(c)
+    if until >= 0 { _write(c, false, Op.And, here, here, _truth(c, until), 0, 0, 0, 0)  _remask(c) }
+    end = _skip(c)
+    _write(c, false, Op.Move, going, _yes(c), 0, 0, 0, 0, 0)
+    c.live.push(going)
+    _statement(c, body)
+    int[] again = []
+    if c.back >= 0 { again.push(c.back) }
+    again.push(here)
+    c.live = again
+    _remask(c)
+    _statement(c, step)
+    _write(c, false, Op.Back, 0, 0, top, 0, 0, 0, 0)
+    _land(c, end)
+    c.base = base
+    c.live = live
+    c.out_of = out_of
+    c.on = on
+    c.mask = was
+    if _returns(c, node) > 0 { _remask(c) }
+}
+
+_switched(c: *Maker, nd: Node) {
+    v = _firm(c, _value(c, nd.a))
+    was = c.mask
+    base = c.base
+    out_of = c.out_of
+    int[] live = []
+    for k in c.live { live.push(k) }
+    c.out_of = _variable(c, _yes(c))
+    c.live.push(c.out_of)
+    int[] whens = []
+    rest = -1            // every one that a case names
+    for (i = 0; i < nd.n; i++) {
+        k = c.t.nodes[c.t.kids[nd.from + i]]
+        when_ = _int(c, 0)
+        for (j = 0; j < k.n; j++) { when_ = _op(c, Op.Or, when_, _reg(c, _binary(c, "==", v, _value(c, c.t.kids[k.from + j])), 0), -1) }
+        whens.push(when_)
+        if rest < 0 { rest = when_ } else { rest = _op(c, Op.Or, rest, when_, -1) }
+    }
+    for (i = 0; i < nd.n; i++) {
+        k = c.t.nodes[c.t.kids[nd.from + i]]
+        when_ = whens[i]
+        if k.s == "default" { when_ = _op(c, Op.Or, when_, _op(c, Op.IsNot, rest, -1, -1), -1) }
+        _branch(c, _and(c, was, when_), k.a)
+    }
+    c.out_of = out_of
+    c.live = live
+    c.base = base
+    c.mask = was
+    for (i = 0; i < nd.n; i++) { if _leaves(c, c.t.kids[nd.from + i]) { _remask(c)  return } }
+}
+
+_spot(c: *Maker, node: int) -> Spot {
+    nd = c.t.nodes[node]
+    none_ = Spot { type: F32, at: 0, n: 0, by: -1, count: 0, stride: 0 }
+    if nd.kind == Kind.Name {
+        n, found = _look(c, nd.s)
+        if !found { _bad(c, "there is no `${nd.s}`")  return none_ }
+        if !n.sets { _bad(c, "`${nd.s}` is not a `var`: it does not change")  return none_ }
+        at = c.pool.len
+        for (i = 0; i < n.v.n; i++) { c.pool.push(n.v.at + i) }
+        return Spot { type: n.v.type, at: at, n: n.v.n, by: -1, count: 1, stride: 0 }
+    }
+    if nd.kind == Kind.Member {
+        p = _spot(c, nd.a)
+        if c.err != "" { return none_ }
+        if _kind(c, p.type) == STRUCT {
+            at, type = _field(c, p.type, nd.s)
+            if at < 0 { _bad(c, "`${_said(c, p.type)}` has no `${nd.s}`")  return none_ }
+            return Spot { type: type, at: p.at + at, n: _size(c, type), by: p.by, count: p.count, stride: p.stride }
+        }
+        int[] which = []
+        if _kind(c, p.type) == VEC { for w in _swizzle(nd.s, p.n) { which.push(w) } }
+        if which.len != 1 { _bad(c, "only one of a vector is set at a time")  return none_ }
+        c.pool.push(c.pool[p.at + which[0]])
+        return Spot { type: _elem(c, p.type), at: c.pool.len - 1, n: 1, by: p.by, count: p.count, stride: p.stride }
+    }
+    if nd.kind == Kind.Index {
+        i = _value(c, nd.b)
+        p = _spot(c, nd.a)
+        if c.err != "" { return none_ }
+        sub, many = _inside(c, p.type)
+        if sub == NONE { _bad(c, "${_said(c, p.type)} has no parts")  return none_ }
+        size = _size(c, sub)
+        r = _reg(c, i, 0)
+        if c.known[r] {
+            k = c.num[r] as int
+            if k < 0 || k >= many { _bad(c, "${k} of ${_said(c, p.type)}")  return none_ }
+            return Spot { type: sub, at: p.at + k * size, n: size, by: p.by, count: p.count, stride: p.stride }
+        }
+        if p.by >= 0 { _bad(c, "an array in an array, each by a number that changes")  return none_ }
+        return Spot { type: sub, at: p.at, n: size, by: r, count: many, stride: size }
+    }
+    _bad(c, "expected something to set")
+    return none_
+}
+
+// ── The program ────────────────────────────────────────────────────────────
+
+// `first` is for one lane and gives what is the same for all, of which `spread` is put in
+// every lane of a register of `code`'s: pairs of where from and where to.
+struct Program {
+    code: int[]
+    first: int[]
+    pool: int[]
+    registers: int
+    evens: int
+    figures: int[]           // pairs: a register of `first`'s, and its bits
+    given: Given[]
+    spread: int[]
+    uv: int[]
+    out: int[]
+    pics: string[]
+}
+
+// Which words of a sum are registers it sets, and which it reads: a bit to each.
+_sets(op: Op) -> int {
+    if op == Op.Skip || op == Op.Back { return 0 }
+    if op == Op.Sample || op == Op.Load { return 226 }
+    if op == Op.Table { return 98 }
+    return 2
+}
+_reads(op: Op) -> int {
+    if op == Op.Back { return 0 }
+    if op == Op.Skip || op == Op.Element { return 4 }
+    if op == Op.Sample || op == Op.Load { return 12 }
+    if op == Op.Pick || op == Op.Table { return 28 }
+    if op == Op.Move || (op as int >= Op.FNeg as int && op as int <= Op.FTanh as int) || op == Op.INeg || op == Op.IAbs || op == Op.ISign || op == Op.Not || op == Op.IsNot { return 4 }
+    if op as int >= Op.FToI as int && op as int <= Op.UToF as int { return 4 }
+    return 12
+}
+
+_bit(set: int, w: int) -> bool { return ((set >> w) & 1) == 1 }
+
+// The sums whose answers are of use; and `wants`, the registers that are.
+_useful(c: *Maker, code: int[], wants: bool[]) -> int[] {
+    more = true
+    while more {
+        more = false
+        for (i = code.len - WORDS; i >= 0; i = i - WORDS) {
+            op = code[i] as Op
+            sets = _sets(op)
+            use = op == Op.Skip
+            for (w = 1; w < WORDS; w++) { if _bit(sets, w) && wants[code[i + w]] { use = true } }
+            if !use { continue }
+            reads = _reads(op)
+            for (w = 1; w < WORDS; w++) { if _bit(reads, w) && !wants[code[i + w]] { wants[code[i + w]] = true  more = true } }
+            if op == Op.Element { for (k = 0; k < code[i + 4]; k++) { r = c.pool[code[i + 3] + k * code[i + 5]]  if !wants[r] { wants[r] = true  more = true } } }
+        }
+    }
+    int[] out = []
+    moved = make([]int, code.len / WORDS + 1)
+    for (i = 0; i < code.len; i += WORDS) {
+        op = code[i] as Op
+        sets = _sets(op)
+        moved[i / WORDS] = out.len
+        use = op == Op.Skip || op == Op.Back
+        for (w = 1; w < WORDS; w++) { if _bit(sets, w) && wants[code[i + w]] { use = true } }
+        if use { for (w = 0; w < WORDS; w++) { out.push(code[i + w]) } }
+    }
+    moved[code.len / WORDS] = out.len
+    for (i = 0; i < out.len; i += WORDS) { op = out[i] as Op  if op == Op.Skip || op == Op.Back { out[i + 3] = moved[out[i + 3] / WORDS] } }
+    return out
+}
+
+// `code` with a place in the file for each register, `slot`, and its own list of an
+// Element's.
+_placed(c: *Maker, p: *Program, code: int[], slot: int[]) -> int[] {
+    int[] out = []
+    for (i = 0; i < code.len; i += WORDS) {
+        op = code[i] as Op
+        regs = _sets(op) | _reads(op)
+        for (w = 0; w < WORDS; w++) { v = code[i + w]  if _bit(regs, w) { v = slot[v] }  out.push(v) }
+        if op == Op.Element {
+            at = p.pool.len
+            for (k = 0; k < code[i + 4]; k++) { p.pool.push(slot[c.pool[code[i + 3] + k * code[i + 5]]]) }
+            out[out.len - WORDS + 3] = at
+            out[out.len - WORDS + 5] = 1
+        }
+    }
+    return out
+}
+
+// A register is wanted from where it is first set to where it is last read, or to the end of
+// a loop that it was set before; then its place is another's. Fewer places are quicker.
+_places(c: *Maker, p: *Program, code: int[], uv: Val, out: Val) -> int[] {
+    n = c.even.len
+    from = make([]int, n)
+    to = make([]int, n)
+    slot = make([]int, n)
+    for (r = 0; r < n; r++) { from[r] = -1  to[r] = -1  slot[r] = -1 }
+    for (i = 0; i < uv.n; i++) { from[_reg(c, uv, i)] = 0 }
+    int[] loops = []
+    for (i = 0; i < code.len; i += WORDS) {
+        op = code[i] as Op
+        regs = _sets(op) | _reads(op)
+        if op == Op.Back { loops.push(code[i + 3])  loops.push(i) }
+        for (w = 1; w < WORDS; w++) { if _bit(regs, w) { _seen(from, to, code[i + w], i) } }
+        if op == Op.Element { for (k = 0; k < code[i + 4]; k++) { _seen(from, to, c.pool[code[i + 3] + k * code[i + 5]], i) } }
+    }
+    for (i = 0; i < out.n; i++) { _seen(from, to, _reg(c, out, i), code.len) }
+    // Loops end innermost first, so one that is stretched by an inner one meets the outer.
+    for (k = 0; k < loops.len; k += 2) { for (r = 0; r < n; r++) { if from[r] >= 0 && from[r] < loops[k] && to[r] >= loops[k] && to[r] < loops[k + 1] { to[r] = loops[k + 1] } } }
+    next = 0
+    for (r = 0; r < n; r++) { if from[r] >= 0 && c.even[r] { slot[r] = next  next = next + 1 } }
+    // Those that end at each sum, one after another.
+    ends = make([]int, code.len / WORDS + 2)
+    more = make([]int, n)
+    for (i = 0; i < ends.len; i++) { ends[i] = -1 }
+    for (r = 0; r < n; r++) { if from[r] >= 0 && !c.even[r] { at = to[r] / WORDS  more[r] = ends[at]  ends[at] = r } }
+    int[] free = []
+    placed = make([]bool, n)
+    for (i = 0; i < uv.n; i++) { r = _reg(c, uv, i)  slot[r] = next  next = next + 1  placed[r] = true }
+    for (i = 0; i < code.len; i += WORDS) {
+        int[] left = []
+        for k in free { left.push(k) }
+        r = ends[i / WORDS]
+        while r >= 0 { if placed[r] && from[r] < i || (placed[r] && i == 0) { left.push(slot[r])  placed[r] = false }  r = more[r] }
+        sets = _sets(code[i] as Op)
+        int[] over = []
+        for (w = 1; w < WORDS; w++) {
+            if !_bit(sets, w) { continue }
+            d = code[i + w]
+            if from[d] == i && !placed[d] {
+                if left.len > 0 { slot[d] = left[left.len - 1]  left = _shorter(left) } else { slot[d] = next  next = next + 1 }
+                placed[d] = true
+                if to[d] == i { over.push(slot[d]) }
+            }
+        }
+        for k in over { left.push(k) }
+        free = left
+    }
+    p.registers = next
+    return slot
+}
+_seen(from: int[], to: int[], r: int, i: int) { if from[r] < 0 { from[r] = i }  if i > to[r] { to[r] = i } }
+_shorter(xs: int[]) -> int[] { int[] out = []  for (i = 0; i < xs.len - 1; i++) { out.push(xs[i]) }  return out }
+
+// What the host gives by that name.
+_give(c: *Maker, name: string, type: int) -> Val {
+    if _kind(c, type) == FLAT || _kind(c, type) == DEEP { c.pics.push(name)  return Val { type: type, at: c.pics.len - 1, n: 0 } }
+    if _kind(c, type) == OTHER { return Val { type: type, at: 0, n: 0 } }
+    int[] regs = []
+    for (i = 0; i < _size(c, type); i++) { r = _new(c, true, false)  c.given.push(Given { global: name, off: i, reg: r })  regs.push(r) }
+    return _pooled(c, type, regs)
+}
+
+_maker(t: *Tree) -> *Maker {
+    c = heap.new(Maker)
+    c.t = t
+    c.err = ""
+    c.mask = -1
+    c.base = -1
+    c.back = -1
+    c.out_of = -1
+    c.on = -1
+    names = ["nothing", "f32", "i32", "u32", "bool", "a number", "a number", "", "", "", "", "a picture", "a table", "a sampler"]
+    for (i = 0; i < 14; i++) { size = 1  if i == 0 || i > 6 { size = 0 }  c.types.push(Type { k: i, n: 0, sub: 0, size: size, from: 0, name: names[i] }) }
+    for (i = 0; i < t.consts.len; i++) { c.consts.push(Val { type: NONE, at: 0, n: 0 })  c.done.push(false) }
+    for g in t.globals { if g.type >= 0 { c.globals.push(Name { s: g.name, v: _give(c, g.name, _type_of(c, g.type)), sets: false }) } }
+    return c
+}
+
+struct Slot { name: string  type: string  at: int  n: int }
+// The parts of a struct: what each is called and is, and where its numbers are.
+layout(t: *Tree, name: string) -> (Slot[], string) {
+    Slot[] out = []
+    c = _maker(t)
+    for k in t.structs {
+        if k.name != name { continue }
+        at = 0
+        for (i = 0; i < k.n; i++) {
+            p = t.nodes[t.kids[k.from + i]]
+            type = _type_of(c, p.a)
+            out.push(Slot { name: p.s, type: _said(c, type), at: at, n: _size(c, type) })
+            at = at + _size(c, type)
+        }
+    }
+    return out, c.err
+}
+
+// `fn entry(uv: vec2<f32>, …) -> vec4<f32>` as a program, and "" or what is wrong. Any more
+// that it takes are numbers of the host's, `given` under its own name.
+compile(t: *Tree, entry: string) -> (*Program, string) {
+    c = _maker(t)
+    int[] regs = []
+    regs.push(_new(c, false, false))
+    regs.push(_new(c, false, false))
+    uv = _pooled(c, _vec(c, 2, F32), regs)
+    found = false
+    out = uv
+    for (i = 0; i < t.fns.len; i++) { for (k = 0; k < i; k++) { if t.fns[i].name == t.fns[k].name && c.err == "" { c.err = "line ${_least(t.fns[i].line, t.fns[k].line)}: there is a `${t.fns[i].name}` already" } } }
+    for f in t.fns {
+        if f.name != entry { continue }
+        found = true
+        Val[] args = []
+        args.push(uv)
+        for (i = 1; i < f.n; i++) { args.push(_give(c, entry, F32)) }
+        out = _inline(c, f, args)
+        if c.err == "" && (out.type != _vec(c, 4, F32) || f.n < 1) { c.line = f.line  _bad(c, "`${entry}` is of a vec2<f32> and gives a vec4<f32>") }
+    }
+    if !found && c.err == "" { c.err = "there is no `fn ${entry}(uv: vec2<f32>) -> vec4<f32>`" }
+    p = heap.new(Program)
+    if c.err != "" { return p, c.err }
+    wants = make([]bool, c.even.len)
+    for (i = 0; i < 4; i++) { wants[_reg(c, out, i)] = true }
+    code = _useful(c, c.code, wants)
+    first = _useful(c, c.first, wants)
+    slot = _places(c, p, code, uv, out)
+    p.code = _placed(c, p, code, slot)
+    // A register to each of those that are the same for all, and no thought for how many.
+    evens = make([]int, c.even.len)
+    for (r = 0; r < c.even.len; r++) {
+        if !c.even[r] || !wants[r] { continue }
+        evens[r] = p.evens
+        p.evens = p.evens + 1
+        if c.known[r] { p.figures.push(evens[r])  p.figures.push(c.bits[r]) }
+        // Not every one is of use to the rest.
+        if slot[r] >= 0 { p.spread.push(evens[r])  p.spread.push(slot[r]) }
+    }
+    p.first = _placed(c, p, first, evens)
+    for g in c.given { if wants[g.reg] { p.given.push(Given { global: g.global, off: g.off, reg: evens[g.reg] }) } }
+    for (i = 0; i < 2; i++) { p.uv.push(slot[_reg(c, uv, i)]) }
+    for (i = 0; i < 4; i++) { p.out.push(slot[_reg(c, out, i)]) }
+    for s in c.pics { p.pics.push(s) }
+    return p, ""
+}
+
+extern free(p: ptr)
+
+// Drawn `w` by `h` into `to`, four numbers to a pixel. `give` is |global: string, off: int| ->
+// float; `fields` are the pictures it names, in its order. False when a loop did not end.
+draw(p: *Program, w: int, h: int, to: ptr, fields: Field[], give: fn) -> bool {
+    file = lanes.lane_file(p.registers, LANES)
+    one = lanes.lane_file(p.evens, 1)
+    f = file as int[]
+    r = file as f32[]
+    e = one as int[]
+    out = to as f32[]
+    for (i = 0; i < p.figures.len; i += 2) { e[p.figures[i]] = p.figures[i + 1] }
+    for g in p.given {
+        float v = call(give, g.global, g.off)
+        size = false
+        for (k = 0; k < p.pics.len; k++) { if p.pics[k] == g.global { size = true } }
+        if size { e[g.reg] = v as int } else { e[g.reg] = lanes.bits_of(v) }
+    }
+    ok = lanes.run(p.first, one, 1, p.pool, fields, MOST)
+    for (i = 0; i < p.spread.len; i += 2) { at = p.spread[i + 1] * LANES  v = e[p.spread[i]]  for (k = 0; k < LANES; k++) { f[at + k] = v } }
+    u = p.uv[0] * LANES
+    v = p.uv[1] * LANES
+    y = 0
+    while y < h && ok {
+        for (x = 0; x < w && ok; x += LANES) {
+            for (k = 0; k < LANES; k++) { r[u + k] = (x + k + 0.5) / w  r[v + k] = (y + 0.5) / h }
+            ok = lanes.run(p.code, file, LANES, p.pool, fields, MOST)
+            n = _least(LANES, w - x)
+            for (c = 0; c < 4; c++) { at = p.out[c] * LANES  for (k = 0; k < n; k++) { out[(y * w + x + k) * 4 + c] = r[at + k] } }
+        }
+        y = y + 1
+    }
+    free(file)
+    free(one)
+    return ok
+}
+const MOST: int = 100000

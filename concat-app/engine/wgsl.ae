@@ -1,0 +1,497 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+//
+// wgsl.ae: the language that the original's effects are written in, WebGPU's, read into a tree.
+// As much of it as an effect may use: no pointers, no buffers of its own, no entry points.
+
+exports ( Tree, Node, Fn, Kind, parse, is_word_of_type )
+
+import std.math
+import std.string
+
+enum Kind {
+    Num, Bool, Name, Bin, Un, Call, Index, Member, Type,
+    Let, Var, Set, If, For, While, Loop, Switch, Case, Break, Next, Return, Block, Do, BreakIf, Param, Empty
+}
+
+// What `s`, `a`, `b` and `c` are is by kind: `a` to `c` are other nodes, -1 for none, and
+// `from` and `n` are a run of `kids`. A Num's `a` is what its ending says: 0 a whole number
+// of no type, 1 one with a point, 2 i32, 3 u32, 4 f32.
+struct Node { kind: Kind  s: string  v: float  a: int  b: int  c: int  from: int  n: int  line: int }
+struct Fn { name: string  from: int  n: int  gives: int  body: int  line: int }
+struct Named { name: string  type: int  init: int  line: int }
+struct Shape { name: string  from: int  n: int }
+
+struct Tok { k: int  s: string  v: float  line: int }
+const END: int = 0
+const WORD: int = 1
+const NUM: int = 2
+const OP: int = 3
+
+struct Tree {
+    toks: Tok[]
+    at: int
+    err: string
+    nodes: Node[]
+    kids: int[]
+    fns: Fn[]
+    consts: Named[]          // `const`s of the whole file
+    globals: Named[]         // its `var`s: what the host gives it
+    structs: Shape[]         // `kids` are Params
+}
+
+_wrong(t: *Tree, why: string) {
+    if t.err == "" { t.err = "line ${_line(t)}: ${why}" }
+    t.at = t.toks.len - 1
+}
+_line(t: *Tree) -> int { return t.toks[t.at].line }
+
+// ── Words ──────────────────────────────────────────────────────────────────
+
+_letter(c: int) -> bool { return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 }
+_digit(c: int) -> bool { return c >= 48 && c <= 57 }
+_hex(c: int) -> int {
+    if _digit(c) { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    return -1
+}
+
+const LONG_OPS[] = ["<<=", ">>=", "->", "==", "!=", "<=", ">=", "&&", "||", "<<", ">>", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^="]
+
+_words(t: *Tree, text: string) {
+    b = string.bytes(text)
+    i = 0
+    line = 1
+    while i < b.len {
+        c = b[i] as int
+        if c == 10 { line = line + 1  i = i + 1  continue }
+        if c == 32 || c == 9 || c == 13 { i = i + 1  continue }
+        if c == 47 && i + 1 < b.len && b[i + 1] as int == 47 {
+            while i < b.len && b[i] as int != 10 { i = i + 1 }
+            continue
+        }
+        if c == 47 && i + 1 < b.len && b[i + 1] as int == 42 {
+            deep = 1
+            i = i + 2
+            while i + 1 < b.len && deep > 0 {
+                if b[i] as int == 10 { line = line + 1 }
+                if b[i] as int == 47 && b[i + 1] as int == 42 { deep = deep + 1  i = i + 1 } else if b[i] as int == 42 && b[i + 1] as int == 47 { deep = deep - 1  i = i + 1 }
+                i = i + 1
+            }
+            if deep > 0 { i = b.len }
+            continue
+        }
+        if _letter(c) {
+            from = i
+            while i < b.len && (_letter(b[i] as int) || _digit(b[i] as int)) { i = i + 1 }
+            t.toks.push(Tok { k: WORD, s: string.substring(text, from, i), v: 0.0, line: line })
+            continue
+        }
+        if _digit(c) || (c == 46 && i + 1 < b.len && _digit(b[i + 1] as int)) {
+            i = _figure(t, b, i, line)
+            continue
+        }
+        op = string.substring(text, i, i + 1)
+        for w in LONG_OPS {
+            n = string.length(w)
+            if n > string.length(op) && i + n <= b.len && string.substring(text, i, i + n) == w { op = w }
+        }
+        t.toks.push(Tok { k: OP, s: op, v: 0.0, line: line })
+        i = i + string.length(op)
+    }
+    t.toks.push(Tok { k: END, s: "the end", v: 0.0, line: line })
+}
+
+// A number, its `s` what kind it says it is: "", ".", "i", "u" or "f". Where it ends.
+_figure(t: *Tree, b: byte[], i_: int, line: int) -> int {
+    i = i_
+    v = 0.0
+    s = ""
+    if b[i] as int == 48 && i + 1 < b.len && (b[i + 1] as int == 120 || b[i + 1] as int == 88) {
+        i = i + 2
+        while i < b.len && _hex(b[i] as int) >= 0 { v = v * 16.0 + _hex(b[i] as int)  i = i + 1 }
+    } else {
+        while i < b.len && _digit(b[i] as int) { v = v * 10.0 + ((b[i] as int) - 48)  i = i + 1 }
+        if i < b.len && b[i] as int == 46 {
+            s = "."
+            i = i + 1
+            part = 0.0
+            of_ = 1.0
+            while i < b.len && _digit(b[i] as int) { part = part * 10.0 + ((b[i] as int) - 48)  of_ = of_ * 10.0  i = i + 1 }
+            v = v + part / of_
+        }
+        if i < b.len && (b[i] as int == 101 || b[i] as int == 69) {
+            s = "."
+            i = i + 1
+            down = false
+            if i < b.len && (b[i] as int == 43 || b[i] as int == 45) { down = b[i] as int == 45  i = i + 1 }
+            e = 0.0
+            while i < b.len && _digit(b[i] as int) { e = e * 10.0 + ((b[i] as int) - 48)  i = i + 1 }
+            if down { e = -e }
+            v = v * math.pow(10.0, e)
+        }
+    }
+    if i < b.len {
+        c = b[i] as int
+        if c == 105 { s = "i"  i = i + 1 }
+        if c == 117 { s = "u"  i = i + 1 }
+        if c == 102 { s = "f"  i = i + 1 }
+    }
+    t.toks.push(Tok { k: NUM, s: s, v: v, line: line })
+    return i
+}
+
+// ── Reading along ──────────────────────────────────────────────────────────
+
+_is(t: *Tree, s: string) -> bool { return t.toks[t.at].k != NUM && t.toks[t.at].s == s && t.toks[t.at].k != END }
+_after(t: *Tree, s: string) -> bool { return t.at + 1 < t.toks.len && t.toks[t.at + 1].k != NUM && t.toks[t.at + 1].s == s }
+_took(t: *Tree, s: string) -> bool { if _is(t, s) { t.at = t.at + 1  return true } return false }
+_want(t: *Tree, s: string) { if !_took(t, s) { _wrong(t, "expected `${s}`, not `${_seen(t)}`") } }
+_seen(t: *Tree) -> string { if t.toks[t.at].k == NUM { return "a number" } return t.toks[t.at].s }
+_word(t: *Tree) -> string {
+    if t.toks[t.at].k != WORD { _wrong(t, "expected a name, not `${_seen(t)}`")  return "" }
+    t.at = t.at + 1
+    return t.toks[t.at - 1].s
+}
+// The end of a `<...>`, which may be the first half of a longer sign.
+_close(t: *Tree) {
+    string s = t.toks[t.at].s
+    if t.toks[t.at].k == OP && string.length(s) > 1 && string.starts_with(s, ">") == 1 { t.toks[t.at].s = string.substring(s, 1, string.length(s))  return }
+    _want(t, ">")
+}
+
+_node(t: *Tree, kind: Kind, s: string, a: int, b: int) -> int {
+    t.nodes.push(Node { kind: kind, s: s, v: 0.0, a: a, b: b, c: -1, from: 0, n: 0, line: _line(t) })
+    return t.nodes.len - 1
+}
+_hold(t: *Tree, node: int, these: int[]) {
+    t.nodes[node].from = t.kids.len
+    t.nodes[node].n = these.len
+    for k in these { t.kids.push(k) }
+}
+
+// ── Types ──────────────────────────────────────────────────────────────────
+
+const TYPED[] = ["vec2", "vec3", "vec4", "array", "mat2x2", "mat2x3", "mat2x4", "mat3x2", "mat3x3", "mat3x4", "mat4x2", "mat4x3", "mat4x4", "bitcast", "texture_2d", "texture_3d"]
+// One that may be followed by what it is made of.
+is_word_of_type(s: string) -> bool { for k in TYPED { if k == s { return true } } return false }
+
+_type(t: *Tree) -> int {
+    s = _word(t)
+    k = _node(t, Kind.Type, s, -1, -1)
+    if is_word_of_type(s) && _took(t, "<") {
+        int[] of_ = []
+        of_.push(_type(t))
+        if _took(t, ",") && !_is(t, ">") { many = _binary(t, 7)  t.nodes[k].a = many }
+        _took(t, ",")
+        _close(t)
+        _hold(t, k, of_)
+    }
+    return k
+}
+
+// ── Expressions ────────────────────────────────────────────────────────────
+
+const RANKS[] = ["||", "&&", "|", "^", "&", "==", "!=", "<", ">", "<=", ">=", "<<", ">>", "+", "-", "*", "/", "%"]
+const RANK_OF[] = [1, 2, 3, 4, 5, 6, 6, 6, 6, 6, 6, 7, 7, 8, 8, 9, 9, 9]
+_rank(t: *Tree) -> int {
+    if t.toks[t.at].k != OP { return 0 }
+    for (i = 0; i < RANKS.len; i++) { if RANKS[i] == t.toks[t.at].s { return RANK_OF[i] } }
+    return 0
+}
+
+_value(t: *Tree) -> int { return _binary(t, 1) }
+
+_binary(t: *Tree, least: int) -> int {
+    left = _unary(t)
+    while t.err == "" {
+        r = _rank(t)
+        if r < least || r == 0 { return left }
+        string op = t.toks[t.at].s
+        t.at = t.at + 1
+        right = _binary(t, r + 1)
+        left = _node(t, Kind.Bin, op, left, right)
+    }
+    return left
+}
+
+_unary(t: *Tree) -> int {
+    for op in ["-", "!", "~"] { if _took(t, op) { a = _unary(t)  return _node(t, Kind.Un, op, a, -1) } }
+    if _is(t, "&") || _is(t, "*") { _wrong(t, "an effect has no pointers") }
+    return _tail(t, _simple(t))
+}
+
+_tail(t: *Tree, node: int) -> int {
+    e = node
+    while t.err == "" {
+        if _took(t, ".") { s = _word(t)  e = _node(t, Kind.Member, s, e, -1)  continue }
+        if _took(t, "[") { i = _value(t)  _want(t, "]")  e = _node(t, Kind.Index, "", e, i)  continue }
+        return e
+    }
+    return e
+}
+
+_simple(t: *Tree) -> int {
+    k = t.toks[t.at]
+    if k.k == NUM {
+        t.at = t.at + 1
+        n = _node(t, Kind.Num, "", -1, -1)
+        t.nodes[n].v = k.v
+        what = 0
+        if k.s == "." { what = 1 }
+        if k.s == "i" { what = 2 }
+        if k.s == "u" { what = 3 }
+        if k.s == "f" { what = 4 }
+        t.nodes[n].a = what
+        return n
+    }
+    if _took(t, "(") { e = _value(t)  _want(t, ")")  return e }
+    if _is(t, "true") || _is(t, "false") { yes = 0  if _is(t, "true") { yes = 1 }  t.at = t.at + 1  return _node(t, Kind.Bool, "", yes, -1) }
+    if k.k != WORD { _wrong(t, "expected a value, not `${k.s}`")  return _node(t, Kind.Bool, "", 0, -1) }
+    of_ = -1
+    string name = k.s
+    if is_word_of_type(name) && _after(t, "<") { of_ = _type(t) } else { t.at = t.at + 1 }
+    if !_took(t, "(") {
+        if of_ >= 0 { _wrong(t, "expected `(` after a type") }
+        return _node(t, Kind.Name, name, -1, -1)
+    }
+    int[] args = []
+    while t.err == "" && !_is(t, ")") { args.push(_value(t))  if !_took(t, ",") { break } }
+    _want(t, ")")
+    e = _node(t, Kind.Call, name, of_, -1)
+    _hold(t, e, args)
+    return e
+}
+
+// ── Statements ─────────────────────────────────────────────────────────────
+
+_block(t: *Tree) -> int {
+    _want(t, "{")
+    int[] these = []
+    while t.err == "" && !_is(t, "}") {
+        if t.toks[t.at].k == END { _wrong(t, "a `{` has no `}`") }
+        if _took(t, ";") { continue }
+        these.push(_statement(t))
+    }
+    _want(t, "}")
+    b = _node(t, Kind.Block, "", -1, -1)
+    _hold(t, b, these)
+    return b
+}
+
+_statement(t: *Tree) -> int {
+    if _is(t, "{") { return _block(t) }
+    if _took(t, "if") { return _if(t) }
+    if _took(t, "for") {
+        _want(t, "(")
+        first = -1
+        until = -1
+        step = -1
+        if !_is(t, ";") { first = _plain(t) }
+        _want(t, ";")
+        if !_is(t, ";") { until = _value(t) }
+        _want(t, ";")
+        if !_is(t, ")") { step = _plain(t) }
+        _want(t, ")")
+        body = _block(t)
+        f = _node(t, Kind.For, "", first, until)
+        t.nodes[f].c = step
+        int[] one = []
+        one.push(body)
+        _hold(t, f, one)
+        return f
+    }
+    if _took(t, "while") { until = _value(t)  body = _block(t)  return _node(t, Kind.While, "", until, body) }
+    if _took(t, "loop") { return _loop(t) }
+    if _took(t, "switch") { return _switch(t) }
+    if _took(t, "return") {
+        v = -1
+        if !_is(t, ";") { v = _value(t) }
+        _want(t, ";")
+        return _node(t, Kind.Return, "", v, -1)
+    }
+    if _took(t, "break") {
+        if _took(t, "if") { v = _value(t)  _want(t, ";")  return _node(t, Kind.BreakIf, "", v, -1) }
+        _want(t, ";")
+        return _node(t, Kind.Break, "", -1, -1)
+    }
+    if _took(t, "continue") { _want(t, ";")  return _node(t, Kind.Next, "", -1, -1) }
+    if _is(t, "discard") { _wrong(t, "an effect may not discard a pixel") }
+    s = _plain(t)
+    _want(t, ";")
+    return s
+}
+
+_if(t: *Tree) -> int {
+    when_ = _value(t)
+    then = _block(t)
+    s = _node(t, Kind.If, "", when_, then)
+    if _took(t, "else") {
+        other = -1
+        if _took(t, "if") { other = _if(t) } else { other = _block(t) }
+        t.nodes[s].c = other
+    }
+    return s
+}
+
+// Its body, and what is done after it each time round.
+_loop(t: *Tree) -> int {
+    _want(t, "{")
+    int[] these = []
+    then = -1
+    while t.err == "" && !_is(t, "}") {
+        if t.toks[t.at].k == END { _wrong(t, "a `{` has no `}`") }
+        if _took(t, "continuing") { then = _block(t)  break }
+        if _took(t, ";") { continue }
+        these.push(_statement(t))
+    }
+    _want(t, "}")
+    b = _node(t, Kind.Block, "", -1, -1)
+    _hold(t, b, these)
+    return _node(t, Kind.Loop, "", b, then)
+}
+
+// `s` is "default" for a case that has it; the rest of what it is for are its kids.
+_switch(t: *Tree) -> int {
+    on = _value(t)
+    _want(t, "{")
+    int[] cases = []
+    while t.err == "" && !_is(t, "}") {
+        what = ""
+        int[] for_ = []
+        if _took(t, "default") { what = "default" } else {
+            _want(t, "case")
+            while t.err == "" {
+                if _took(t, "default") { what = "default" } else { for_.push(_value(t)) }
+                if !_took(t, ",") || _is(t, ":") || _is(t, "{") { break }
+            }
+        }
+        _took(t, ":")
+        body = _block(t)
+        k = _node(t, Kind.Case, what, body, -1)
+        _hold(t, k, for_)
+        cases.push(k)
+    }
+    _want(t, "}")
+    s = _node(t, Kind.Switch, "", on, -1)
+    _hold(t, s, cases)
+    return s
+}
+
+const SETS[] = ["=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="]
+
+// One that may also begin or go on a `for`.
+_plain(t: *Tree) -> int {
+    if _is(t, "let") || _is(t, "const") || _is(t, "var") {
+        kind = Kind.Let
+        if _is(t, "var") { kind = Kind.Var }
+        t.at = t.at + 1
+        if kind == Kind.Var && _took(t, "<") { _word(t)  _close(t) }
+        n = _named(t)
+        if kind == Kind.Let && n.init < 0 { _wrong(t, "`${n.name}` has no value") }
+        return _node(t, kind, n.name, n.type, n.init)
+    }
+    if _took(t, "_") { _want(t, "=")  return _node(t, Kind.Do, "", _value(t), -1) }
+    to = _tail(t, _simple(t))
+    if t.nodes[to].kind == Kind.Call { return _node(t, Kind.Do, "", to, -1) }
+    for op in ["++", "--"] {
+        if _took(t, op) {
+            one = _node(t, Kind.Num, "", 0, -1)
+            t.nodes[one].v = 1.0
+            sign = "+"
+            if op == "--" { sign = "-" }
+            return _node(t, Kind.Set, sign, to, one)
+        }
+    }
+    for op in SETS {
+        if _took(t, op) {
+            v = _value(t)
+            return _node(t, Kind.Set, string.substring(op, 0, string.length(op) - 1), to, v)
+        }
+    }
+    _wrong(t, "expected `=`, not `${_seen(t)}`")
+    return to
+}
+
+_named(t: *Tree) -> Named {
+    line = _line(t)
+    name = _word(t)
+    type = -1
+    init = -1
+    if _took(t, ":") { type = _type(t) }
+    if _took(t, "=") { init = _value(t) }
+    return Named { name: name, type: type, init: init, line: line }
+}
+
+// ── The whole of it ────────────────────────────────────────────────────────
+
+_marks(t: *Tree) {
+    while t.err == "" && _took(t, "@") {
+        _word(t)
+        if _took(t, "(") { while t.err == "" && !_took(t, ")") { if t.toks[t.at].k == END { _wrong(t, "a `(` has no `)`") } else { t.at = t.at + 1 } } }
+    }
+}
+
+_params(t: *Tree, end: string) -> int[] {
+    int[] out = []
+    while t.err == "" && !_is(t, end) {
+        _marks(t)
+        s = _word(t)
+        _want(t, ":")
+        type = _type(t)
+        out.push(_node(t, Kind.Param, s, type, -1))
+        if !_took(t, ",") { break }
+    }
+    _want(t, end)
+    return out
+}
+
+_function(t: *Tree) {
+    line = _line(t)
+    name = _word(t)
+    _want(t, "(")
+    ps = _params(t, ")")
+    gives = -1
+    if _took(t, "->") { _marks(t)  gives = _type(t) }
+    body = _block(t)
+    from = t.kids.len
+    for p in ps { t.kids.push(p) }
+    t.fns.push(Fn { name: name, from: from, n: ps.len, gives: gives, body: body, line: line })
+}
+
+// The tree, and "" or what is wrong.
+parse(text: string) -> (*Tree, string) {
+    t = heap.new(Tree)
+    t.err = ""
+    _words(t, text)
+    while t.err == "" && t.toks[t.at].k != END {
+        if _took(t, ";") { continue }
+        marked = _is(t, "@")
+        _marks(t)
+        if _took(t, "fn") {
+            if marked { _wrong(t, "an effect has no entry point of its own") }
+            _function(t)
+            continue
+        }
+        if _took(t, "struct") {
+            name = _word(t)
+            _want(t, "{")
+            ps = _params(t, "}")
+            from = t.kids.len
+            for p in ps { t.kids.push(p) }
+            t.structs.push(Shape { name: name, from: from, n: ps.len })
+            continue
+        }
+        if _took(t, "const") { n = _named(t)  t.consts.push(n)  _want(t, ";")  continue }
+        if _took(t, "var") {
+            if _took(t, "<") { _word(t)  while t.err == "" && _took(t, ",") { _word(t) }  _close(t) }
+            n = _named(t)
+            t.globals.push(n)
+            _want(t, ";")
+            continue
+        }
+        _wrong(t, "expected a function, not `${_seen(t)}`")
+    }
+    return t, t.err
+}

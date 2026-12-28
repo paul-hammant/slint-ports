@@ -1,0 +1,191 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+//
+// The TOML that effect manifests are written in: what is read, and what is refused where.
+
+import core.toml
+import std.json
+import std.spec
+import std.string
+
+// The document as one line of JSON; "" when it is refused.
+read(text: string) -> string {
+    doc, why = toml.parse(text)
+    spec.assert_str_eq(why, "", "reads ${text}")
+    if why != "" { return "" }
+    out, _e = json.encode(doc)
+    json.free(doc)
+    return out
+}
+is_(text: string, want: string) { spec.assert_str_eq(read(text), want, text) }
+// The string that `a = …` holds.
+text_of(text: string) -> string {
+    doc, why = toml.parse(text)
+    spec.assert_str_eq(why, "", "reads ${text}")
+    if why != "" { return "" }
+    v, _w = json.object_get(doc, "a")
+    s, _n = json.get_string(v)
+    json.free(doc)
+    return s
+}
+says(text: string, want: string) { spec.assert_str_eq(text_of(text), want, text) }
+refused(text: string, line: int, part: string) {
+    doc, why = toml.parse(text)
+    spec.assert_true(doc == null, "nothing is handed back for ${text}")
+    if doc != null { json.free(doc) }
+    spec.assert_true(string.starts_with(why, "line ${line}: ") == 1, "line ${line} for ${text} -- ${why}")
+    spec.assert_contains(why, part, text)
+}
+// Whether `a = …` is a number written whole.
+whole(text: string) -> bool {
+    doc, why = toml.parse(text)
+    if why != "" { return false }
+    v, _w = json.object_get(doc, "a")
+    yes = json.json_is_integer(v) == 1
+    json.free(doc)
+    return yes
+}
+number(text: string) -> float {
+    doc, why = toml.parse(text)
+    spec.assert_str_eq(why, "", "reads ${text}")
+    if why != "" { return 0.0 }
+    v, _w = json.object_get(doc, "a")
+    x = json.json_get_number(v)
+    json.free(doc)
+    return x
+}
+long_of(text: string) -> long {
+    doc, why = toml.parse(text)
+    spec.assert_str_eq(why, "", "reads ${text}")
+    if why != "" { return 0 }
+    v, _w = json.object_get(doc, "a")
+    x = json.json_get_long(v)
+    json.free(doc)
+    return x
+}
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "a TOML document") {
+        spec.it("may hold comments, blank lines, CRLF and a byte-order mark") callback {
+            is_("", "{}")
+            is_("# only this", "{}")
+            is_("\xef\xbb\xbf# top\r\n\r\na = 1 # after\r\n\t[t]  # and here\r\nb = \"#\"\r\n", "{\"a\":1,\"t\":{\"b\":\"#\"}}")
+        }
+        spec.it("has bare, quoted and dotted keys") callback {
+            is_("A-b_9 = 1\n123 = 2", "{\"A-b_9\":1,\"123\":2}")
+            is_("\"luma.0.x\" = 1\n'a b' = 2\n\"\" = 3", "{\"luma.0.x\":1,\"a b\":2,\"\":3}")
+            is_("a.b = 1\na . \"c.d\" = 2\ne = 3", "{\"a\":{\"b\":1,\"c.d\":2},\"e\":3}")
+        }
+        spec.it("has tables") callback {
+            is_("[t]\nx = 1\n[a.b]\ny = 2\n[a]\nz = 3\n[ a . \"c.d\" ]", "{\"t\":{\"x\":1},\"a\":{\"b\":{\"y\":2},\"z\":3,\"c.d\":{}}}")
+            is_("[fruit]\napple.color = 1\n[fruit.apple.texture]\nsmooth = true", "{\"fruit\":{\"apple\":{\"color\":1,\"texture\":{\"smooth\":true}}}}")
+        }
+        spec.it("has arrays of tables, nested ones too") callback {
+            is_("[[p]]\nk = 1\n[[p]]\nk = 2", "{\"p\":[{\"k\":1},{\"k\":2}]}")
+            is_("[wgsl]\nv = 1\n[[wgsl.pass]]\nn = 1\n[[wgsl.pass]]\nn = 2", "{\"wgsl\":{\"v\":1,\"pass\":[{\"n\":1},{\"n\":2}]}}")
+            is_("[[f]]\n[f.p]\nc = 1\n[[f.v]]\nn = 1\n[[f]]\n[f.p]\nc = 2\n[[f.v]]\nn = 2",
+                "{\"f\":[{\"p\":{\"c\":1},\"v\":[{\"n\":1}]},{\"p\":{\"c\":2},\"v\":[{\"n\":2}]}]}")
+        }
+        spec.it("reads basic and literal strings") callback {
+            says("a = \"x\\n\\t\\\"\\\\\\r\\b\\fy\"", "x\n\t\"\\\r\x08\x0cy")
+            says("a = \"\\u00e9\\u20AC\\U0001F600 é\"", "é€😀 é")
+            says("a = 'C:\\new \"q\"'", "C:\\new \"q\"")
+            says("a = \"\"", "")
+        }
+        spec.it("reads strings of many lines") callback {
+            says("a = \"\"\"\nx\ny\n\"\"\"", "x\ny\n")
+            says("a = \"\"\"\r\nx\r\ny\"\"\"", "x\ny")
+            says("a = \"\"\"one \\\n   \n   two \\  \r\n three\\t\"\"\"", "one two three\t")
+            says("a = '''\nx\\n\n'' '''", "x\\n\n'' ")
+            says("a = \"\"\"\"q\"\"\"\"\"", "\"q\"\"")
+            refused("a = \"\"\"x\"\"\"\nb = \"\"\"\n\n\"\"\"\nc = ?", 5, "expected a value")
+        }
+        spec.it("reads whole numbers") callback {
+            is_("a = [0, +1, -2, 1_000, 0xDEAD_beef, 0o755, 0b1010, -0]", "{\"a\":[0,1,-2,1000,3735928559,493,10,0]}")
+            spec.assert_true(long_of("a = 9223372036854775807") == 9223372036854775807, "the largest")
+            spec.assert_true(long_of("a = -9223372036854775808") == -9223372036854775807 - 1, "the smallest")
+            spec.assert_true(whole("a = 2") && !whole("a = 2.0") && !whole("a = 2e0"), "whole or not, as written")
+            refused("a = 9223372036854775808", 1, "too large")
+            refused("a = -9223372036854775809", 1, "too large")
+            refused("a = 0x1_0000_0000_0000_0000", 1, "too large")
+        }
+        spec.it("reads floats") callback {
+            spec.assert_true(number("a = 1.5") == 1.5 && number("a = -0.25") == -0.25, "")
+            spec.assert_true(number("a = 6.02e+2") == 602.0 && number("a = 1E-2") == 0.01 && number("a = 1_0.5e0_1") == 105.0, "")
+            spec.assert_true(number("a = 1.58091e-05") == 1.58091e-05, "")
+            refused("a = inf", 1, "inf and nan")
+            refused("\na = -nan", 2, "inf and nan")
+            refused("a = 1e999", 1, "out of range")
+        }
+        spec.it("refuses a number that is not written as one") callback {
+            bad = ["1.", ".5", "01", "1__0", "_1", "1_", "0x", "+0x1", "1.e2", "1e", "--1", "0b12", "1.5.2", "1a"]
+            for w in bad { refused("a = ${w}", 1, "expected a value") }
+            refused("a = tru", 1, "expected a value")
+            refused("a =", 1, "expected a value")
+            refused("a =\n1", 1, "expected a value")
+        }
+        spec.it("reads true and false") callback { is_("a = true\nb = false", "{\"a\":true,\"b\":false}") }
+        spec.it("reads arrays over several lines, and inline tables") callback {
+            is_("a = [\n  1, # one\n  [2, 'x'],\n  # none\n]\nb = []", "{\"a\":[1,[2,\"x\"]],\"b\":[]}")
+            is_("a = { x = 1, y.z = [ {}, { w = 2 } ], y.v = 3 }\nb = {}", "{\"a\":{\"x\":1,\"y\":{\"z\":[{},{\"w\":2}],\"v\":3}},\"b\":{}}")
+        }
+        spec.it("refuses dates and times") callback {
+            refused("a = 1979-05-27", 1, "dates")
+            refused("\n\na = 1979-05-27T07:32:00Z", 3, "dates")
+            refused("a = [07:32:00]", 1, "dates")
+        }
+        spec.it("refuses what is defined twice") callback {
+            refused("a = 1\na = 2", 2, "twice")
+            refused("a = 1\n\"a\" = 2", 2, "twice")
+            refused("[t]\n[u]\n[t]", 3, "twice")
+            refused("[a.b]\n[a]\n[a]", 3, "twice")
+            refused("a.b = 1\n[a]", 2, "twice")
+            refused("[t.u]\n[t]\nu.x = 1", 3, "cannot be added to")
+            refused("[t]\nu.x = 1\n[t.u]", 3, "twice")
+            refused("a = 1\n[a]", 2, "twice")
+            refused("a = 1\n[a.b]", 2, "already defined")
+            refused("a = 1\na.b = 2", 2, "already defined")
+            refused("a = {}\n[a.b]", 2, "already defined")
+            refused("a = { b = {} }\n[a.b.c]", 2, "already defined")
+            refused("a = {}\na.b = 1", 2, "already defined")
+            refused("a = { b.c = 1, b = 2 }", 1, "twice")
+            refused("a = { b = {}, b.c = 2 }", 1, "already defined")
+            refused("a = []\n[[a]]", 2, "not an array of tables")
+            refused("[a]\n[[a]]", 2, "not an array of tables")
+            refused("[[a]]\n[a]", 2, "twice")
+            refused("a = [{}]\n[a.b]", 2, "already defined")
+        }
+        spec.it("refuses junk after a value or a header") callback {
+            refused("a = 1 2", 1, "unexpected text")
+            refused("\na = \"x\" y", 2, "unexpected text")
+            refused("[t] x", 1, "unexpected text")
+            refused("a = 1\rb = 2", 1, "unexpected text")
+            refused("a 1", 1, "expected '='")
+            refused("= 1", 1, "expected a key")
+            refused("[t\n", 1, "expected ']'")
+            refused("[[t]\n", 1, "expected ']'")
+            refused("a = { x = 1, }", 1, "expected a key")
+            refused("a = { x = 1\n}", 1, "inline table")
+            refused("a = [1 2]", 1, "in an array")
+        }
+        spec.it("refuses a string or array with no end, and what a string cannot hold") callback {
+            refused("a = \"x", 1, "unterminated string")
+            refused("\na = 'x\ny = 1", 2, "unterminated string")
+            refused("a = 1\nb = \"\"\"\nx\n", 2, "unterminated string")
+            refused("a = [1,\n2,\n", 1, "unterminated array")
+            refused("\na = [", 2, "unterminated array")
+            refused("a = \"\\q\"", 1, "escape")
+            refused("a = \"\\u12\"", 1, "hex digits")
+            refused("a = \"\\uD800\"", 1, "not a character")
+            refused("a = \"\x01\"", 1, "control character")
+            refused("# \x01", 1, "control character")
+        }
+        spec.it("refuses nesting past any manifest's") callback {
+            open_ = "["
+            for (i = 0; i < 7; i++) { open_ = "${open_}${open_}" }
+            refused("a = ${open_}", 1, "too deeply")
+        }
+    }
+    return spec.run_summary(fw)
+}
