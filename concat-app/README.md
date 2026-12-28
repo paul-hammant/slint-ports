@@ -44,7 +44,8 @@ keyframes, and a film at the end of it. It is a port of
 *A film slowed to a quarter in its middle, and its speed on a graph of doublings.*
 
 ![A film seen through a round mask](screenshots/mask.png)
-*A film with a circle for a mask, and the grips that move, size, turn and soften it.*
+*A film with a circle for a mask, and the grips that move, size, turn and soften it. It can be
+made to follow what it is on, which the original has not got.*
 
 ![Adjust held to a heart](screenshots/effect-mask.png)
 *An effect held to a mask: most of the colour is gone, inside the heart alone.*

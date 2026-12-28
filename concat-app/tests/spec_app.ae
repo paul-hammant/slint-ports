@@ -8,14 +8,14 @@ import std.os
 import std.spec
 import std.string
 import testing.surfaces
-import testing.surfaces (press, press_double, press_right, drag, has, shows, wait_shows, count_like, text_inside)
+import testing.surfaces (press, press_double, press_right, drag, turn, has, shows, wait_shows, count_like, text_inside)
 import uidriver
 
-// Two seconds of a test card with a tone, made by ffmpeg.
-make_film(path: string) -> bool {
+// Two seconds of that with a tone, made by ffmpeg.
+make_film(path: string, of: string) -> bool {
     argv = list.new()
     defer list.free(argv)
-    for a in ["-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=320x180:rate=25:duration=2", "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+    for a in ["-y", "-loglevel", "error", "-f", "lavfi", "-i", of, "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
               "-pix_fmt", "yuv420p", path] { list.add(argv, a) }
     _out, code, _err = os.run_capture("ffmpeg", argv, null)
     return code == 0
@@ -86,7 +86,7 @@ main() {
             spec.assert_false(has("Menu Full"), "and away")
         }
         spec.it("imports a film through the platform's dialog, and drags it onto a lane") callback {
-            spec.assert_true(make_film("${out}/card.mp4"), "ffmpeg made one")
+            spec.assert_true(make_film("${out}/card.mp4", "testsrc=size=320x180:rate=25:duration=2"), "ffmpeg made one")
             uidriver.answer_prompt("open", "${out}/card.mp4")
             press("Import")
             spec.assert_true(wait_shows("card.mp4", 50), "in the bin")
@@ -128,13 +128,41 @@ main() {
             spec.assert_true(has("Dismiss") && !has("Example"), "one that is wrong now is said to be, and is not offered")
             press("Media page")
         }
+        spec.it("makes a mask go with what is in a film, a little at a time") callback {
+            // The card is plain where the mask goes; this is another, going by at a pixel a frame.
+            spec.assert_true(make_film("${out}/busy.mp4", "testsrc2=size=480x180:rate=25,loop=60:1:0,trim=end_frame=50,crop=320:180:n:0"), "a film with more in it")
+            uidriver.answer_prompt("open", "${out}/busy.mp4")
+            press("Import")
+            spec.assert_true(wait_shows("busy.mp4", 80), "in the bin")
+            press("New timeline")
+            press("Add busy.mp4")
+            press_double("File busy.mp4")
+            sleep(300)
+            turn("Settings", 250)
+            sleep(200)
+            spec.assert_true(press("Add mask Circle"), "a mask, further down")
+            uidriver.window_key("Home")
+            turn("Settings", 260)
+            sleep(200)
+            spec.assert_true(press("Follow with mask"), "asked")
+            spec.assert_true(has("Stop following"), "at it, and the window still answers")
+            done = false
+            for (i = 0; i < 100 && !done; i++) { sleep(100)  done = has("Follow with mask") }
+            spec.assert_true(done && !has("Dismiss"), "to the end, with nothing to say against it")
+            uidriver.window_key("K")
+            spec.assert_true(wait_shows("Keyframes", 20) && has("Position X (Mask 1) key 2"), "and its keys are there")
+            press("Close keyframes")
+        }
         spec.it("exports a film that reads back, and saves the project") callback {
             press("New timeline")
             press("Add card.mp4")
             press_double("File card.mp4")
             sleep(300)
-            press("Add mask Circle")
+            turn("Settings", -1200)
             press("Key Opacity")
+            turn("Settings", 250)
+            sleep(200)
+            spec.assert_true(press("Add mask Circle"), "a mask")
             uidriver.window_key("K")
             spec.assert_true(wait_shows("Keyframes", 20), "the keyframes pane")
             spec.assert_true(has("Opacity key 1") && has("Keys 1"), "its key there and on the ruler")
@@ -154,7 +182,8 @@ main() {
             w = avcodec.width(film)
             px = make([]byte, w * 480 * 4)
             avcodec.next_frame_into(film, px as ptr, w * 480 * 4)
-            spec.assert_true(lit(px, w, 8, 8) < 40, "cut away at the corner: ${lit(px, w, 8, 8)}")
+            // Where the card is white.
+            spec.assert_true(lit(px, w, w - 8, 8) < 40, "cut away at the corner: ${lit(px, w, w - 8, 8)}")
             spec.assert_true(lit(px, w, w / 2 - 100, 240) > 80, "and there in the circle: ${lit(px, w, w / 2 - 100, 240)}")
             avcodec.close(film)
             press("Close export")

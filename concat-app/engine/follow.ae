@@ -1,0 +1,220 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+//
+// follow.ae: a mask that goes with what is under it, from one moment of a clip to its end. The
+// original has no such thing: it is made here of the tracker that it steadies a camera with
+// (engine/flow.ae), which is given only what the mask is over. What comes of it are keys like
+// any other, so the original plays them.
+
+exports ( Following, start, step, stop, is_done, share_done, keyed, seconds_of )
+
+import core.animate
+import core.model
+import core.model (Project, Clip, Key, Mask, MaskShape, MaskMode)
+import engine.fit
+import engine.flow
+import engine.flow (Tracker, Told, Kind)
+import engine.mask
+import engine.mask (Stack)
+import engine.picture
+import engine.picture (Picture)
+import std.math
+
+// Where it was at a moment of the clip's content: its middle in pixels, its turn in degrees
+// and how many times as large as it began.
+struct Seen { at: long  x: float  y: float  turn: float  size: float }
+
+struct Following {
+    clip: Clip               // as it was when this began
+    mask: Mask               // as it stood at that moment
+    source: fn
+    from: long               // of the timeline
+    each: long               // a frame
+    count: int               // of them
+    done: int
+    w: int                   // of the picture it is looked for in, as it is seen
+    h: int
+    whole_w: int             // of the file's, with what is cropped
+    whole_h: int
+    tracker: *Tracker
+    seen: Seen[]
+    now: Seen
+    blind: int               // frames in a row that told nothing
+    over: bool
+    lost: bool
+}
+
+const LONGEST: float = 480.0         // pixels: as small as shows a move of a pixel or so
+const PATIENCE: int = 8              // frames that may tell nothing before it is given up
+const CELL: int = 24
+const EACH: int = 3
+const APART: float = 6.0
+const LEAST: int = 4                 // points that have to agree
+
+_even(v: float) -> int { k = (v / 2.0 + 0.5) as int * 2  if k < 16 { return 16 } return k }
+
+// `source` is |media: int, at: long, w: int, h: int| -> Picture; `t` is on the timeline.
+start(p: *Project, c: Clip, id: int, t_: long, each: long, source: @keep fn) -> *Following {
+    long t = t_
+    if t < c.start { t = c.start }
+    j = heap.new(Following)
+    j.clip = c
+    j.source = source
+    j.from = t
+    j.each = each
+    long left = model.clip_end(c) - t
+    j.count = ((left + each - 1) / each) as int
+    for m in animate.posed(c, t).masks { if m.id == id { j.mask = m } }
+    // In the shape that it is seen in, so that a turn is a turn on a stretched one too.
+    f = p.media[model.media_index(p, c.media)]
+    kw = 1.0 - c.crop.left - c.crop.right
+    kh = 1.0 - c.crop.top - c.crop.bottom
+    w = f.width * kw * c.stretch_x
+    h = f.height * kh * c.stretch_y
+    k = LONGEST / math.max_float(w, h)
+    if k * w > f.width || k * h > f.height { k = math.min_float(f.width / w, f.height / h) }
+    j.whole_w = _even(w * k / kw)
+    j.whole_h = _even(h * k / kh)
+    j.w = (j.whole_w * kw + 0.5) as int
+    j.h = (j.whole_h * kh + 0.5) as int
+    j.tracker = flow.new_tracker(CELL, EACH, APART, LEAST)
+    j.now = Seen { at: animate.content_at(c, t), x: (0.5 + j.mask.x) * j.w - 0.5, y: (0.5 + j.mask.y) * j.h - 0.5, turn: 0.0, size: 1.0 }
+    return j
+}
+
+is_done(j: *Following) -> bool { return j.over }
+share_done(j: *Following) -> float { if j.count < 1 { return 1.0 } return j.done / (j.count * 1.0) }
+stop(j: *Following) { j.over = true }
+// How long it was followed for.
+seconds_of(j: *Following) -> float { if j.seen.len == 0 { return 0.0 } return model.seconds(j.seen[j.seen.len - 1].at - j.seen[0].at) }
+
+// The mask at that place, all of it and with no soft edge: what is to be followed.
+_over(j: *Following, s: Seen) -> Stack {
+    m = j.mask
+    m.x = (s.x + 0.5) / j.w - 0.5
+    m.y = (s.y + 0.5) / j.h - 0.5
+    m.rotation = m.rotation + s.turn
+    m.scale = m.scale * s.size
+    m.feather = 0.0
+    m.invert = false
+    m.opacity = 1.0
+    return mask.only(m, j.w * 1.0, j.h * 1.0)
+}
+_gone_to(s: Seen, told: Told) -> Seen {
+    if told.kind != Kind.Moved { return s }
+    n = s
+    x, y = fit.apply(told.move, s.x, s.y)
+    n.x = x
+    n.y = y
+    n.turn = s.turn + fit.turn_of(told.move) * 57.29577951308232
+    n.size = s.size * fit.size_of(told.move)
+    return n
+}
+
+// The picture of that moment, as it is seen: cut and turned over as the clip is.
+_shown(j: *Following, t: long) -> Picture {
+    f = j.source
+    c = j.clip
+    Picture s = call(f, c.media, model.source_at(c, t), j.whole_w, j.whole_h)
+    if s.w < 1 { return s }
+    x = (c.crop.left * s.w) as int
+    y = (c.crop.top * s.h) as int
+    w = j.w
+    h = j.h
+    if x + w > s.w { w = s.w - x }
+    if y + h > s.h { h = s.h - y }
+    out = picture.new_picture(j.w, j.h)
+    for (v = 0; v < h; v++) {
+        for (u = 0; u < w; u++) {
+            a = u
+            b = v
+            if c.flip_h { a = w - 1 - u }
+            if c.flip_v { b = h - 1 - v }
+            from = ((y + b) * s.w + x + a) * 4
+            to = (v * j.w + u) * 4
+            for (k = 0; k < 4; k++) { out.px[to + k] = s.px[from + k] }
+        }
+    }
+    return out
+}
+
+// One frame more.
+step(j: *Following) {
+    if j.over { return }
+    long t = j.from + j.done * j.each
+    if j.done >= j.count { j.over = true  return }
+    p = _shown(j, t)
+    if p.w < 1 { j.over = true  j.lost = true  return }
+    was = j.now
+    // The mask's place once the move is known is worked out once, and not for each pixel.
+    Stack[] over = []
+    told = flow.push(j.tracker, flow.gray_of(p), |x: float, y: float, told: Told| {
+        if over.len == 0 { over.push(_over(j, _gone_to(was, told))) }
+        return mask.coverage(over[0], (x + 0.5) / j.w, (y + 0.5) / j.h) > 0.5
+    })
+    n = _gone_to(was, told)
+    n.at = animate.content_at(j.clip, t)
+    j.now = n
+    j.done = j.done + 1
+    if told.kind == Kind.Flat {
+        j.blind = j.blind + 1
+        if j.blind >= PATIENCE { j.over = true  j.lost = true }
+        return
+    }
+    j.blind = 0
+    // Its middle out of the picture is as far as it can be followed.
+    if n.x < 0.0 || n.y < 0.0 || n.x > j.w - 1.0 || n.y > j.h - 1.0 { j.over = true  j.lost = true  return }
+    // Those that told nothing between are left for the ride from key to key.
+    j.seen.push(n)
+    if j.done >= j.count { j.over = true }
+}
+
+// ── As keys ────────────────────────────────────────────────────────────────
+
+// The fewest that keep within `off` of all of them, in straight lines.
+_fewest(ks: Key[], off: float) -> Key[] {
+    keep = make([]bool, ks.len)
+    keep[0] = true
+    keep[ks.len - 1] = true
+    int[] runs = []
+    runs.push(0)
+    runs.push(ks.len - 1)
+    for (i = 0; i < runs.len; i += 2) {
+        a = runs[i]
+        b = runs[i + 1]
+        worst = off
+        at = -1
+        for (k = a + 1; k < b; k++) {
+            long gone = ks[k].at - ks[a].at
+            long whole = ks[b].at - ks[a].at
+            d = math.abs_float(ks[k].value - (ks[a].value + (ks[b].value - ks[a].value) * (gone / (whole * 1.0))))
+            if d > worst { worst = d  at = k }
+        }
+        if at >= 0 { keep[at] = true  runs.push(a)  runs.push(at)  runs.push(at)  runs.push(b) }
+    }
+    Key[] out = []
+    for (k = 0; k < ks.len; k++) { if keep[k] { out.push(ks[k]) } }
+    return out
+}
+
+// The clip with what was found as keys of its mask, and how many instants have one. A number
+// that did not change to speak of is left alone, unless it had keys.
+keyed(j: *Following, c: Clip) -> Clip {
+    if j.seen.len < 2 { return c }
+    out = c
+    id = j.mask.id
+    out = _ride(j, out, "x", 0.0015, |s: Seen| { return (s.x + 0.5) / j.w - 0.5 })
+    out = _ride(j, out, "y", 0.0015, |s: Seen| { return (s.y + 0.5) / j.h - 0.5 })
+    out = _ride(j, out, "rotation", 0.4, |s: Seen| { return j.mask.rotation + s.turn })
+    if j.mask.shape != MaskShape.Linear && j.mask.shape != MaskShape.Mirror { out = _ride(j, out, "width", 0.004, |s: Seen| { return j.mask.width * s.size }) }
+    if j.mask.shape != MaskShape.Linear { out = _ride(j, out, "height", 0.004, |s: Seen| { return j.mask.height * s.size }) }
+    return out
+}
+_ride(j: *Following, c: Clip, name: string, off: float, of: fn) -> Clip {
+    r = animate.of_mask(j.mask.id, name)
+    Key[] all = []
+    for s in j.seen { float v = call(of, s)  all.push(animate.linear(s.at, v)) }
+    ks = _fewest(all, off)
+    if ks.len == 2 && math.abs_float(ks[1].value - ks[0].value) <= off && animate.keys_of(c, r).len == 0 { return c }
+    return animate.put_run(c, r, ks)
+}

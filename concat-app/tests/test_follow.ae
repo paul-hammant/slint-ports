@@ -1,0 +1,230 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+//
+// Following what moves: a movement fitted to points, points found and followed from picture to
+// picture, as the original's own tests have it; and a mask that goes with something.
+
+import core.animate
+import core.edits
+import core.model
+import core.model (Project, Media, MediaKind, Clip, Mask, MaskShape)
+import engine.fit
+import engine.fit (Move, Went)
+import engine.flow
+import engine.flow (Gray, Told, Kind, Tracker)
+import engine.follow
+import engine.follow (Following)
+import engine.picture
+import engine.picture (Picture)
+import std.math
+import std.spec
+
+const S: long = 705600000
+near(a: float, b: float, by: float, what: string) { spec.assert_true(math.abs_float(a - b) <= by, "${what}: ${a} is about ${b}") }
+
+// Something to see everywhere, with corners wherever two waves cross, and soft squares.
+scene(x: float, y: float) -> float {
+    v = 128.0 + 30.0 * math.sin(x * 0.071 + y * 0.023 + 0.3) + 21.2 * math.sin(y * 0.083 - x * 0.031 + 1.1) + 17.3 * math.sin(x * 0.11 + y * 0.097 + 2.0) + 15.0 * math.sin(x * 0.017 - y * 0.13 + 0.7) + 13.4 * math.sin(x * 0.29 + y * 0.05 + 1.7)
+    k = 3.0 * math.sin(x * 0.13659098) * math.sin(y * 0.16534698)
+    return v + 25.0 * (1.0 - 2.0 / (math.exp(2.0 * k) + 1.0))
+}
+// It through a camera that has moved so, in pixels about the middle.
+frame(w: int, h: int, m: Move) -> Gray {
+    back = fit.inverse(m)
+    g = flow.new_gray(w, h)
+    for (y = 0; y < h; y++) {
+        for (x = 0; x < w; x++) {
+            px, py = fit.apply(back, x + 0.5 - w / 2.0, y + 0.5 - h / 2.0)
+            g.px[y * w + x] = scene(px + w / 2.0, py + h / 2.0) as f32
+        }
+    }
+    return g
+}
+all_over(t: *Tracker, g: Gray) -> Told { return flow.push(t, g, |_x: float, _y: float, _t: Told| { return true }) }
+// What was told is about the corner; about the middle it is this.
+middled(m: Move, w: int, h: int) -> Move { return fit.then(fit.then(fit.moved(0.0, 1.0, w / 2.0 - 0.5, h / 2.0 - 0.5), m), fit.moved(0.0, 1.0, 0.5 - w / 2.0, 0.5 - h / 2.0)) }
+
+struct Card { x: float  y: float  turn: float  size: float }
+card(x: float, y: float, turn: float, size: float) -> Card { return Card { x: x, y: y, turn: turn, size: size } }
+// A film of 160 by 90, two seconds of it at ten a second: a chequered card going across a
+// wall that has a pattern of its own. `where` is |s: float| -> Card: its middle, its turn in
+// degrees and how large, in pixels of a picture 480 wide.
+film(where: @keep fn) -> fn {
+    return |_m: int, at: long, w: int, h: int| {
+        s = at / (S * 1.0)
+        Card c = call(where, s)
+        k = 480.0 / w
+        p = picture.new_picture(w, h)
+        a = c.turn * 0.017453292519943295
+        co = math.cos(a)
+        si = math.sin(a)
+        for (y = 0; y < h; y++) {
+            for (x = 0; x < w; x++) {
+                px = (x + 0.5) * k
+                py = (y + 0.5) * k
+                dx = ((px - c.x) * co + (py - c.y) * si) / c.size
+                dy = ((py - c.y) * co - (px - c.x) * si) / c.size
+                v = scene(px, py) * 0.5
+                if math.abs_float(dx) < 40.0 && math.abs_float(dy) < 40.0 { v = 40.0 + scene(dx * 2.0 + 500.0, dy * 2.0) * 0.8 }
+                i = (y * w + x) * 4
+                for (n = 0; n < 3; n++) { p.px[i + n] = v as int as byte }
+                p.px[i + 3] = 255 as byte
+            }
+        }
+        return p
+    }
+}
+set() -> (*Project, int, int) {
+    p = model.new_project(1920, 1080, 10, 1)
+    m = edits.add_media(p, Media { id: 0, path: "a", name: "a", kind: MediaKind.Video, length: S * 2, rate_num: 10, rate_den: 1, width: 1920, height: 1080, sound: false })
+    v = edits.place_media(p, m, 0, 0)
+    return p, v, edits.add_mask(p, v, MaskShape.Circle)
+}
+clip_of(p: *Project) -> Clip { return p.timelines[0].lanes[0].clips[0] }
+// The mask put over the card at `t` and followed from there; the clip that comes of it.
+followed(p: *Project, v: int, id: int, x: float, y: float, t: long, source: @keep fn) -> (Clip, *Following) {
+    edits.change_mask(p, v, id, |m: Mask| { n = m  n.x = x  n.y = y  n.width = 0.3  n.height = 0.3  return n })
+    j = follow.start(p, clip_of(p), id, t, model.frame_len(p.timelines[0]), source)
+    while !follow.is_done(j) { follow.step(j) }
+    return follow.keyed(j, clip_of(p)), j
+}
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "a movement") {
+        spec.it("is done one after another, and undone") callback {
+            a = fit.moved(0.1, 1.05, 2.0, -3.0)
+            b = fit.moved(-0.3, 0.9, -1.0, 5.0)
+            x, y = fit.apply(fit.then(a, b), 3.0, -2.0)
+            ax, ay = fit.apply(a, 3.0, -2.0)
+            bx, by = fit.apply(b, ax, ay)
+            near(x, bx, 0.000001, "across")
+            near(y, by, 0.000001, "down")
+            ux, uy = fit.apply(fit.inverse(a), ax, ay)
+            near(ux, 3.0, 0.000001, "back across")
+            near(uy, -2.0, 0.000001, "back down")
+            near(fit.turn_of(a), 0.1, 0.000001, "its turn")
+            near(fit.size_of(a), 1.05, 0.000001, "its size")
+        }
+        spec.it("is what most agree on, and not a mean of all") callback {
+            camera = fit.moved(-0.01, 1.0, 4.0, 2.0)
+            Went[] ps = []
+            for (i = 0; i < 60; i++) { x = (i % 10) * 40.0  y = (i / 10) * 40.0  u, v = fit.apply(camera, x, y)  ps.push(Went { x: x, y: y, u: u, v: v }) }
+            for (i = 0; i < 30; i++) { x = 200.0 + (i % 6) * 8.0  y = 100.0 + (i / 6) * 8.0  u, v = fit.apply(camera, x, y)  ps.push(Went { x: x, y: y, u: u + 25.0, v: v + 5.0 }) }
+            on = make([]bool, 90)
+            m, ok = fit.most_agree(ps, 1.5, 10, on)
+            spec.assert_true(ok && on[0] && on[59] && !on[60] && !on[89], "the sixty and none of the thirty")
+            near(m.tx, 4.0, 0.001, "across")
+            near(fit.turn_of(m), -0.01, 0.00001, "its turn")
+            for (i = 0; i < 90; i++) { on[i] = true }
+            mean, _k = fit.least_squares(ps, on)
+            spec.assert_true(math.abs_float(mean.tx - 4.0) > 0.5, "which a mean is not")
+        }
+        spec.it("is none when too few agree") callback {
+            Went[] ps = []
+            for (i = 0; i < 8; i++) { ps.push(Went { x: i * 10.0, y: i * i * 1.0, u: i * i * 3.0, v: i * -20.0 + (i % 3) * 40.0 }) }
+            on = make([]bool, 8)
+            _m, ok = fit.most_agree(ps, 0.1, 6, on)
+            spec.assert_false(ok, "")
+        }
+    }
+    spec.describe(fw, "from one picture to the next") {
+        spec.it("a shift, a turn and a zoom are found") callback {
+            t = flow.new_tracker(60, 5, 8.0, 10)
+            spec.assert_true(all_over(t, frame(320, 180, fit.still())).kind == Kind.First, "")
+            told = all_over(t, frame(320, 180, fit.moved(0.0, 1.0, 3.4, -2.2)))
+            near(told.move.tx, 3.4, 0.05, "across")
+            near(told.move.ty, -2.2, 0.05, "down")
+            t = flow.new_tracker(60, 5, 8.0, 10)
+            all_over(t, frame(320, 180, fit.still()))
+            m = middled(all_over(t, frame(320, 180, fit.moved(0.02618, 1.02, -4.0, 1.0))).move, 320, 180)
+            near(fit.turn_of(m), 0.02618, 0.001, "turned")
+            near(fit.size_of(m), 1.02, 0.002, "nearer")
+            near(m.tx, -4.0, 0.2, "and across")
+        }
+        spec.it("a fast one is, and the points go on into the one after") callback {
+            t = flow.new_tracker(60, 5, 8.0, 10)
+            all_over(t, frame(320, 180, fit.still()))
+            near(all_over(t, frame(320, 180, fit.moved(0.0, 1.0, 20.0, 6.0))).move.tx, 20.0, 0.15, "twenty pixels")
+            told = all_over(t, frame(320, 180, fit.moved(0.0, 1.0, 26.0, 2.0)))
+            near(told.move.tx, 6.0, 0.15, "and six")
+            near(told.move.ty, -4.0, 0.15, "and up")
+        }
+        spec.it("a wall tells nothing") callback {
+            t = flow.new_tracker(60, 5, 8.0, 10)
+            all_over(t, flow.new_gray(200, 120))
+            spec.assert_true(all_over(t, flow.new_gray(200, 120)).kind == Kind.Flat, "")
+        }
+    }
+    spec.describe(fw, "a mask") {
+        spec.it("goes with what it is over, and not with what is behind it") callback {
+            p, v, id = set()
+            // From a third of the way in, across and a little down.
+            c, j = followed(p, v, id, 140.0 / 480.0 - 0.5, 120.0 / 270.0 - 0.5, 0, film(|s: float| { return card(140.0 + s * 100.0, 120.0 + s * 20.0, 0.0, 1.0) }))
+            spec.assert_true(!j.lost && j.seen.len == 20, "to the end: ${j.seen.len}")
+            m = animate.posed(c, S * 19 / 10).masks[0]
+            near(m.x, 330.0 / 480.0 - 0.5, 0.008, "across at the end")
+            near(m.y, 158.0 / 270.0 - 0.5, 0.012, "down")
+            n = animate.posed(c, S).masks[0]
+            near(n.x, 240.0 / 480.0 - 0.5, 0.008, "and half way")
+            ks = animate.keys_of(c, animate.of_mask(id, "x"))
+            spec.assert_true(ks.len < 8, "in no more keys than it takes: ${ks.len}")
+            spec.assert_eq(animate.keys_of(c, animate.of_mask(id, "rotation")).len, 0, "and none for what did not change")
+        }
+        spec.it("turns and grows with it") callback {
+            p, v, id = set()
+            c, _j = followed(p, v, id, 0.0, 0.0, 0, film(|s: float| { return card(240.0, 135.0, s * 15.0, 1.0 + s * 0.2) }))
+            m = animate.posed(c, S * 19 / 10).masks[0]
+            near(m.rotation, 28.5, 2.0, "turned")
+            near(m.width, 0.3 * 1.38, 0.02, "wider")
+            near(m.height, 0.3 * 1.38, 0.02, "and higher")
+        }
+        spec.it("does from where it is asked to, and leaves the keys before that") callback {
+            p, v, id = set()
+            edits.change_clips(p, [v][..], |c: Clip| { k = animate.put_key(c, animate.of_mask(id, "x"), animate.linear(0, -0.4))  return animate.put_key(k, animate.of_mask(id, "x"), animate.linear(S * 3 / 2, 0.4)) })
+            c0 = animate.write(clip_of(p), animate.of_mask(id, "x"), 0.0, S)
+            edits.change_clips(p, [v][..], |_c: Clip| { return c0 })
+            edits.change_mask(p, v, id, |m: Mask| { n = m  n.width = 0.3  n.height = 0.3  return n })
+            j = follow.start(p, clip_of(p), id, S, model.frame_len(p.timelines[0]), film(|s: float| { return card(240.0 + (s - 1.0) * 60.0, 135.0, 0.0, 1.0) }))
+            while !follow.is_done(j) { follow.step(j) }
+            ks = animate.keys_of(follow.keyed(j, clip_of(p)), animate.of_mask(id, "x"))
+            spec.assert_true(ks[0].at == 0 && ks[0].value == -0.4 && ks[1].at == S, "")
+            near(ks[ks.len - 1].value, 54.0 / 480.0, 0.008, "its own from there, and not the one at a second and a half")
+        }
+        spec.it("is right on a picture that is cropped and turned over") callback {
+            p, v, id = set()
+            edits.change_clips(p, [v][..], |c: Clip| { k = c  k.flip_h = true  k.crop.left = 0.25  return k })
+            // At 300 of 480 it is 180 of the 360 left, and as far from the other side.
+            c, _j = followed(p, v, id, 0.0, 0.0, 0, film(|s: float| { return card(300.0 + s * 40.0, 135.0, 0.0, 1.0) }))
+            near(animate.posed(c, S * 19 / 10).masks[0].x, -76.0 / 360.0, 0.01, "the other way")
+        }
+        spec.it("finds it again when it was hidden for a moment, or there was a bad frame") callback {
+            p, v, id = set()
+            real = film(|s: float| { return card(200.0 + s * 60.0, 135.0, 0.0, 1.0) })
+            c, j = followed(p, v, id, 200.0 / 480.0 - 0.5, 0.0, 0, |m: int, at: long, w: int, h: int| {
+                if at >= S && at < S * 13 / 10 { q = picture.new_picture(w, h)  picture.fill(q, 0x202020)  return q }
+                Picture q = call(real, m, at, w, h)
+                return q
+            })
+            spec.assert_true(!j.lost && j.seen.len == 17, "all but the three: ${j.seen.len}")
+            near(animate.posed(c, S * 19 / 10).masks[0].x, 314.0 / 480.0 - 0.5, 0.008, "where it is at the end")
+            near(animate.posed(c, S * 11 / 10).masks[0].x, 266.0 / 480.0 - 0.5, 0.01, "and on its way there between")
+        }
+        spec.it("stops where there is no more to go by, and keeps what it has") callback {
+            p, v, id = set()
+            real = film(|s: float| { return card(240.0 + s * 40.0, 135.0, 0.0, 1.0) })
+            c, j = followed(p, v, id, 0.0, 0.0, 0, |m: int, at: long, w: int, h: int| {
+                if at < S { Picture q = call(real, m, at, w, h)  return q }
+                q = picture.new_picture(w, h)
+                picture.fill(q, 0x808080)
+                return q
+            })
+            spec.assert_true(j.lost && j.seen.len == 10, "a second of it")
+            near(animate.posed(c, S * 19 / 10).masks[0].x, 36.0 / 480.0, 0.008, "and stays where it was last seen")
+            q, w, k = set()
+            d, bad = followed(q, w, k, 0.0, 0.0, 0, |_m: int, _at: long, _w: int, _h: int| { return picture.new_picture(0, 0) })
+            spec.assert_true(bad.lost && !animate.has_keys(d), "nothing from a file that is not there")
+        }
+    }
+    return spec.run_summary(fw)
+}

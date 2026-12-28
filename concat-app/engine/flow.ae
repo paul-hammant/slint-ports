@@ -1,0 +1,315 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// flow.ae: how what is in a picture has moved by the next one. Corners are what can be
+// followed: a point on an edge may slide along it, and one on a wall may be anywhere. The most
+// cornery are taken cell by cell, so that they are not all on one busy patch, and each is
+// followed by Lucas and Kanade's flow, from small pictures to large so that a fast move is
+// found where it is a small one, and then followed back: one that does not come home was lost.
+//
+// The original goes from each frame to the next, to steady a camera. Here each is held against
+// one frame for as long as that is like it, so that small errors do not add up and what was
+// hidden for a moment is found again.
+
+exports ( Gray, Told, Kind, Tracker, new_gray, gray_of, sample, new_tracker, push )
+
+import engine.fit
+import engine.fit (Move, Went)
+import engine.picture (Picture)
+import std.math
+
+// How bright, 0 to 255, row by row.
+struct Gray { w: int  h: int  px: f32[] }
+struct Level { image: Gray  gx: Gray  gy: Gray }
+struct Spot { x: float  y: float }
+
+new_gray(w: int, h: int) -> Gray { return Gray { w: w, h: h, px: make([]f32, w * h) } }
+gray_of(p: Picture) -> Gray {
+    g = new_gray(p.w, p.h)
+    px = p.px
+    for (i = 0; i < p.w * p.h; i++) { g.px[i] = (0.299 * (px[i * 4] as int) + 0.587 * (px[i * 4 + 1] as int) + 0.114 * (px[i * 4 + 2] as int)) as f32 }
+    return g
+}
+
+_held(v: int, most: int) -> int { if v < 0 { return 0 } if v > most { return most } return v }
+_at(g: Gray, x: int, y: int) -> f32 { return g.px[_held(y, g.h - 1) * g.w + _held(x, g.w - 1)] }
+
+// Between the four nearest, a pixel's middle being a whole number; past the edge is the edge.
+sample(g: Gray, x: f32, y: f32) -> f32 {
+    ix = x as int
+    iy = y as int
+    if x < 0.0 && (ix as f32) != x { ix = ix - 1 }
+    if y < 0.0 && (iy as f32) != y { iy = iy - 1 }
+    f32 fx = x - ix
+    f32 fy = y - iy
+    if ix >= 0 && iy >= 0 && ix + 1 < g.w && iy + 1 < g.h {
+        px = g.px
+        at = iy * g.w + ix
+        f32 a = px[at] + (px[at + 1] - px[at]) * fx
+        f32 b = px[at + g.w] + (px[at + g.w + 1] - px[at + g.w]) * fx
+        return a + (b - a) * fy
+    }
+    f32 a = _at(g, ix, iy) + (_at(g, ix + 1, iy) - _at(g, ix, iy)) * fx
+    f32 b = _at(g, ix, iy + 1) + (_at(g, ix + 1, iy + 1) - _at(g, ix, iy + 1)) * fx
+    return a + (b - a) * fy
+}
+
+// Half the size each way, softened first so that nothing left out shows as something else.
+_half(g: Gray) -> Gray {
+    w = (g.w + 1) / 2
+    h = (g.h + 1) / 2
+    across = new_gray(w, g.h)
+    for (y = 0; y < g.h; y++) {
+        for (x = 0; x < w; x++) {
+            k = x * 2
+            across.px[y * w + x] = ((_at(g, k - 2, y) + _at(g, k + 2, y)) + (_at(g, k - 1, y) + _at(g, k + 1, y)) * 4.0 + _at(g, k, y) * 6.0) / 16.0
+        }
+    }
+    out = new_gray(w, h)
+    for (y = 0; y < h; y++) {
+        k = y * 2
+        for (x = 0; x < w; x++) {
+            out.px[y * w + x] = ((_at(across, x, k - 2) + _at(across, x, k + 2)) + (_at(across, x, k - 1) + _at(across, x, k + 1)) * 4.0 + _at(across, x, k) * 6.0) / 16.0
+        }
+    }
+    return out
+}
+
+// How much brighter it gets for each pixel across and down, by Scharr.
+_level(g: Gray) -> Level {
+    gx = new_gray(g.w, g.h)
+    gy = new_gray(g.w, g.h)
+    for (y = 0; y < g.h; y++) {
+        for (x = 0; x < g.w; x++) {
+            f32 a = _at(g, x - 1, y - 1)
+            f32 b = _at(g, x + 1, y - 1)
+            f32 c = _at(g, x - 1, y + 1)
+            f32 d = _at(g, x + 1, y + 1)
+            i = y * g.w + x
+            gx.px[i] = ((b - a) * 3.0 + (_at(g, x + 1, y) - _at(g, x - 1, y)) * 10.0 + (d - c) * 3.0) / 32.0
+            gy.px[i] = ((c - a) * 3.0 + (_at(g, x, y + 1) - _at(g, x, y - 1)) * 10.0 + (d - b) * 3.0) / 32.0
+        }
+    }
+    return Level { image: g, gx: gx, gy: gy }
+}
+
+const LEVELS: int = 4
+_levels(image: Gray) -> Level[] {
+    Level[] out = []
+    now = image
+    for (i = 0; i < LEVELS; i++) {
+        out.push(_level(now))
+        if now.w < 48 || now.h < 48 { break }
+        now = _half(now)
+    }
+    return out
+}
+
+// ── One point ──────────────────────────────────────────────────────────────
+
+const RADIUS: int = 7                // of the patch that is looked for: fifteen pixels square
+const SIDE: int = 15
+const PATCH: int = 225
+const STEPS: int = 20
+const NEAR: float = 0.01             // pixels: near enough
+const HOME: float = 0.7              // pixels: how near to where it began one must come back
+
+// Where in `next` the point of `was` went; false when it is lost: out of the picture, or on
+// what has too little to it to say. It is looked for (`near_u`, `near_v`) from where it was.
+_flow(was: Level[], next: Level[], x: float, y: float, near_u: float, near_v: float) -> (float, float, bool) {
+    f32[PATCH] img
+    f32[PATCH] dx
+    f32[PATCH] dy
+    top = was.len
+    if next.len < top { top = next.len }
+    gu = near_u / (1 << (top - 1))
+    gv = near_v / (1 << (top - 1))
+    for (l = top - 1; l >= 0; l--) {
+        shrink = 1.0 / (1 << l)
+        here = was[l]
+        there = next[l].image
+        px = x * shrink
+        py = y * shrink
+        w = here.image.w - 1.0
+        h = here.image.h - 1.0
+        if px < 0.0 || py < 0.0 || px > w || py > h { return x, y, false }
+        gxx = 0.0
+        gxy = 0.0
+        gyy = 0.0
+        for (k = 0; k < PATCH; k++) {
+            f32 sx = px + (k % SIDE - RADIUS)
+            f32 sy = py + (k / SIDE - RADIUS)
+            f32 ix = sample(here.gx, sx, sy)
+            f32 iy = sample(here.gy, sx, sy)
+            img[k] = sample(here.image, sx, sy)
+            dx[k] = ix
+            dy[k] = iy
+            gxx = gxx + ix * ix
+            gxy = gxy + ix * iy
+            gyy = gyy + iy * iy
+        }
+        det = gxx * gyy - gxy * gxy
+        weakest = 0.5 * (gxx + gyy - math.sqrt((gxx - gyy) * (gxx - gyy) + 4.0 * gxy * gxy))
+        if math.abs_float(det) < 0.000001 || weakest / PATCH < 0.25 {
+            if l == 0 { return x, y, false }
+            gu = gu * 2.0
+            gv = gv * 2.0
+            continue
+        }
+        for (n = 0; n < STEPS; n++) {
+            qx = px + gu
+            qy = py + gv
+            if qx < -RADIUS || qy < -RADIUS || qx > w + RADIUS || qy > h + RADIUS { return x, y, false }
+            bx = 0.0
+            by = 0.0
+            for (k = 0; k < PATCH; k++) {
+                f32 off = img[k] - sample(there, (qx + (k % SIDE - RADIUS)) as f32, (qy + (k / SIDE - RADIUS)) as f32)
+                bx = bx + off * dx[k]
+                by = by + off * dy[k]
+            }
+            ex = (gyy * bx - gxy * by) / det
+            ey = (gxx * by - gxy * bx) / det
+            gu = gu + ex
+            gv = gv + ey
+            if ex * ex + ey * ey < NEAR * NEAR { break }
+        }
+        if l > 0 { gu = gu * 2.0  gv = gv * 2.0 }
+    }
+    tx = x + gu
+    ty = y + gv
+    return tx, ty, tx >= 0.0 && ty >= 0.0 && tx <= next[0].image.w - 1.0 && ty <= next[0].image.h - 1.0
+}
+
+// ── Which to follow ────────────────────────────────────────────────────────
+
+// Each pixel and the two on every side of it, summed.
+_boxed(v: f32[], w: int, h: int) -> f32[] {
+    across = make([]f32, w * h)
+    for (y = 0; y < h; y++) { for (x = 0; x < w; x++) { f32 s = 0.0  for (d = -2; d <= 2; d++) { s = s + v[y * w + _held(x + d, w - 1)] }  across[y * w + x] = s } }
+    out = make([]f32, w * h)
+    for (y = 0; y < h; y++) { for (x = 0; x < w; x++) { f32 s = 0.0  for (d = -2; d <= 2; d++) { s = s + across[_held(y + d, h - 1) * w + x] }  out[y * w + x] = s } }
+    return out
+}
+
+// The most cornery, no more to a cell than `t.each`, none too near another, and only where `inside`, |x: float, y: float| -> bool, says.
+_corners(t: *Tracker, l: Level, inside: fn) -> Spot[] {
+    Spot[] out = []
+    w = l.image.w
+    h = l.image.h
+    edge = RADIUS + 3
+    if w <= edge * 2 + 2 || h <= edge * 2 + 2 { return out }
+    xx = make([]f32, w * h)
+    xy = make([]f32, w * h)
+    yy = make([]f32, w * h)
+    for (i = 0; i < w * h; i++) { f32 a = l.gx.px[i]  f32 b = l.gy.px[i]  xx[i] = a * a  xy[i] = a * b  yy[i] = b * b }
+    xx = _boxed(xx, w, h)
+    xy = _boxed(xy, w, h)
+    yy = _boxed(yy, w, h)
+    score = make([]f32, w * h)
+    f32 best = 0.0
+    for (y = edge; y < h - edge; y++) {
+        for (x = edge; x < w - edge; x++) {
+            i = y * w + x
+            f32 a = xx[i]
+            f32 b = xy[i]
+            f32 c = yy[i]
+            score[i] = 0.5 * (a + c - math.sqrt((a - c) * (a - c) + 4.0 * b * b)) as f32
+            if score[i] > best { best = score[i] }
+        }
+    }
+    // Weaker than a hundredth of the best, or than a level a pixel, is not worth following.
+    f32 least = best * 0.01
+    if least < 25.0 { least = 25.0 }
+    cols = (w + t.cell - 1) / t.cell
+    rows = (h + t.cell - 1) / t.cell
+    for (cell = 0; cell < cols * rows; cell++) {
+        x0 = cell % cols * t.cell
+        y0 = cell / cols * t.cell
+        room = t.each
+        // The strongest that is left, as often as there is room for one.
+        while room > 0 {
+            at = -1
+            for (y = _held(y0, h) ; y < y0 + t.cell && y < h - edge; y++) {
+                for (x = x0; x < x0 + t.cell && x < w - edge; x++) {
+                    i = y * w + x
+                    if y < edge || x < edge || score[i] < least || (at >= 0 && score[i] <= score[at]) { continue }
+                    if score[i - 1] > score[i] || score[i + 1] > score[i] || score[i - w] > score[i] || score[i + w] > score[i] { continue }
+                    if score[i - w - 1] > score[i] || score[i - w + 1] > score[i] || score[i + w - 1] > score[i] || score[i + w + 1] > score[i] { continue }
+                    bool ok = call(inside, x * 1.0, y * 1.0)
+                    if !ok || _crowded(out, x, y, t.apart) { continue }
+                    at = i
+                }
+            }
+            if at < 0 { break }
+            out.push(Spot { x: (at % w) * 1.0, y: (at / w) * 1.0 })
+            room = room - 1
+        }
+    }
+    return out
+}
+_crowded(ss: Spot[], x: int, y: int, apart: float) -> bool {
+    for s in ss { if (s.x - x) * (s.x - x) + (s.y - y) * (s.y - y) < apart * apart { return true } }
+    return false
+}
+
+// ── A run of frames ────────────────────────────────────────────────────────
+
+// First has nothing before it; Flat had too little to say by, or too few that agreed.
+enum Kind { First, Moved, Flat }
+// `move` is from the frame before to this one, in pixels.
+struct Told { kind: Kind  move: Move }
+
+struct Tracker {
+    cell: int                // pixels: a grid of these
+    each: int                // points to one
+    apart: float             // pixels: no two nearer
+    least: int               // so many have to agree
+    was: Level[]             // the frame that others are held against
+    spots: Spot[]            // in it
+    since: Move              // from it to the last one that told
+}
+const AGREE: float = 0.8             // pixels from where the rest say it should be
+// Another frame is held to when this one is turned so far from it, in radians, or is so much
+// nearer or further: a patch is looked for as it is, and not turned.
+const TURNED: float = 0.15
+const GREW: float = 0.1
+
+new_tracker(cell: int, each: int, apart: float, least: int) -> *Tracker {
+    t = heap.new(Tracker)
+    t.cell = cell
+    t.each = each
+    t.apart = apart
+    t.least = least
+    t.since = fit.still()
+    return t
+}
+
+// The next frame, and what is told by it. Where in it there is something to follow from now on
+// is by `within`, |x: float, y: float, told: Told| -> bool.
+push(t: *Tracker, image: Gray, within: fn) -> Told {
+    next = _levels(image)
+    told = Told { kind: Kind.First, move: fit.still() }
+    if t.was.len > 0 {
+        Went[] went = []
+        for s in t.spots {
+            gx, gy = fit.apply(t.since, s.x, s.y)
+            x, y, ok = _flow(t.was, next, s.x, s.y, gx - s.x, gy - s.y)
+            if !ok { continue }
+            bx, by, home = _flow(next, t.was, x, y, s.x - x, s.y - y)
+            if home && (bx - s.x) * (bx - s.x) + (by - s.y) * (by - s.y) <= HOME * HOME { went.push(Went { x: s.x, y: s.y, u: x, v: y }) }
+        }
+        on = make([]bool, went.len)
+        m, ok = fit.most_agree(went, AGREE, t.least, on)
+        if !ok { told.kind = Kind.Flat  return told }
+        told = Told { kind: Kind.Moved, move: fit.then(fit.inverse(t.since), m) }
+        t.since = m
+        n = 0
+        for o in on { if o { n = n + 1 } }
+        if n * 5 >= t.spots.len * 3 && math.abs_float(fit.turn_of(m)) < TURNED && math.abs_float(fit.size_of(m) - 1.0) < GREW { return told }
+    }
+    t.was = next
+    t.since = fit.still()
+    t.spots = _corners(t, next[0], |x: float, y: float| { bool ok = call(within, x, y, told)  return ok })
+    return told
+}

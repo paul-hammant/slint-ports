@@ -1147,6 +1147,55 @@ main() {
             b = animate.keys_of(c, animate.of_mask(m, "feather"))
             spec.assert_true(a.len == 2 && b.len == 1, "its place, not its feather")
         }
+        spec.it("follow what they are on, from the playhead, in one step") callback {
+            ed = with_clip(world())
+            // A chequered film that goes to the right, forty pixels of its 1920 each second.
+            ed.host.picture = |_f: string, ms: int, w: int, h: int| {
+                p = picture.new_picture(w, h)
+                for (y = 0; y < h; y++) { for (x = 0; x < w; x++) {
+                    u = x * 1920.0 / w - ms * 0.04
+                    v = 128.0 + 60.0 * math.sin(u * 0.03) * math.sin(y * 32.4 / h) + 50.0 * math.sin(u * 0.011 + y * 7.0 / h)
+                    for (k = 0; k < 3; k++) { p.px[(y * w + x) * 4 + k] = v as int as byte }
+                    p.px[(y * w + x) * 4 + 3] = 255 as byte
+                } }
+                return p
+            }
+            s = side_of(ed)
+            press(s, "Add mask Circle")
+            editor.seek(ed, 9 * S)
+            steps = ed.doc.past.len
+            press(s, "Follow with mask")
+            spec.assert_true(keying.is_following(ed) && has_touch(s, "Stop following") && !has_touch(s, "Follow with mask"), "at it")
+            keying.follow_step(ed, 0)
+            spec.assert_true(keying.is_following(ed) && ed.doc.past.len == steps, "a little at a time, and nothing changed yet")
+            for (i = 0; i < 100 && keying.is_following(ed); i++) { keying.follow_step(ed, 0) }
+            c, _o = editor.one_selected(ed)
+            ks = animate.keys_of(c, animate.of_mask(c.masks[0].id, "x"))
+            spec.assert_true(!keying.is_following(ed) && ed.doc.past.len == steps + 1 && ed.notice == "", "one step: ${ed.notice}")
+            spec.assert_true(ks.len >= 2 && ks[0].at == 9 * S, "its keys from there: ${ks.len}")
+            near(ks[ks.len - 1].value, 40.0 * 29.0 / 30.0 / 1920.0, 0.003, "as far as it went")
+            editor.undo(ed)
+            spec.assert_false(animate.has_keys(clips(ed, 0)[0]), "and back")
+        }
+        spec.it("say so when there is nothing to follow, and keep what they have when stopped") callback {
+            ed = with_clip(world())
+            s = side_of(ed)
+            press(s, "Add mask Circle")
+            press(s, "Follow with mask")
+            for (i = 0; i < 100 && keying.is_following(ed); i++) { keying.follow_step(ed, 0) }
+            spec.assert_contains(ed.notice, "nothing under the mask", "all one colour")
+            spec.assert_false(animate.has_keys(clips(ed, 0)[0]), "")
+            editor.seek(ed, 11 * S)
+            press(s, "Follow with mask")
+            spec.assert_true(!keying.is_following(ed) && string.contains(ed.notice, "playhead") == 1, "past its end")
+            editor.seek(ed, 0)
+            press(s, "Follow with mask")
+            press(s, "Stop following")
+            spec.assert_true(!keying.is_following(ed) && !animate.has_keys(clips(ed, 0)[0]), "stopped at once")
+            press(s, "Follow with mask")
+            editor.new_project(ed)
+            spec.assert_false(keying.is_following(ed), "nor into another project")
+        }
         spec.it("are for pictures only") callback {
             ed = fresh(world())
             editor.add_shape(ed, ShapeKind.Square)

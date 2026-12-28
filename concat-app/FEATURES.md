@@ -19,6 +19,9 @@ Back to [the README](README.md).
   what is under it. Light is what is mixed, at a gamma of 2.4, as the original mixes it.
 - Masks on video and stills: six shapes, stacked by adding, subtracting and
   intersecting, with feather and expansion, held by grips in the preview.
+- **Added here**, and not in the original: a mask that follows what it is on, from the playhead
+  to the clip's end, as it moves, turns and grows. It is found by the corner tracker of the
+  original's stabilizer. What comes of it are ordinary keys on the mask, which the original plays.
 - An effect held to one of its clip's masks, or to a new one that cuts nothing else. The
   original keeps this in its project files but neither offers nor draws it; a file that has
   one looks different here.
@@ -42,7 +45,7 @@ Back to [the README](README.md).
 
 ## Not ported
 
-Mask tracking; effects a project carries with it, and those from the original's Hub; captions, speech, voices, transcripts and every
+Stabilizing a shaken film; cutting people out by a model; effects a project carries with it, and those from the original's Hub; captions, speech, voices, transcripts and every
 AI feature; voiceover recording; stickers, templates and nested timelines; the audio page, pitch and loudness;
 HDR; the GPU renderer; movable panels, themes, languages and accounts.
 

@@ -9,7 +9,7 @@
 exports (
     Marks, posed, inside, moves, set_number, drag_number, toggle_key, step_key, step_any, clear_row, clear_all, move_key, shape_key,
     jump, ruler_marks, move_marks, marks_of, rows_of, mask_rows, toggle_pane, show_pane, reset_place,
-    current_mask, pick_mask, add_mask, remove_mask, move_mask, reshape_mask, set_mode, flip_mask, drag_mask, mask_name, toggle_keys, drag_params, hold_effect, hold_effect_new
+    current_mask, pick_mask, add_mask, remove_mask, move_mask, reshape_mask, set_mode, flip_mask, drag_mask, mask_name, toggle_keys, drag_params, hold_effect, hold_effect_new, follow_mask, is_following, following_said, follow_step, stop_following
 )
 
 import core.animate
@@ -18,6 +18,8 @@ import core.edits
 import core.effects
 import core.model
 import core.model (Project, Clip, Content, Key, Mask, MaskShape, MaskMode, Effect, Param)
+import engine.follow
+import engine.follow (Following)
 import engine.mask_frame
 import ui.editor
 import ui.editor (Editor)
@@ -312,6 +314,46 @@ hold_effect_new(ed: *Editor, clip: int, effect: int, shape: MaskShape) {
 reshape_mask(ed: *Editor, shape: MaskShape) { _with_mask(ed, "Mask shape", |p: *Project, k: int, m: int| { return edits.reshape_mask(p, k, m, shape) }) }
 set_mode(ed: *Editor, mode: MaskMode) { _with_mask(ed, "Mask mode", |p: *Project, k: int, m: int| { return edits.change_mask(p, k, m, |q: Mask| { n = q  n.mode = mode  return n }) }) }
 flip_mask(ed: *Editor) { _with_mask(ed, "Invert mask", |p: *Project, k: int, m: int| { return edits.change_mask(p, k, m, |q: Mask| { n = q  n.invert = !q.invert  return n }) }) }
+
+// The current mask made to go with what is under it, from the playhead to the clip's end. It
+// is worked at a little at a time, by `follow_step`, and is one step of undo when it is done.
+follow_mask(ed: *Editor) {
+    c, one = editor.one_selected(ed)
+    m, any = current_mask(ed, c)
+    if !one || !any || is_following(ed) { return }
+    long t = editor.playhead(ed)
+    if t < c.start || t >= model.clip_end(c) { editor.say(ed, "Put the playhead on the clip, where the mask is on what it is to follow")  return }
+    ed.following = follow.start(editor.project(ed), c, m.id, t, model.frame_len(editor.timeline(ed)), |media: int, at: long, w: int, h: int| { return editor.source_of(ed, media, at, w, h) })
+    ed.notice = ""
+    editor.changed(ed)
+}
+is_following(ed: *Editor) -> bool { return ed.following != null }
+following_said(ed: *Editor) -> string { return "Following: ${(follow.share_done(ed.following) * 100.0) as int} %" }
+// For up to `ms` of the clock, so that the window answers between.
+follow_step(ed: *Editor, ms: int) {
+    if !is_following(ed) { return }
+    long until = editor.now(ed) + ms
+    follow.step(ed.following)
+    while !follow.is_done(ed.following) && editor.now(ed) < until { follow.step(ed.following) }
+    if follow.is_done(ed.following) { _followed(ed) } else { editor.changed(ed) }
+}
+// As far as it has come.
+stop_following(ed: *Editor) { if is_following(ed) { follow.stop(ed.following)  _followed(ed) } }
+
+_followed(ed: *Editor) {
+    j = ed.following
+    ed.following = null
+    if follow.seconds_of(j) <= 0.0 {
+        if j.lost { editor.say(ed, "There is nothing under the mask that can be followed. Something with corners or a pattern can be") } else { editor.changed(ed) }
+        return
+    }
+    int[] ids = []
+    ids.push(j.clip.id)
+    // What was changed meanwhile stays; the mask may be gone.
+    editor.run(ed, "Follow with mask", |p: *Project| { return edits.change_clips(p, ids, |c: Clip| { return follow.keyed(j, c) }) })
+    if j.lost && ed.notice == "" { editor.say(ed, "Followed for ${_tenths(follow.seconds_of(j))} s and lost sight of it. Go to where the mask leaves it, put it back and follow again") }
+}
+_tenths(v: float) -> string { n = (v * 10.0 + 0.5) as int  return "${n / 10}.${n % 10}" }
 
 // The current mask as a drag of a grip leaves it: only what the drag changed is
 // written, so that a number it did not touch gets no key.
