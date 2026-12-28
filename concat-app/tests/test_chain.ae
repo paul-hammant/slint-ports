@@ -199,8 +199,9 @@ main() {
                 for (i = 0; i < xs.len; i++) { xs[i] = 0.25 }
                 return Done { sound: Sound { rate: 48000, channels: 2, frames: s.frames + 4800, samples: xs }, why: "" }
             })
+            heard_ = |_k: Clip| { return tone(0.0, 48000 * 4) }
             heard = |_m: int| { return tone(0.0, 48000 * 4) }
-            at = |t: float| { l = make([]float, 64)  r = make([]float, 64)  sound.mix(p, p.timelines[0], (t * 48000.0) as long, 64, 48000, l, r, heard, |c: Clip| { return treated.sound_of(k, p, kept, c) })  return l[40] }
+            at = |t: float| { l = make([]float, 64)  r = make([]float, 64)  sound.mix(p, p.timelines[0], (t * 48000.0) as long, 64, 48000, l, r, heard_, |c: Clip| { return treated.sound_of(k, p, kept, c) })  return l[40] }
             spec.assert_str_eq(edits.add_effect(p, v, "concat.echo"), "", "put on")
             spec.assert_true(treated.is_waiting(k, p, kept, p.timelines[0].lanes[0].clips[0]), "")
             came = 0
@@ -233,7 +234,7 @@ main() {
             l = make([]float, 512)
             r = make([]float, 512)
             for (i = 0; i < 4000 && came == 0; i++) {
-                sound.mix(p, p.timelines[0], i * 16, 512, 48000, l, r, heard, |c: Clip| { return treated.sound_of(k, p, kept, c) })
+                sound.mix(p, p.timelines[0], i * 16, 512, 48000, l, r, |_k: Clip| { return tone(440.0, 48000) }, |c: Clip| { return treated.sound_of(k, p, kept, c) })
                 edits.change_clips(p, [v][..], |c: Clip| { n = c  n.volume = 0.5 + i % 2 * 0.1  return n })
                 sleep(1)
                 worker.drain(0)
@@ -289,7 +290,7 @@ main() {
             k = treated.new_treater(|_w: @keep fn, _d: @keep fn| { return false }, |_c: string, s: Sound| { runs = runs + 1  given = s.samples[48000]  return Done { sound: level(0.1, s.frames), why: "" } })
             id = edits.place_layer(p, 2, S, "concat.hall")
             edits.trim_end(p, id, S * 3)
-            at = |t: float| { return heard_at(p, (t * 48000.0) as long, half, |c: Clip| { return treated.sound_of(k, p, kept, c) }) }
+            at = |t: float| { return heard_at(p, (t * 48000.0) as long, |_k: Clip| { return level(0.25, 48000 * 4) }, |c: Clip| { return treated.sound_of(k, p, kept, c) }) }
             near_(call(at, 2.0) as float, 0.5, "as it was")
             treated.settle(k, p, kept, half)
             near_(given, 0.5, "both of them, and not each")
@@ -350,6 +351,61 @@ main() {
             spec.assert_eq(came, 1, "come")
             treated.settle(k, p, kept, heard)
             spec.assert_true(treated.sound_of(k, p, kept, l).frames >= (model.seconds(l.len) * 48000.0) as int, "all of it")
+        }
+    }
+    spec.describe(fw, "the sound of a timeline in another") {
+        spec.it("is put together first, then heard as a file's is") callback {
+            p, v = film()
+            first = p.showing
+            edits.place_media(p, p.media[0].id, 1, 0)
+            edits.add_effect(p, v, "concat.echo")
+            edits.add_timeline(p)
+            id = edits.place_nest(p, first, 0, S)
+            edits.add_effect(p, id, "concat.hall")
+            order = ""
+            k = treated.new_treater(|_w: @keep fn, _d: @keep fn| { return false }, |c: string, s: Sound| {
+                order = "${order}${string.substring(c, 0, 5)}:${(s.samples[48000] * 100.0 + 0.5) as int} "
+                xs = make([]float, s.samples.len)
+                for (i = 0; i < xs.len; i++) { xs[i] = s.samples[i] + 0.1 }
+                return Done { sound: Sound { rate: 48000, channels: 2, frames: s.frames, samples: xs }, why: "" }
+            })
+            file = |_m: int| { return level(0.25, 48000 * 4) }
+            at = |t: float| {
+                l = make([]float, 8)
+                r = make([]float, 8)
+                sound.mix(p, p.timelines[1], (t * 48000.0) as long, 8, 48000, l, r, |c: Clip| { return treated.source_of(k, p, kept, c, file) }, |c: Clip| { return treated.sound_of(k, p, kept, c) })
+                return l[4]
+            }
+            i, j = model.find_clip(p, id)
+            spec.assert_true(treated.is_gathering(k, p, kept, p.timelines[1].lanes[i].clips[j]), "yet to come")
+            near_(call(at, 2.0) as float, 0.0, "silent until then")
+            treated.settle(k, p, kept, file)
+            spec.assert_str_eq(order, "aecho:25 aecho:60 ", "its own clip, then the two of them together")
+            near_(call(at, 2.0) as float, 0.7, "")
+            near_(call(at, 0.5) as float, 0.0, "from where it starts")
+            order = ""
+            edits.change_clips(p, [id][..], |c: Clip| { n = c  n.volume = 0.5  return n })
+            treated.settle(k, p, kept, file)
+            near_(call(at, 2.0) as float, 0.35, "its volume")
+            spec.assert_str_eq(order, "", "for which nothing is done again")
+            p.timelines[0].lanes[1].muted = true
+            treated.settle(k, p, kept, file)
+            spec.assert_str_eq(order, "aecho:35 ", "but it is when something in it changes: that, and no more")
+        }
+        spec.it("comes on a thread too, and has a layer's effects in it") callback {
+            p, _v = film()
+            first = p.showing
+            edits.place_layer(p, 1, 0, "concat.hall")
+            edits.add_timeline(p)
+            edits.place_nest(p, first, 0, 0)
+            k = treated.new_treater(|work: @keep fn, done: @keep fn| { return worker.run(work, done) }, |_c: string, s: Sound| { return Done { sound: level(0.1, s.frames), why: "" } })
+            came = 0
+            file = |_m: int| { return level(0.25, 48000 * 4) }
+            for (i = 0; i < 4000 && came < 2; i++) { treated.work(k, p, kept, file, || { came = came + 1 })  sleep(1)  worker.drain(0) }
+            spec.assert_eq(came, 2, "the layer, and all of it")
+            c = p.timelines[1].lanes[0].clips[0]
+            Sound s = treated.source_of(k, p, kept, c, file)
+            near_(s.samples[48000], 0.1, "")
         }
     }
     return spec.run_summary(fw)

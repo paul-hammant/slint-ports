@@ -18,7 +18,7 @@ exports (
     snap, hold, drag_clip, drag_start_edge, drag_end_edge, split_at_playhead, split_at, delete_selected, duplicate_selected,
     set_points, drag_points, press_point, choose_point, choose_points, is_point_chosen, SpeedBox, detach, set_volume, set_fade, set_cut_len, toggle_dissolve, add_transition, cut_for, change, drag_change, run_change, set_speed, add_effect, add_effect_or_layer,
     import_media, add_file, add_to_timeline, drop_media, drop_done, drop_at, add_title, add_shape, add_layer, add_adjustment, import_lut, import_effect, read_effects, effect_name, remove_media,
-    lane_flag, lane_size, add_lane, remove_lane, move_lane, new_timeline, show_timeline, rename_timeline, remove_timeline,
+    lane_flag, lane_size, add_lane, remove_lane, move_lane, new_timeline, show_timeline, nest_timeline, can_nest, nest_selected, rename_timeline, remove_timeline,
     open_menu, close_menu, ask, ask_colour, ask_number, answer, cancel_ask, pick, new_project, adopt, open_project, open_named, save_project, save_as, title, is_dirty, leave, before_leaving,
     open_export, close_export, pick_export_path, export_frame, is_exporting, start_export, export_step, cancel_export, set_frame, set_rate, set_ground, source_of, path_of, add_sound_effect, takes_sound, treat_sounds, treating_said, peaks, card_of,
     HEAD_W, RULER_H, RATE, FRAME_COUNT, frame_size, frame_name, frame_note, RATE_COUNT, rate_of, rate_name
@@ -230,7 +230,7 @@ new_editor(p: @keep *Project, host: @keep Host, fonts: @keep Fonts, out: @keep O
     }
     ed.at = transport.new_transport(RATE, out) callback |from: long, n: int, l: float[], r: float[]| {
         d = ed.doc.project
-        sound.mix(d, d.timelines[model.current(d)], from, n, RATE, l, r, |m: int| { return _sound(ed, m) }, |c: Clip| { return treated.sound_of(ed.treater, d, ed.looks, c) })
+        sound.mix(d, d.timelines[model.current(d)], from, n, RATE, l, r, |c: Clip| { return treated.source_of(ed.treater, d, ed.looks, c, |m: int| { return _sound(ed, m) }) }, |c: Clip| { return treated.sound_of(ed.treater, d, ed.looks, c) })
     }
     return ed
 }
@@ -741,6 +741,7 @@ takes_sound(ed: *Editor, c: Clip) -> bool { return c.content == Content.SoundLay
 treat_sounds(ed: *Editor) { treated.work(ed.treater, ed.doc.project, ed.looks, |m: int| { return _sound(ed, m) }, || { changed(ed) }) }
 // What there is to say of what a clip's effects make of its sound; "" for nothing.
 treating_said(ed: *Editor, c: Clip) -> string {
+    if treated.is_gathering(ed.treater, ed.doc.project, ed.looks, c) { return "Its sound is being put together, and is not heard until then." }
     if treated.is_waiting(ed.treater, ed.doc.project, ed.looks, c) { return "Being worked out. It sounds as it did until then." }
     why = treated.trouble(ed.treater, ed.doc.project, ed.looks, c)
     if why != "" { return "Heard without its effects: ${why}" }
@@ -990,6 +991,16 @@ move_lane(ed: *Editor, lane: int, by: int) { run(ed, "Move track", |p: *Project|
 _stop(ed: *Editor) { if ed.at.playing { transport.stop(ed.at) } }
 
 new_timeline(ed: *Editor) { _stop(ed)  if run(ed, "New timeline", |p: *Project| { return edits.add_timeline(p) }) { select_none(ed)  to_start(ed) } }
+// That timeline in the one that shows, at the playhead; and the clips chosen in one of their own.
+nest_timeline(ed: *Editor, id: int) {
+    long t = playhead(ed)
+    _place(ed, "Nest timeline", |p: *Project| { return edits.place_nest(p, id, _over(p, t), t) })
+}
+can_nest(ed: *Editor, id: int) -> bool { return !model.has_within(ed.doc.project, id, ed.doc.project.showing) }
+nest_selected(ed: *Editor) {
+    made = 0
+    if run(ed, "Nest clips", |p: *Project| { id, why = edits.gather(p, ed.selected)  made = id  return why }) { select_only(ed, made) }
+}
 rename_timeline(ed: *Editor, id: int, name: string) { if name != "" { run(ed, "Rename timeline", |p: *Project| { return edits.rename_timeline(p, id, name) }) } }
 remove_timeline(ed: *Editor, id: int) { _stop(ed)  run(ed, "Delete timeline", |p: *Project| { return edits.remove_timeline(p, id) }) }
 
@@ -1183,7 +1194,7 @@ start_export(ed: *Editor) {
     treated.settle(ed.treater, ed.doc.project, ed.looks, |m: int| { return _sound(ed, m) })
     q = model.copy_project(ed.doc.project)
     ed.job = exporter.start(q, Settings { path: ed.export_path, width: w, height: h, codec: ed.export_codec, mbps: ed.export_mbps },
-        ed.host.encoder, ed.fonts, ed.looks, |c: Clip, at: long, sw: int, sh: int| { return source_of(ed, c, at, sw, sh) }, |m: int| { return _sound(ed, m) }, |c: Clip| { return treated.sound_of(ed.treater, q, ed.looks, c) })
+        ed.host.encoder, ed.fonts, ed.looks, |c: Clip, at: long, sw: int, sh: int| { return source_of(ed, c, at, sw, sh) }, |c: Clip| { return treated.source_of(ed.treater, q, ed.looks, c, |m: int| { return _sound(ed, m) }) }, |c: Clip| { return treated.sound_of(ed.treater, q, ed.looks, c) })
     _export_over(ed)
     changed(ed)
 }

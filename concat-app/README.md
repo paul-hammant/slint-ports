@@ -50,6 +50,9 @@ made to follow what it is on, which the original has not got.*
 ![Effects on a clip's sound](screenshots/sound.png)
 *A clip with effects on its sound, and a layer that puts all that is heard in a hall.*
 
+![A timeline as a clip in another](screenshots/nested.png)
+*The whole of the demo, eight clips, as one clip in another timeline: made smaller and turned.*
+
 ![A film held steady](screenshots/stabilize.png)
 *A film shot by an unsteady hand, held steady, and how much larger that had to make it.*
 

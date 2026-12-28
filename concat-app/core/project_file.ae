@@ -227,16 +227,18 @@ _clip(lane: int, c: Clip) -> ptr {
     json.set(o, "len", json.from_int(c.len))
     _whole(o, "offset", c.offset, 0)
     if c.name != "" { json.set(o, "name", json.str(c.name)) }
-    if c.content == Content.Media {
+    if model.is_framed(c) {
+        kind = "media"
+        if c.content == Content.Nest { kind = "nest" }
         m = json.obj()
-        json.set(m, "media", json.str("m${c.media}"))
+        if kind == "nest" { json.set(m, "sequence", json.str("tl${c.nest}")) } else { json.set(m, "media", json.str("m${c.media}")) }
         if c.sound_only { json.set(m, "take", json.str("sound")) }
         if model.has_ramp(c) { json.set(m, "time", _choice("keyed", _ramp(c.ramp))) } else if c.speed != 1.0 {
             line = json.obj()
             json.set(line, "speed", _speed(c.speed))
             json.set(m, "time", _choice("linear", line))
         }
-        json.set(o, "content", _choice("media", m))
+        json.set(o, "content", _choice(kind, m))
     }
     if c.content == Content.Title { json.set(o, "content", _choice("title", _title(c.title))) }
     if c.content == Content.Shape { json.set(o, "content", _choice("shape", _shape(c.shape))) }
@@ -548,10 +550,12 @@ _read_clip(id: int, o: ptr) -> Clip! {
     known = json.type(body) == json.JSON_STRING
     if known { if _str(o, "content", "") == "sound_layer" { c.content = Content.SoundLayer } }
     m = _get(body, "media")
+    if m == null && _str(_get(body, "nest"), "sequence", "") != "" { m = _get(body, "nest") }
     if m != null {
         known = true
         c.content = Content.Media
         c.media = _id(_str(m, "media", ""))
+        if _get(body, "media") == null { c.content = Content.Nest  c.media = 0  c.nest = _id(_str(m, "sequence", "")) }
         c.sound_only = _str(m, "take", "whole") == "sound"
         line = _get(_get(m, "time"), "linear")
         if line != null {

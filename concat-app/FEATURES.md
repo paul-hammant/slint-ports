@@ -33,6 +33,10 @@ Back to [the README](README.md).
   comes to the very chain the original says it does. A clip's are worked out once, out of the
   way, and it sounds as it did until then. A setting is one thing for all of the clip.
 - Sound layers: effects on the sum of all that is heard while one runs, by a strength and fades.
+- Timelines in timelines: a clip that is another timeline, placed, masked, sped up and given effects
+  as a film is, over what is under it. The original keeps these in its project files but neither
+  makes nor draws them; a file that has one looks different here. Made from the clips chosen, or
+  from a timeline's tab, and opened by two presses.
 - Stabilize: a film's shake is measured once, as it waits, and taken out from then on by how
   smooth it is to be, or as if on a tripod, with no more zoom than is allowed. What was measured
   is kept, in `~/.cache/concat-aether/stabilize`, as the original writes it.
@@ -53,7 +57,7 @@ Back to [the README](README.md).
 ## Not ported
 
 Cutting people out by a model; effects a project carries with it, and those from the original's Hub; captions, speech, voices, transcripts and every
-AI feature; voiceover recording; stickers, templates and nested timelines; the audio page, pitch and loudness;
+AI feature; voiceover recording; stickers and templates; the audio page, pitch and loudness;
 HDR; the GPU renderer; movable panels, themes, languages and accounts.
 
 Pictures are composed on the CPU and decoded on the window's thread: 1080p previews

@@ -6,7 +6,7 @@
 // window; what comes of it is kept for as long as what it was made of is as it was. Until then
 // it sounds as it did.
 
-exports ( Treater, Done, new_treater, sound_of, is_waiting, trouble, work, settle )
+exports ( Treater, Done, new_treater, sound_of, source_of, is_gathering, is_waiting, trouble, work, settle )
 
 import core.animate
 import core.effects
@@ -69,38 +69,53 @@ _asked(p: *Project, tl: Timeline, kept: *Library, c: Clip) -> (string, string) {
     if c.effects.len == 0 || (!layer && !model.has_sound(p, c)) || (layer && c.opacity <= 0.0) { return "", "" }
     chain = _chain(kept, c)
     if chain == "" { return "", "" }
-    if layer { return _key_beneath(p, tl, kept, c, chain), chain }
-    return _key(p.media[model.media_index(p, c.media)].path, c, chain), chain
+    if layer { return "layer|${c.len}|${chain}${_all_of(p, tl, kept, c.start, model.clip_end(c), c.id)}", chain }
+    return _key(_file_of(p, kept, c), c, chain), chain
 }
-// A layer is known by every clip that is heard in it: what it is, where and how loud; and by
-// each layer that is done before it.
-_key_beneath(p: *Project, tl: Timeline, kept: *Library, c: Clip, chain: string) -> string {
+// What a clip is a piece of: a file, or all that there is in a timeline.
+_file_of(p: *Project, kept: *Library, c: Clip) -> string {
+    if c.content == Content.Nest { return _nest_key(p, kept, c) }
+    return p.media[model.media_index(p, c.media)].path
+}
+_nest_key(p: *Project, kept: *Library, c: Clip) -> string {
+    t, ok = model.nested(p, c)
+    if !ok { return "" }
+    return "nest{${_all_of(p, t, kept, 0, model.timeline_end(t), -1)}}"
+}
+// A stretch of a timeline is known by every clip that is heard in it: what it is, where and
+// how loud; and by each layer that is done before the one of that id, or every one for -1.
+_all_of(p: *Project, tl: Timeline, kept: *Library, from: long, to: long, upto: int) -> string {
     sb = strbuilder.new(512)
-    strbuilder.append(sb, "layer|${c.len}|${chain}")
+    strbuilder.append(sb, "${to - from}")
     for lane in tl.lanes {
         if lane.muted { continue }
         for k in lane.clips {
-            if k.muted || k.start >= model.clip_end(c) || !model.has_sound(p, k) { continue }
+            if k.muted || k.start >= to || !model.has_sound(p, k) { continue }
             // One that is over may still ring.
-            if model.clip_end(k) <= c.start && k.effects.len == 0 { continue }
-            strbuilder.append(sb, "\n${k.start - c.start}|${k.fade_in}|${k.fade_out}|")
+            if model.clip_end(k) <= from && k.effects.len == 0 { continue }
+            strbuilder.append(sb, "\n${k.start - from}|${k.fade_in}|${k.fade_out}|")
             strbuilder.append_format(sb, "%.9g|", k.volume)
             for q in animate.keys_of(k, animate.of_clip("volume")) { strbuilder.append(sb, "${q.at}")  for v in [q.value, q.x1, q.y1, q.x2, q.y2] { strbuilder.append_format(sb, ":%.6g", v) } }
-            strbuilder.append(sb, _key(p.media[model.media_index(p, k.media)].path, k, _chain(kept, k)))
+            strbuilder.append(sb, _key(_file_of(p, kept, k), k, _chain(kept, k)))
         }
     }
     for k in sound.layers(tl) {
-        if k.id == c.id { break }
-        if k.start >= model.clip_end(c) || model.clip_end(k) <= c.start { continue }
+        if k.id == upto { break }
+        if k.start >= to || model.clip_end(k) <= from { continue }
         key, _c = _asked(p, tl, kept, k)
         if key == "" { continue }
-        strbuilder.append(sb, "\n${k.start - c.start}|${k.fade_in}|${k.fade_out}")
+        strbuilder.append(sb, "\n${k.start - from}|${k.fade_in}|${k.fade_out}")
         strbuilder.append_format(sb, "|%.9g|", k.opacity)
         strbuilder.append(sb, key)
     }
     return strbuilder.finish(sb)
 }
 _showing(p: *Project) -> Timeline { return p.timelines[model.current(p)] }
+// The timeline that a clip is on, which only a layer has to know.
+_home(p: *Project, c: Clip) -> Timeline {
+    if c.content == Content.SoundLayer { for t in p.timelines { for l in t.lanes { for k in l.clips { if k.id == c.id { return t } } } } }
+    return _showing(p)
+}
 _find(k: *Treater, key: string) -> int {
     for (i = 0; i < k.made.len; i++) { if k.made[i].key == key { return i } }
     return -1
@@ -109,16 +124,26 @@ _none() -> Sound { float[] none_ = []  return Sound { rate: 0, channels: 0, fram
 
 // No frames for one that has no effects on it, or that they are not done with.
 sound_of(k: *Treater, p: *Project, kept: *Library, c: Clip) -> Sound {
-    key, _chain = _asked(p, _showing(p), kept, c)
+    key, _chain = _asked(p, _home(p, c), kept, c)
     if key == "" { return _none() }
     i = _find(k, key)
     if i < 0 { return _none() }
     return k.made[i].done.sound
 }
+// What a clip is a piece of, before any of that: `heard` is |media: int| -> Sound, of a file. No
+// frames for a timeline that has yet to be put together.
+source_of(k: *Treater, p: *Project, kept: *Library, c: Clip, heard: fn) -> Sound {
+    if c.content != Content.Nest { Sound s = call(heard, c.media)  return s }
+    i = _find(k, _nest_key(p, kept, c))
+    if i < 0 { return _none() }
+    return k.made[i].done.sound
+}
+is_gathering(k: *Treater, p: *Project, kept: *Library, c: Clip) -> bool { return c.content == Content.Nest && model.has_sound(p, c) && _find(k, _nest_key(p, kept, c)) < 0 }
+
 // Whether that is still to come; and why it will not, "" when there is nothing wrong.
-is_waiting(k: *Treater, p: *Project, kept: *Library, c: Clip) -> bool { key, _chain = _asked(p, _showing(p), kept, c)  return key != "" && _find(k, key) < 0 }
+is_waiting(k: *Treater, p: *Project, kept: *Library, c: Clip) -> bool { key, _chain = _asked(p, _home(p, c), kept, c)  return key != "" && _find(k, key) < 0 }
 trouble(k: *Treater, p: *Project, kept: *Library, c: Clip) -> string {
-    key, _chain = _asked(p, _showing(p), kept, c)
+    key, _chain = _asked(p, _home(p, c), kept, c)
     if key == "" { return "" }
     i = _find(k, key)
     if i < 0 { return "" }
@@ -127,7 +152,7 @@ trouble(k: *Treater, p: *Project, kept: *Library, c: Clip) -> string {
 
 _keep(k: *Treater, p: *Project, kept: *Library, key: string, d: Done) {
     string[] used = []
-    for t in p.timelines { for l in t.lanes { for c in l.clips { one, _chain = _asked(p, t, kept, c)  if one != "" { used.push(one) } } } }
+    for t in p.timelines { for l in t.lanes { for c in l.clips { one, _chain = _asked(p, t, kept, c)  if one != "" { used.push(one) }  if c.content == Content.Nest { used.push(_nest_key(p, kept, c)) } } } }
     // The last few that no clip has now, and every one that some clip has.
     Made[] out = []
     spare = 0
@@ -146,35 +171,46 @@ _keep(k: *Treater, p: *Project, kept: *Library, key: string, d: Done) {
 // What was there of each when one was begun, for the thread that it is done on: nothing of the
 // project's or the library's, which go on being changed here.
 struct Heard { id: int  s: Sound }
-struct Task { p: *Project  c: Clip  chain: string  files: Heard[]  done: Heard[] }
+// `files` are by their file, `nests` by their timeline and `done` by their clip.
+struct Task { p: *Project  c: Clip  chain: string  files: Heard[]  nests: Heard[]  done: Heard[] }
 _of(hs: Heard[], id: int) -> Sound { for h in hs { if h.id == id { return h.s } }  return _none() }
 
 _task(k: *Treater, p: *Project, kept: *Library, c: Clip, chain: string, heard: fn) -> *Task {
     t = heap.new(Task)
     t.chain = chain
     t.c = model.copy_clip(c)
-    if c.content != Content.SoundLayer {
-        Sound s = call(heard, c.media)
-        t.files.push(Heard { id: c.media, s: s })
-        return t
-    }
+    if c.content != Content.SoundLayer && chain != "" { _bring(t, k, p, kept, c, heard)  return t }
     t.p = model.copy_project(p)
-    for l in _showing(p).lanes {
+    from = _home(p, c)
+    if chain == "" { inner, _ok = model.nested(p, c)  from = inner }
+    for l in from.lanes {
         for q in l.clips {
             if q.effects.len > 0 { t.done.push(Heard { id: q.id, s: sound_of(k, p, kept, q) }) }
-            if q.start >= model.clip_end(c) || model.clip_end(q) <= c.start || !model.has_sound(p, q) { continue }
-            has = false
-            for h in t.files { if h.id == q.media { has = true } }
-            if !has { Sound s = call(heard, q.media)  t.files.push(Heard { id: q.media, s: s }) }
+            if model.has_sound(p, q) { _bring(t, k, p, kept, q, heard) }
         }
     }
     return t
 }
+_bring(t: *Task, k: *Treater, p: *Project, kept: *Library, c: Clip, heard: fn) {
+    if c.content == Content.Nest {
+        for h in t.nests { if h.id == c.nest { return } }
+        t.nests.push(Heard { id: c.nest, s: source_of(k, p, kept, c, heard) })
+        return
+    }
+    for h in t.files { if h.id == c.media { return } }
+    Sound s = call(heard, c.media)
+    t.files.push(Heard { id: c.media, s: s })
+}
 _did(t: *Task, treat: fn) -> Done {
+    of_ = |c: Clip| { if c.content == Content.Nest { return _of(t.nests, c.nest) } return _of(t.files, c.media) }
+    done = |c: Clip| { return _of(t.done, c.id) }
+    // A timeline is put together, and that is all.
+    if t.chain == "" { inner, _ok = model.nested(t.p, t.c)  return Done { sound: sound.whole(t.p, inner, RATE, of_, done), why: "" } }
     raw = _none()
-    if t.c.content == Content.SoundLayer {
-        raw = sound.beneath(t.p, _showing(t.p), t.c, RATE, |m: int| { return _of(t.files, m) }, |c: Clip| { return _of(t.done, c.id) })
-    } else if t.files[0].s.frames > 0 { raw = sound.bare(t.c, t.files[0].s, RATE) }
+    if t.c.content == Content.SoundLayer { raw = sound.beneath(t.p, _home(t.p, t.c), t.c, RATE, of_, done) } else {
+        Sound s = call(of_, t.c)
+        if s.frames > 0 { raw = sound.bare(t.c, s, RATE) }
+    }
     if raw.frames < 1 { return Done { sound: _none(), why: "" } }
     Done d = call(treat, t.chain, raw)
     return d
@@ -204,9 +240,20 @@ work(k: *Treater, p: *Project, kept: *Library, heard: fn, after: @keep fn) {
     })
     if !gone { k.busy = ""  _keep(k, p, kept, key, Done { sound: _none(), why: "no thread to do it on" }) }
 }
-// The clips first, and then the layers over them, each when all that it is made of is there.
-_next(k: *Treater, p: *Project, kept: *Library) -> (Clip, string, string, bool) {
-    tl = _showing(p)
+// The timelines in it first, the deepest before all; then the clips, and then the layers over
+// them: each when all that it is made of is there.
+_next(k: *Treater, p: *Project, kept: *Library) -> (Clip, string, string, bool) { c, key, chain, any = _next_in(k, p, kept, _showing(p))  return c, key, chain, any }
+_next_in(k: *Treater, p: *Project, kept: *Library, tl: Timeline) -> (Clip, string, string, bool) {
+    for l in tl.lanes {
+        for c in l.clips {
+            inner, ok = model.nested(p, c)
+            if !ok || !model.has_sound(p, c) { continue }
+            d, key, chain, any = _next_in(k, p, kept, inner)
+            if any { return d, key, chain, true }
+            nest = _nest_key(p, kept, c)
+            if _find(k, nest) < 0 { return c, nest, "", true }
+        }
+    }
     for l in tl.lanes {
         for c in l.clips {
             if c.content == Content.SoundLayer { continue }

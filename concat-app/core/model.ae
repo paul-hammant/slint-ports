@@ -11,7 +11,7 @@
 exports (
     SECOND, MediaKind, Content, ShapeKind, Align, LaneSize, Media, Title, Shape, Effect, Param, Key, Track, Mask, MaskShape, MaskMode, Blend, Crop, Steady, Clip, Lane, Timeline, Project,
     new_project, new_clip, new_steady, new_title, new_shape, new_mask, new_lane, new_timeline, mint, copy_project, copy_lane, copy_clip, copy_tracks, current,
-    media_index, timeline_index, find_clip, clip_end, lane_end, timeline_end, overlaps, source_at, has_ramp, mean_speed, first_free, before_of, cut_at, cut_id, CUT_IDS,
+    nested, reached, has_within, is_framed, frame_of, media_index, timeline_index, find_clip, clip_end, lane_end, timeline_end, overlaps, source_at, has_ramp, mean_speed, first_free, before_of, cut_at, cut_id, CUT_IDS,
     seconds, ticks, frame_len, to_frame, timecode, from_timecode, has_picture, has_sound, clip_name, check, lanes_of, MIN_LEN, MAX_SPEED, MIN_SPEED
 )
 
@@ -26,7 +26,8 @@ const MAX_SPEED: float = 16.0
 
 enum MediaKind { Video, Audio, Image }
 // A Layer has its effects done to all the pictures under it, and a SoundLayer to all that is heard.
-enum Content { Media, Title, Shape, Layer, SoundLayer }
+// A Nest is another timeline, seen and heard as one clip.
+enum Content { Media, Title, Shape, Layer, SoundLayer, Nest }
 enum ShapeKind { Square, Circle, Triangle, Parallelogram, Trapezoid, Line, Arrow, Polygon, Star, Heart }
 enum Align { Left, Center, Right }
 enum LaneSize { Auto, Small, Medium, Large }
@@ -133,6 +134,7 @@ struct Clip {
     offset: long             // into its content, at the clip's own speed
     content: Content
     media: int
+    nest: int                // the timeline it is, for a Nest
     sound_only: bool
     speed: float
     ramp: Ramp               // or a speed that changes; `speed` is then not used
@@ -186,7 +188,7 @@ new_clip(id: int, content: Content, start: long, len: long) -> Clip {
     Track[] no_keys = []
     Param[] no_params = []
     return Clip {
-        id: id, name: "", start: start, len: len, offset: 0, content: content, media: 0, sound_only: false, speed: 1.0, ramp: retime.no_ramp(),
+        id: id, name: "", start: start, len: len, offset: 0, content: content, media: 0, nest: 0, sound_only: false, speed: 1.0, ramp: retime.no_ramp(),
         title: new_title(), shape: new_shape(ShapeKind.Square), x: 0.0, y: 0.0, scale: 1.0, stretch_x: 1.0, stretch_y: 1.0, rotation: 0.0, opacity: 1.0,
         blend: Blend.Normal, crop: Crop { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 }, steady: new_steady(),
         flip_h: false, flip_v: false, volume: 1.0, fade_in: 0, fade_out: 0, muted: false, effects: none_, masks: no_masks, tracks: no_keys, cut: Effect { id: 0, package: "concat.dissolve", on: true, params: no_params, tracks: no_keys, mask: 0 }, cut_len: 0
@@ -380,7 +382,54 @@ mean_speed(c: Clip) -> float {
     return span / (c.len * 1.0)
 }
 
+// The timeline that a Nest is, and whether there is one.
+nested(p: *Project, c: Clip) -> (Timeline, bool) {
+    i = -1
+    if c.content == Content.Nest { i = timeline_index(p, c.nest) }
+    if i < 0 { return p.timelines[0], false }
+    return p.timelines[i], true
+}
+// A timeline and all that are in it, however deep, by where they are among the project's.
+reached(p: *Project, id: int) -> int[] {
+    int[] out = []
+    i = timeline_index(p, id)
+    if i >= 0 { out.push(i) }
+    for (n = 0; n < out.len; n++) {
+        for l in p.timelines[out[n]].lanes {
+            for c in l.clips {
+                if c.content != Content.Nest { continue }
+                k = timeline_index(p, c.nest)
+                had = k < 0
+                for o in out { if o == k { had = true } }
+                if !had { out.push(k) }
+            }
+        }
+    }
+    return out
+}
+// Whether that timeline has the other in it, or is it.
+has_within(p: *Project, id: int, other: int) -> bool {
+    for i in reached(p, id) { if p.timelines[i].id == other { return true } }
+    return false
+}
+// What has a picture of its own shape, which is fitted to the frame: a file's, or a timeline's.
+is_framed(c: Clip) -> bool { return c.content == Content.Media || c.content == Content.Nest }
+frame_of(p: *Project, c: Clip) -> (int, int) {
+    if c.content == Content.Nest { t, ok = nested(p, c)  if ok { return t.width, t.height } return 0, 0 }
+    i = media_index(p, c.media)
+    if i < 0 { return 0, 0 }
+    return p.media[i].width, p.media[i].height
+}
+
 has_picture(p: *Project, c: Clip) -> bool {
+    if c.content == Content.Nest {
+        t, ok = nested(p, c)
+        if !ok { return false }
+        // One with nothing in it yet is a picture of nothing.
+        any = false
+        for l in t.lanes { for k in l.clips { any = true  if has_picture(p, k) { return true } } }
+        return !any
+    }
     if c.content == Content.SoundLayer { return false }
     if c.content != Content.Media { return true }
     if c.sound_only { return false }
@@ -389,6 +438,11 @@ has_picture(p: *Project, c: Clip) -> bool {
 }
 
 has_sound(p: *Project, c: Clip) -> bool {
+    if c.content == Content.Nest {
+        t, ok = nested(p, c)
+        if ok { for l in t.lanes { for k in l.clips { if has_sound(p, k) { return true } } } }
+        return false
+    }
     if c.content != Content.Media { return false }
     i = media_index(p, c.media)
     return i >= 0 && p.media[i].sound
@@ -400,6 +454,7 @@ clip_name(p: *Project, c: Clip) -> string {
     if c.content == Content.Shape { return "Shape" }
     if c.content == Content.Layer { return "Adjustment" }
     if c.content == Content.SoundLayer { return "Sound layer" }
+    if c.content == Content.Nest { t, ok = nested(p, c)  if ok { return t.name } return "Timeline" }
     i = media_index(p, c.media)
     if i < 0 { return "Missing" }
     return p.media[i].name
@@ -455,6 +510,17 @@ _two(v: long) -> string { if v < 10 { return "0${v}" } return "${v}" }
 check(p: *Project) -> string {
     if p.timelines.len == 0 { return "a project has a timeline" }
     if timeline_index(p, p.showing) < 0 { return "the timeline showing is one of the project's" }
+    // First, as what is asked of a clip goes down into what it holds.
+    for t in p.timelines {
+        for l in t.lanes {
+            for c in l.clips {
+                if c.content != Content.Nest { continue }
+                if timeline_index(p, c.nest) < 0 { return "a timeline in a timeline is one of the project's" }
+                if has_within(p, c.nest, t.id) { return "a timeline is not in itself" }
+                if source_at(c, c.start) < 0 { return "a clip shows nothing before its timeline starts" }
+            }
+        }
+    }
     for t in p.timelines {
         if string.trim(t.name) == "" { return "a timeline has a name" }
         if t.lanes.len == 0 { return "a timeline has a lane" }
@@ -466,6 +532,13 @@ check(p: *Project) -> string {
             }
         }
     }
+    return ""
+}
+
+_check_ramp(c: Clip) -> string {
+    ks = c.ramp.keys
+    if ks.len < 2 || c.offset < ks[0].at || c.offset + c.len > ks[ks.len - 1].at { return "a speed curve is as long as its clip" }
+    for (n = 1; n < ks.len; n++) { if ks[n].at <= ks[n - 1].at || ks[n].source == ks[n - 1].source { return "a speed curve goes only forward in time" } }
     return ""
 }
 
@@ -491,15 +564,15 @@ _check_clip(p: *Project, c: Clip) -> string {
     }
     if c.volume < 0.0 { return "a volume is not below zero" }
     if c.fade_in < 0 || c.fade_out < 0 { return "a fade is not below zero" }
+    if c.content == Content.Nest && has_ramp(c) { return _check_ramp(c) }
     if c.content == Content.Media {
         i = media_index(p, c.media)
         if i < 0 { return "a clip's file is in the bin" }
         m = p.media[i]
-        ks = c.ramp.keys
         if has_ramp(c) {
             if m.kind == MediaKind.Image { return "a still has no speed" }
-            if ks.len < 2 || c.offset < ks[0].at || c.offset + c.len > ks[ks.len - 1].at { return "a speed curve is as long as its clip" }
-            for (n = 1; n < ks.len; n++) { if ks[n].at <= ks[n - 1].at || ks[n].source == ks[n - 1].source { return "a speed curve goes only forward in time" } }
+            why = _check_ramp(c)
+            if why != "" { return why }
             if source_at(c, c.start) < 0 || source_at(c, c.start) > m.length + SLACK { return "a clip shows nothing outside its file" }
         }
         if m.kind != MediaKind.Image && c.offset < 0 && !has_ramp(c) { return "a clip shows nothing before its file starts" }

@@ -93,6 +93,7 @@ _tabs(ed: *Editor, c: Clip) -> (string[], int[]) {
         if c.content == Content.Title { name = "Text" }
         if c.content == Content.Shape { name = "Shape" }
         if c.content == Content.Layer { name = "Layer" }
+        if c.content == Content.Nest { name = "Timeline" }
         names.push(name)
         kinds.push(LOOK)
     }
@@ -189,7 +190,7 @@ _look(_ctx: ptr, ed: *Editor, c: Clip) {
     }
     _ride(_ctx, ed, c, animate.of_clip("opacity"))
     if c.content != Content.Layer { _choose(_ctx, ed, "Blend", c.blend as int, BLENDS[..]) callback |i: int| { editor.change(ed, "Blend", |k: Clip| { n = k  n.blend = BLEND_OF[i]  return n }) } }
-    if c.content == Content.Media {
+    if model.is_framed(c) {
         r = _row(_ctx, "Mirror")
         w = width_of(r)
         icon_button(r, w - 60.0, 3.0, 28.0, 28.0, icons.FLIP_H, 15.0, c.flip_h, true, "Flip horizontal") callback { editor.change(ed, "Flip", |k: Clip| { n = k  n.flip_h = !k.flip_h  return n }) }
@@ -199,7 +200,7 @@ _look(_ctx: ptr, ed: *Editor, c: Clip) {
         gap(_ctx, 6.0)
         button(stacked(_ctx, 30.0), 0.0, 0.0, 110.0, 28.0, "Reset", icons.RESET, false, "Reset transform") callback { keying.reset_place(ed) }
     }
-    if c.content == Content.Media { _crop(_ctx, ed, c)  if _timed(ed, c) { _steady(_ctx, ed, c) }  _masks(_ctx, ed, c) }
+    if model.is_framed(c) { _crop(_ctx, ed, c)  if _filmed(ed, c) { _steady(_ctx, ed, c) }  _masks(_ctx, ed, c) }
     if _timed(ed, c) { _speed(_ctx, ed, c) }
     if c.cut_len > 0 {
         _section(_ctx, "Transition")
@@ -274,7 +275,7 @@ _masks(_ctx: ptr, ed: *Editor, c: Clip) {
     _shapes(_ctx, now.shape as int, "Shape") callback |s: MaskShape| { keying.reshape_mask(ed, s) }
     _choose(_ctx, ed, "Mode", now.mode as int, MODES[..]) callback |i: int| { keying.set_mode(ed, MODE_OF[i]) }
     _toggle(_ctx, "Invert", now.invert) callback { keying.flip_mask(ed) }
-    if _timed(ed, c) { _follow(_ctx, ed) }
+    if _filmed(ed, c) { _follow(_ctx, ed) }
     for q in keying.mask_rows(now) { _ride(_ctx, ed, c, q) }
 }
 
@@ -315,7 +316,9 @@ _mask_row(_ctx: ptr, ed: *Editor, m: Mask, i: int, count: int, on: bool) {
     icon_button(r, w - 30.0, 2.0, 24.0, 24.0, icons.TRASH, 12.0, false, true, "Remove ${name}") callback { keying.remove_mask(ed) }
 }
 
-_timed(ed: *Editor, c: Clip) -> bool {
+_timed(ed: *Editor, c: Clip) -> bool { return c.content == Content.Nest || _filmed(ed, c) }
+// Frames out of a file, one after another.
+_filmed(ed: *Editor, c: Clip) -> bool {
     if c.content != Content.Media { return false }
     i = model.media_index(editor.project(ed), c.media)
     return i >= 0 && editor.project(ed).media[i].kind != MediaKind.Image
@@ -482,6 +485,7 @@ _sound(_ctx: ptr, ed: *Editor, c: Clip) {
     _number(_ctx, ed, "Fade in", model.seconds(c.fade_in), secs) callback |v: float| { editor.set_fade(ed, c.id, false, model.ticks(v)) }
     _number(_ctx, ed, "Fade out", model.seconds(c.fade_out), secs) callback |v: float| { editor.set_fade(ed, c.id, true, model.ticks(v)) }
     _effects(_ctx, ed, c, true)
+    if c.content == Content.Nest { return }
     if model.has_picture(editor.project(ed), c) {
         gap(_ctx, 6.0)
         button(stacked(_ctx, 30.0), 0.0, 0.0, 130.0, 28.0, "Detach audio", icons.WAVEFORM, false, "Detach audio") callback { editor.detach(ed, c.id) }
@@ -570,7 +574,7 @@ _where(_ctx: ptr, ed: *Editor, c: Clip, e: Effect, name: string) {
 _settings(_ctx: ptr, ed: *Editor, c: Clip, e: Effect) {
     d = effects.find(e.package)
     if d < 0 { return }
-    if c.content == Content.Media && !effects.on_sound(e) { _where(_ctx, ed, c, e, editor.effect_name(ed, e.package)) }
+    if model.is_framed(c) && !effects.on_sound(e) { _where(_ctx, ed, c, e, editor.effect_name(ed, e.package)) }
     over_wheels = ""
     over_curves = ""
     string[] wheels = []

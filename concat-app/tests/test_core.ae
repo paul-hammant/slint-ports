@@ -4,8 +4,9 @@ import core.document
 import core.edits
 import core.effects
 import core.model
-import core.model (Blend, Crop, Project, Media, MediaKind, Content, ShapeKind, Align, Clip)
+import core.model (MaskShape, Blend, Crop, Project, Media, MediaKind, Content, ShapeKind, Align, Clip)
 import core.project_file
+import core.retime (SpeedPoint)
 import std.spec
 import std.string
 
@@ -32,6 +33,14 @@ clip(p: *Project, id: int) -> Clip {
 }
 
 count(p: *Project) -> int { n = 0  for l in p.timelines[model.current(p)].lanes { n = n + l.clips.len }  return n }
+
+// That, in a second timeline, which shows: the first's id, and that of the clip that it is.
+nested() -> (*Project, int, int) {
+    p, _v, _t = cut()
+    first = p.showing
+    edits.add_timeline(p)
+    return p, first, edits.place_nest(p, first, 0, 0)
+}
 
 main() {
     fw = spec.init()
@@ -314,6 +323,102 @@ main() {
             text = string.replace_all(project_file.to_text(p), "\"items\":{\n", "\"fonts\":[1],\n\"items\":{\n\"c900\":{\"lane\":\"t2\",\"start\":0,\"len\":1,\"content\":{\"nest\":{}},\"masks\":[],\"picture\":{\"cutout\":{},\"blend\":\"dodge\"},\"effects\":[{\"package\":\"someone.elses\"}]},\n")
             lost = project_file.left_out(text)
             for w in ["fonts", "cutout", "the blend dodge", "a nest clip", "someone.elses"] { spec.assert_contains(lost, w, w) }
+        }
+    }
+    spec.describe(fw, "a timeline in another") {
+        spec.it("is a clip as long as it is, named as it is, with a picture and sound if anything in it has") callback {
+            p, first, id = nested()
+            c = clip(p, id)
+            spec.assert_true(c.content == Content.Nest && c.nest == first && c.len == S * 10, "as long")
+            spec.assert_str_eq(model.clip_name(p, c), "Timeline 1", "")
+            spec.assert_true(model.has_picture(p, c) && model.has_sound(p, c), "both")
+            w, h = model.frame_of(p, c)
+            spec.assert_true(w == 1920 && h == 1080, "of its own shape")
+            edits.rename_timeline(p, first, "Opening")
+            spec.assert_str_eq(model.clip_name(p, c), "Opening", "by whatever name it has now")
+            spec.assert_str_eq(model.check(p), "", "")
+        }
+        spec.it("is never in itself, at any depth") callback {
+            p, first, _id = nested()
+            second = p.showing
+            spec.assert_eq(edits.place_nest(p, second, 0, 0), 0, "not at once")
+            p.showing = first
+            spec.assert_eq(edits.place_nest(p, second, 0, 0), 0, "nor by way of another")
+            edits.add_timeline(p)
+            third = p.showing
+            spec.assert_true(edits.place_nest(p, second, 0, 0) > 0, "but two deep")
+            spec.assert_true(model.has_within(p, third, first) && !model.has_within(p, first, third), "")
+            spec.assert_eq(model.reached(p, third).len, 3, "all three")
+            // As a file made elsewhere might have it.
+            k = model.new_clip(model.mint(p), Content.Nest, S * 20, S)
+            k.nest = third
+            p.timelines[0].lanes[0].clips.push(k)
+            spec.assert_str_eq(model.check(p), "a timeline is not in itself", "refused, and does not go round for ever")
+        }
+        spec.it("is not deleted while it is in one") callback {
+            p, first, id = nested()
+            spec.assert_contains(edits.remove_timeline(p, first), "it is in Timeline 2", "says where")
+            edits.remove_clips(p, one(id))
+            spec.assert_str_eq(edits.remove_timeline(p, first), "", "and goes once it is not")
+        }
+        spec.it("is trimmed, sped up and masked as a film is, but may go on past what is in it") callback {
+            p, _first, id = nested()
+            edits.trim_start(p, id, S * 2)
+            spec.assert_true(model.source_at(clip(p, id), S * 2) == S * 2, "it does not slip")
+            edits.trim_start(p, id, 0)
+            spec.assert_true(clip(p, id).start == 0, "back to its start, and no further")
+            edits.trim_end(p, id, S * 14)
+            spec.assert_true(clip(p, id).len == S * 14, "past its end")
+            spec.assert_str_eq(edits.set_speed(p, id, 2.0), "", "")
+            spec.assert_true(clip(p, id).len == S * 7, "in half the time")
+            spec.assert_true(edits.add_mask(p, id, MaskShape.Circle) > 0, "")
+            SpeedPoint[] ps = [SpeedPoint { at: 0.0, speed: 1.0, eased: false }, SpeedPoint { at: 1.0, speed: 3.0, eased: false }]
+            spec.assert_str_eq(edits.set_speed_curve(p, id, ps), "", "")
+            spec.assert_str_eq(model.check(p), "", "")
+            long end = model.clip_end(clip(p, id))
+            edits.trim_end(p, id, end + S * 5)
+            spec.assert_true(model.clip_end(clip(p, id)) <= end + 1, "not past its speed curve")
+            i, j = model.find_clip(p, id)
+            p.timelines[model.current(p)].lanes[i].clips[j].len = S * 60
+            spec.assert_contains(model.check(p), "speed curve", "nor in a file")
+            p.timelines[model.current(p)].lanes[i].clips[j].len = S
+            spec.assert_contains(edits.detach_sound(p, id), "in that timeline", "")
+            spec.assert_str_eq(model.check(p), "", "")
+        }
+        spec.it("is made of clips that are there, each as it was") callback {
+            p, v, t = cut()
+            second = edits.place_title(p, 2, S * 30, "Not this")
+            edits.move_clips(p, one(v), S, 0)
+            id, why = edits.gather(p, [v, t][..])
+            spec.assert_str_eq(why, "", "")
+            c = clip(p, id)
+            spec.assert_true(c.start == S && c.len == S * 10 && count(p) == 2, "in their place, by itself")
+            i, _j = model.find_clip(p, second)
+            spec.assert_true(i >= 0, "and the other is still there")
+            inner, ok = model.nested(p, c)
+            spec.assert_true(ok && inner.lanes.len == 2 && inner.lanes[0].clips[0].id == v && inner.lanes[1].clips[0].id == t, "on lanes as they were")
+            spec.assert_true(inner.lanes[0].clips[0].start == 0 && inner.lanes[1].clips[0].start == S, "from its start")
+            spec.assert_str_eq(model.check(p), "", "")
+        }
+        spec.it("is not made of what is locked, or of nothing") callback {
+            p, v, t = cut()
+            p.timelines[0].lanes[1].locked = true
+            _id, why = edits.gather(p, [v, t][..])
+            spec.assert_str_eq(why, "the lane is locked", "")
+            int[] none_ = []
+            _k, why = edits.gather(p, none_)
+            spec.assert_str_eq(why, "no such clip", "")
+        }
+        spec.it("is kept in the file as the original has it, with its speed and its trim") callback {
+            p, first, id = nested()
+            edits.set_speed(p, id, 2.0)
+            edits.trim_start(p, id, S)
+            text = project_file.to_text(p)
+            spec.assert_contains(text, "\"nest\":{\"sequence\":\"tl${first}\"", "")
+            spec.assert_str_eq(project_file.left_out(text), "", "all of it understood")
+            q, why = project_file.from_text(text)
+            spec.assert_str_eq(why, "", "")
+            spec.assert_str_eq(project_file.to_text(q), text, "the same again")
         }
     }
     return spec.run_summary(fw)

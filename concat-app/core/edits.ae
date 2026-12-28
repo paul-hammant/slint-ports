@@ -6,7 +6,7 @@
 // project, on the timeline showing, and gives back "" or why it cannot.
 
 exports (
-    hold_effect, hold_effect_new,
+    place_nest, gather,    hold_effect, hold_effect_new,
     add_media, remove_media, place_media, place_title, place_shape, place_layer, remove_clips, move_clips, trim_start, trim_end,
     split_clips, duplicate_clips, set_speed, set_speed_curve, detach_sound, ripple_close, add_lane, remove_lane, move_lane, add_timeline, remove_timeline,
     rename_timeline, add_effect, remove_effect, set_param, add_mask, remove_mask, move_mask, change_mask, reshape_mask, toggle_effect, change_clips, set_cut, STILL_LEN, holds
@@ -186,7 +186,7 @@ trim_start(p: *Project, id: int, at: long) -> string {
     if to < 0 { to = 0 }
     if to > model.clip_end(c) - model.MIN_LEN { to = model.clip_end(c) - model.MIN_LEN }
     for k in p.timelines[t].lanes[i].clips { if k.id != id && k.start < c.start && model.clip_end(k) > to { to = model.clip_end(k) } }
-    if c.content == Content.Media && _timed(p, c) {
+    if _timed(p, c) {
         long first = 0
         if model.has_ramp(c) { first = c.ramp.keys[0].at }
         if c.offset + to - c.start < first { to = c.start - c.offset + first }
@@ -207,18 +207,19 @@ trim_end(p: *Project, id: int, at: long) -> string {
     long to = at
     if to < c.start + model.MIN_LEN { to = c.start + model.MIN_LEN }
     for k in p.timelines[t].lanes[i].clips { if k.id != id && k.start > c.start && k.start < to { to = k.start } }
-    if _timed(p, c) {
-        m = p.media[model.media_index(p, c.media)]
-        long most = c.start + (m.length / c.speed) as long - c.offset
-        if model.has_ramp(c) { most = c.start + c.ramp.keys[c.ramp.keys.len - 1].at - c.offset }
-        if to > most { to = most }
+    // A timeline may be shown for longer than there is anything in it, but by no more than its speed curve says.
+    long most = to
+    if model.has_ramp(c) { most = c.start + c.ramp.keys[c.ramp.keys.len - 1].at - c.offset } else if _timed(p, c) && c.content == Content.Media {
+        most = c.start + (p.media[model.media_index(p, c.media)].length / c.speed) as long - c.offset
     }
+    if to > most { to = most }
     p.timelines[t].lanes[i].clips[j].len = to - c.start
     return ""
 }
 
 // Its content has a length of its own that a trim cannot pass.
 _timed(p: *Project, c: Clip) -> bool {
+    if c.content == Content.Nest { return true }
     if c.content != Content.Media { return false }
     i = model.media_index(p, c.media)
     return i >= 0 && p.media[i].kind != MediaKind.Image
@@ -340,6 +341,7 @@ detach_sound(p: *Project, id: int) -> string {
     if i < 0 { return "no such clip" }
     t = model.current(p)
     c = p.timelines[t].lanes[i].clips[j]
+    if c.content == Content.Nest { return "a timeline's sound is taken out of it in that timeline" }
     if !model.has_sound(p, c) || !model.has_picture(p, c) { return "there is no sound to take out of it" }
     s = model.copy_clip(c)
     s.id = model.mint(p)
@@ -473,7 +475,7 @@ add_mask(p: *Project, clip: int, shape: MaskShape) -> int {
     if i < 0 { return 0 }
     t = model.current(p)
     c = p.timelines[t].lanes[i].clips[j]
-    if c.content != Content.Media || !model.has_picture(p, c) { return 0 }
+    if !model.is_framed(c) || !model.has_picture(p, c) { return 0 }
     m = model.new_mask(model.mint(p), shape)
     p.timelines[t].lanes[i].clips[j].masks.push(m)
     return m.id
@@ -605,11 +607,61 @@ add_timeline(p: *Project) -> string {
 
 remove_timeline(p: *Project, id: int) -> string {
     if p.timelines.len < 2 { return "a project has a timeline" }
+    for t in p.timelines { for l in t.lanes { for c in l.clips { if c.content == Content.Nest && c.nest == id { return "it is in ${t.name}: take it out of there first" } } } }
     Timeline[] out = []
     for t in p.timelines { if t.id != id { out.push(t) } }
     p.timelines = out
     if model.timeline_index(p, p.showing) < 0 { p.showing = p.timelines[0].id }
     return ""
+}
+
+// That timeline in the one that shows, as a clip as long as it is; and its id, 0 for one that
+// it cannot be in.
+place_nest(p: *Project, id: int, lane: int, at: long) -> int {
+    i = model.timeline_index(p, id)
+    t = model.current(p)
+    if i < 0 || model.has_within(p, id, p.timelines[t].id) { return 0 }
+    long len = model.timeline_end(p.timelines[i])
+    if len <= 0 { len = LAYER_LEN }
+    c = model.new_clip(model.mint(p), Content.Nest, at, len)
+    c.nest = id
+    _put(p, _lane_for(p, lane, at, len), c)
+    return c.id
+}
+
+// These clips in a timeline of their own, on lanes as they were, and that in their place: on
+// the highest lane that any was on, or over it where there is no room. Its id is given, 0 when
+// it cannot be; and why.
+gather(p: *Project, ids: int[]) -> (int, string) {
+    t = model.current(p)
+    long from = -1
+    long to = 0
+    low = -1
+    top = -1
+    for (l = 0; l < p.timelines[t].lanes.len; l++) {
+        for c in p.timelines[t].lanes[l].clips {
+            if !holds(ids, c.id) { continue }
+            if p.timelines[t].lanes[l].locked { return 0, "the lane is locked" }
+            if low < 0 { low = l }
+            top = l
+            if from < 0 || c.start < from { from = c.start }
+            if model.clip_end(c) > to { to = model.clip_end(c) }
+        }
+    }
+    if low < 0 { return 0, "no such clip" }
+    like = p.timelines[t]
+    into = model.new_timeline(model.mint(p), "Timeline ${p.timelines.len + 1}", like.width, like.height, like.rate_num, like.rate_den)
+    for (l = low; l <= top; l++) {
+        lane = model.new_lane(model.mint(p))
+        lane.visible = like.lanes[l].visible
+        lane.muted = like.lanes[l].muted
+        Clip[] left = []
+        for c in p.timelines[t].lanes[l].clips { if holds(ids, c.id) { k = c  k.start = c.start - from  lane.clips.push(k) } else { left.push(c) } }
+        into.lanes.push(lane)
+        p.timelines[t].lanes[l].clips = left
+    }
+    p.timelines.push(into)
+    return place_nest(p, into.id, top, from), ""
 }
 
 rename_timeline(p: *Project, id: int, name: string) -> string {

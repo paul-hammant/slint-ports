@@ -63,6 +63,14 @@ const CAP: float = 0.7
 frame(p: *Project, tl: Timeline, t: long, w: int, h: int, fonts: Fonts, kept: *Library, source: fn) -> Picture {
     out = picture.new_picture(w, h)
     picture.fill(out, tl.ground)
+    return _lanes(p, tl, t, out, fonts, kept, source)
+}
+// What is on the lanes over what is there; which for a timeline in another is nothing at all, so
+// that what is under it shows where it has nothing.
+_lanes(p: *Project, tl: Timeline, t: long, out_: Picture, fonts: Fonts, kept: *Library, source: fn) -> Picture {
+    out = out_
+    w = out.w
+    h = out.h
     for l in tl.lanes {
         if !l.visible { continue }
         n, b, from, len = model.cut_at(l, t)
@@ -92,6 +100,8 @@ _moment(p: *Project, tl: Timeline, c: Clip, t: long, past: long) -> long {
         if t < c.start && model.source_at(c, c.start - past) >= 0 { return t }
         if t > last && model.source_at(c, model.clip_end(c) + past) <= m.length { return t }
     }
+    // A timeline has nothing past its end, and says so.
+    if c.content == Content.Nest && !model.has_ramp(c) && t > last { return t }
     if t < c.start { return c.start }
     return last
 }
@@ -113,18 +123,24 @@ _draw(p: *Project, tl: Timeline, still: Clip, at_: long, past: long, out: Pictur
         picture.blend_all(held, copy, opacity, Blend.Normal)
         return
     }
-    if c.content == Content.Media {
-        m = p.media[model.media_index(p, c.media)]
+    if model.is_framed(c) {
+        mw, mh = model.frame_of(p, c)
+        if mw < 1 || mh < 1 { return }
         // Of the file as much as is not cut off it, as large as that fits.
         kw = 1.0 - c.crop.left - c.crop.right
         kh = 1.0 - c.crop.top - c.crop.bottom
-        fw, fh = _fit(m.width * kw, m.height * kh, out.w, out.h)
+        fw, fh = _fit(mw * kw, mh * kh, out.w, out.h)
         dw = fw * c.scale * c.stretch_x
         dh = fh * c.scale * c.stretch_y
         // Asked for no larger than it will be seen, nor than the file has.
-        aw = _least(dw / kw, m.width)
-        ah = _least(dh / kh, m.height)
-        Picture s = call(source, c, model.source_at(c, _moment(p, tl, c, at_, past)), aw, ah)
+        aw = _least(dw / kw, mw)
+        ah = _least(dh / kh, mh)
+        long at = model.source_at(c, _moment(p, tl, c, at_, past))
+        s = picture.new_picture(0, 0)
+        if c.content == Content.Nest {
+            inner, _ok = model.nested(p, c)
+            s = _lanes(p, inner, at, picture.new_picture(aw, ah), fonts, kept, source)
+        } else { Picture q = call(source, c, at, aw, ah)  s = q }
         if s.w < 1 { return }
         if kw < 1.0 || kh < 1.0 {
             x = (c.crop.left * s.w) as int
@@ -134,7 +150,7 @@ _draw(p: *Project, tl: Timeline, still: Clip, at_: long, past: long, out: Pictur
         if c.effects.len > 0 {
             own = picture.new_picture(s.w, s.h)
             picture.blend_all(own, s, 1.0, Blend.Normal)
-            for e in c.effects { _apply(own, kept, c, e, s.h / (m.height * kh), t, dw, dh) }
+            for e in c.effects { _apply(own, kept, c, e, s.h / (mh * kh), t, dw, dh) }
             s = own
         }
         picture.over(out, s, out.w * (0.5 + c.x), out.h * (0.5 + c.y), dw, dh, c.rotation, opacity, c.flip_h, c.flip_v, mask.new_stack(c.masks, dw, dh), c.blend)
@@ -393,9 +409,9 @@ _low(a: float, b: float) -> float { if a < b { return a } return b }
 clip_box(p: *Project, c: Clip, w: float, h: float, fonts: Fonts) -> (float, float, float, float) {
     bw = 0.0
     bh = 0.0
-    if c.content == Content.Media {
-        i = model.media_index(p, c.media)
-        if i >= 0 { bw, bh = _fit(p.media[i].width * (1.0 - c.crop.left - c.crop.right), p.media[i].height * (1.0 - c.crop.top - c.crop.bottom), w as int, h as int) }
+    if model.is_framed(c) {
+        mw, mh = model.frame_of(p, c)
+        if mw > 0 && mh > 0 { bw, bh = _fit(mw * (1.0 - c.crop.left - c.crop.right), mh * (1.0 - c.crop.top - c.crop.bottom), w as int, h as int) }
     }
     if c.content == Content.Title { bw, bh = title_box(fonts, c.title, h) }
     if c.content == Content.Shape {

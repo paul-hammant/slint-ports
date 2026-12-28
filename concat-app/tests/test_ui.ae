@@ -1513,5 +1513,44 @@ main() {
             spec.assert_true(thumbs.thumb(t, "f", 400, 1920, 1080).w == 96, "the nearest, until its own is made")
         }
     }
+    spec.describe(fw, "timelines in timelines") {
+        spec.it("puts the clips chosen in one of their own, opens it, and undoes it") callback {
+            ed = with_clip(world())
+            s = timeline_of(ed)
+            press_right(s, clip_label(ed, 0, 0))
+            m = menu_of(ed)
+            press(m, "Menu Nest in a timeline of its own")
+            c, one = editor.one_selected(ed)
+            spec.assert_true(one && c.content == Content.Nest && editor.project(ed).timelines.len == 2, "")
+            spec.assert_true(has_touch(s, "Clip Timeline 2 ${c.id}") && has_touch(s, "Tab Timeline 2"), "a clip, and a tab")
+            i = side_of(ed)
+            spec.assert_true(has_touch(i, "Scale") && has_touch(i, "Curve") && !has_touch(i, "Stabilize"), "set as a film is, but for what looks at its frames")
+            press_right(s, "Clip Timeline 2 ${c.id}")
+            spec.assert_false(has_touch(m, "Menu Detach audio"), "")
+            press(m, "Menu Open its timeline")
+            spec.assert_true(editor.project(ed).showing == c.nest && clips(ed, 0).len == 1, "what was there")
+            editor.undo(ed)
+            editor.undo(ed)
+            spec.assert_true(editor.project(ed).timelines.len == 1 && clips(ed, 0)[0].content == Content.Media, "as it was")
+        }
+        spec.it("puts one in the other from its tab, where it can go") callback {
+            ed = with_clip(world())
+            s = timeline_of(ed)
+            m = menu_of(ed)
+            press_right(s, "Tab Timeline 1")
+            spec.assert_false(has_touch(m, "Menu Put in the timeline that shows"), "not in itself")
+            press(s, "New timeline")
+            press_right(s, "Tab Timeline 1")
+            press(m, "Menu Put in the timeline that shows")
+            c, one = editor.one_selected(ed)
+            spec.assert_true(one && c.content == Content.Nest, "")
+            press_right(s, "Tab Timeline 1")
+            press(m, "Menu Delete timeline")
+            spec.assert_true(editor.project(ed).timelines.len == 2, "kept, as it is in use")
+            spec.assert_contains(ed.notice, "it is in Timeline 2", "and says why")
+            press_double(s, "Clip Timeline 1 ${c.id}")
+            spec.assert_true(editor.project(ed).showing == c.nest, "opened by two presses")
+        }
+    }
     return spec.run_summary(fw)
 }

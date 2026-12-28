@@ -71,7 +71,8 @@ _tabs(_ctx: ptr, ed: *Editor, w: float) {
                 MenuItem[] m = []
                 m.push(menu.item(0, "Rename…", "", false))
                 m.push(menu.item(1, "Delete timeline", "", false))
-                editor.open_menu(ed, m, ox + x, oy + y) callback |k: int| { if k == 0 { _rename(ed, id, name) } else { editor.remove_timeline(ed, id) } }
+                if editor.can_nest(ed, id) { m.push(menu.item(2, "Put in the timeline that shows", "", false)) }
+                editor.open_menu(ed, m, ox + x, oy + y) callback |k: int| { if k == 0 { _rename(ed, id, name) } else if k == 1 { editor.remove_timeline(ed, id) } else { editor.nest_timeline(ed, id) } }
             }
         }
     }
@@ -277,6 +278,7 @@ _paint(ed: *Editor, c: Clip) -> (int, int, string) {
     if c.content == Content.Title { return tokens.TEXT, tokens.TEXT_WELL, icons.TEXT_MARK }
     if c.content == Content.Shape { return tokens.SHAPE, tokens.SHAPE_WELL, icons.SHAPES }
     if c.content == Content.Layer { return tokens.LAYER, tokens.LAYER_WELL, icons.SLIDERS }
+    if c.content == Content.Nest { return tokens.VIDEO, tokens.VIDEO_WELL, icons.COPY }
     if c.content == Content.SoundLayer { return tokens.AUDIO, tokens.AUDIO_WELL, icons.WAVEFORM }
     p = editor.project(ed)
     if !model.has_picture(p, c) { return tokens.AUDIO, tokens.AUDIO_WELL, "" }
@@ -359,6 +361,7 @@ _clip(_ctx: ptr, ed: *Editor, c: Clip, lane: int, locked: bool, x: float, y: flo
                 editor.drag_clip(ed, id, phase, model.ticks((px - from_x) / ed.px), editor.lane_at_y(ed, lanes_y + py))
             }
             clicked() callback { if !ed.razor && (modifiers_of(sf) & 11) == 0 { editor.select_only(ed, id) } }
+            if c.content == Content.Nest { double_clicked() callback { editor.show_timeline(ed, c.nest) } }
             right_clicked() callback |mx: float, my: float| { _clip_menu(ed, c, ox + mx, oy + my) }
         }
         if !ed.razor {
@@ -384,8 +387,12 @@ _clip_menu(ed: *Editor, c: Clip, x: float, y: float) {
     MenuItem[] m = []
     m.push(menu.item(0, "Split at playhead", "S", false))
     m.push(menu.item(1, "Duplicate", "Ctrl+D", false))
-    if model.has_sound(p, c) && model.has_picture(p, c) { m.push(menu.item(2, "Detach audio", "", false)) }
+    if c.content != Content.Nest && model.has_sound(p, c) && model.has_picture(p, c) { m.push(menu.item(2, "Detach audio", "", false)) }
     m.push(menu.item(3, "Transition from the clip before", "", c.cut_len > 0))
+    nests = "Nest in a timeline of its own"
+    if ed.selected.len > 1 { nests = "Nest in a timeline of their own" }
+    m.push(menu.item(5, nests, "", false))
+    if c.content == Content.Nest { m.push(menu.item(6, "Open its timeline", "", false)) }
     m.push(menu.rule())
     m.push(menu.item(4, "Delete", "Del", false))
     editor.open_menu(ed, m, x, y) callback |i: int| {
@@ -394,6 +401,8 @@ _clip_menu(ed: *Editor, c: Clip, x: float, y: float) {
         if i == 2 { editor.detach(ed, c.id) }
         if i == 3 { editor.toggle_dissolve(ed) }
         if i == 4 { editor.delete_selected(ed) }
+        if i == 5 { editor.nest_selected(ed) }
+        if i == 6 { editor.show_timeline(ed, c.nest) }
     }
 }
 

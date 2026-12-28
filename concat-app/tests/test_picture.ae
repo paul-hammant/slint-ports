@@ -49,6 +49,17 @@ shot(p: *Project, t: long) -> Picture {
     })
 }
 
+framed_() -> (*Project, int, int) {
+    p, inside = scene()
+    first = p.showing
+    edits.add_timeline(p)
+    p.timelines[1].ground = 0x0000ff
+    return p, edits.place_nest(p, first, 0, 0), inside
+}
+outer(p: *Project, t: long) -> Picture {
+    return compose.frame(p, p.timelines[model.current(p)], t, 160, 90, no_fonts(), stock(), |_c: Clip, at_: long, w: int, h: int| { return flat(w, h, (((at_ / S) as int * 10 + 100) << 16) | 0x2030) })
+}
+
 clip_of(p: *Project) -> Clip { return p.timelines[0].lanes[0].clips[0] }
 change(p: *Project, id: int, f: fn) { int[] ids = []  ids.push(id)  edits.change_clips(p, ids, f) }
 
@@ -254,6 +265,47 @@ main() {
             change(p, id, |c: Clip| { k = c  k.title.plate = 0x0000ff  return k })
             f = compose.frame(p, p.timelines[0], 0, 320, 180, fonts, null, none_)
             spec.assert_eq(at(f, (160.0 - w / 2.0 - 1.0) as int, 90), 0x0000ff, "the plate comes out past the words")
+        }
+    }
+    spec.describe(fw, "a timeline in another") {
+        // One with the red file in it for ten seconds, in another that shows a blue ground.
+        spec.it("shows what it does then, and what is under it where it has nothing") callback {
+            p, id, inside = framed_()
+            near(red(outer(p, S * 2), 80, 45) * 1.0, 120.0, 1.0, "its second second")
+            edits.set_speed(p, id, 2.0)
+            near(red(outer(p, S * 2), 80, 45) * 1.0, 140.0, 1.0, "its fourth, twice as fast")
+            shown = p.showing
+            p.showing = p.timelines[0].id
+            change(p, inside, |c: Clip| { n = c  n.scale = 0.5  return n })
+            p.showing = shown
+            f = outer(p, S * 2)
+            near(red(f, 80, 45) * 1.0, 140.0, 1.0, "in the middle")
+            spec.assert_eq(at(f, 10, 10), 0x0000ff, "and the ground about it, not its own")
+        }
+        spec.it("is placed, cropped, seen through and treated as one") callback {
+            p, id, _inside = framed_()
+            change(p, id, |c: Clip| { n = c  n.scale = 0.5  n.x = 0.25  n.opacity = 0.5  return n })
+            f = outer(p, 0)
+            near(red(f, 120, 45) * 1.0, 75.0, 1.0, "half its light")
+            spec.assert_eq(at(f, 40, 45), 0x0000ff, "to one side")
+            change(p, id, |c: Clip| { n = c  n.scale = 1.0  n.x = 0.0  n.opacity = 1.0  n.crop = Crop { left: 0.5, top: 0.0, right: 0.0, bottom: 0.0 }  return n })
+            f = outer(p, 0)
+            spec.assert_true(at(f, 20, 45) == 0x0000ff && red(f, 80, 45) > 90, "half as wide, in the middle")
+            change(p, id, |c: Clip| { n = c  n.crop = Crop { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 }  return n })
+            before = at(outer(p, 0), 80, 45)
+            spec.assert_str_eq(edits.add_effect(p, id, "concat.mono"), "", "")
+            spec.assert_true(at(outer(p, 0), 80, 45) != before, "an effect on all of it")
+        }
+        spec.it("shows nothing past its end, and goes as deep as is asked") callback {
+            p, id, _inside = framed_()
+            edits.trim_end(p, id, S * 12)
+            spec.assert_eq(at(outer(p, S * 11), 80, 45), 0x0000ff, "")
+            second = p.showing
+            edits.add_timeline(p)
+            edits.place_nest(p, second, 0, 0)
+            p.timelines[2].ground = 0x00ff00
+            near(red(outer(p, S), 80, 45) * 1.0, 110.0, 1.0, "two down")
+            spec.assert_eq(at(outer(p, S * 11), 80, 45), 0x00ff00, "and only the outermost ground")
         }
     }
     return spec.run_summary(fw)
