@@ -1,0 +1,190 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+//
+// Speed that changes over a clip: the curve against the original's own reference values,
+// and what it does to a clip, its file and its sound.
+
+import core.animate
+import core.edits
+import core.model
+import core.model (Project, Clip, Media, MediaKind)
+import core.project_file
+import core.retime
+import core.retime (SpeedPoint)
+import engine.sound
+import soundkit.wav (Sound)
+import std.math
+import std.spec
+
+const S: long = 705600000
+
+near(a: float, b: float, by: float, what: string) { spec.assert_true(math.abs_float(a - b) <= by, "${what}: ${a} is about ${b}") }
+about(a: long, b: long, by: long, what: string) { spec.assert_true(a - b <= by && b - a <= by, "${what}: ${a} is about ${b}") }
+
+pt(at: float, speed: float) -> SpeedPoint { return SpeedPoint { at: at, speed: speed, slope: 0.0, eased: false } }
+eased(at: float, speed: float, slope: float) -> SpeedPoint { return SpeedPoint { at: at, speed: speed, slope: slope, eased: true } }
+
+const XS[] = [0.0, 0.1, 0.2, 0.25, 0.4, 0.5, 0.7, 0.9, 1.0]
+sampled(ps: SpeedPoint[], speeds: float[], used: float[]) {
+    c = retime.paces_of(ps)
+    for (i = 0; i < 9; i++) {
+        near(retime.speed_at(c, XS[i]), speeds[i], 0.000000001, "the speed at ${XS[i]}")
+        near(retime.used_by(c, XS[i]), used[i], 0.000000001, "used by ${XS[i]}")
+    }
+}
+
+// Ten seconds of a file at the start of the bottom lane.
+cut(seconds: int) -> (*Project, int) {
+    p = model.new_project(1920, 1080, 30, 1)
+    m = edits.add_media(p, Media { id: 0, path: "f.mp4", name: "f.mp4", kind: MediaKind.Video, length: seconds * S, rate_num: 30, rate_den: 1, width: 1920, height: 1080, sound: true })
+    return p, edits.place_media(p, m, 0, 0)
+}
+clip(p: *Project, id: int) -> Clip { i, j = model.find_clip(p, id)  return p.timelines[model.current(p)].lanes[i].clips[j] }
+three() -> SpeedPoint[] {
+    SpeedPoint[] out = []
+    out.push(eased(0.0, 0.5, 0.25))
+    out.push(eased(0.4, 4.0, 0.0))
+    out.push(eased(1.0, 1.0, -1.5))
+    return out
+}
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "a speed curve") {
+        spec.it("runs straight between points, as the original has it") callback {
+            sampled([pt(0.0, 0.5), pt(0.4, 4.0), pt(1.0, 1.0)], [0.5, 1.375, 2.25, 2.6875, 4.0, 3.5, 2.5, 1.5, 1.0], [0.0, 0.09375, 0.275, 0.3984375, 0.9, 1.275, 1.875, 2.275, 2.4])
+        }
+        spec.it("eases in and out of them over the same area") callback {
+            sampled([eased(0.0, 0.5, 0.0), eased(0.4, 4.0, 0.0), eased(1.0, 1.0, 0.0)],
+                [0.5, 1.046875, 2.25, 2.892578125, 4.0, 3.777777777777778, 2.5, 1.222222222222222, 1.0],
+                [0.0, 0.069140625, 0.23125, 0.3599853515625, 0.9, 1.292361111111111, 1.93125, 2.292361111111111, 2.4])
+        }
+        spec.it("bends by its slopes, flat at a peak") callback {
+            sampled([eased(0.0, 1.0, 10.0), eased(0.5, 3.0, 2.0), eased(1.0, 2.0, -1.0)], [1.0, 1.848, 2.424, 2.625, 2.952, 3.0, 2.696, 2.168, 2.0],
+                [0.0, 0.144866666666667, 0.360533333333333, 0.486979166666667, 0.909866666666667, 1.208333333333333, 1.786466666666667, 2.2718, 2.479166666666667])
+        }
+        spec.it("is put in order and in range, and is level out to the ends") callback {
+            c = retime.paces_of([pt(0.8, 50.0), pt(0.3, 0.01)])
+            spec.assert_true(retime.speed_at(c, 0.0) == 0.0625 && retime.speed_at(c, 1.0) == 16.0, "")
+            spec.assert_eq(c.knots.len, 4, "with one more at either end")
+        }
+    }
+    spec.describe(fw, "a clip on one") {
+        spec.it("is as long as the mean makes it, and covers the same of its file") callback {
+            p, v = cut(4)
+            spec.assert_str_eq(edits.set_speed_curve(p, v, [pt(0.0, 1.0), pt(1.0, 3.0)]), "", "set")
+            c = clip(p, v)
+            spec.assert_eq_long(c.len, S * 2, "a mean of two")
+            spec.assert_eq(c.ramp.keys.len, 2, "a straight one is exact")
+            spec.assert_eq_long(model.source_at(c, 0), 0, "from the start")
+            spec.assert_eq_long(model.source_at(c, S), S * 3 / 2, "slower at first")
+            spec.assert_eq_long(model.source_at(c, S * 2), S * 4, "to the end")
+            near(model.mean_speed(c), 2.0, 0.000001, "")
+            spec.assert_str_eq(model.check(p), "", "and is allowed")
+            spec.assert_str_eq(edits.set_speed_curve(p, v, []), "", "taken off")
+            d = clip(p, v)
+            spec.assert_true(!model.has_ramp(d) && d.speed == 2.0, "at the mean")
+            spec.assert_eq_long(d.len, S * 2, "as long as it was")
+        }
+        spec.it("shows what the curve says at every moment, bent ones too") callback {
+            p, v = cut(10)
+            edits.set_speed_curve(p, v, three())
+            c = clip(p, v)
+            q = retime.paces_of(three())
+            for (i = 0; i <= 20; i++) {
+                x = i / 20.0
+                about(model.source_at(c, (x * c.len) as long), (retime.used_by(q, x) * c.len) as long, S / 2000, "at ${x}")
+                near(retime.pace_at(c.ramp, (x * c.len) as long), retime.speed_at(q, x), 0.03, "its pace at ${x}")
+            }
+        }
+        spec.it("can go as fast and as slow as there is") callback {
+            // Three speeds to a try.
+            ws = [16.0, 16.0, 16.0, 0.0625, 0.0625, 0.0625, 0.0625, 16.0, 16.0, 16.0, 0.0625, 16.0, 16.0, 16.0, 1.0]
+            for (k = 0; k < 15; k += 3) {
+                p, v = cut(7)
+                spec.assert_str_eq(edits.set_speed_curve(p, v, [eased(0.0, ws[k], 0.0), eased(0.5, ws[k + 1], 0.0), eased(1.0, ws[k + 2], 0.0)]), "", "made")
+                spec.assert_str_eq(model.check(p), "", "allowed")
+                c = clip(p, v)
+                spec.assert_eq_long(model.source_at(c, c.len), S * 7, "all of the file")
+                ks = c.ramp.keys
+                for (i = 1; i < ks.len; i++) {
+                    long run = ks[i].at - ks[i - 1].at
+                    long rise = ks[i].source - ks[i - 1].source
+                    spec.assert_true(rise <= run * 16 && rise * 16 >= run, "no stretch outside the range")
+                }
+            }
+        }
+        spec.it("keeps its frames through a cut and a trim, and its trims to the curve") callback {
+            p, v = cut(10)
+            edits.set_speed_curve(p, v, three())
+            c = clip(p, v)
+            long mid = model.source_at(c, S * 2)
+            edits.split_clips(p, [v], S)
+            w = p.timelines[0].lanes[0].clips[1].id
+            spec.assert_eq_long(model.source_at(clip(p, w), S * 2), mid, "the same frame after a cut")
+            edits.trim_start(p, w, S * 3 / 2)
+            spec.assert_eq_long(model.source_at(clip(p, w), S * 2), mid, "and a trim")
+            edits.trim_end(p, w, S * 100)
+            spec.assert_eq_long(model.clip_end(clip(p, w)), c.len, "no longer than the curve")
+            spec.assert_str_eq(model.check(p), "", "")
+        }
+        spec.it("draws what was drawn, or as much of it as is left") callback {
+            p, v = cut(10)
+            edits.set_speed_curve(p, v, three())
+            c = clip(p, v)
+            g = retime.graph_of(c.ramp, c.offset, c.len)
+            spec.assert_true(g.len == 3 && g[1].at == 0.4 && g[2].slope == -1.5, "as drawn")
+            half = retime.graph_of(c.ramp, c.len / 5, c.len / 5 * 4)
+            spec.assert_eq(half.len, 3, "an edge, the one inside, an edge")
+            near(half[0].speed, retime.speed_at(retime.paces_of(three()), 0.2), 0.03, "at the speed there")
+            near(half[1].at, 0.25, 0.000001, "the inside one where it was")
+            near(half[2].slope, -1.2, 0.0001, "its slope by the new width")
+        }
+        spec.it("moves its keys with it, and what follows out of its way") callback {
+            p, v = cut(10)
+            w = edits.place_media(p, clip(p, v).media, 0, S * 10)
+            edits.change_clips(p, [v], |c: Clip| { return animate.put_key(c, animate.of_clip("opacity"), animate.linear(S * 5, 0.5)) })
+            edits.set_speed_curve(p, v, [pt(0.0, 0.5), pt(1.0, 0.5)])
+            spec.assert_eq_long(clip(p, w).start, S * 20, "ten seconds on")
+            spec.assert_eq_long(clip(p, v).tracks[0].keys[0].at, S * 10, "half way still")
+            edits.set_speed(p, v, 1.0)
+            spec.assert_true(!model.has_ramp(clip(p, v)) && clip(p, v).len == S * 10, "one speed again")
+        }
+        spec.it("is not for a still") callback {
+            p = model.new_project(1920, 1080, 30, 1)
+            m = edits.add_media(p, Media { id: 0, path: "a.png", name: "a.png", kind: MediaKind.Image, length: 0, rate_num: 30, rate_den: 1, width: 10, height: 10, sound: false })
+            spec.assert_str_eq(edits.set_speed_curve(p, edits.place_media(p, m, 0, 0), three()), "a still has no speed", "")
+        }
+    }
+    spec.describe(fw, "its file") {
+        spec.it("has the keys and the points as the original writes them, and gives them back") callback {
+            p, v = cut(10)
+            edits.trim_start(p, v, S * 2)
+            edits.set_speed_curve(p, v, three())
+            c = clip(p, v)
+            text = project_file.to_text(p)
+            spec.assert_contains(text, "\"time\":{\"keyed\":{\"keys\":[{\"at\":${c.offset},\"source\":${S * 2}},", "keys")
+            spec.assert_contains(text, "\"drawn\":{\"from\":${c.offset},\"len\":${c.len},\"points\":[{\"at\":0,\"speed\":0.5,\"slope\":0.25},{\"at\":0.4,\"speed\":4,\"slope\":0},{\"at\":1,\"speed\":1,\"slope\":-1.5}]}", "points")
+            spec.assert_str_eq(project_file.left_out(text), "", "nothing is left out")
+            q, err = project_file.from_text(text)
+            spec.assert_str_eq(err, "", "read")
+            spec.assert_str_eq(project_file.to_text(q), text, "the same again")
+            spec.assert_str_eq(model.check(q), "", "and allowed")
+        }
+    }
+    spec.describe(fw, "its sound") {
+        spec.it("goes through the file as the picture does") callback {
+            p, v = cut(4)
+            edits.set_speed_curve(p, v, [pt(0.0, 1.0), pt(1.0, 3.0)])
+            xs = make([]float, 4000)
+            for (i = 0; i < 4000; i++) { xs[i] = i / 4000.0 }
+            l = make([]float, 2000)
+            r = make([]float, 2000)
+            sound.mix(p, p.timelines[0], 0, 2000, 1000, l, r, |_m: int| { return Sound { rate: 1000, channels: 1, frames: 4000, samples: xs } })
+            near(l[0], 0.0, 0.0001, "from its start")
+            near(l[1000], 0.375, 0.0005, "a second and a half in, after one")
+            near(l[1999], 1.0, 0.002, "to its end")
+        }
+    }
+    return spec.run_summary(fw)
+}

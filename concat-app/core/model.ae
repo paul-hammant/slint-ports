@@ -11,10 +11,12 @@
 exports (
     SECOND, MediaKind, Content, ShapeKind, Align, LaneSize, Media, Title, Shape, Effect, Param, Key, Track, Mask, MaskShape, MaskMode, Blend, Crop, Clip, Lane, Timeline, Project,
     new_project, new_clip, new_title, new_shape, new_mask, new_lane, new_timeline, mint, copy_project, copy_lane, copy_clip, copy_tracks, current,
-    media_index, timeline_index, find_clip, clip_end, lane_end, timeline_end, overlaps, source_at, first_free, before_of, cut_at, cut_id, CUT_IDS,
+    media_index, timeline_index, find_clip, clip_end, lane_end, timeline_end, overlaps, source_at, has_ramp, mean_speed, first_free, before_of, cut_at, cut_id, CUT_IDS,
     seconds, ticks, frame_len, to_frame, timecode, from_timecode, has_picture, has_sound, clip_name, check, lanes_of, MIN_LEN, MAX_SPEED, MIN_SPEED
 )
 
+import core.retime
+import core.retime (Ramp)
 import std.string
 
 const SECOND: long = 705600000
@@ -126,6 +128,7 @@ struct Clip {
     media: int
     sound_only: bool
     speed: float
+    ramp: Ramp               // or a speed that changes; `speed` is then not used
     title: Title
     shape: Shape
     x: float                 // from centred, shares of the frame
@@ -174,7 +177,7 @@ new_clip(id: int, content: Content, start: long, len: long) -> Clip {
     Track[] no_keys = []
     Param[] no_params = []
     return Clip {
-        id: id, name: "", start: start, len: len, offset: 0, content: content, media: 0, sound_only: false, speed: 1.0,
+        id: id, name: "", start: start, len: len, offset: 0, content: content, media: 0, sound_only: false, speed: 1.0, ramp: retime.no_ramp(),
         title: new_title(), shape: new_shape(ShapeKind.Square), x: 0.0, y: 0.0, scale: 1.0, stretch_x: 1.0, stretch_y: 1.0, rotation: 0.0, opacity: 1.0,
         blend: Blend.Normal, crop: Crop { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 },
         flip_h: false, flip_v: false, volume: 1.0, fade_in: 0, fade_out: 0, muted: false, effects: none_, masks: no_masks, tracks: no_keys, cut: Effect { id: 0, package: "concat.dissolve", on: true, params: no_params, tracks: no_keys }, cut_len: 0
@@ -232,6 +235,7 @@ copy_tracks(ts: Track[]) -> Track[] {
 copy_clip(c: Clip) -> Clip {
     k = c
     k.tracks = copy_tracks(c.tracks)
+    k.ramp = retime.copy_ramp(c.ramp)
     Mask[] ms = []
     for m in c.masks { n = m  n.tracks = copy_tracks(m.tracks)  ms.push(n) }
     k.masks = ms
@@ -355,7 +359,17 @@ first_free(l: Lane, from: long, len: long) -> long {
 }
 
 // Where in its file a clip is, `t` ticks along the timeline.
-source_at(c: Clip, t: long) -> long { return ((c.offset + t - c.start) * c.speed) as long }
+source_at(c: Clip, t: long) -> long {
+    if has_ramp(c) { return retime.source_of(c.ramp, c.offset + t - c.start) }
+    return ((c.offset + t - c.start) * c.speed) as long
+}
+has_ramp(c: Clip) -> bool { return c.ramp.keys.len > 0 }
+// Its speed, or what one that changes comes to over all of it.
+mean_speed(c: Clip) -> float {
+    if !has_ramp(c) { return c.speed }
+    long span = source_at(c, clip_end(c)) - source_at(c, c.start)
+    return span / (c.len * 1.0)
+}
 
 has_picture(p: *Project, c: Clip) -> bool {
     if c.content != Content.Media { return true }
@@ -464,7 +478,14 @@ _check_clip(p: *Project, c: Clip) -> string {
         i = media_index(p, c.media)
         if i < 0 { return "a clip's file is in the bin" }
         m = p.media[i]
-        if m.kind != MediaKind.Image && c.offset < 0 { return "a clip shows nothing before its file starts" }
+        ks = c.ramp.keys
+        if has_ramp(c) {
+            if m.kind == MediaKind.Image { return "a still has no speed" }
+            if ks.len < 2 || c.offset < ks[0].at || c.offset + c.len > ks[ks.len - 1].at { return "a speed curve is as long as its clip" }
+            for (n = 1; n < ks.len; n++) { if ks[n].at <= ks[n - 1].at || ks[n].source == ks[n - 1].source { return "a speed curve goes only forward in time" } }
+            if source_at(c, c.start) < 0 || source_at(c, c.start) > m.length + SLACK { return "a clip shows nothing outside its file" }
+        }
+        if m.kind != MediaKind.Image && c.offset < 0 && !has_ramp(c) { return "a clip shows nothing before its file starts" }
         if m.kind != MediaKind.Image && source_at(c, clip_end(c)) > m.length + SLACK { return "a clip shows nothing past the end of its file" }
         if c.sound_only && !m.sound { return "a file with no sound has none to cut" }
     }

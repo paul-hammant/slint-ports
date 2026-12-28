@@ -50,14 +50,26 @@ _add(c: Clip, s: Sound, a: long, tick: long, n: int, l: float[], r: float[]) {
     // Frames of the file to a frame out, and the one the block starts on.
     step = s.rate * c.speed * tick / (model.SECOND * 1.0)
     at = (c.offset + a - c.start) * c.speed * s.rate / (model.SECOND * 1.0)
-    // One that changes is worked out every so many frames and run between them.
+    // Where its speed changes, that is only so for a few frames at a time.
+    ramp = model.has_ramp(c)
+    // A gain that changes is worked out every so many frames and run between them.
     rides = c.fade_in > 0 || c.fade_out > 0 || c.tracks.len > 0
     g = c.volume
     by = 0.0
     begun = false
+    going = false
     for (i = 0; i < n; i++) {
         long t = a + i * tick
         if t >= c.start && t < model.clip_end(c) {
+            if ramp && (i % RIDE == 0 || !going) {
+                going = true
+                long to = t + RIDE * tick
+                if to > model.clip_end(c) { to = model.clip_end(c) }
+                long run = to - t
+                x0 = model.source_at(c, t) * (s.rate / (model.SECOND * 1.0))
+                step = (model.source_at(c, to) * (s.rate / (model.SECOND * 1.0)) - x0) * tick / run
+                at = x0 - i * step
+            }
             pos = at + i * step
             f = pos as int
             if f >= 0 && f + 1 < s.frames {

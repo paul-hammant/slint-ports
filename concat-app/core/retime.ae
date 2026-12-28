@@ -1,0 +1,313 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// retime.ae: speed that changes over a clip. It is drawn as a few points, the speed at
+// each and where across the clip it is; it is played by keys worked out from those, each
+// a moment of the clip and the moment of the file that shows then.
+
+exports ( SpeedPoint, TimeKey, Ramp, Paces, SLOWEST, FASTEST, no_ramp, copy_ramp, source_of, pace_at, paces_of, speed_at, used_by, ramp_of, graph_of )
+
+import std.math
+
+const SLOWEST: float = 0.0625
+const FASTEST: float = 16.0
+
+// `at` is 0 at the clip's start and 1 at its end; `slope` is how fast the speed changes
+// there, for a curve that bends: one where every point is `eased`.
+struct SpeedPoint { at: float  speed: float  slope: float  eased: bool }
+
+// `leave` and `arrive` are the paces of the stretch that ends at it, where it is `bent`;
+// the first has none.
+struct TimeKey { at: long  source: long  bent: bool  leave: float  arrive: float }
+
+// `points` were drawn over `len` of the clip's content from `from`. No keys, no ramp;
+// no points where the keys came from somewhere that does not draw them.
+struct Ramp { keys: TimeKey[]  points: SpeedPoint[]  from: long  len: long }
+
+no_ramp() -> Ramp {
+    TimeKey[] ks = []
+    SpeedPoint[] ps = []
+    return Ramp { keys: ks, points: ps, from: 0, len: 0 }
+}
+
+copy_ramp(r: Ramp) -> Ramp {
+    TimeKey[] ks = []
+    for k in r.keys { ks.push(k) }
+    return Ramp { keys: ks, points: _copied(r.points), from: r.from, len: r.len }
+}
+_copied(from: SpeedPoint[]) -> SpeedPoint[] {
+    SpeedPoint[] ps = []
+    for p in from { ps.push(p) }
+    return ps
+}
+
+_clamp(v: float, lo: float, hi: float) -> float { if v < lo { return lo } if v > hi { return hi } return v }
+_round(v: float) -> long { return math.floor(v + 0.5) as long }
+
+// ── As it is played ────────────────────────────────────────────────────────
+
+// The stretch that `c` is on, by the key it ends at; the end ones hold outside them.
+_stretch(ks: TimeKey[], c: long) -> int {
+    for (i = 1; i < ks.len - 1; i++) { if c < ks[i].at { return i } }
+    return ks.len - 1
+}
+
+// The moment of the file at `c` of the clip's content; held outside the keys.
+source_of(r: Ramp, c: long) -> long {
+    ks = r.keys
+    if c <= ks[0].at { return ks[0].source }
+    if c >= ks[ks.len - 1].at { return ks[ks.len - 1].source }
+    b = ks[_stretch(ks, c)]
+    a = ks[_stretch(ks, c) - 1]
+    long run = b.at - a.at
+    long into = c - a.at
+    long rise = b.source - a.source
+    w = run * 1.0
+    u = into / w
+    if !b.bent { return a.source + _round(rise * u) }
+    u2 = u * u
+    u3 = u2 * u
+    return a.source + _round((u3 - 2.0 * u2 + u) * b.leave * w + (3.0 * u2 - 2.0 * u3) * rise + (u3 - u2) * b.arrive * w)
+}
+
+// How much of the file goes by in as much time, at `c`.
+pace_at(r: Ramp, c: long) -> float {
+    i = _stretch(r.keys, c)
+    b = r.keys[i]
+    a = r.keys[i - 1]
+    long run = b.at - a.at
+    long into = c - a.at
+    long rise = b.source - a.source
+    w = run * 1.0
+    if !b.bent { return rise / w }
+    u = _clamp(into / w, 0.0, 1.0)
+    return (3.0 * u * u - 4.0 * u + 1.0) * b.leave + (6.0 * u - 6.0 * u * u) * rise / w + (3.0 * u * u - 2.0 * u) * b.arrive
+}
+
+// ── As it is drawn ─────────────────────────────────────────────────────────
+
+struct Knot { x: float  v: float  slope: float }
+struct Paces { knots: Knot[]  smooth: bool }
+
+// The points in order, in range and out to both ends, with no slope so steep that the
+// curve would leave the speeds it runs between (Fritsch and Carlson's limit).
+paces_of(points: SpeedPoint[]) -> Paces {
+    Knot[] ks = []
+    smooth = points.len > 0
+    for p in _kept(points) { ks.push(Knot { x: p.at, v: p.speed, slope: p.slope })  if !p.eased { smooth = false } }
+    if ks.len == 0 { return Paces { knots: ks, smooth: false } }
+    Knot[] out = []
+    if ks[0].x > 0.0 { out.push(Knot { x: 0.0, v: ks[0].v, slope: 0.0 }) }
+    for k in ks { out.push(k) }
+    if ks[ks.len - 1].x < 1.0 { out.push(Knot { x: 1.0, v: ks[ks.len - 1].v, slope: 0.0 }) }
+    if smooth {
+        for (i = 0; i < out.len - 1; i++) {
+            w = out[i + 1].x - out[i].x
+            if w <= 0.0 { continue }
+            r = (out[i + 1].v - out[i].v) / w
+            if math.abs_float(r) < 0.000000000001 { out[i].slope = 0.0  out[i + 1].slope = 0.0  continue }
+            a = math.max_float(out[i].slope / r, 0.0)
+            b = math.max_float(out[i + 1].slope / r, 0.0)
+            size = math.sqrt(a * a + b * b)
+            by = 1.0
+            if size > 3.0 { by = 3.0 / size }
+            out[i].slope = by * a * r
+            out[i + 1].slope = by * b * r
+        }
+    }
+    return Paces { knots: out, smooth: smooth }
+}
+
+// In order and in range; those at one place stay as they were given.
+_kept(points: SpeedPoint[]) -> SpeedPoint[] {
+    SpeedPoint[] out = []
+    for q in points {
+        p = q
+        p.at = _clamp(q.at, 0.0, 1.0)
+        p.speed = _clamp(q.speed, SLOWEST, FASTEST)
+        n = out.len
+        out.push(p)
+        while n > 0 && out[n - 1].at > p.at { out[n] = out[n - 1]  out[n - 1] = p  n = n - 1 }
+    }
+    return out
+}
+
+// The speed `u` of the way from one to the next, and how much is used by then.
+_along(a: Knot, b: Knot, smooth: bool, u: float) -> (float, float) {
+    w = b.x - a.x
+    if !smooth { v = a.v + (b.v - a.v) * u  return v, w * u * (a.v + v) / 2.0 }
+    m0 = a.slope * w
+    m1 = b.slope * w
+    u2 = u * u
+    u3 = u2 * u
+    u4 = u3 * u
+    v = (2.0 * u3 - 3.0 * u2 + 1.0) * a.v + (u3 - 2.0 * u2 + u) * m0 + (3.0 * u2 - 2.0 * u3) * b.v + (u3 - u2) * m1
+    return v, w * ((u - u3 + u4 / 2.0) * a.v + (u4 / 4.0 - 2.0 * u3 / 3.0 + u2 / 2.0) * m0 + (u3 - u4 / 2.0) * b.v + (u4 / 4.0 - u3 / 3.0) * m1)
+}
+
+_at(p: Paces, x: float) -> (float, float) {
+    used = 0.0
+    for (i = 1; i < p.knots.len; i++) {
+        a = p.knots[i - 1]
+        b = p.knots[i]
+        if x <= b.x || i == p.knots.len - 1 {
+            if b.x <= a.x { return b.v, used }
+            v, more = _along(a, b, p.smooth, _clamp((x - a.x) / (b.x - a.x), 0.0, 1.0))
+            return v, used + more
+        }
+        _v, whole = _along(a, b, p.smooth, 1.0)
+        used = used + whole
+    }
+    return 1.0, 0.0
+}
+speed_at(p: Paces, x: float) -> float { v, _u = _at(p, x)  return v }
+// How much of the file is used by `x`, in lengths of the clip; all of it is the mean speed.
+used_by(p: Paces, x: float) -> float { _v, u = _at(p, x)  return u }
+
+_slope_at(p: Paces, x: float) -> float {
+    for (i = 1; i < p.knots.len; i++) {
+        a = p.knots[i - 1]
+        b = p.knots[i]
+        w = b.x - a.x
+        if w <= 0.0 || x > b.x { continue }
+        u = _clamp((x - a.x) / w, 0.0, 1.0)
+        return ((6.0 * u * u - 6.0 * u) * a.v + (3.0 * u * u - 4.0 * u + 1.0) * a.slope * w + (6.0 * u - 6.0 * u * u) * b.v + (3.0 * u * u - 2.0 * u) * b.slope * w) / w
+    }
+    return 0.0
+}
+
+// ── From what is drawn to what is played ───────────────────────────────────
+
+const PIECES: int = 8
+
+// Over `span` of the file from `from`, for a clip whose content starts at `offset`; and
+// how long that makes the clip. A stretch that bends is played in eight, near enough; a
+// straight one is exact.
+ramp_of(points: SpeedPoint[], offset: long, from: long, span: long) -> (Ramp, long) {
+    p = paces_of(points)
+    long size = span
+    sign = 1.0
+    if span < 0 { size = -span  sign = -1.0 }
+    mean = math.max_float(used_by(p, 1.0), SLOWEST)
+    long len = _round(size / mean)
+    if len < (size + 15) / 16 { len = (size + 15) / 16 }
+    l = len * 1.0
+    TimeKey[] ks = []
+    ks.push(TimeKey { at: offset, source: from, bent: false, leave: 0.0, arrive: p.knots[0].v })
+    float[] leaves = []          // a step leaves its key at another pace than it came
+    leaves.push(p.knots[0].v)
+    pieces = 1
+    if p.smooth { pieces = PIECES }
+    used = 0.0
+    for (i = 1; i < p.knots.len; i++) {
+        a = p.knots[i - 1]
+        b = p.knots[i]
+        if b.x <= a.x { leaves[leaves.len - 1] = b.v  continue }
+        for (n = 1; n <= pieces; n++) {
+            u = n / (pieces * 1.0)
+            v, more = _along(a, b, p.smooth, u)
+            long at = offset + _round((a.x + (b.x - a.x) * u) * l)
+            long source = from + _round(sign * (used + more) * l)
+            if at <= ks[ks.len - 1].at || source == ks[ks.len - 1].source { continue }
+            ks.push(TimeKey { at: at, source: source, bent: false, leave: 0.0, arrive: v })
+            leaves.push(v)
+        }
+        _v, whole = _along(a, b, p.smooth, 1.0)
+        used = used + whole
+    }
+    // The last is where the clip ends, and shows where what it covers ends, exactly.
+    z = ks.len - 1
+    if z == 0 { ks.push(TimeKey { at: offset + len, source: from + span, bent: false, leave: 0.0, arrive: leaves[0] })  leaves.push(leaves[0])  z = 1 }
+    ks[z].at = offset + len
+    ks[z].source = from + span
+    _hold(ks, sign)
+    for (i = 1; i < ks.len; i++) {
+        long run = ks[i].at - ks[i - 1].at
+        long rise = ks[i].source - ks[i - 1].source
+        across = math.abs_float(rise / (run * 1.0))
+        leave = leaves[i - 1]
+        arrive = ks[i].arrive
+        level = math.abs_float(leave - arrive) < 0.000000001 && math.abs_float(leave - across) < 0.000001
+        x = leave / across
+        y = arrive / across
+        ks[i].bent = !level && x * x + y * y <= 9.0
+        ks[i].leave = sign * _fine(leave)
+        ks[i].arrive = sign * _fine(arrive)
+    }
+    return Ramp { keys: ks, points: _kept(points), from: offset, len: len }, len
+}
+// As the file has it, in hundred-thousandths.
+_fine(v: float) -> float { return math.floor(_clamp(v, SLOWEST, FASTEST) * 100000.0 + 0.5) / 100000.0 }
+
+// No stretch slower than a sixteenth or faster than sixteen times by a rounding.
+_hold(ks: TimeKey[], sign: float) {
+    n = ks.len
+    long first = ks[0].source
+    long size = ks[n - 1].source - first
+    if size < 0 { size = -size }
+    long[] least = make([]long, n)
+    long[] most = make([]long, n)
+    for (i = n - 2; i >= 0; i--) {
+        long run = ks[i + 1].at - ks[i].at
+        least[i] = least[i + 1] + (run + 15) / 16
+        most[i] = most[i + 1] + run * 16
+    }
+    long so_far = 0
+    for (i = 1; i < n - 1; i++) {
+        long run = ks[i].at - ks[i - 1].at
+        long lo = so_far + (run + 15) / 16
+        long hi = so_far + run * 16
+        if lo < size - most[i] { lo = size - most[i] }
+        if hi > size - least[i] { hi = size - least[i] }
+        if lo > hi { return }
+        long to = ks[i].source - first
+        if sign < 0.0 { to = -to }
+        if to < lo { to = lo }
+        if to > hi { to = hi }
+        so_far = to
+        if sign < 0.0 { ks[i].source = first - to } else { ks[i].source = first + to }
+    }
+}
+
+// ── And back ───────────────────────────────────────────────────────────────
+
+_size_at(r: Ramp, c: long) -> float { return _clamp(math.abs_float(pace_at(r, c)), SLOWEST, FASTEST) }
+_end_pace(r: Ramp, c: long) -> float { if c >= r.keys[r.keys.len - 1].at { return _size_at(r, c) } return _size_at(r, c - 1) }
+
+// What to draw for `len` of the content from `offset`: the points as they were drawn when
+// that is what they were drawn over; those inside it, with one at either edge, when the
+// clip has been trimmed or cut since; and one at each key when none were drawn.
+graph_of(r: Ramp, offset: long, len: long) -> SpeedPoint[] {
+    if r.points.len > 0 && r.from == offset && r.len == len { return _copied(r.points) }
+    l = len * 1.0
+    long into = r.from - offset
+    span = r.len * 1.0
+    head = SpeedPoint { at: 0.0, speed: _size_at(r, offset), slope: 0.0, eased: false }
+    tail = SpeedPoint { at: 1.0, speed: _end_pace(r, offset + len), slope: 0.0, eased: false }
+    if r.points.len > 0 {
+        p = paces_of(r.points)
+        if p.smooth {
+            head.eased = true
+            tail.eased = true
+            head.slope = _slope_at(p, -into / span) * l / span
+            tail.slope = _slope_at(p, (l - into) / span) * l / span
+        }
+    }
+    SpeedPoint[] out = []
+    out.push(head)
+    for q in r.points {
+        n = q
+        n.at = (into + q.at * span) / l
+        n.slope = q.slope * l / span
+        if n.at > 0.0 && n.at < 1.0 { out.push(n) }
+    }
+    if r.points.len == 0 {
+        for k in r.keys {
+            long from = k.at - offset
+            if from > 0 && from < len { out.push(SpeedPoint { at: from / l, speed: _size_at(r, k.at), slope: 0.0, eased: false }) }
+        }
+    }
+    out.push(tail)
+    return out
+}

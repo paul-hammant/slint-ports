@@ -7,7 +7,7 @@
 
 exports (
     add_media, remove_media, place_media, place_title, place_shape, place_layer, remove_clips, move_clips, trim_start, trim_end,
-    split_clips, duplicate_clips, set_speed, detach_sound, ripple_close, add_lane, remove_lane, move_lane, add_timeline, remove_timeline,
+    split_clips, duplicate_clips, set_speed, set_speed_curve, detach_sound, ripple_close, add_lane, remove_lane, move_lane, add_timeline, remove_timeline,
     rename_timeline, add_effect, remove_effect, set_param, add_mask, remove_mask, move_mask, change_mask, reshape_mask, toggle_effect, change_clips, set_cut, STILL_LEN, holds
 )
 
@@ -15,6 +15,9 @@ import core.model
 import core.model (Project, Media, MediaKind, Content, ShapeKind, Clip, Lane, Timeline, Effect, Param, Mask, MaskShape, Track)
 import core.animate
 import core.effects
+import core.retime
+import std.math
+import core.retime (SpeedPoint)
 
 const STILL_LEN: long = 3528000000      // 5 s
 const LAYER_LEN: long = 2116800000      // 3 s: long enough to read
@@ -178,7 +181,11 @@ trim_start(p: *Project, id: int, at: long) -> string {
     if to < 0 { to = 0 }
     if to > model.clip_end(c) - model.MIN_LEN { to = model.clip_end(c) - model.MIN_LEN }
     for k in p.timelines[t].lanes[i].clips { if k.id != id && k.start < c.start && model.clip_end(k) > to { to = model.clip_end(k) } }
-    if c.content == Content.Media && _timed(p, c) && c.offset + to - c.start < 0 { to = c.start - c.offset }
+    if c.content == Content.Media && _timed(p, c) {
+        long first = 0
+        if model.has_ramp(c) { first = c.ramp.keys[0].at }
+        if c.offset + to - c.start < first { to = c.start - c.offset + first }
+    }
     long by = to - c.start
     p.timelines[t].lanes[i].clips[j].start = to
     p.timelines[t].lanes[i].clips[j].len = c.len - by
@@ -198,6 +205,7 @@ trim_end(p: *Project, id: int, at: long) -> string {
     if _timed(p, c) {
         m = p.media[model.media_index(p, c.media)]
         long most = c.start + (m.length / c.speed) as long - c.offset
+        if model.has_ramp(c) { most = c.start + c.ramp.keys[c.ramp.keys.len - 1].at - c.offset }
         if to > most { to = most }
     }
     p.timelines[t].lanes[i].clips[j].len = to - c.start
@@ -264,27 +272,58 @@ duplicate_clips(p: *Project, ids: int[]) -> string {
     return ""
 }
 
-// The same stretch of the file in more or less time; what follows on the lane
-// makes room if it must.
+// The same stretch of the file in more or less time.
 set_speed(p: *Project, id: int, speed: float) -> string {
     i, j = model.find_clip(p, id)
     if i < 0 { return "no such clip" }
     if speed < model.MIN_SPEED || speed > model.MAX_SPEED { return "a speed is a sixteenth to sixteen times" }
+    c = p.timelines[model.current(p)].lanes[i].clips[j]
+    if !_timed(p, c) { return "a still has no speed" }
+    mean = model.mean_speed(c)
+    if mean < 0.0 { return "a clip in reverse keeps its speed curve" }
+    long from = model.source_at(c, c.start)
+    n = c
+    n.len = (c.len * mean / speed) as long
+    if n.len < model.MIN_LEN { n.len = model.MIN_LEN }
+    n.offset = (c.offset * c.speed / speed) as long
+    if model.has_ramp(c) { n.offset = (from / speed) as long }
+    n.speed = speed
+    n.ramp = retime.no_ramp()
+    _retime(p, i, j, n)
+    return ""
+}
+
+// The same stretch of the file by a speed that changes along these points. None takes the
+// curve away, and leaves the clip as long as it is.
+set_speed_curve(p: *Project, id: int, points: SpeedPoint[]) -> string {
+    i, j = model.find_clip(p, id)
+    if i < 0 { return "no such clip" }
+    c = p.timelines[model.current(p)].lanes[i].clips[j]
+    if !_timed(p, c) { return "a still has no speed" }
+    if points.len == 0 {
+        if !model.has_ramp(c) { return "" }
+        // As the file writes it, and rounded so that it does not run past the end.
+        return set_speed(p, id, math.max_float(math.floor(model.mean_speed(c) * 100000.0) / 100000.0, model.MIN_SPEED))
+    }
+    long from = model.source_at(c, c.start)
+    n = c
+    n.ramp, n.len = retime.ramp_of(points, c.offset, from, model.source_at(c, model.clip_end(c)) - from)
+    if n.len < model.MIN_LEN { return "that is too fast for so short a clip" }
+    n.speed = 1.0
+    _retime(p, i, j, n)
+    return ""
+}
+
+// The clip there as `n`, by another speed. Its keys stay at the same share of it, and what
+// follows on the lane makes room if it must.
+_retime(p: *Project, i: int, j: int, n: Clip) {
     t = model.current(p)
     c = p.timelines[t].lanes[i].clips[j]
-    if !_timed(p, c) { return "a still has no speed" }
     long was = model.clip_end(c)
     long shove = 0
-    long len = (c.len * c.speed / speed) as long
-    if len < model.MIN_LEN { len = model.MIN_LEN }
-    // Its keys stay at the same frames of its file.
-    p.timelines[t].lanes[i].clips[j] = animate.stretch(c, c.speed / speed)
-    p.timelines[t].lanes[i].clips[j].speed = speed
-    p.timelines[t].lanes[i].clips[j].len = len
-    p.timelines[t].lanes[i].clips[j].offset = (c.offset * c.speed / speed) as long
-    for k in p.timelines[t].lanes[i].clips { if k.start >= was && c.start + len > k.start && c.start + len - k.start > shove { shove = c.start + len - k.start } }
+    p.timelines[t].lanes[i].clips[j] = animate.stretch(n, c.offset, n.len / (c.len * 1.0), n.offset)
+    for k in p.timelines[t].lanes[i].clips { if k.start >= was && c.start + n.len > k.start && c.start + n.len - k.start > shove { shove = c.start + n.len - k.start } }
     if shove > 0 { for (k = 0; k < p.timelines[t].lanes[i].clips.len; k++) { if p.timelines[t].lanes[i].clips[k].start >= was { p.timelines[t].lanes[i].clips[k].start = p.timelines[t].lanes[i].clips[k].start + shove } } }
-    return ""
 }
 
 // A video's sound as a clip of its own on a lane below, the video silent.
