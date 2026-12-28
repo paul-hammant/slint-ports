@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+//
+// treating.ae: a chain of FFmpeg's filters run on a sound, by the ffmpeg program. The sound goes
+// in and comes out through pipes, and nothing of it is written down; the chain is an argument
+// of its own, and no shell sees it.
+
+exports ( by_ffmpeg )
+
+import engine.treated (Done)
+import soundkit.wav (Sound)
+import std.bytes
+import std.list
+import std.os
+import std.string
+
+extern malloc(n: long) -> ptr
+extern free(p: ptr)
+
+const RATE: int = 48000
+_none(why: string) -> Done { float[] none_ = []  return Done { sound: Sound { rate: 0, channels: 0, frames: 0, samples: none_ }, why: why } }
+
+// `s` is at 48000 frames a second and on two sides, as what comes of it is. It may be longer.
+by_ffmpeg(chain: string, s: Sound) -> Done {
+    if os.os_which("ffmpeg") == null { return _none("effects on sound need the ffmpeg program, and it is not installed") }
+    n = s.frames * 2
+    long size = n * 4
+    raw = malloc(size + 4)
+    xs = raw as f32[]
+    for (i = 0; i < n; i++) { xs[i] = s.samples[i] as f32 }
+    by = raw as byte[]
+    given = bytes.string_from_slice(by[0..size as int])
+    free(raw)
+    argv = list.new()
+    for a in ["-loglevel", "error", "-f", "f32le", "-ar", "${RATE}", "-ac", "2", "-i", "pipe:0", "-af", "${chain},aresample=${RATE}", "-f", "f32le", "-ar", "${RATE}", "-ac", "2", "pipe:1"] { list.add(argv, a) }
+    out, said, code, why = os.run_full("ffmpeg", argv, null, given)
+    list.free(argv)
+    if why != "" { return _none("ffmpeg did not start: ${why}") }
+    if code != 0 { return _none("ffmpeg could not do it: ${string.trim(said)}") }
+    got = string.length(out) / 8
+    if got < 1 { return _none("nothing came of it") }
+    ys = string.bytes(out) as ptr as f32[]
+    to = make([]float, got * 2)
+    for (i = 0; i < got * 2; i++) { to[i] = ys[i] as float }
+    return Done { sound: Sound { rate: RATE, channels: 2, frames: got, samples: to }, why: "" }
+}

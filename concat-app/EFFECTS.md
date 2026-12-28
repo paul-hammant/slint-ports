@@ -13,6 +13,7 @@ on it, change the files there and press *Reload*. What is wrong is said with its
 | `effect` | `fn effect(uv: vec2<f32>) -> vec4<f32>` | on a clip |
 | `filter` | the same, and there is an Intensity as well | on a layer |
 | `transition` | `fn transition(uv: vec2<f32>, progress: f32) -> vec4<f32>`, named in `[transition]` and not `[wgsl]` | where two clips meet |
+| `audio` | no shader, but a `chain` of FFmpeg's filters under `[ffmpeg]`, with `{sums}` in it on the settings: [`concat.radio`](assets/effects/concat.radio) is one | on the sound of a clip |
 
 Colours are in light, 1.0 being white, unless `[wgsl]` has `space = "display"` or `"log"`. A shader
 has the picture by `sample(uv)`, or `from_at(uv)` and `to_at(uv)` in a transition; its settings in
@@ -26,5 +27,5 @@ own, by `[[wgsl.pass]]`: [`concat.halation`](assets/effects/concat.halation) doe
 - Shaders run on the processor, all its cores at once, and not on a graphics card. In a preview
   half the size of the film, on four cores, nearly all take 5 to 50 ms a frame. A long blur takes
   up to 150, and plays with frames dropped. It exports as it should.
-- Effects on sound, a title's reveal and `[[replaces]]` are not read, and a choice's values are 0, 1, 2 and on.
+- A title's reveal and `[[replaces]]` are not read, and a choice's values are 0, 1, 2 and on.
 - A project names the effects it uses and does not carry them: import them wherever it is opened.

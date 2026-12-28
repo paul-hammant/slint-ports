@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+//
+// treated.ae: clips whose sound has effects on it. FFmpeg does each, as the original has it do,
+// to all of a clip at once and away from the window; what comes of it is kept for as long as
+// the clip is as it was. Until then the clip sounds as it did.
+
+exports ( Treater, Done, new_treater, sound_of, is_waiting, trouble, work, settle )
+
+import core.effects
+import core.model
+import core.model (Project, Clip, Content)
+import engine.looks
+import engine.looks (Library)
+import engine.packs
+import engine.sound
+import soundkit.wav (Sound)
+import std.strbuilder
+
+const RATE: int = 48000
+const SPARE: int = 4                 // kept of those no clip has now, for going back and forth
+
+// What was made of one, or why nothing was.
+struct Done { sound: Sound  why: string }
+// `key` is all that what a clip sounds like hangs on.
+struct Made { key: string  done: Done }
+
+struct Treater {
+    apart: fn(@keep fn, @keep fn) -> bool                // |work: || -> ptr, done: |ptr| { }| -> bool, on a thread of its own
+    treat: fn                // |chain: string, s: Sound| -> Done
+    made: Made[]
+    busy: string             // the key of the one that is being made
+}
+
+new_treater(apart: @keep fn(@keep fn, @keep fn) -> bool, treat: @keep fn) -> *Treater {
+    k = heap.new(Treater)
+    k.apart = apart
+    k.treat = treat
+    k.busy = ""
+    return k
+}
+
+// Its effects on sound, one after another as they are listed; "" for none.
+_chain(kept: *Library, c: Clip) -> string {
+    out = ""
+    for e in c.effects {
+        if !e.on || !effects.on_sound(e) { continue }
+        p = looks.any_pack(kept, e.package)
+        if p == null { continue }
+        s, why = packs.chain_of(p, e.params)
+        if why != "" { continue }
+        if out == "" { out = s } else { out = "${out},${s}" }
+    }
+    return out
+}
+_key(path: string, c: Clip, chain: string) -> string {
+    sb = strbuilder.new(256)
+    strbuilder.append(sb, "${path}|${c.offset}|${c.len}|")
+    strbuilder.append_format(sb, "%.9g|", c.speed)
+    for k in c.ramp.keys { strbuilder.append(sb, "${k.at}:${k.source}:${k.bent}")  strbuilder.append_format(sb, ":%.9g", k.leave)  strbuilder.append_format(sb, ":%.9g ", k.arrive) }
+    strbuilder.append(sb, "|${chain}")
+    return strbuilder.finish(sb)
+}
+_asked(p: *Project, kept: *Library, c: Clip) -> (string, string) {
+    if c.effects.len == 0 || !model.has_sound(p, c) { return "", "" }
+    chain = _chain(kept, c)
+    if chain == "" { return "", "" }
+    return _key(p.media[model.media_index(p, c.media)].path, c, chain), chain
+}
+_find(k: *Treater, key: string) -> int {
+    for (i = 0; i < k.made.len; i++) { if k.made[i].key == key { return i } }
+    return -1
+}
+_none() -> Sound { float[] none_ = []  return Sound { rate: 0, channels: 0, frames: 0, samples: none_ } }
+
+// No frames for one that has no effects on it, or that they are not done with.
+sound_of(k: *Treater, p: *Project, kept: *Library, c: Clip) -> Sound {
+    key, _chain = _asked(p, kept, c)
+    if key == "" { return _none() }
+    i = _find(k, key)
+    if i < 0 { return _none() }
+    return k.made[i].done.sound
+}
+// Whether that is still to come; and why it will not, "" when there is nothing wrong.
+is_waiting(k: *Treater, p: *Project, kept: *Library, c: Clip) -> bool { key, _chain = _asked(p, kept, c)  return key != "" && _find(k, key) < 0 }
+trouble(k: *Treater, p: *Project, kept: *Library, c: Clip) -> string {
+    key, _chain = _asked(p, kept, c)
+    if key == "" { return "" }
+    i = _find(k, key)
+    if i < 0 { return "" }
+    return k.made[i].done.why
+}
+
+_keep(k: *Treater, p: *Project, kept: *Library, key: string, d: Done) {
+    string[] used = []
+    for t in p.timelines { for l in t.lanes { for c in l.clips { one, _chain = _asked(p, kept, c)  if one != "" { used.push(one) } } } }
+    // The last few that no clip has now, and every one that some clip has.
+    Made[] out = []
+    spare = 0
+    for (i = k.made.len - 1; i >= 0; i--) {
+        has = false
+        for u in used { if u == k.made[i].key { has = true } }
+        if !has { spare = spare + 1 }
+        if has || spare < SPARE { out.push(k.made[i]) }
+    }
+    Made[] back = []
+    for (i = out.len - 1; i >= 0; i--) { back.push(out[i]) }
+    back.push(Made { key: key, done: d })
+    k.made = back
+}
+
+// Starts on one that has yet to be done, if none is being. `heard` is |media: int| -> Sound,
+// and `after` || { } once it has come.
+work(k: *Treater, p: *Project, kept: *Library, heard: fn, after: @keep fn) {
+    if k.busy != "" { return }
+    c, key, chain, any = _next(k, p, kept)
+    if !any { return }
+    Sound s = call(heard, c.media)
+    if s.frames < 1 { _keep(k, p, kept, key, Done { sound: _none(), why: "" })  return }
+    raw = sound.bare(c, s, RATE)
+    k.busy = key
+    treat = k.treat
+    apart = k.apart
+    bool gone = call(apart, || {
+        d = heap.new(Done)
+        Done r = call(treat, chain, raw)
+        d.sound = r.sound
+        d.why = r.why
+        return d as ptr
+    }, |v: @keep ptr| {
+        d = v as *Done
+        k.busy = ""
+        _keep(k, p, kept, key, Done { sound: d.sound, why: d.why })
+        call(after)
+    })
+    if !gone { k.busy = ""  _keep(k, p, kept, key, Done { sound: _none(), why: "no thread to do it on" }) }
+}
+_next(k: *Treater, p: *Project, kept: *Library) -> (Clip, string, string, bool) {
+    for l in p.timelines[model.current(p)].lanes {
+        for c in l.clips {
+            key, chain = _asked(p, kept, c)
+            if key != "" && _find(k, key) < 0 { return c, key, chain, true }
+        }
+    }
+    return model.new_clip(0, Content.Layer, 0, model.SECOND), "", "", false
+}
+
+// All that are left, here and now: for a film that is to be written.
+settle(k: *Treater, p: *Project, kept: *Library, heard: fn) {
+    treat = k.treat
+    while true {
+        c, key, chain, any = _next(k, p, kept)
+        if !any { return }
+        Sound s = call(heard, c.media)
+        d = Done { sound: _none(), why: "" }
+        if s.frames > 0 { Done r = call(treat, chain, sound.bare(c, s, RATE))  d = r }
+        _keep(k, p, kept, key, d)
+    }
+}

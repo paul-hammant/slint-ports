@@ -29,6 +29,9 @@ Back to [the README](README.md).
   against all of its own reference values for them. A filter goes on a layer over the lanes, as much of it
   as you like; its card shows it on a small view drawn here, where the original has
   photographs.
+- All 25 of the original's effects on sound, by FFmpeg's own filters as the original has them: each
+  comes to the very chain the original says it does. A clip's are worked out once, out of the
+  way, and it sounds as it did until then. A setting is one thing for all of the clip.
 - Stabilize: a film's shake is measured once, as it waits, and taken out from then on by how
   smooth it is to be, or as if on a tripod, with no more zoom than is allowed. What was measured
   is kept, in `~/.cache/concat-aether/stabilize`, as the original writes it.
@@ -48,7 +51,7 @@ Back to [the README](README.md).
 
 ## Not ported
 
-Cutting people out by a model; effects a project carries with it, and those from the original's Hub; captions, speech, voices, transcripts and every
+Sound layers, which put effects on all that is under them; cutting people out by a model; effects a project carries with it, and those from the original's Hub; captions, speech, voices, transcripts and every
 AI feature; voiceover recording; stickers, templates and nested timelines; the audio page, pitch and loudness;
 HDR; the GPU renderer; movable panels, themes, languages and accounts.
 

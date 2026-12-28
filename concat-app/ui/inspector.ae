@@ -70,7 +70,7 @@ inspector(_ctx: ptr, ed: @keep *Editor) {
         if kinds[on] == LOOK { _look(col, ed, c) }
         if kinds[on] == SOUND { _sound(col, ed, c) }
         if kinds[on] == ADJUST { _section(col, "Adjust")  _settings(col, ed, c, effects.panel_of(c)) }
-        if kinds[on] == EFFECTS { _effects(col, ed, c) }
+        if kinds[on] == EFFECTS { _effects(col, ed, c, false) }
         ed.inspect_h = used_by(col) + 16.0
         if ed.inspect_h > h - HEAD {
             tall = (h - HEAD) * (h - HEAD) / ed.inspect_h
@@ -480,6 +480,7 @@ _sound(_ctx: ptr, ed: *Editor, c: Clip) {
     secs = Number { scale: 1.0, step: 0.02, lo: 0.0, hi: model.seconds(c.len), places: 2, mark: "s" }
     _number(_ctx, ed, "Fade in", model.seconds(c.fade_in), secs) callback |v: float| { editor.set_fade(ed, c.id, false, model.ticks(v)) }
     _number(_ctx, ed, "Fade out", model.seconds(c.fade_out), secs) callback |v: float| { editor.set_fade(ed, c.id, true, model.ticks(v)) }
+    _effects(_ctx, ed, c, true)
     if model.has_picture(editor.project(ed), c) {
         gap(_ctx, 6.0)
         button(stacked(_ctx, 30.0), 0.0, 0.0, 130.0, 28.0, "Detach audio", icons.WAVEFORM, false, "Detach audio") callback { editor.detach(ed, c.id) }
@@ -488,16 +489,24 @@ _sound(_ctx: ptr, ed: *Editor, c: Clip) {
 
 // ── Effects ────────────────────────────────────────────────────────────────
 
-_effects(_ctx: ptr, ed: *Editor, c: Clip) {
+// Those on its picture, or those on its sound.
+_effects(_ctx: ptr, ed: *Editor, c: Clip, heard: bool) {
     head = stacked(_ctx, 38.0)
     text_at(head, 0.0, 20.0, "Effects", tokens.FS_LG, paint.BOLD, tokens.FG)
-    choice(head, width_of(head) - 86.0, 6.0, 86.0, 28.0, "Add", "Add effect") callback |x: float, y: float| {
+    label = "Add effect"
+    if heard { label = "Add sound effect" }
+    choice(head, width_of(head) - 86.0, 6.0, 86.0, 28.0, "Add", label) callback |x: float, y: float| {
         MenuItem[] m = []
-        for (i = 0; i < effects.count(); i++) { if effects.is_effect(i) { m.push(menu.item(i, effects.name_of(i), effects.group_of(i), false)) } }
+        for (i = 0; i < effects.count(); i++) { if (heard && effects.is_sound(i)) || (!heard && effects.is_effect(i)) { m.push(menu.item(i, effects.name_of(i), effects.group_of(i), false)) } }
         editor.open_menu(ed, m, x - 120.0, y) callback |i: int| { editor.add_effect(ed, c.id, effects.package_of(i)) }
     }
-    if c.effects.len == 0 { within(stacked(_ctx, 24.0)) { text_at(0.0, 10.0, "None yet. They run from the top down.", tokens.FS, paint.REGULAR, tokens.DIM) } }
-    for (i = 0; i < c.effects.len; i++) { _effect(_ctx, ed, c, c.effects[i]) }
+    n = 0
+    for (i = 0; i < c.effects.len; i++) { if effects.on_sound(c.effects[i]) == heard { _effect(_ctx, ed, c, c.effects[i])  n = n + 1 } }
+    if n == 0 { within(stacked(_ctx, 24.0)) { text_at(0.0, 10.0, "None yet. They run from the top down.", tokens.FS, paint.REGULAR, tokens.DIM) } }
+    if !heard { return }
+    said = editor.treating_said(ed, c)
+    r = stacked(_ctx, 0.0)
+    if said != "" { for line in scene.lines_of(r, said, tokens.FS_SM, width_of(r)) { text_at(stacked(_ctx, 17.0), 0.0, 8.0, line, tokens.FS_SM, paint.REGULAR, tokens.MUTED) } }
 }
 
 _effect(_ctx: ptr, ed: *Editor, c: Clip, e: Effect) {
@@ -547,7 +556,7 @@ _where(_ctx: ptr, ed: *Editor, c: Clip, e: Effect, name: string) {
 _settings(_ctx: ptr, ed: *Editor, c: Clip, e: Effect) {
     d = effects.find(e.package)
     if d < 0 { return }
-    if c.content == Content.Media { _where(_ctx, ed, c, e, editor.effect_name(ed, e.package)) }
+    if c.content == Content.Media && !effects.on_sound(e) { _where(_ctx, ed, c, e, editor.effect_name(ed, e.package)) }
     over_wheels = ""
     over_curves = ""
     string[] wheels = []
@@ -588,7 +597,8 @@ _param(_ctx: ptr, ed: *Editor, c: Clip, e: Effect, d: Setting) {
     w = width_of(r)
     text_at(r, 0.0, 10.0, d.label, tokens.FS, paint.REGULAR, tokens.MUTED)
     element(r, 0.0, 0.0, w - KEY_W - 5.0, 20.0) { text_in("${effects.value_text(d, v)} ${d.unit}", tokens.FS, paint.REGULAR, paint.RIGHT, tokens.FG) }
-    if d.key != effects.INTENSITY && e.id != model.cut_id(c) { _cluster(r, ed, c, q, w - KEY_W, 1.5, d.label) }
+    // The whole of a clip's sound is done at once: a setting is one thing for all of it.
+    if d.key != effects.INTENSITY && e.id != model.cut_id(c) && !effects.on_sound(e) { _cluster(r, ed, c, q, w - KEY_W, 1.5, d.label) }
     set = |to: float| { keying.drag_number(ed, d.label, q, to) }
     rail(r, 0.0, 19.0, w, (v - d.lo) / (d.hi - d.lo), d.label, |pos: float, phase: int| {
         if phase == scene.DRAG_START { editor.begin_drag(ed) }

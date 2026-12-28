@@ -6,8 +6,9 @@
 // what it is and a shader that draws it, in one go or in several, each into a picture that
 // those after it read. All of it is in light, by floats, whatever the picture came in.
 
-exports ( Pack, read, treat, across, through, MAKERS_OWN )
+exports ( Pack, read, chain_of, treat, across, through, MAKERS_OWN )
 
+import core.chain
 import core.cube
 import core.cube (Table)
 import core.curve
@@ -51,6 +52,8 @@ struct Pack {
     kinds: int[]             // of each: PLAIN and the rest
     size: int                // of all of them, in numbers
     passes: Pass[]           // the last is the one that is seen
+    chain: string            // of one on sound, which has no passes: core/chain.ae
+    lets: string[]
     table: *Table
     deep: ptr                // its numbers, for the shader
     card: Param[]            // what its card is shown with, over how it starts
@@ -156,6 +159,7 @@ _param(r: *Reader, o: ptr, given: Slot[]) {
         r.p.kinds.push(KIND_OF[k])
         return
     }
+    if r.p.sort == Sort.Sound { return }
     _no(r, "the shader's `Params` has no `${key}`")
 }
 
@@ -224,9 +228,10 @@ _read(r: *Reader, o: ptr, load: fn) {
     kind = _text(e, "kind", "")
     if !_is_id(p.id) { _no(r, "its id is to be `author.name`, small letters, numbers and dashes, not `${p.id}`") }
     if string.trim(p.name) == "" { _no(r, "it has no name") }
-    if kind == "audio" { _no(r, "it is an effect on sound, which this port does not have") }
-    if format < 2 { _no(r, "it is written for format ${format}, whose pictures are drawn no longer: it needs `format = 2`") }
+    if format < 2 && kind != "audio" { _no(r, "it is written for format ${format}, whose pictures are drawn no longer: it needs `format = 2`") }
     if format > 2 { _no(r, "it is written for format ${format}, and this reads up to 2") }
+    p.chain = ""
+    if kind == "audio" { p.sort = Sort.Sound  if r.err == "" { _on_sound(r, o) }  return }
     if kind == "effect" { p.sort = Sort.Effect } else if kind == "filter" { p.sort = Sort.Filter } else if kind == "transition" { p.sort = Sort.Transition } else { _no(r, "it is of a kind that this does not draw, `${kind}`") }
     cut = p.sort == Sort.Transition
     from = _get(o, "wgsl")
@@ -288,6 +293,38 @@ _read(r: *Reader, o: ptr, load: fn) {
     }
     if r.err == "" { _try(r) }
 }
+// One on sound: a chain of FFmpeg's filters, tried with its settings at their least, their most
+// and where they start.
+_on_sound(r: *Reader, o: ptr) {
+    p = r.p
+    from = _get(o, "ffmpeg")
+    p.chain = _text(from, "chain", "")
+    if string.trim(p.chain) == "" { _no(r, "it has no `chain` for FFmpeg")  return }
+    ls = _get(from, "let")
+    for (i = 0; i < _length(ls); i++) { p.lets.push(_string(_item(ls, i))) }
+    Slot[] none_ = []
+    settings = _get(o, "param")
+    for (i = 0; i < _length(settings); i++) { _param(r, _item(settings, i), none_) }
+    if r.err != "" { return }
+    names, why = chain.filters_of(p.chain)
+    if why != "" { _no(r, "its chain: ${why}")  return }
+    for n in names { if !chain.allowed(n) { _no(r, "its chain has the filter `${n}`, which an effect may not use") } }
+    for (k = 0; k < 3; k++) {
+        Param[] ps = []
+        for s in p.settings { v = s.start  if k == 1 { v = s.lo }  if k == 2 { v = s.hi }  ps.push(Param { key: s.key, value: v }) }
+        _c, bad = chain_of(p, ps)
+        if bad != "" { _no(r, "its chain: ${bad}") }
+    }
+}
+// What it is to FFmpeg with those settings, and "" or why it cannot be.
+chain_of(p: *Pack, ps: Param[]) -> (string, string) {
+    string[] names = []
+    float[] values = []
+    for s in p.settings { names.push(s.key)  values.push(_value_of(p, ps, s.key)) }
+    out, why = chain.render(p.chain, p.lets, names, values)
+    return out, why
+}
+
 _reads(p: *Program, name: string) -> bool {
     for (i = 0; i < p.code.len; i += wide.WORDS) {
         op = p.code[i]

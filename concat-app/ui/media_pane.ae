@@ -33,9 +33,9 @@ const TILE_H: float = 54.0
 const CELL_W: float = 104.0
 const CELL_H: float = 78.0
 
-const PAGES[] = ["Media", "Text", "Shapes", "Effects", "Filters", "Adjust", "Transitions"]
-const PAGE_ICONS[] = [icons.FILM, icons.TEXT_MARK, icons.SHAPES, icons.SPARKLE, icons.TWO_DISCS, icons.SLIDERS, icons.TRANSITION]
-const PAGE_OF[] = [Page.Media, Page.Text, Page.Shapes, Page.Effects, Page.Filters, Page.Layers, Page.Transitions]
+const PAGES[] = ["Media", "Audio", "Text", "Shapes", "Effects", "Filters", "Adjust", "Transitions"]
+const PAGE_ICONS[] = [icons.FILM, icons.WAVEFORM, icons.TEXT_MARK, icons.SHAPES, icons.SPARKLE, icons.TWO_DISCS, icons.SLIDERS, icons.TRANSITION]
+const PAGE_OF[] = [Page.Media, Page.Sounds, Page.Text, Page.Shapes, Page.Effects, Page.Filters, Page.Layers, Page.Transitions]
 
 media_pane(_ctx: ptr, ed: @keep *Editor) {
     w = width_of(_ctx)
@@ -60,12 +60,13 @@ media_pane(_ctx: ptr, ed: @keep *Editor) {
         left = SIDE
         _kinds(_ctx, ed)
     }
-    if ed.page == Page.Filters || ed.page == Page.Effects || ed.page == Page.Transitions {
+    if ed.page == Page.Filters || ed.page == Page.Effects || ed.page == Page.Transitions || ed.page == Page.Sounds {
         left = SIDE
         kind = Sort.Effect
         title = "Effects"
         if ed.page == Page.Filters { kind = Sort.Filter  title = "Filters" }
         if ed.page == Page.Transitions { kind = Sort.Transition  title = "Transitions" }
+        if ed.page == Page.Sounds { kind = Sort.Sound  title = "Audio" }
         names, counts = effects.shelves(kind)
         _side(_ctx, title, names, counts, ed.shelf) callback |i: int| { ed.shelf = i  ed.bin_y = 0.0  editor.changed(ed) }
     }
@@ -91,6 +92,7 @@ media_pane(_ctx: ptr, ed: @keep *Editor) {
             if ed.page == Page.Filters { _looks(ed, inner - 16.0, Sort.Filter) }
             if ed.page == Page.Layers && ed.shelf == 0 { _layers(ed, inner - 16.0) }
             if ed.page == Page.Layers && ed.shelf == 1 { _luts(ed, inner - 16.0) }
+            if ed.page == Page.Sounds { _looks(ed, inner - 16.0, Sort.Sound) }
             if ed.page == Page.Transitions { _looks(ed, inner - 16.0, Sort.Transition) }
         }
     }
@@ -299,6 +301,10 @@ _looks(_ctx: ptr, ed: *Editor, w: float, kind: Sort) {
         c, one = editor.one_selected(ed)
         said = "Goes on a layer of its own, over everything beneath."
         if one { said = "Goes on ${model.clip_name(editor.project(ed), c)}." }
+        if kind == Sort.Sound {
+            said = "Goes on what a clip sounds like. Choose one that has sound."
+            if one && model.has_sound(editor.project(ed), c) { said = "Goes on the sound of ${model.clip_name(editor.project(ed), c)}." }
+        }
         if kind == Sort.Transition {
             said = "Goes where one clip meets the next."
             to, any = editor.cut_for(ed)
@@ -340,7 +346,19 @@ _luts(_ctx: ptr, ed: *Editor, w: float) {
     }
 }
 
-_look(_ctx: ptr, ed: *Editor, d: int) { _example(_ctx, ed, effects.package_of(d), effects.name_of(d), || { _add(ed, d) }) }
+_look(_ctx: ptr, ed: *Editor, d: int) { if effects.is_sound(d) { _heard(_ctx, ed, d)  return }  _example(_ctx, ed, effects.package_of(d), effects.name_of(d), || { _add(ed, d) }) }
+
+// One on sound, which there is nothing to see of: its name, on a wave.
+_heard(_ctx: ptr, ed: *Editor, d: int) {
+    name = effects.name_of(d)
+    wash(_ctx, 0.0, 0.0, TILE_W, TILE_H, tokens.R_SM, tokens.WELL, 1.0)
+    ink = tokens.MUTED
+    mark = tokens.DIM
+    if hovering(_ctx, "Add ${name}") { ink = tokens.FG  mark = tokens.ACCENT  bordered(_ctx, 0.0, 0.0, TILE_W, TILE_H, tokens.R_SM, 2.0, tokens.ACCENT, 1.0) }
+    icon(_ctx, icons.WAVEFORM, TILE_W / 2.0 - 11.0, TILE_H / 2.0 - 11.0, 22.0, mark)
+    text_elided(_ctx, 0.0, TILE_H + 10.0, TILE_W, name, tokens.FS_SM, paint.REGULAR, ink)
+    touch_area(_ctx, "Add ${name}") { clicked() callback { _add(ed, d) } }
+}
 
 _example(_ctx: ptr, ed: *Editor, package: string, name: string, press: @keep fn) {
     wash(_ctx, 0.0, 0.0, TILE_W, TILE_H, tokens.R_SM, tokens.WELL, 1.0)
@@ -359,6 +377,7 @@ _add(ed: *Editor, d: int) {
     string package = effects.package_of(d)
     if effects.is_filter(d) { editor.add_layer(ed, package) }
     if effects.is_effect(d) { editor.add_effect_or_layer(ed, package) }
+    if effects.is_sound(d) { editor.add_sound_effect(ed, package) }
     if effects.is_transition(d) { editor.add_transition(ed, package) }
 }
 

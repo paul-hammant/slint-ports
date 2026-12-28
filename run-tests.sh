@@ -66,7 +66,7 @@ parts=("$@"); [ ${#parts[@]} -gt 0 ] || parts=(scene-kit daw-app concat-app)
 jobs=(); port=9341
 for part in "${parts[@]}"; do
     for t in "$ROOT/$part"/tests/test_*.ae; do turn unit "$part" "tests/$(basename "$t")" & jobs+=($!); done
-    if [ "$part" = concat-app ]; then for t in packs steady; do turn races "$part" "tests/test_$t.ae" & jobs+=($!); done; fi
+    if [ "$part" = concat-app ]; then for t in packs steady chain; do turn races "$part" "tests/test_$t.ae" & jobs+=($!); done; fi
     if [ "$part" = daw-app ]; then for t in desk errand; do turn races "$part" "tests/test_$t.ae" & jobs+=($!); done; fi
     port=$((port + 1))
     if [ -f "$ROOT/$part/main.ae" ]; then turn app "$part" $port & jobs+=($!); fi

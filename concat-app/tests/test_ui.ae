@@ -18,6 +18,7 @@ import engine.exporter (Encoder, Settings)
 import engine.picture
 import engine.picture (Picture)
 import engine.thumbs
+import engine.treated (Done)
 import scenekit.menu
 import scenekit.menu (menu_layer, Skin)
 import scenekit.scene
@@ -96,6 +97,13 @@ mock(w: @keep *World) -> Host {
         keep_lut: |file: string| { w.asked = "${w.asked}keep:${file} "  if w.refuse != "" { return "" } return "/kept/${file}" },
         packs: || { string[] out = []  if w.pack != "" { out.push(w.pack) }  return out },
         keep_pack: |file: string, id: string| { w.asked = "${w.asked}keep:${file} as ${id} "  if w.refuse != "" { return "" } w.pack = "examples/sweep"  return w.pack },
+        apart: |work: @keep fn, done: @keep fn| { ptr v = call(work)  call(done, v)  return true },
+        treat: |chain: string, s: Sound| {
+            w.asked = "${w.asked}treat:${chain} "
+            xs = make([]float, s.samples.len)
+            for (i = 0; i < xs.len; i++) { xs[i] = s.samples[i] / 2.0 }
+            return Done { sound: Sound { rate: 48000, channels: 2, frames: s.frames, samples: xs }, why: w.refuse }
+        },
         shake: |file: string| { w.asked = "${w.asked}shake:${file} "  return w.shaken },
         keep_shake: |file: string, text: string| { w.asked = "${w.asked}keep-shake:${file} "  w.shaken = text },
         encoder: Encoder {
@@ -1095,6 +1103,52 @@ main() {
             drag_to(s, "Scale", 60.0, 0.0)
             press(s, "Reset transform")
             spec.assert_true(ridden(ed, "scale") == 0 && now(ed, "scale") == 1.0, "as it was put")
+        }
+    }
+    spec.describe(fw, "effects on sound") {
+        spec.it("go on the clip that is chosen, are set in its Audio tab, and are heard") callback {
+            w = world()
+            ed = with_clip(w)
+            b = bin_of(ed)
+            press(b, "Audio page")
+            press(b, "Space")
+            spec.assert_true(has_touch(b, "Add Echo") && !has_touch(b, "Add Radio"), "a shelf of them")
+            press(b, "Add Echo")
+            c, _o = editor.one_selected(ed)
+            spec.assert_true(c.effects.len == 1 && c.effects[0].package == "concat.echo", "on it")
+            s = side_of(ed)
+            press(s, "Effects")
+            spec.assert_false(has_touch(s, "Decay"), "not among those on its picture")
+            press(s, "Audio")
+            spec.assert_true(has_touch(s, "Decay") && !has_touch(s, "Key Decay"), "set there, once for all of the clip")
+            spec.assert_contains(texts(s), "It sounds as it did until then", "said")
+            heard = || { l = make([]float, 64)  r = make([]float, 64)  f = ed.at.fill  long from = 24000  call(f, from, 64, l, r)  return l[40] }
+            spec.assert_true((call(heard) as float) == 0.5, "as it was")
+            editor.treat_sounds(ed)
+            spec.assert_contains(w.asked, "treat:aecho=0.8:0.85:250:0.40", "")
+            spec.assert_true((call(heard) as float) == 0.25 && string.contains(texts(s), "until then") == 0, "and with it")
+            editor.treat_sounds(ed)
+            press(s, "Add sound effect")
+            press(menu_of(ed), "Menu Radio")
+            editor.treat_sounds(ed)
+            spec.assert_contains(w.asked, "treat:aecho=0.8:0.85:250:0.40,highpass=f=300", "one after the other")
+            w.refuse = "it would not"
+            drag_to(s, "Decay", 40.0, 0.0)
+            editor.treat_sounds(ed)
+            spec.assert_contains(texts(s), "Heard without its effects: it would not", "")
+        }
+        spec.it("need a clip with sound, and are done before a film is written") callback {
+            w = world()
+            ed = fresh(w)
+            b = bin_of(ed)
+            press(b, "Audio page")
+            press(b, "Add Radio")
+            spec.assert_contains(ed.notice, "Choose a clip that has sound", "")
+            ed = with_clip(w)
+            editor.add_effect(ed, clips(ed, 0)[0].id, "concat.radio")
+            ed.export_path = "/x/out.mp4"
+            editor.start_export(ed)
+            spec.assert_contains(w.asked, "treat:highpass", "")
         }
     }
     spec.describe(fw, "a shaky film") {

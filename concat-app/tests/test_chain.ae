@@ -1,0 +1,284 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+//
+// Effects on sound: the sums in them, each of the original's against the chain it gives for it,
+// what FFmpeg makes of them, and the mix they are heard in.
+
+import core.chain
+import core.edits
+import core.effect_table (Sort)
+import core.effects
+import core.model
+import core.model (Project, Media, MediaKind, Clip, Param)
+import engine.looks
+import engine.looks (Library)
+import engine.packs
+import engine.sound
+import engine.treated
+import engine.treated (Treater, Done)
+import engine.treating
+import soundkit.wav (Sound)
+import std.fs
+import std.math
+import std.spec
+import std.string
+import std.worker
+
+const S: long = 705600000
+pieces(s: string, by: string) -> string[] {
+    a = string.split(s, by)
+    string[] out = []
+    for (i = 0; i < string.array_size(a); i++) { out.push(string.copy(string.array_get(a, i))) }
+    string.array_free(a)
+    return out
+}
+num(s: string) -> float { v, _e = string.to_float(s)  return v }
+// What a sum on x = 3 and y = -0.5 comes to, or what is wrong with it.
+of(s: string) -> string {
+    string[] lets = []
+    string[] names = ["x", "y"][..]
+    float[] values = [3.0, -0.5][..]
+    out, why = chain.render("{${s}}", lets, names, values)
+    if why != "" { return why }
+    return out
+}
+is(s: string, want: string) { spec.assert_str_eq(of(s), want, s) }
+wrong(s: string, want: string) { spec.assert_contains(of(s), want, s) }
+stock() -> *Library { return looks.new_library(|file: string| { s, _e = fs.read(file)  return s }, "assets") }
+
+// A second of a tone, on both sides.
+tone(hz: float, n: int) -> Sound {
+    xs = make([]float, n * 2)
+    for (i = 0; i < n; i++) { v = 0.4 * math.sin(i * hz * 6.283185307179586 / 48000.0)  xs[i * 2] = v  xs[i * 2 + 1] = v }
+    return Sound { rate: 48000, channels: 2, frames: n, samples: xs }
+}
+// How much there is of it from one frame to another; and of one pitch in that.
+loud(s: Sound, a: int, b: int) -> float { t = 0.0  for (i = a; i < b; i++) { t = t + s.samples[i * 2] * s.samples[i * 2] }  return math.sqrt(t / (b - a)) }
+pitch(s: Sound, hz: float) -> float {
+    x = 0.0
+    y = 0.0
+    n = s.frames / 2
+    for (i = 0; i < n; i++) { w = (i + n / 2) * hz * 6.283185307179586 / 48000.0  v = s.samples[(i + n / 2) * 2]  x = x + v * math.cos(w)  y = y + v * math.sin(w) }
+    return 2.0 * math.sqrt(x * x + y * y) / n
+}
+// A clip two seconds long of a file of a second and more.
+film() -> (*Project, int) {
+    p = model.new_project(160, 90, 30, 1)
+    m = edits.add_media(p, Media { id: 0, path: "a.wav", name: "a", kind: MediaKind.Audio, length: S * 4, rate_num: 30, rate_den: 1, width: 0, height: 0, sound: true })
+    return p, edits.place_media(p, m, 0, 0)
+}
+
+main() {
+    fw = spec.init()
+    kept = stock()
+    spec.describe(fw, "a sum") {
+        spec.it("goes by rank, and is whole only of whole numbers") callback {
+            is("1 + 2 * x", "7")
+            is("(1 + 2) * x / 2", "4.5")
+            is("round(x / 2) * round(2.4)", "4")
+            is("round(7) / round(2)", "3.5")
+            is("-y - -1", "1.5")
+            is("round(-2.5)", "-3")
+            is("x - 1 - 1", "1")
+        }
+        spec.it("has what the original's has") callback {
+            is("if(x > 2, 1, 0) + if(x == 4, 10, 20)", "21")
+            is("clamp(x, 0, 1)", "1")
+            is("min(x, y) + max(x, y) + abs(y)", "3")
+            is("floor(y) + ceil(y)", "-1")
+            is("sqrt(pow(x, 4))", "9")
+            is("fixed(x / 7, 3)", "0.429")
+            is("fixed(0 * y, 2)", "0.00")
+            is("fixed(y, 1)", "-0.5")
+            is("fixed(48000 * pow(2, x / 12), 6)", "57081.941520")
+        }
+        spec.it("says what is wrong with it") callback {
+            wrong("z", "unknown name `z`")
+            wrong("sin(x)", "unknown function `sin`")
+            wrong("min(x)", "takes 2 argument(s), given 1")
+            wrong("x +", "unexpected end")
+            wrong("x x", "trailing input")
+            wrong("fixed(x, 1) + 1", "text where a number")
+            wrong("fixed(x, 0.5)", "digit count")
+            wrong("clamp(x, 2, 1)", "crossed")
+            wrong("1.2.3", "bad number")
+            wrong("(x", "expected `)`")
+            wrong("x $ 1", "trailing")
+            deep = "x"
+            for (i = 0; i < 70; i++) { deep = "(${deep})" }
+            wrong(deep, "nested more than 64")
+        }
+        spec.it("may be named, and used by the next, among words that are as they are") callback {
+            string[] lets = ["a = x + 1", "b = a * 2"][..]
+            out, why = chain.render("f={b}:{{{fixed(a, 1)}}}", lets, ["x"][..], [3.0][..])
+            spec.assert_str_eq(why, "", "")
+            spec.assert_str_eq(out, "f=8:{4.0}", "")
+            _o, open_ = chain.render("f={b", lets, ["x"][..], [3.0][..])
+            spec.assert_contains(open_, "unclosed", "")
+        }
+    }
+    spec.describe(fw, "what a chain may be") {
+        spec.it("names its filters, spelt out, and leads nowhere") callback {
+            ns, why = chain.filters_of("aecho=0.8:0.9:{x}|2,volume=volume='a,b',alimiter")
+            spec.assert_true(why == "" && ns.len == 3 && ns[0] == "aecho" && ns[1] == "volume" && ns[2] == "alimiter", "${why} ${ns.len}")
+            for bad in ["{x}=1", "volume=1;amovie=x", "volume=1[a]", "volume=1,", "vol-ume=1", "volume='1"] { _n, w = chain.filters_of(bad)  spec.assert_true(w != "", bad) }
+            spec.assert_true(chain.allowed("aecho") && chain.allowed("volume") && !chain.allowed("amovie") && !chain.allowed("asendcmd") && !chain.allowed("echo"), "")
+        }
+        spec.it("is looked at when an effect is read") callback {
+            head = "[effect]\nid = \"me.mine\"\nname = \"Mine\"\nkind = \"audio\"\n"
+            read = |s: string| { _p, why = packs.read("[effect]\nid = \"me.mine\"\nname = \"Mine\"\nkind = \"audio\"\n[[param]]\nkey = \"by\"\nlabel = \"By\"\nmin = 0\nmax = 8\n${s}", |_f: string| { return "" })  return why }
+            string ok = call(read, "[ffmpeg]\nchain = \"volume={by}\"\n")
+            spec.assert_str_eq(ok, "", "")
+            string none_ = call(read, "")
+            spec.assert_contains(none_, "no `chain`", "")
+            string far = call(read, "[ffmpeg]\nchain = \"amovie={by}\"\n")
+            spec.assert_contains(far, "`amovie`, which an effect may not use", "")
+            string lost = call(read, "[ffmpeg]\nchain = \"volume={bye}\"\n")
+            spec.assert_contains(lost, "unknown name `bye`", "")
+        }
+    }
+    spec.describe(fw, "the original's own") {
+        spec.it("are all the chains it says they are") callback {
+            text, _e = fs.read("tests/chains.txt")
+            n = 0
+            for line in pieces(text, "\n") {
+                if line == "" || string.starts_with(line, "#") == 1 { continue }
+                cut = string.index_of(line, " | ")
+                f = pieces(line, " | ")
+                p = looks.any_pack(kept, f[0])
+                spec.assert_true(p != null && p.sort == Sort.Sound, f[0])
+                Param[] ps = []
+                for s in p.settings {
+                    v = s.start
+                    if f[1] == "min" { v = s.lo }
+                    if f[1] == "max" { v = s.hi }
+                    for one in pieces(f[2], " ") { kv = pieces(one, "=")  if kv.len == 2 && kv[0] == s.key { v = num(kv[1]) } }
+                    ps.push(Param { key: s.key, value: v })
+                }
+                got, why = packs.chain_of(p, ps)
+                spec.assert_str_eq(why, "", f[0])
+                spec.assert_str_eq(got, f[3], "${f[0]} ${f[1]}")
+                n = n + 1
+            }
+            spec.assert_eq(n, 75, "")
+        }
+        spec.it("are done by FFmpeg, every one, to about as long as it was") callback {
+            s = tone(440.0, 48000)
+            for (d = 0; d < effects.count(); d++) {
+                if !effects.is_sound(d) { continue }
+                p = looks.any_pack(kept, effects.package_of(d))
+                c, _w = packs.chain_of(p, effects.new_effect(1, d).params)
+                r = treating.by_ffmpeg(c, s)
+                spec.assert_str_eq(r.why, "", effects.name_of(d))
+                spec.assert_true(r.sound.frames > 45000 && r.sound.rate == 48000 && loud(r.sound, 8000, 40000) > 0.001, "${effects.name_of(d)}: ${r.sound.frames} frames, ${loud(r.sound, 8000, 40000)}")
+            }
+        }
+        spec.it("do what they say: a pitch goes up, a line is narrow, an echo rings on") callback {
+            up = treating.by_ffmpeg("aresample=48000,asetrate=96000,aresample=48000,atempo=0.5", tone(440.0, 48000))
+            spec.assert_true(pitch(up.sound, 880.0) > 0.25 && pitch(up.sound, 440.0) < 0.05, "an octave: ${pitch(up.sound, 880.0)}")
+            low = treating.by_ffmpeg("highpass=f=400,lowpass=f=3400", tone(80.0, 48000))
+            spec.assert_true(loud(low.sound, 8000, 40000) < 0.05, "")
+            far = treating.by_ffmpeg("aecho=0.8:0.85:500:0.5", tone(440.0, 48000))
+            spec.assert_true(far.sound.frames >= 71000 && loud(far.sound, 50000, 70000) > 0.05, "${far.sound.frames}")
+            bad = treating.by_ffmpeg("nosuchfilter=1", tone(440.0, 480))
+            spec.assert_true(bad.why != "" && bad.sound.frames == 0, "and one there is not is said to be: ${bad.why}")
+        }
+    }
+    spec.describe(fw, "a clip with some on it") {
+        // Half as loud, and a little longer.
+        spec.it("is heard as it was until they are done, and then with them, once for as long as it stays") callback {
+            p, v = film()
+            asked = ""
+            runs = 0
+            held = heap.new(Later)
+            k = treated.new_treater(|work: @keep fn, done: @keep fn| { held.work = work  held.done = done  held.any = true  return true }, |c: string, s: Sound| {
+                asked = c
+                runs = runs + 1
+                xs = make([]float, s.samples.len + 9600)
+                for (i = 0; i < xs.len; i++) { xs[i] = 0.25 }
+                return Done { sound: Sound { rate: 48000, channels: 2, frames: s.frames + 4800, samples: xs }, why: "" }
+            })
+            heard = |_m: int| { return tone(0.0, 48000 * 4) }
+            at = |t: float| { l = make([]float, 64)  r = make([]float, 64)  sound.mix(p, p.timelines[0], (t * 48000.0) as long, 64, 48000, l, r, heard, |c: Clip| { return treated.sound_of(k, p, kept, c) })  return l[40] }
+            spec.assert_str_eq(edits.add_effect(p, v, "concat.echo"), "", "put on")
+            spec.assert_true(treated.is_waiting(k, p, kept, p.timelines[0].lanes[0].clips[0]), "")
+            came = 0
+            treated.work(k, p, kept, heard, || { came = came + 1 })
+            treated.work(k, p, kept, heard, || { came = came + 1 })
+            spec.assert_true(held.any && runs == 0 && (call(at, 1.0) as float) == 0.0, "as it was")
+            held_go(held)
+            spec.assert_true(came == 1 && runs == 1, "said once")
+            spec.assert_str_eq(asked, "aecho=0.8:0.85:250:0.40", "")
+            spec.assert_true((call(at, 1.0) as float) == 0.25 && (call(at, 4.05) as float) == 0.25 && (call(at, 4.2) as float) == 0.0, "and ringing on past its end")
+            // Its loudness is on top of that, and none of the effects' business.
+            edits.change_clips(p, [v][..], |c: Clip| { n = c  n.volume = 0.5  n.fade_out = S  return n })
+            spec.assert_false(treated.is_waiting(k, p, kept, p.timelines[0].lanes[0].clips[0]), "")
+            spec.assert_true((call(at, 1.0) as float) == 0.125 && (call(at, 4.05) as float) == 0.0, "")
+            edits.toggle_effect(p, v, p.timelines[0].lanes[0].clips[0].effects[0].id)
+            spec.assert_true(!treated.is_waiting(k, p, kept, p.timelines[0].lanes[0].clips[0]) && (call(at, 1.0) as float) == 0.0, "off")
+            edits.toggle_effect(p, v, p.timelines[0].lanes[0].clips[0].effects[0].id)
+            edits.trim_end(p, v, S * 3)
+            spec.assert_true(treated.is_waiting(k, p, kept, p.timelines[0].lanes[0].clips[0]), "again when it is not as it was")
+            treated.settle(k, p, kept, heard)
+            spec.assert_true(runs == 2 && !treated.is_waiting(k, p, kept, p.timelines[0].lanes[0].clips[0]), "or at once, for a film")
+        }
+        spec.it("is done on a thread of its own, and minds nothing that is done here meanwhile") callback {
+            p, v = film()
+            k = treated.new_treater(|work: @keep fn, done: @keep fn| { return worker.run(work, done) }, |c: string, s: Sound| { return treating.by_ffmpeg(c, s) })
+            edits.add_effect(p, v, "concat.hall")
+            came = 0
+            heard = |_m: int| { return tone(440.0, 48000 * 4) }
+            treated.work(k, p, kept, heard, || { came = came + 1 })
+            l = make([]float, 512)
+            r = make([]float, 512)
+            for (i = 0; i < 4000 && came == 0; i++) {
+                sound.mix(p, p.timelines[0], i * 16, 512, 48000, l, r, heard, |c: Clip| { return treated.sound_of(k, p, kept, c) })
+                edits.change_clips(p, [v][..], |c: Clip| { n = c  n.volume = 0.5 + i % 2 * 0.1  return n })
+                sleep(1)
+                worker.drain(0)
+            }
+            spec.assert_true(came == 1 && treated.sound_of(k, p, kept, p.timelines[0].lanes[0].clips[0]).frames > 48000 * 4, "come: ${came}")
+        }
+        spec.it("is as it was, and says why, when they cannot be done") callback {
+            p, v = film()
+            k = treated.new_treater(|_w: @keep fn, _d: @keep fn| { return false }, |_c: string, _s: Sound| { float[] none_ = []  return Done { sound: Sound { rate: 0, channels: 0, frames: 0, samples: none_ }, why: "no ffmpeg" } })
+            edits.add_effect(p, v, "concat.radio")
+            treated.settle(k, p, kept, |_m: int| { return tone(440.0, 48000) })
+            c = p.timelines[0].lanes[0].clips[0]
+            spec.assert_str_eq(treated.trouble(k, p, kept, c), "no ffmpeg", "")
+            spec.assert_eq(treated.sound_of(k, p, kept, c).frames, 0, "")
+        }
+        spec.it("is one that has sound, and takes them with it when that is taken out") callback {
+            p = model.new_project(160, 90, 30, 1)
+            m = edits.add_media(p, Media { id: 0, path: "a.mp4", name: "a", kind: MediaKind.Video, length: S * 4, rate_num: 30, rate_den: 1, width: 160, height: 90, sound: true })
+            v = edits.place_media(p, m, 1, 0)
+            edits.add_effect(p, v, "concat.radio")
+            edits.add_effect(p, v, "concat.mono")
+            spec.assert_str_eq(edits.detach_sound(p, v), "", "")
+            for l in p.timelines[0].lanes {
+                for c in l.clips {
+                    want = "concat.mono"
+                    if c.sound_only { want = "concat.radio" }
+                    spec.assert_true(c.effects.len == 1 && c.effects[0].package == want, want)
+                    if c.sound_only { spec.assert_contains(edits.add_effect(p, c.id, "concat.mono"), "no picture", "") }
+                }
+            }
+            t = edits.place_shape(p, 2, 0, model.ShapeKind.Square)
+            spec.assert_contains(edits.add_effect(p, t, "concat.radio"), "no sound", "")
+        }
+        spec.it("is as fast as it is played, and begins where it does") callback {
+            p, v = film()
+            edits.set_speed(p, v, 2.0)
+            c = p.timelines[0].lanes[0].clips[0]
+            c.offset = S / 2
+            xs = make([]float, 48000 * 4)
+            for (i = 0; i < xs.len; i++) { xs[i] = i / 48000.0 }
+            b = sound.bare(c, Sound { rate: 48000, channels: 1, frames: xs.len, samples: xs }, 48000)
+            spec.assert_true(math.abs_float(b.samples[0] - 1.0) < 0.0001 && math.abs_float(b.samples[48000] - 2.0) < 0.0001, "${b.samples[0]} ${b.samples[48000]}")
+        }
+    }
+    return spec.run_summary(fw)
+}
+
+struct Later { work: fn  done: fn  any: bool }
+held_go(h: *Later) { w = h.work  d = h.done  h.any = false  ptr v = call(w)  call(d, v) }

@@ -1,0 +1,294 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// chain.ae: an effect on sound as it is written: FFmpeg's filters, one after another, with
+// `{sums}` in them on the effect's settings. It can come to nothing but numbers, and may name
+// only the filters listed here, none of which reads a file or goes anywhere: whoever made an
+// effect is not to be trusted with more.
+
+exports ( render, filters_of, allowed )
+
+import std.math
+import std.strbuilder
+import std.string
+
+// A whole number prints as one; and a text, of `fixed`, is only ever put in.
+enum Kind { Whole, Real, Text }
+struct Value { kind: Kind  n: float  s: string }
+struct Named { name: string  v: Value }
+struct Sum { s: string  at: int  err: string  deep: int  known: Named[] }
+
+const DEEPEST: int = 64
+const LONGEST: int = 4096            // letters to a sum
+
+_real(v: float) -> Value { return Value { kind: Kind.Real, n: v, s: "" } }
+_whole(v: float) -> Value { return Value { kind: Kind.Whole, n: v, s: "" } }
+_truth(v: bool) -> Value { if v { return _whole(1.0) } return _whole(0.0) }
+_no(e: *Sum, why: string) -> Value { if e.err == "" { e.err = why }  return _real(0.0) }
+
+_char(e: *Sum, k: int) -> int { if e.at + k >= string.length(e.s) { return 0 } return string.char_at(e.s, e.at + k) as int }
+_next(e: *Sum) -> int {
+    while _char(e, 0) == 32 || (_char(e, 0) >= 9 && _char(e, 0) <= 13) { e.at = e.at + 1 }
+    return _char(e, 0)
+}
+_is_digit(c: int) -> bool { return (c >= 48 && c <= 57) || c == 46 }
+_is_letter(c: int) -> bool { return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 }
+
+_number(e: *Sum, v: Value, what: string) -> float {
+    if v.kind == Kind.Text { _no(e, "${what}: text where a number was needed") }
+    return v.n
+}
+
+_compared(e: *Sum) -> Value {
+    a = _summed(e)
+    c = _next(e)
+    d = _char(e, 1)
+    op = ""
+    if c == 60 { op = "<" }
+    if c == 62 { op = ">" }
+    if (c == 60 || c == 62) && d == 61 { op = "${op}=" }
+    if c == 61 && d == 61 { op = "==" }
+    if c == 33 && d == 61 { op = "!=" }
+    if op == "" { return a }
+    e.at = e.at + string.length(op)
+    b = _summed(e)
+    x = _number(e, a, "operator")
+    y = _number(e, b, "operator")
+    if op == "<" { return _truth(x < y) }
+    if op == ">" { return _truth(x > y) }
+    if op == "<=" { return _truth(x <= y) }
+    if op == ">=" { return _truth(x >= y) }
+    if op == "==" { return _truth(x == y) }
+    return _truth(x != y)
+}
+// Whole numbers stay whole but when they are divided.
+_two(e: *Sum, op: int, a: Value, b: Value) -> Value {
+    x = _number(e, a, "operator")
+    y = _number(e, b, "operator")
+    if op == 47 { return _real(x / y) }
+    v = x + y
+    if op == 45 { v = x - y }
+    if op == 42 { v = x * y }
+    if a.kind == Kind.Whole && b.kind == Kind.Whole && math.abs_float(v) < 9007199254740992.0 { return _whole(v) }
+    return _real(v)
+}
+_summed(e: *Sum) -> Value {
+    a = _termed(e)
+    while e.err == "" {
+        c = _next(e)
+        if c != 43 && c != 45 { break }
+        e.at = e.at + 1
+        b = _termed(e)
+        a = _two(e, c, a, b)
+    }
+    return a
+}
+_termed(e: *Sum) -> Value {
+    a = _signed(e)
+    while e.err == "" {
+        c = _next(e)
+        if c != 42 && c != 47 { break }
+        e.at = e.at + 1
+        b = _signed(e)
+        a = _two(e, c, a, b)
+    }
+    return a
+}
+_signed(e: *Sum) -> Value {
+    if _next(e) != 45 { return _one(e) }
+    e.at = e.at + 1
+    if !_down(e) { return _real(0.0) }
+    v = _signed(e)
+    e.deep = e.deep - 1
+    if v.kind == Kind.Text { return _no(e, "cannot negate text") }
+    v.n = -v.n
+    return v
+}
+_down(e: *Sum) -> bool {
+    e.deep = e.deep + 1
+    if e.deep > DEEPEST { _no(e, "nested more than ${DEEPEST} deep") }
+    return e.err == ""
+}
+
+_one(e: *Sum) -> Value {
+    c = _next(e)
+    from = e.at
+    if _is_digit(c) {
+        while _is_digit(_char(e, 0)) { e.at = e.at + 1 }
+        text = string.substring(e.s, from, e.at)
+        v, bad = string.to_float(text)
+        if bad != "" { return _no(e, "bad number `${text}`") }
+        return _real(v)
+    }
+    if c == 40 {
+        e.at = e.at + 1
+        if !_down(e) { return _real(0.0) }
+        v = _compared(e)
+        e.deep = e.deep - 1
+        if _next(e) != 41 { return _no(e, "expected `)`") }
+        e.at = e.at + 1
+        return v
+    }
+    if !_is_letter(c) {
+        if c == 0 { return _no(e, "unexpected end of expression") }
+        return _no(e, "unexpected `${string.substring(e.s, e.at, e.at + 1)}`")
+    }
+    while _is_letter(_char(e, 0)) || (_is_digit(_char(e, 0)) && _char(e, 0) != 46) { e.at = e.at + 1 }
+    string name = string.substring(e.s, from, e.at)
+    if _next(e) != 40 {
+        for k in e.known { if k.name == name { return k.v } }
+        return _no(e, "unknown name `${name}`")
+    }
+    e.at = e.at + 1
+    Value[] vs = []
+    if _next(e) == 41 { e.at = e.at + 1 } else {
+        while e.err == "" {
+            if !_down(e) { break }
+            vs.push(_compared(e))
+            e.deep = e.deep - 1
+            c = _next(e)
+            e.at = e.at + 1
+            if c == 41 { break }
+            if c != 44 { _no(e, "expected `,` or `)` in call to ${name}") }
+        }
+    }
+    if e.err != "" { return _real(0.0) }
+    return _called(e, name, vs)
+}
+
+const NAMES[] = ["if", "clamp", "min", "max", "abs", "floor", "ceil", "round", "sqrt", "pow", "fixed"]
+const TAKES[] = [3, 3, 2, 2, 1, 1, 1, 1, 1, 2, 2]
+
+_called(e: *Sum, name: string, vs: Value[]) -> Value {
+    takes = -1
+    for (i = 0; i < NAMES.len; i++) { if NAMES[i] == name { takes = TAKES[i] } }
+    if takes < 0 { return _no(e, "unknown function `${name}`") }
+    if takes != vs.len { return _no(e, "${name} takes ${takes} argument(s), given ${vs.len}") }
+    if name == "if" { if _number(e, vs[0], name) != 0.0 { return vs[1] } return vs[2] }
+    x = _number(e, vs[0], name)
+    whole = true
+    for v in vs { if v.kind != Kind.Whole { whole = false }  if v.kind == Kind.Text { return _no(e, "${name}: text where a number was needed") } }
+    out = _real(x)
+    if whole { out = _whole(x) }
+    if name == "clamp" {
+        if !(vs[1].n <= vs[2].n) { return _no(e, "clamp: the bounds ${vs[1].n} and ${vs[2].n} are crossed") }
+        out.n = math.min_float(math.max_float(x, vs[1].n), vs[2].n)
+    }
+    if name == "min" { out.n = math.min_float(x, vs[1].n) }
+    if name == "max" { out.n = math.max_float(x, vs[1].n) }
+    if name == "abs" { out.n = math.abs_float(x) }
+    if name == "floor" { return _whole(math.floor(x)) }
+    if name == "ceil" { return _whole(math.ceil(x)) }
+    // Halves away from nothing.
+    if name == "round" { if x < 0.0 { return _whole(math.ceil(x - 0.5)) } return _whole(math.floor(x + 0.5)) }
+    if name == "sqrt" { return _real(math.sqrt(x)) }
+    if name == "pow" { return _real(math.pow(x, vs[1].n)) }
+    if name == "fixed" {
+        n = vs[1].n
+        if n < 0.0 || n != math.floor(n) || n > 20.0 { return _no(e, "fixed: ${n} is not a digit count") }
+        return Value { kind: Kind.Text, n: 0.0, s: _printed("%.${n as int}f", math.abs_float(x), x < 0.0) }
+    }
+    return out
+}
+_printed(how: string, v: float, less: bool) -> string {
+    sb = strbuilder.new(32)
+    if less { strbuilder.append(sb, "-") }
+    strbuilder.append_format(sb, how, v)
+    return strbuilder.finish(sb)
+}
+_shown(v: Value) -> string {
+    if v.kind == Kind.Text { return v.s }
+    if v.kind == Kind.Whole { return _printed("%.0f", math.abs_float(v.n), v.n < 0.0) }
+    return _printed("%.15g", math.abs_float(v.n), v.n < 0.0)
+}
+
+_worked(s: string, known: Named[]) -> (Value, string) {
+    e = heap.new(Sum)
+    e.s = s
+    e.err = ""
+    for k in known { e.known.push(k) }
+    if string.length(s) > LONGEST { return _real(0.0), "longer than ${LONGEST} letters" }
+    v = _compared(e)
+    if e.err == "" && _next(e) != 0 { _no(e, "trailing input in `${s}`") }
+    return v, e.err
+}
+
+// The chain with every sum in it worked out, and "" or why it cannot be. `names` are the
+// settings and `values` what they are; `lets` are "name = sum", each of what is before it.
+render(text: string, lets: string[], names: string[], values: float[]) -> (string, string) {
+    Named[] known = []
+    for (i = 0; i < names.len; i++) { known.push(Named { name: names[i], v: _real(values[i]) }) }
+    for l in lets {
+        cut = string.index_of(l, "=")
+        if cut < 1 { return "", "`${l}` is not `name = sum`" }
+        v, why = _worked(string.substring(l, cut + 1, string.length(l)), known)
+        if why != "" { return "", why }
+        known.push(Named { name: string.trim(string.substring(l, 0, cut)), v: v })
+    }
+    sb = strbuilder.new(256)
+    n = string.length(text)
+    at = 0
+    while at < n {
+        c = string.char_at(text, at) as int
+        d = 0
+        if at + 1 < n { d = string.char_at(text, at + 1) as int }
+        if (c == 123 || c == 125) && c == d { strbuilder.append(sb, string.substring(text, at, at + 1))  at = at + 2  continue }
+        if c == 125 { return "", "stray `}` in `${text}`" }
+        if c != 123 { strbuilder.append(sb, string.substring(text, at, at + 1))  at = at + 1  continue }
+        end = string.index_of_from(text, "}", at)
+        if end < 0 { return "", "unclosed `{` in `${text}`" }
+        v, why = _worked(string.substring(text, at + 1, end), known)
+        if why != "" { return "", why }
+        strbuilder.append(sb, _shown(v))
+        at = end + 1
+    }
+    return strbuilder.finish(sb), ""
+}
+
+// The filters that a chain names, in order, and "" or why they cannot be told. A name is spelt
+// out: a sum in its place could come to one that was not seen when this was read.
+filters_of(text: string) -> (string[], string) {
+    string[] out = []
+    name = ""
+    naming = true
+    quoted = false
+    n = string.length(text)
+    for (at = 0; at < n; at++) {
+        c = string.char_at(text, at) as int
+        // What would be another chain, or join it to one.
+        if c == 59 || c == 91 || c == 93 || c == 10 || c == 13 { return out, "`${string.substring(text, at, at + 1)}` would lead out of the clip" }
+        if c == 123 {
+            if naming { return out, "a `{sum}` where a filter's name goes: a name is spelt out" }
+            end = string.index_of_from(text, "}", at)
+            if end < 0 { return out, "unclosed `{`" }
+            at = end
+            continue
+        }
+        if quoted { if c == 39 { quoted = false }  continue }
+        if !naming {
+            if c == 92 { at = at + 1 }
+            if c == 39 { quoted = true }
+            if c == 44 { naming = true }
+            continue
+        }
+        if c == 32 { continue }
+        if c == 61 || c == 64 || c == 44 {
+            if name == "" { return out, "a filter with no name" }
+            out.push(name)
+            name = ""
+            naming = c == 44
+            continue
+        }
+        if !_is_letter(c) && !(c >= 48 && c <= 57) { return out, "`${string.substring(text, at, at + 1)}` is not part of a filter's name" }
+        name = "${name}${string.substring(text, at, at + 1)}"
+    }
+    if quoted { return out, "an unclosed `'`" }
+    if naming { if name == "" { return out, "a filter with no name" }  out.push(name) }
+    return out, ""
+}
+
+allowed(name: string) -> bool { return string.index_of(FILTERS, " ${name} ") >= 0 }
+
+// As the original has them.
+const FILTERS: string = " acompressor acontrast acrusher adeclick adeclip adelay adenorm aecho aemphasis aexciter afade afftdn aformat afreqshift agate alimiter allpass anlmdn apad aphaser aphaseshift apulsator aresample asetrate asoftclip asubboost asubcut asupercut atempo atilt avgblur bandpass bandreject bass bilateral biquad blend boxblur bs2b bwdif cas chorus chromahold chromakey chromanr chromashift colorbalance colorchannelmixer colorcontrast colorcorrect colorhold colorize colorkey colorlevels colorspace colortemperature compand compensationdelay convolution crop crossfeed crystalizer curves dcshift dctdnoiz deband deblock deesser deflicker dilation drawbox drawgrid dynaudnorm earwax edgedetect eq equalizer erosion exposure extrastereo fade fftdnoiz fillborders firequalizer flanger format gblur geq gradfun haas hflip highpass highshelf histeq hqdn3d hqx hstack hsvhold hsvkey hue huesaturation lagfun lenscorrection limiter loudnorm lowpass lowshelf lumakey lut lut1d lut3d lutrgb lutyuv median monochrome negate nlmeans noise normalize overlay pad pan perspective photosensitivity pixelize prewitt pseudocolor rgbashift roberts rotate rubberband sab scale selectivecolor shear shuffleplanes smartblur sobel speechnorm split stereotools stereowiden superequalizer surround swapuv tblend tile tmix tonemap transpose treble tremolo unsharp vaguedenoiser vflip vibrance vibrato vignette virtualbass volume vstack xbr zoompan "

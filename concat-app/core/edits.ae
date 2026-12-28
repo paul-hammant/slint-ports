@@ -342,8 +342,13 @@ detach_sound(p: *Project, id: int) -> string {
     s = model.copy_clip(c)
     s.id = model.mint(p)
     s.sound_only = true
-    Effect[] none_ = []
-    s.effects = none_
+    // Those on its sound go with it, and the rest stay.
+    Effect[] heard = []
+    Effect[] seen = []
+    for e in s.effects { if effects.on_sound(e) { heard.push(e) } }
+    for e in c.effects { if !effects.on_sound(e) { seen.push(e) } }
+    s.effects = heard
+    p.timelines[t].lanes[i].clips[j].effects = seen
     Mask[] no_masks = []
     s.masks = no_masks
     p.timelines[t].lanes[i].clips[j].muted = true
@@ -425,7 +430,8 @@ add_effect(p: *Project, clip: int, package: string) -> string {
     i, j = model.find_clip(p, clip)
     def = effects.find(package)
     if i < 0 || def < 0 { return "no such clip or effect" }
-    if !model.has_picture(p, p.timelines[model.current(p)].lanes[i].clips[j]) { return "there is no picture to put it on" }
+    c = p.timelines[model.current(p)].lanes[i].clips[j]
+    if effects.is_sound(def) { if !model.has_sound(p, c) { return "there is no sound to put it on" } } else if !model.has_picture(p, c) { return "there is no picture to put it on" }
     p.timelines[model.current(p)].lanes[i].clips[j].effects.push(effects.made(model.mint(p), package))
     return ""
 }
