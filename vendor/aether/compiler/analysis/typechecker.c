@@ -7090,7 +7090,7 @@ static void collect_references(ASTNode* node, TrackedVars* t) {
     }
 
     // Match statements with list patterns implicitly reference <expr>_len variables
-    // (the codegen generates: int _match_len = <expr>_len;). #2995: only
+    // (the codegen generates: int _ae_match_len = <expr>_len;). #2995: only
     // over a subject with no length of its own, a raw pointer: a fixed-size
     // array's is its size, and a slice and a `*StringSeq` carry theirs, so
     // a `_len` beside one of them is a local nothing reads.
@@ -7200,78 +7200,6 @@ children:
                                          global_names, global_count);
     }
     return var_count;
-}
-
-/* `l.xs.push(v)` where `l` is a struct parameter grows the function's own
- * copy of `l`: the caller's `l.xs` does not see it. Nothing is wrong with
- * that while the function goes on to use `l` (`return l` hands the grown one
- * back), so only a push after which it does not is warned of: it does
- * nothing at all, where a slice parameter's is refused (E0901). */
-typedef struct {
-    const char* name;
-    int at;              /* the node being visited, in reading order */
-    int last_use;        /* the last that reads the parameter past a push */
-    ASTNode* push;       /* the last push into it, and where that ends */
-    int push_end;
-    int rebound;
-} LostPush;
-
-/* Is `call` a push into a slice that the by-value struct `name` holds,
- * through structs held by value all the way? */
-static int pushes_into_value(ASTNode* call, const char* name) {
-    if (call->type != AST_FUNCTION_CALL || !call->value ||
-        strcmp(call->value, "__slice_push") != 0 || call->child_count != 2) return 0;
-    ASTNode* p = call->children[0];
-    if (!p || p->type != AST_MEMBER_ACCESS) return 0;
-    while (p && p->type == AST_MEMBER_ACCESS) {
-        p = p->child_count > 0 ? p->children[0] : NULL;
-        if (!p || !p->node_type || p->node_type->kind != TYPE_STRUCT) return 0;
-    }
-    return p && p->type == AST_IDENTIFIER && p->value && strcmp(p->value, name) == 0;
-}
-
-static void lost_push_walk(ASTNode* n, LostPush* w) {
-    if (!n) return;
-    w->at++;
-    if (n->type == AST_IDENTIFIER && n->value && strcmp(n->value, w->name) == 0)
-        w->last_use = w->at;
-    if (n->type == AST_VARIABLE_DECLARATION && n->value && strcmp(n->value, w->name) == 0)
-        w->rebound = 1;
-    if (pushes_into_value(n, w->name)) {
-        lost_push_walk(n->children[1], w);
-        w->push = n;
-        w->push_end = ++w->at;
-        return;
-    }
-    int loops = n->type == AST_FOR_LOOP || n->type == AST_WHILE_LOOP;
-    int start = w->at;
-    ASTNode* before = w->push;
-    for (int i = 0; i < n->child_count; i++) lost_push_walk(n->children[i], w);
-    /* Round a loop, what is read before the push is read after it too; a
-     * closure or a deferred statement runs who knows when. */
-    int later = loops || n->type == AST_CLOSURE || n->type == AST_DEFER_STATEMENT;
-    if (later && w->push != before && w->last_use > start) w->last_use = ++w->at;
-}
-
-static void check_lost_pushes(ASTNode* fn, ASTNode* body) {
-    for (int i = 0; i + 1 < fn->child_count; i++) {
-        ASTNode* p = fn->children[i];
-        if (!p || !p->value || !p->node_type || p->node_type->kind != TYPE_STRUCT) continue;
-        LostPush w = { p->value, 0, 0, NULL, 0, 0 };
-        lost_push_walk(body, &w);
-        if (!w.push || w.rebound || w.last_use > w.push_end) continue;
-        char msg[320];
-        snprintf(msg, sizeof(msg), "this push is lost: '%s' is a parameter, and a copy of the "
-                 "caller's struct", p->value);
-        AetherError warn = {
-            .filename = w.push->source_file, .source_code = NULL,
-            .line = w.push->line, .column = w.push->column, .message = msg,
-            .suggestion = "take a pointer to the struct, or return the changed one",
-            .context = NULL, .code = AETHER_WARN_LOST_PUSH
-        };
-        aether_warning_report(&warn);
-        warning_count++;
-    }
 }
 
 static void check_unused_variables(ASTNode* body, const char** global_names,
@@ -10239,7 +10167,7 @@ static int typecheck_program_checked(ASTNode* program) {
     // the pre-inference placeholder (int/unknown). A bare `list, err =
     // list_dir(...)` call then resolves through the stale short symbol,
     // stamps the call node's return type as `int`, and codegen emits
-    // `int _tup0 = fs_list_dir(...)` — a C type error. Selective imports
+    // `int _ae_tup0 = fs_list_dir(...)` — a C type error. Selective imports
     // happened to dodge this when the call rewrote-and-re-resolved to the
     // full symbol, but the glob path did not; refreshing every alias from
     // the canonical full symbol makes both forms carry the wrappers' real
@@ -10369,7 +10297,6 @@ static int typecheck_program_checked(ASTNode* program) {
         if ((child->type == AST_FUNCTION_DEFINITION || child->type == AST_BUILDER_FUNCTION) && child->child_count > 0) {
             ASTNode* body = child->children[child->child_count - 1];
             check_unused_variables(body, global_var_names, global_var_count);
-            check_lost_pushes(child, body);
             check_unreachable_code(body);
             scoped_check_bindings(body, body);  // #521
             iso_check_function(child, body);    // #479 Isolated[T] move check
@@ -16814,7 +16741,7 @@ static void check_match_arm_reachability(ASTNode* stmt, int closed) {
  *
  * A `match` arm or a `switch` case compares the value matched with what it
  * names: a value, a range or a comma-list of them. Nothing checked that
- * against the value, so codegen's `_match_val == <pattern>` met it first: an
+ * against the value, so codegen's `_ae_match_val == <pattern>` met it first: an
  * arm naming no variable reached the C compiler as an undeclared identifier,
  * a string arm over an int was a pointer compared with an integer that never
  * matched, and a literal arm over an optional or a sum was dropped without a
@@ -19764,7 +19691,7 @@ int typecheck_statement(ASTNode* stmt, SymbolTable* table) {
                 // qualified (`Color.Red`, already lowered to the constant
                 // `Color_Red` by resolve_enum_types) or bare (`Red`). Resolve a
                 // bare member to the constant here (so codegen emits
-                // `_match_val == Color_Red`), reject non-members with a clear
+                // `_ae_match_val == Color_Red`), reject non-members with a clear
                 // error, and record coverage for the exhaustiveness check. `_`
                 // is the catch-all.
                 if (enum_match && enum_def && pattern) {
