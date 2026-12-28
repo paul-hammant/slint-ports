@@ -27,6 +27,7 @@ import engine.wgsl (Tree)
 import std.json
 import std.math
 import std.string
+import std.worker
 
 // What starts the name of the original's own, which another's may not.
 const MAKERS_OWN: string = "concat."
@@ -423,20 +424,28 @@ _passes(p: *Pack, ps: Param[], w: int, h: int, one: ptr, two: ptr, frame: @keep 
 
 _lit(p: Picture) -> ptr {
     to = _room(p.w, p.h)
+    n = shader.bands(p.h)
+    worker.shares(n, |k: int| { _lit_rows(p, to, p.h * k / n, p.h * (k + 1) / n) })
+    return to
+}
+_lit_rows(p: Picture, to: ptr, from: int, past: int) {
     f = to as f32[]
     px = p.px
-    for (i = 0; i < p.w * p.h * 4; i += 4) {
+    for (i = from * p.w * 4; i < past * p.w * 4; i += 4) {
         f[i] = light.LIGHT[px[i] as int]
         f[i + 1] = light.LIGHT[px[i + 1] as int]
         f[i + 2] = light.LIGHT[px[i + 2] as int]
         f[i + 3] = (px[i + 3] as int) / 255.0
     }
-    return to
 }
 _seen(from: ptr, p: Picture) {
+    n = shader.bands(p.h)
+    worker.shares(n, |k: int| { _seen_rows(from, p, p.h * k / n, p.h * (k + 1) / n) })
+}
+_seen_rows(from: ptr, p: Picture, top: int, past: int) {
     f = from as f32[]
     px = p.px
-    for (i = 0; i < p.w * p.h * 4; i += 4) {
+    for (i = top * p.w * 4; i < past * p.w * 4; i += 4) {
         for (k = 0; k < 3; k++) { px[i + k] = _level(f[i + k]) }
         a = f[i + 3] as float
         if !(a > 0.0) { a = 0.0 }

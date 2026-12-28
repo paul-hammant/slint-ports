@@ -6,7 +6,7 @@
 // sums. A branch is taken by all the lanes, and what it sets only by those it is for: there is
 // a `mask` of them. What is the same for every pixel is worked out once, before the rest.
 
-exports ( Program, compile, draw, layout, Slot )
+exports ( Program, compile, draw, bands, layout, Slot )
 
 import engine.wide
 import engine.wide (Op, Field, WORDS, LANES)
@@ -16,6 +16,7 @@ import engine.wgsl (Tree, Node, Fn, Kind)
 import std.lanes
 import std.math
 import std.string
+import std.worker
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
@@ -945,7 +946,7 @@ _statement(c: *Maker, node: int) {
     if nd.kind == Kind.For {
         from = c.names.len
         _statement(c, nd.a)
-        _round(c, node, nd.b, c.t.kids[nd.from], nd.c)
+        if !_counted(c, nd) { _round(c, node, nd.b, c.t.kids[nd.from], nd.c) }
         _forget(c, from)
         return
     }
@@ -1008,6 +1009,59 @@ _round(c: *Maker, node: int, until: int, body: int, step: int) {
     c.on = on
     c.mask = was
     if _returns(c, node) > 0 { _remask(c) }
+}
+
+// Whether that name is set anywhere in there.
+_is_set(c: *Maker, node: int, s: string) -> bool {
+    if node < 0 { return false }
+    nd = c.t.nodes[node]
+    if nd.kind == Kind.Set {
+        to = nd.a
+        while c.t.nodes[to].kind == Kind.Member || c.t.nodes[to].kind == Kind.Index { to = c.t.nodes[to].a }
+        return c.t.nodes[to].s == s
+    }
+    for (i = 0; i < nd.n; i++) { if _is_set(c, c.t.kids[nd.from + i], s) { return true } }
+    if nd.kind == Kind.If { return _is_set(c, nd.b, s) || _is_set(c, nd.c, s) }
+    if nd.kind == Kind.For { return _is_set(c, nd.a, s) || _is_set(c, nd.c, s) }
+    if nd.kind == Kind.While { return _is_set(c, nd.b, s) }
+    if nd.kind == Kind.Loop { return _is_set(c, nd.a, s) || _is_set(c, nd.b, s) }
+    if nd.kind == Kind.Case { return _is_set(c, nd.a, s) }
+    return false
+}
+
+// A loop that every lane goes round as often: it counts from a number that is the same for
+// all to another, and there is no other way out. Nobody has to be left behind, so what it
+// sets is set for all that are here. False, and nothing done, when it is not one.
+_counted(c: *Maker, nd: Node) -> bool {
+    if nd.a < 0 || nd.b < 0 || nd.c < 0 { return false }
+    first = c.t.nodes[nd.a]
+    until = c.t.nodes[nd.b]
+    step = c.t.nodes[nd.c]
+    body = c.t.kids[nd.from]
+    if first.kind != Kind.Var || first.b < 0 || until.kind != Kind.Bin || step.kind != Kind.Set || (step.s != "+" && step.s != "-") { return false }
+    if c.t.nodes[until.a].kind != Kind.Name || c.t.nodes[until.a].s != first.s || c.t.nodes[step.a].kind != Kind.Name || c.t.nodes[step.a].s != first.s { return false }
+    if _leaves(c, body) || _is_set(c, body, first.s) { return false }
+    // What it begins with, what it goes to and by how much.
+    for k in [first.b, until.b, step.b] {
+        at = c.code.len
+        v = _value(c, k)
+        if c.err != "" { return true }
+        if c.code.len != at || v.n != 1 || !c.even[_reg(c, v, 0)] { return false }
+    }
+    mask = c.mask
+    nobody = _skip(c)
+    top = c.code.len
+    c.mask = _truth(c, nd.b)
+    end = _skip(c)
+    c.mask = mask
+    _statement(c, body)
+    c.mask = -1
+    _statement(c, nd.c)
+    c.mask = mask
+    _write(c, false, Op.Back, 0, 0, top, 0, 0, 0, 0)
+    _land(c, end)
+    _land(c, nobody)
+    return true
 }
 
 _switched(c: *Maker, nd: Node) {
@@ -1115,7 +1169,7 @@ _reads(op: Op) -> int {
     if op == Op.Back { return 0 }
     if op == Op.Skip || op == Op.Element { return 4 }
     if op == Op.Sample || op == Op.Load { return 12 }
-    if op == Op.Pick || op == Op.Table { return 28 }
+    if op == Op.Pick || op == Op.Table || op == Op.FMulAdd { return 28 }
     if op == Op.Move || (op as int >= Op.FNeg as int && op as int <= Op.FTanh as int) || op == Op.INeg || op == Op.IAbs || op == Op.ISign || op == Op.Not { return 4 }
     if op as int >= Op.FToI as int && op as int <= Op.UToF as int { return 4 }
     return 12
@@ -1152,6 +1206,79 @@ _useful(c: *Maker, code: int[], wants: bool[]) -> int[] {
     moved[code.len / WORDS] = out.len
     for (i = 0; i < out.len; i += WORDS) { op = out[i] as Op  if op == Op.Skip || op == Op.Back { out[i + 3] = moved[out[i + 3] / WORDS] } }
     return out
+}
+
+// A little shorter: a sum whose only use is to be moved goes straight to where it is moved,
+// and a product whose only use is in a sum is done with it.
+_joined(c: *Maker, code: int[], out: Val) -> int[] {
+    uses = make([]int, c.even.len)
+    // Where each run begins that is only ever gone through from its top.
+    tops = make([]bool, code.len / WORDS + 1)
+    for (i = 0; i < out.n; i++) { r = _reg(c, out, i)  uses[r] = uses[r] + 1 }
+    for (i = 0; i < code.len; i += WORDS) {
+        op = code[i] as Op
+        reads = _reads(op)
+        for (w = 1; w < WORDS; w++) { if _bit(reads, w) { uses[code[i + w]] = uses[code[i + w]] + 1 } }
+        if op == Op.Element { for (k = 0; k < code[i + 4]; k++) { r = c.pool[code[i + 3] + k * code[i + 5]]  uses[r] = uses[r] + 1 } }
+        if op == Op.Skip || op == Op.Back { tops[code[i + 3] / WORDS] = true  tops[i / WORDS + 1] = true }
+    }
+    made = make([]int, c.even.len)       // where each was last set in this run
+    for (r = 0; r < made.len; r++) { made[r] = -1 }
+    gone = make([]bool, code.len / WORDS + 1)
+    begun = 0
+    for (i = 0; i < code.len; i += WORDS) {
+        if tops[i / WORDS] { begun = i }
+        op = code[i] as Op
+        if op == Op.Move && !c.even[code[i + 2]] && !c.vars[code[i + 2]] && uses[code[i + 2]] == 1 {
+            j = made[code[i + 2]]
+            if j >= begun && _untouched(c, code, gone, j, i, code[i + 1], true) {
+                for (w = 1; w < WORDS; w++) { if _bit(_sets(code[j] as Op), w) && code[j + w] == code[i + 2] { code[j + w] = code[i + 1] } }
+                gone[i / WORDS] = true
+                made[code[i + 1]] = j
+                continue
+            }
+        }
+        if op == Op.FAdd {
+            for (w = 2; w < 4; w++) {
+                t = code[i + w]
+                if c.even[t] || c.vars[t] || uses[t] != 1 || made[t] < begun { continue }
+                j = made[t]
+                if code[j] as Op != Op.FMul || !_untouched(c, code, gone, j, i, code[j + 2], false) || !_untouched(c, code, gone, j, i, code[j + 3], false) { continue }
+                other = code[i + 5 - w]
+                code[i] = Op.FMulAdd as int
+                code[i + 2] = code[j + 2]
+                code[i + 3] = code[j + 3]
+                code[i + 4] = other
+                gone[j / WORDS] = true
+                break
+            }
+        }
+        sets = _sets(code[i] as Op)
+        for (w = 1; w < WORDS; w++) { if _bit(sets, w) { made[code[i + w]] = i } }
+    }
+    int[] left = []
+    moved = make([]int, code.len / WORDS + 1)
+    for (i = 0; i < code.len; i += WORDS) {
+        moved[i / WORDS] = left.len
+        if !gone[i / WORDS] { for (w = 0; w < WORDS; w++) { left.push(code[i + w]) } }
+    }
+    moved[code.len / WORDS] = left.len
+    for (i = 0; i < left.len; i += WORDS) { op = left[i] as Op  if op == Op.Skip || op == Op.Back { left[i + 3] = moved[left[i + 3] / WORDS] } }
+    return left
+}
+// Whether nothing between those two sets that register or, for `read`, reads it either.
+_untouched(c: *Maker, code: int[], gone: bool[], from: int, to: int, r: int, read: bool) -> bool {
+    if !c.vars[r] { return true }
+    if to - from > 100 * WORDS { return false }
+    for (i = from + WORDS; i < to; i += WORDS) {
+        if gone[i / WORDS] { continue }
+        op = code[i] as Op
+        what = _sets(op)
+        if read { what = what | _reads(op) }
+        for (w = 1; w < WORDS; w++) { if _bit(what, w) && code[i + w] == r { return false } }
+        if read && op == Op.Element { for (k = 0; k < code[i + 4]; k++) { if c.pool[code[i + 3] + k * code[i + 5]] == r { return false } } }
+    }
+    return true
 }
 
 // `code` with a place in the file for each register, `slot`, and its own list of an
@@ -1295,7 +1422,7 @@ compile(t: *Tree, entry: string) -> (*Program, string) {
     if c.err != "" { return p, c.err }
     wants = make([]bool, c.even.len)
     for (i = 0; i < 4; i++) { wants[_reg(c, out, i)] = true }
-    code = _useful(c, c.code, wants)
+    code = _joined(c, _useful(c, c.code, wants), out)
     first = _useful(c, c.first, wants)
     slot = _places(c, p, code, uv, out)
     p.code = _placed(c, p, code, slot)
@@ -1322,12 +1449,8 @@ extern free(p: ptr)
 // Drawn `w` by `h` into `to`, four numbers to a pixel. `give` is |global: string, off: int| ->
 // float; `fields` are the pictures it names, in its order. False when a loop did not end.
 draw(p: *Program, w: int, h: int, to: ptr, fields: Field[], give: fn) -> bool {
-    file = wide.lane_file(p.registers, LANES)
     one = wide.lane_file(p.evens, EVENS)
-    f = file as int[]
-    r = file as f32[]
     e = one as int[]
-    out = to as f32[]
     for (i = 0; i < p.figures.len; i += 2) { _alike(e, p.figures[i], p.figures[i + 1]) }
     for g in p.given {
         float v = call(give, g.global, g.off)
@@ -1336,21 +1459,38 @@ draw(p: *Program, w: int, h: int, to: ptr, fields: Field[], give: fn) -> bool {
         if size { _alike(e, g.reg, v as int) } else { _alike(e, g.reg, wide.bits_of(v)) }
     }
     ok = _run(p.first, one, EVENS, p.pool, fields)
+    // The rows shared among the cores, each share with a file of its own.
+    n = bands(h)
+    ended = make([]bool, n)
+    if ok { worker.shares(n, |k: int| { ended[k] = _rows(p, w, h, h * k / n, h * (k + 1) / n, one, to, fields) }) }
+    for (k = 0; k < n; k++) { if !ended[k] { ok = false } }
+    free(one)
+    return ok
+}
+
+// In how many shares so many rows are done: more than there are cores, as some rows are more
+// work than others, but none so small that it is not worth the sharing.
+bands(h: int) -> int { n = h / 16  if n > 24 { return 24 } if n < 1 { return 1 } return n }
+
+_rows(p: *Program, w: int, h: int, from: int, past: int, one: ptr, to: ptr, fields: Field[]) -> bool {
+    file = wide.lane_file(p.registers, LANES)
+    f = file as int[]
+    r = file as f32[]
+    e = one as int[]
+    out = to as f32[]
     for (i = 0; i < p.spread.len; i += 2) { at = p.spread[i + 1] * LANES  v = e[p.spread[i] * EVENS]  for (k = 0; k < LANES; k++) { f[at + k] = v } }
     u = p.uv[0] * LANES
     v = p.uv[1] * LANES
-    y = 0
-    while y < h && ok {
+    ok = true
+    for (y = from; y < past && ok; y++) {
         for (x = 0; x < w && ok; x += LANES) {
             for (k = 0; k < LANES; k++) { r[u + k] = (x + k + 0.5) / w  r[v + k] = (y + 0.5) / h }
             ok = _run(p.code, file, LANES, p.pool, fields)
             n = _least(LANES, w - x)
             for (c = 0; c < 4; c++) { at = p.out[c] * LANES  for (k = 0; k < n; k++) { out[(y * w + x + k) * 4 + c] = r[at + k] } }
         }
-        y = y + 1
     }
     free(file)
-    free(one)
     return ok
 }
 const MOST: int = 100000

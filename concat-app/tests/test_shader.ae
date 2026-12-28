@@ -4,9 +4,11 @@
 // The language that effects are written in, a little at a time: what each piece of it comes to.
 
 import engine.wide
-import engine.wide (Field)
+import engine.wide (Field, Op)
+@target("avx2") import engine.wide as wide8
 import engine.shader
 import engine.wgsl
+import std.lanes
 import std.math
 import std.spec
 import std.string
@@ -52,6 +54,65 @@ main() {
         spec.it("have matrices, by columns") callback {
             gives("let m = mat2x2<f32>(vec2(1.0, 2.0), vec2(3.0, 4.0)); let v = m * vec2(1.0, 1.0); let w = vec2(1.0, 1.0) * m; let s = v.x * 100.0 + v.y * 10.0 + w.x + m[1].x;", 466.0)
             gives("let m = mat2x2<f32>(1.0, 2.0, 3.0, 4.0); let s = (m * m)[1].y + transpose(m)[0].y;", 25.0)
+        }
+    }
+    spec.describe(fw, "sums eight at a time") {
+        spec.it("come to the same on either kind of processor, and to what they should") callback {
+            if !lanes.cpu_has_avx2() { print("      (no AVX2: the one kind alone)\n") }
+            file = wide.lane_file(4, wide.LANES)
+            other = wide.lane_file(4, wide.LANES)
+            r = file as f32[]
+            Field[] none_ = []
+            int[] pool = []
+            for (k = 0; k < Op.Element as int; k++) {
+                // Numbers of every size, and nothing, less than nothing and the endless.
+                for (i = 0; i < wide.LANES; i++) {
+                    r[i] = math.pow(1.35, (i % 61) - 30.0) as f32
+                    if i % 4 == 3 { r[i] = -r[i] }
+                    r[wide.LANES + i] = ((i * 7) % 23 - 9.0) * 0.37
+                    r[wide.LANES * 2 + i] = i - 50.0
+                }
+                r[5] = 0.0
+                r[6] = 1.0 / 0.0
+                for (i = 0; i < wide.LANES * 3; i++) { (other as f32[])[i] = r[i] }
+                int[] code = []
+                for w in [k, 3, 0, 1, 2, 0, 0, 0] { code.push(w) }
+                wide.run(code, file, wide.LANES, pool, none_, 10)
+                if lanes.cpu_has_avx2() { wide8.run(code, other, wide.LANES, pool, none_, 10) } else { wide.run(code, other, wide.LANES, pool, none_, 10) }
+                odd = 0
+                for (i = wide.LANES * 3; i < wide.LANES * 4; i++) { if (file as int[])[i] != (other as int[])[i] && r[i] == r[i] { odd = odd + 1 } }
+                spec.assert_eq(odd, 0, "sum ${k}")
+                for (i = 0; i < wide.LANES; i++) {
+                    x = r[i] as float
+                    y = r[wide.LANES + i] as float
+                    got = r[wide.LANES * 3 + i] as float
+                    want = got
+                    if k == Op.FLog as int && x > 0.0 && i != 6 { want = math.log(x) }
+                    if k == Op.FExp as int && x < 80.0 && x > -80.0 { want = math.exp(x) }
+                    if k == Op.FPow as int && x > 0.0 && i != 6 { want = math.pow(x, y) }
+                    if k == Op.FFloor as int && i != 6 { want = math.floor(x) }
+                    if k == Op.FTrunc as int && i != 6 { want = math.ceil(x)  if x > 0.0 { want = math.floor(x) } }
+                    if k == Op.FFract as int && i != 6 { want = x - math.floor(x) }
+                    if want == got || got != got && want != want { continue }
+                    if k != Op.FLog as int && k != Op.FExp as int && k != Op.FPow as int && k != Op.FFloor as int && k != Op.FTrunc as int && k != Op.FFract as int { continue }
+                    spec.assert_true(math.abs_float(got - want) <= math.abs_float(want) * 0.000003 + 0.0000001, "sum ${k} of ${x} and ${y}: ${got} for ${want}")
+                }
+            }
+        }
+        spec.it("have their ends: nothing to a power, the log of nothing, and too much") callback {
+            gives("let s = pow(0.0 * uv.x, 0.4) + pow(uv.x, 0.0) + exp(-200.0 * uv.x);", 1.0)
+            gives("let s = f32(log(0.0 * uv.x) < -1000.0) + f32(exp(400.0 * uv.x) > 1e38) + log(1e-40 * uv.x * 2.0) * -0.01;", 2.921034)
+        }
+        spec.it("may go straight to where they are wanted, but never too soon") callback {
+            gives("var a = uv.x; var b = uv.x * 4.0; for (var i = 0; i < 3; i++) { let t = a + b; a = b; b = t; } let s = a * 10.0 + b;", 52.0)
+            gives("var a = uv.x; let p = a * 4.0; a = 10.0 + uv.x; let s = p + a;", 12.5)
+            gives("var v = vec3(uv, 1.0); v = v.zxy * 2.0 + v; let s = v.x * 100.0 + v.y * 10.0 + v.z;", 267.0)
+            gives("var a = uv.x; let m = a * 2.0; if (uv.y > 0.4) { a = 3.0; } let s = m + a;", 4.0)
+        }
+        spec.it("in a loop that all go round alike are as in any other") callback {
+            gives("var s = 0.0; if (uv.x > 0.9) { for (var i = 0; i < 4; i++) { s += 1.0; } } else { for (var i = 6; i > 0; i -= 2) { if (uv.y > 0.4) { s += f32(i); } } }", 12.0)
+            got = at_mid("fn f(x: f32) -> f32 { if (x > 0.4) { return 7.0; } var t = 0.0; for (var i = 0; i < 9; i++) { t += x; } return t; }", "let s = f(uv.x) + f(uv.x * 0.1) * 100.0;")
+            spec.assert_true(math.abs_float(got - 52.0) < 0.001, "${got}")
         }
     }
     spec.describe(fw, "ways through") {

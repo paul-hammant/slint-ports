@@ -20,7 +20,7 @@ const WORDS: int = 8                 // to a sum: what it is, where to, and up t
 // F are on numbers with a point, I on whole ones and U on those with no sign; a truth is a
 // whole number of all ones, or 0. `Pick` is the second where the first is true, else the third.
 enum Op {
-    Move, FAdd, FSub, FMul, FDiv, FMod, FNeg, FAbs, FSign, FFloor, FCeil, FRound, FTrunc, FFract, FSqrt, FExp, FLog, FSin, FCos, FTan, FAsin, FAcos, FAtan,
+    Move, FAdd, FSub, FMul, FMulAdd, FDiv, FMod, FNeg, FAbs, FSign, FFloor, FCeil, FRound, FTrunc, FFract, FSqrt, FExp, FLog, FSin, FCos, FTan, FAsin, FAcos, FAtan,
     FSinh, FCosh, FTanh, FAtan2, FPow, FMin, FMax, FLt, FLe, FEq, FNe,
     IAdd, ISub, IMul, IDiv, IMod, UDiv, UMod, INeg, IAbs, ISign, IMin, IMax, UMin, UMax, ILt, ILe, ULt, ULe, IEq, INe,
     And, Or, Xor, Not, Left, IRight, URight, Pick, FToI, FToU, IToF, UToF, Element,
@@ -112,6 +112,7 @@ _move(f: ptr, d: int, a: int, n: int) { for (i = 0; i < n; i += 8) { store8(f, d
 _fadd(f: ptr, d: int, a: int, b: int, n: int) { for (i = 0; i < n; i += 8) { store8(f, d + i, load8(f, a + i) + load8(f, b + i)) } }
 _fsub(f: ptr, d: int, a: int, b: int, n: int) { for (i = 0; i < n; i += 8) { store8(f, d + i, load8(f, a + i) - load8(f, b + i)) } }
 _fmul(f: ptr, d: int, a: int, b: int, n: int) { for (i = 0; i < n; i += 8) { store8(f, d + i, load8(f, a + i) * load8(f, b + i)) } }
+_fmuladd(f: ptr, d: int, a: int, b: int, c: int, n: int) { for (i = 0; i < n; i += 8) { store8(f, d + i, load8(f, a + i) * load8(f, b + i) + load8(f, c + i)) } }
 _fdiv(f: ptr, d: int, a: int, b: int, n: int) { for (i = 0; i < n; i += 8) { store8(f, d + i, load8(f, a + i) / load8(f, b + i)) } }
 _fmod(f: ptr, d: int, a: int, b: int, n: int) { for (i = 0; i < n; i += 8) { x = load8(f, a + i)  y = load8(f, b + i)  store8(f, d + i, x - y * _trunc8(x / y)) } }
 _fneg(f: ptr, d: int, a: int, n: int) { for (i = 0; i < n; i += 8) { store8(f, d + i, from_bits8(bits8(load8(f, a + i)) + i32splat8(-2147483648))) } }
@@ -228,6 +229,7 @@ run(code: int[], file: ptr, n: int, pool: int[], fields: Field[], most: int) -> 
             Op.FAdd -> { _fadd(file, d, a, b, n) }
             Op.FSub -> { _fsub(file, d, a, b, n) }
             Op.FMul -> { _fmul(file, d, a, b, n) }
+            Op.FMulAdd -> { _fmuladd(file, d, a, b, c, n) }
             Op.FDiv -> { _fdiv(file, d, a, b, n) }
             Op.FMod -> { _fmod(file, d, a, b, n) }
             Op.FNeg -> { _fneg(file, d, a, n) }
@@ -313,31 +315,57 @@ _place(u: f32, w: int) -> float {
     return x
 }
 
-// All four of a pixel's numbers at once.
+// In pixels from the first one's middle, held to the picture; nothing at all is the first.
+_spot8(u: f32x8, w: int) -> f32x8 { return lanes.min8(lanes.max8(u * w - 0.5, splat8(0.0)), splat8((w - 1) as f32)) }
+_int8(v: f32x8) -> i32x8 { return bits8(v + MAGIC) - 0x4b400000 }
+
+// Between the four nearest. Where they are is worked out for eight lanes at a time, and all
+// four of a pixel's numbers are mixed at once, which are then turned to go by lanes, four at a
+// time.
 _sample(f: ptr, p: Field, u: int, v: int, d0: int, d1: int, d2: int, d3: int, n: int) {
-    r = f as f32[]
+    int[LANES] near
+    int[LANES] below
+    int[LANES] on
+    f32[LANES] fx
+    f32[LANES] fy
     px = p.px
-    for (i = 0; i < n; i++) {
-        x = _place(r[u + i], p.w)
-        y = _place(r[v + i], p.h)
-        ix = x as int
-        iy = y as int
-        f32 fx = x - ix
-        f32 fy = y - iy
-        ax = _held(ix, p.w - 1) * 4
-        bx = _held(ix + 1, p.w - 1) * 4
-        up = _held(iy, p.h - 1) * p.w * 4
-        dn = _held(iy + 1, p.h - 1) * p.w * 4
-        a = load4(px, up + ax)
-        b = load4(px, dn + ax)
-        a = a + (load4(px, up + bx) - a) * splat4(fx)
-        b = b + (load4(px, dn + bx) - b) * splat4(fx)
-        a = a + (b - a) * splat4(fy)
-        r[d0 + i] = a.x
-        r[d1 + i] = a.y
-        r[d2 + i] = a.z
-        r[d3 + i] = a.w
+    row = p.w * 4
+    for (i = 0; i < n; i += 8) {
+        x = _spot8(load8(f, u + i), p.w)
+        y = _spot8(load8(f, v + i), p.h)
+        ax = _floor8(x)
+        ay = _floor8(y)
+        store8(fx, i, x - ax)
+        store8(fy, i, y - ay)
+        k = _int8(ax)
+        at = _int8(ay) * row + k * 4
+        store8(near, i, from_bits8(at))
+        // Nothing on from the last column, and nothing below the last row.
+        store8(on, i, from_bits8(_picked8(k < p.w - 1, i32splat8(4), i32splat8(0))))
+        store8(below, i, from_bits8(_picked8(_int8(ay) < p.h - 1, i32splat8(row), i32splat8(0))))
     }
+    for (i = 0; i < n; i += 4) {
+        a = _between(px, near[i], on[i], below[i], fx[i], fy[i])
+        b = _between(px, near[i + 1], on[i + 1], below[i + 1], fx[i + 1], fy[i + 1])
+        c = _between(px, near[i + 2], on[i + 2], below[i + 2], fx[i + 2], fy[i + 2])
+        d = _between(px, near[i + 3], on[i + 3], below[i + 3], fx[i + 3], fy[i + 3])
+        ab = lanes.unpacklo4(a, b)
+        cd = lanes.unpacklo4(c, d)
+        store4(f, d0 + i, lanes.pairs_lo4(ab, cd))
+        store4(f, d1 + i, lanes.pairs_hi4(ab, cd))
+        ab = lanes.unpackhi4(a, b)
+        cd = lanes.unpackhi4(c, d)
+        store4(f, d2 + i, lanes.pairs_lo4(ab, cd))
+        store4(f, d3 + i, lanes.pairs_hi4(ab, cd))
+    }
+}
+@inline _between(px: ptr, at: int, on: int, below: int, fx: f32, fy: f32) -> f32x4 {
+    a = load4(px, at)
+    b = load4(px, at + below)
+    x = splat4(fx)
+    a = a + (load4(px, at + on) - a) * x
+    b = b + (load4(px, at + below + on) - b) * x
+    return a + (b - a) * splat4(fy)
 }
 
 _load(r: f32[], m: int[], p: Field, x: int, y: int, d0: int, d1: int, d2: int, d3: int, n: int) {

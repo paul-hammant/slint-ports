@@ -29,7 +29,7 @@ unit() {   # unit part file
 }
 
 # A test that has threads, again with ThreadSanitizer watching for what the lock
-# should have covered. Not where the compiler has none.
+# should have covered. Not where the compiler has none. It has to see into what starts them.
 races() {  # races part file
     local name aether="$ROOT/vendor/aether"; name="$1-$(basename "$2" .ae)-races"
     echo 'int main(void) { return 0; }' >"$OUT/$name.c"
@@ -38,7 +38,7 @@ races() {  # races part file
     fi
     if ! (cd "$ROOT/$1" && aetherc --lib . "${LIBS[@]}" "$2" "$OUT/$name.c" &&
           cc -fsanitize=thread -O1 -g -fwrapv -w -I"$aether/include" -idirafter "$aether/runtime" -idirafter "$aether/runtime/actors" \
-              -idirafter "$aether/std/collections" -I"$aether/std/math" -I"$aether/std/string" -I"$aether/std/fs" -I"$aether/std/os" "$OUT/$name.c" "$aether/contrib/midi/aether_midi.c" \
+              -idirafter "$aether/std/collections" -I"$aether/std/math" -I"$aether/std/string" -I"$aether/std/fs" -I"$aether/std/os" "$OUT/$name.c" "$aether/contrib/midi/aether_midi.c" "$aether/std/worker/aether_worker.c" \
               -L"$aether/build" -laether -o "$OUT/$name" -pthread -lm -ldl) >"$OUT/$name.log" 2>&1; then
         echo "FAIL $name does not build"; grep -A4 -E 'error|undefined' "$OUT/$name.log" | head -20; return 1
     fi
@@ -66,6 +66,7 @@ parts=("$@"); [ ${#parts[@]} -gt 0 ] || parts=(scene-kit daw-app concat-app)
 jobs=(); port=9341
 for part in "${parts[@]}"; do
     for t in "$ROOT/$part"/tests/test_*.ae; do turn unit "$part" "tests/$(basename "$t")" & jobs+=($!); done
+    if [ "$part" = concat-app ]; then turn races "$part" tests/test_packs.ae & jobs+=($!); fi
     if [ "$part" = daw-app ]; then for t in desk errand; do turn races "$part" "tests/test_$t.ae" & jobs+=($!); done; fi
     port=$((port + 1))
     if [ -f "$ROOT/$part/main.ae" ]; then turn app "$part" $port & jobs+=($!); fi

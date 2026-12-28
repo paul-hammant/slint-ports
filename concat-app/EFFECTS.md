@@ -23,7 +23,8 @@ own, by `[[wgsl.pass]]`: [`concat.halation`](tests/effects/concat.halation) does
 
 ## What differs from the original
 
-- Shaders run on the processor and not on a graphics card, so a heavy one plays slowly. It exports
-  as it should.
+- Shaders run on the processor, all its cores at once, and not on a graphics card. At half size
+  on four cores most take 5 to 45 ms a frame, and a big blur up to 80, which plays with some
+  frames dropped. It exports as it should.
 - Effects on sound, a title's reveal and `[[replaces]]` are not read, and a choice's values are 0, 1, 2 and on.
 - A project names the effects it uses and does not carry them: import them wherever it is opened.

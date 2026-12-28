@@ -116,6 +116,16 @@ main() {
             spec.assert_eq(colour(q, 30, 10), 0x808080, "2.4 stops is twice the level")
             q.px[(10 * 40 + 30) * 4 + 3] = 0 as byte
         }
+        spec.it("is drawn the same however many draw it, each some of the rows") callback {
+            p, why = mine("${TOP}${DRAWN}", "fn effect(uv: vec2<f32>) -> vec4<f32> { let at = floor(uv * frame.size); return vec4(from_display(vec3(at.x, at.y, sample(uv).b * 0.0 + at.x) / 255.0), 1.0); }")
+            spec.assert_str_eq(why, "", "read")
+            q = picture.new_picture(200, 250)
+            picture.fill(q, 0x808080)
+            for (k = 0; k < 4; k++) { packs.treat(p, fx(at(p, "", "")), q, 0.0, 0.0) }
+            wrong = 0
+            for (y = 0; y < 250; y++) { for (x = 0; x < 200; x++) { if colour(q, x, y) != ((x << 16) | (y << 8) | x) { wrong = wrong + 1 } } }
+            spec.assert_eq(wrong, 0, "every pixel knows its place")
+        }
         spec.it("may draw in passes, each smaller, and read the pixels beside it") callback {
             p, why = mine("${TOP}${DRAWN}[[wgsl.pass]]\ntarget = \"small\"\nshrink = [\"if(by < 2, 1, by * 2)\", \"4\"]\n[[param]]\nkey = \"by\"\nlabel = \"By\"\nmin = 0\nmax = 8\ndefault = 4\n", "struct Params { by: f32 }\nfn small(uv: vec2<f32>) -> vec4<f32> { return vec4(vec3(1.0 / small_size().x), 1.0); }\nfn small_size() -> vec2<f32> { return ceil(frame.size / vec2(params.by * 2.0, 4.0)); }\nfn effect(uv: vec2<f32>) -> vec4<f32> { let t = small_texel(); return vec4(vec3(select(0.0, 1.0, abs(t.x - small_at(uv).x) < 0.0001 && abs(t.y - 0.2) < 0.0001)), 1.0); }")
             spec.assert_str_eq(why, "", "read")
