@@ -109,5 +109,5 @@ those use, in [`shader_library.ae`](concat-app/engine/shader_library.ae).
 
 Both apps stay under the GNU Affero General Public License, AGPL-3.0-or-later, as their
 originals are, and so is `scene-kit`: [LICENSE](LICENSE). Copyright in the originals stays with
-their authors, named at the head of each file and in each app's README. What is in
-[`vendor/`](vendor/README.md), which is Aether, aether-ui and ae2d, is MIT and keeps its own.
+their authors, named at the head of each file and in each app's README. Aether,
+aether-ui and ae2d are MIT, as [`vendor/`](vendor/README.md) says of each.

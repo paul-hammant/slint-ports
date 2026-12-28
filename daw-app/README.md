@@ -9,7 +9,9 @@ instruments and effects, and recording. It is a port of
 
 | | |
 |---|---|
-| Original | [devicedaw/device](https://github.com/devicedaw/device/tree/2988be7fbffcc00a51604752149894da3efd2ad3), commit `2988be7`: [window](https://github.com/devicedaw/device/tree/2988be7fbffcc00a51604752149894da3efd2ad3/crates/dstudio-app/ui), [document](https://github.com/devicedaw/device/tree/2988be7fbffcc00a51604752149894da3efd2ad3/crates/dstudio-core/src), [engine](https://github.com/devicedaw/device/tree/2988be7fbffcc00a51604752149894da3efd2ad3/engine/src) |
+| Upstream | **[github.com/devicedaw/device](https://github.com/devicedaw/device)**, © 2026 Chris Laupama and the Device DAW contributors |
+| Licence | **GNU Affero GPL**, [AGPL-3.0-or-later](LICENSE), as upstream |
+| Ported from | [devicedaw/device](https://github.com/devicedaw/device/tree/2988be7fbffcc00a51604752149894da3efd2ad3), commit `2988be7`: [window](https://github.com/devicedaw/device/tree/2988be7fbffcc00a51604752149894da3efd2ad3/crates/dstudio-app/ui), [document](https://github.com/devicedaw/device/tree/2988be7fbffcc00a51604752149894da3efd2ad3/crates/dstudio-core/src), [engine](https://github.com/devicedaw/device/tree/2988be7fbffcc00a51604752149894da3efd2ad3/engine/src) |
 | Port | [`main.ae`](main.ae); `core/` the document, `engine/` the sound, `ui/` the panes, with [`studio.ae`](ui/studio.ae) the state behind them and [`host.ae`](ui/host.ae) all that is outside the window |
 | Uses | [`scene-kit`](../scene-kit), `std.audio`, `contrib.midi` |
 | Checked | by [`tests/`](tests); the engine's thread also by ThreadSanitizer |

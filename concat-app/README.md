@@ -9,7 +9,9 @@ keyframes, and a film at the end of it. It is a port of
 
 | | |
 |---|---|
-| Original | [jub0t/Concat](https://github.com/jub0t/Concat/tree/06ae7e561e48d07a0c448d37b9db7037ec70e9dd), commit `06ae7e5`: [window](https://github.com/jub0t/Concat/tree/06ae7e561e48d07a0c448d37b9db7037ec70e9dd/src/crates/concat/ui), [core](https://github.com/jub0t/Concat/tree/06ae7e561e48d07a0c448d37b9db7037ec70e9dd/src/crates/concat-core/src) |
+| Upstream | **[github.com/jub0t/Concat](https://github.com/jub0t/Concat)**, © 2026 Jareer Abdullah and Concat contributors |
+| Licence | **GNU Affero GPL**, [AGPL-3.0-or-later](LICENSE), as upstream |
+| Ported from | [jub0t/Concat](https://github.com/jub0t/Concat/tree/06ae7e561e48d07a0c448d37b9db7037ec70e9dd), commit `06ae7e5`: [window](https://github.com/jub0t/Concat/tree/06ae7e561e48d07a0c448d37b9db7037ec70e9dd/src/crates/concat/ui), [core](https://github.com/jub0t/Concat/tree/06ae7e561e48d07a0c448d37b9db7037ec70e9dd/src/crates/concat-core/src) |
 | Port | [`main.ae`](main.ae); `core/` the document and its edits, `engine/` decodes, composes, mixes and exports, `ui/` the panes, with [`editor.ae`](ui/editor.ae) the state behind them and [`host.ae`](ui/host.ae) all that is outside the window |
 | Uses | [`scene-kit`](../scene-kit), `contrib.avcodec`; the `ffmpeg` program, to export |
 | Checked | by [`tests/`](tests); effects also against the original's own reference values |
