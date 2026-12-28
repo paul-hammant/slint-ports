@@ -6,7 +6,7 @@
 // its own settings. The inspector, the file and the compositor read these; what each
 // does to a picture is in engine/grade.ae.
 
-exports ( INTENSITY, count, find, package_of, name_of, group_of, note_of, sort_of, is_filter, is_transition, is_effect, param_count, param_at, new_effect, value_of, with_value, value_text, choices_of, ADJUST, PANEL, panel_of, id_on
+exports ( INTENSITY, count, find, package_of, name_of, group_of, note_of, sort_of, is_filter, is_transition, is_effect, param_count, param_at, new_effect, made, is_lut, value_of, with_value, value_text, choices_of, ADJUST, PANEL, panel_of, id_on
 )
 
 import core.effect_table
@@ -23,7 +23,12 @@ const ADJUST: string = "concat.adjust"
 const PANEL: int = -1
 
 count() -> int { return effect_table.DEFS.len }
-find(package: string) -> int {
+// A look a person brought in, whichever: engine/luts.ae has them.
+is_lut(package: string) -> bool { return string.starts_with(package, OWN) == 1 }
+const OWN: string = "user."
+find(package_: string) -> int {
+    package = package_
+    if is_lut(package_) { package = OWN }
     for (i = 0; i < effect_table.DEFS.len; i++) { if effect_table.DEFS[i].package == package { return i } }
     return -1
 }
@@ -42,6 +47,12 @@ param_count(d: int) -> int {
 }
 param_at(d: int, i: int) -> Setting { return effect_table.SETTINGS[effect_table.DEFS[d].first + i] }
 
+// The effect of that name, which there must be, as it starts.
+made(id: int, package: string) -> Effect {
+    e = new_effect(id, find(package))
+    e.package = package
+    return e
+}
 new_effect(id: int, d: int) -> Effect {
     Param[] ps = []
     for (i = 0; i < param_count(d); i++) { r = param_at(d, i)  if r.kind != Knob.Curve { ps.push(Param { key: r.key, value: r.start }) } }

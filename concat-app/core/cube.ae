@@ -1,0 +1,173 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// cube.ae: a look as every grading tool writes one, a `.cube` file: for so many levels each of
+// red, green and blue, the colour that each of their mixtures becomes.
+
+exports ( Table, LARGEST, ONE, parse, id_of, name_of )
+
+import std.math
+import std.string
+
+const LARGEST: int = 65
+const ONE: int = 65280               // white, in a table's numbers: 256 to a level of 255
+
+// `size` levels a side, red changing fastest, three numbers to a colour. `log` for one that
+// is read by ACEScct's levels and not by a screen's; `seen` is then for engine/luts.ae to
+// keep what each of its numbers is on a screen.
+struct Table { size: int  log: bool  v: int[]  seen: byte[] }
+
+_space(c: int) -> bool { return c == 32 || c == 9 || c == 13 }
+_letter(c: int) -> bool { return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
+_digit(c: int) -> bool { return c >= 48 && c <= 57 }
+
+// The number at `i`, and where it ends; -1 when there is none. `z` is where the line does.
+_number(b: byte[], i_: int, z: int) -> (float, int) {
+    i = i_
+    while i < z && _space(b[i] as int) { i = i + 1 }
+    sign = 1.0
+    if i < z && (b[i] as int == 45 || b[i] as int == 43) { if b[i] as int == 45 { sign = -1.0 }  i = i + 1 }
+    v = 0.0
+    n = 0
+    while i < z && _digit(b[i] as int) { v = v * 10.0 + ((b[i] as int) - 48)  i = i + 1  n = n + 1 }
+    if i < z && b[i] as int == 46 {
+        i = i + 1
+        part = 0.0
+        of_ = 1.0
+        while i < z && _digit(b[i] as int) { part = part * 10.0 + ((b[i] as int) - 48)  of_ = of_ * 10.0  i = i + 1  n = n + 1 }
+        v = v + part / of_
+    }
+    if n == 0 { return 0.0, -1 }
+    if i < z && (b[i] as int == 101 || b[i] as int == 69) {
+        i = i + 1
+        down = false
+        if i < z && (b[i] as int == 45 || b[i] as int == 43) { down = b[i] as int == 45  i = i + 1 }
+        e = 0
+        n = 0
+        while i < z && _digit(b[i] as int) { if e < 400 { e = e * 10 + ((b[i] as int) - 48) }  i = i + 1  n = n + 1 }
+        if n == 0 { return 0.0, -1 }
+        if down { v = v * math.pow(10.0, -e * 1.0) } else { v = v * math.pow(10.0, e * 1.0) }
+    }
+    if i < z && !_space(b[i] as int) { return 0.0, -1 }
+    return v * sign, i
+}
+
+_least(at: int, z: int) -> int { if at < 0 { return z } return at }
+
+// Whether the word at `i` is that one.
+_is(b: byte[], i: int, z: int, word: string) -> bool {
+    w = string.bytes(word)
+    if i + w.len > z { return false }
+    for (k = 0; k < w.len; k++) { if b[i + k] as int != w[k] as int { return false } }
+    return i + w.len == z || _space(b[i + w.len] as int)
+}
+
+// What it holds, and "" or what is wrong with it. `name` is what it is called, which says,
+// where its title does not, that it is for ACEScct.
+parse(text: string, name: string) -> (*Table, string) {
+    b = string.bytes(text)
+    size = 0
+    lo = [0.0, 0.0, 0.0]
+    hi = [1.0, 1.0, 1.0]
+    float[] rows = []
+    log = _for_log(name)
+    line = 0
+    at = 0
+    if b.len > 2 && b[0] as int == 0xef && b[1] as int == 0xbb && b[2] as int == 0xbf { at = 3 }
+    while at < b.len {
+        line = line + 1
+        z = at
+        while z < b.len && b[z] as int != 10 { z = z + 1 }
+        next = z + 1
+        i = at
+        at = next
+        // Up to a comment, less the spaces round it.
+        for (k = i; k < z; k++) { if b[k] as int == 35 { z = k } }
+        while i < z && _space(b[i] as int) { i = i + 1 }
+        while z > i && _space(b[z - 1] as int) { z = z - 1 }
+        if i >= z { continue }
+        if !_letter(b[i] as int) {
+            for (k = 0; k < 3; k++) {
+                v, to = _number(b, i, z)
+                if to < 0 { return null, "line ${line}: expected three numbers" }
+                rows.push(v)
+                i = to
+            }
+            continue
+        }
+        if _is(b, i, z, "TITLE") { if _for_log(string.substring(text, i, z)) { log = true }  continue }
+        if _is(b, i, z, "LUT_1D_SIZE") { return null, "line ${line}: a 1D table; only 3D tables are read" }
+        if _is(b, i, z, "LUT_3D_SIZE") {
+            v, to = _number(b, i + 11, z)
+            if to < 0 { return null, "line ${line}: LUT_3D_SIZE needs a number" }
+            size = v as int
+            if size < 2 || size > 129 { return null, "line ${line}: a table ${size} a side is out of range" }
+        }
+        low = _is(b, i, z, "DOMAIN_MIN")
+        if low || _is(b, i, z, "DOMAIN_MAX") {
+            i = i + 10
+            for (k = 0; k < 3; k++) {
+                v, to = _number(b, i, z)
+                if to < 0 { return null, "line ${line}: a domain needs three numbers" }
+                if low { lo[k] = v } else { hi[k] = v }
+                i = to
+            }
+        }
+        if _is(b, i, z, "LUT_3D_INPUT_RANGE") {
+            from, mid = _number(b, i + 18, z)
+            top, end = _number(b, _least(mid, z), z)
+            if mid < 0 || end < 0 { return null, "line ${line}: LUT_3D_INPUT_RANGE needs two numbers" }
+            for (k = 0; k < 3; k++) { lo[k] = from  hi[k] = top }
+        }
+        // Any other word is another tool's, and nothing the numbers go by.
+    }
+    if size == 0 { return null, "it has no LUT_3D_SIZE" }
+    want = size * size * size
+    if rows.len != want * 3 { return null, "${rows.len / 3} rows for a table ${size} a side, which wants ${want}" }
+    if size > LARGEST { return null, "a table ${size} a side is larger than the ${LARGEST} that is read" }
+    out = make([]int, rows.len)
+    for (i = 0; i < rows.len; i++) {
+        k = i % 3
+        v = rows[i]
+        if math.abs_float(hi[k] - lo[k]) > 0.0000001 { v = (v - lo[k]) / (hi[k] - lo[k]) }
+        // Twice as far as white is as far as a picture of eight bits can tell.
+        if v > 2.0 { v = 2.0 }
+        if v < -1.0 { v = -1.0 }
+        out[i] = math.floor(v * ONE + 0.5) as int
+    }
+    t = heap.new(Table)
+    t.size = size
+    t.log = log
+    t.v = out
+    return t, ""
+}
+_for_log(s: string) -> bool { return string.index_of(string.to_lower(s), "acescct") >= 0 }
+
+// ── What one is called ─────────────────────────────────────────────────────
+
+// Its file's name without the folder and the ending.
+name_of(file: string) -> string {
+    b = string.bytes(file)
+    from = 0
+    to = b.len
+    for (i = 0; i < b.len; i++) { if b[i] as int == 47 { from = i + 1  to = b.len }  if b[i] as int == 46 && i > from { to = i } }
+    return string.trim(string.substring(file, from, to))
+}
+// As a project names it, the same as the original does: `user.`, and its letters and
+// numbers with a dash between.
+id_of(file: string) -> string {
+    b = string.bytes(string.to_lower(name_of(file)))
+    out = ""
+    gap = false
+    for (i = 0; i < b.len; i++) {
+        c = b[i] as int
+        if (c >= 97 && c <= 122) || _digit(c) {
+            if gap && out != "" { out = "${out}-" }
+            gap = false
+            out = "${out}${string.from_char(c)}"
+        } else { gap = true }
+    }
+    if out == "" { out = "look" }
+    return "user.${out}"
+}

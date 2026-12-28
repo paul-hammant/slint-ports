@@ -82,6 +82,8 @@ mock(w: @keep *World) -> Host {
         save: |_p: ptr, file: string| { w.asked = "${w.asked}save:${file} "  return w.refuse },
         recent: || { return w.recent },
         remember: |file: string| { w.asked = "${w.asked}remember:${file} " },
+        luts: || { string[] files = []  files.push("/kept/Old Film.cube")  return files },
+        keep_lut: |file: string| { w.asked = "${w.asked}keep:${file} "  if w.refuse != "" { return "" } return "/kept/${file}" },
         encoder: Encoder {
             begin: |s: Settings, num: int, den: int, _wav: string| { w.asked = "${w.asked}encode:${s.path}:${s.width}x${s.height}@${num}/${den} "  return w.refuse },
             frame: |_p: Picture| { w.frames = w.frames + 1  return "" },
@@ -305,6 +307,42 @@ main() {
             press(menu_of(ed), "Menu Whole picture")
             e, _q = editor.one_selected(ed)
             spec.assert_true(e.effects[1].mask == 0 && e.effects[0].mask != 0, "and one let go")
+        }
+        spec.it("brings a LUT in, puts it on the clip, and says when one is not here") callback {
+            w = world()
+            ed = with_clip(w)
+            s = bin_of(ed)
+            press(s, "Adjust page")
+            press(s, "LUTs")
+            spec.assert_true(has_touch(s, "Add Old Film"), "those kept from before")
+            w.file = "Teal & Orange.cube"
+            w.text = "LUT_3D_SIZE 2\n0 0 0\n"
+            press(s, "Import LUT")
+            spec.assert_contains(ed.notice, "1 rows", "one that is wrong is refused")
+            spec.assert_true(string.index_of(w.asked, "keep:") < 0, "and not kept")
+            w.text = "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n"
+            press(s, "Import LUT")
+            spec.assert_true(string.index_of(w.asked, "keep:Teal & Orange.cube") >= 0, "kept")
+            press(s, "Add Teal & Orange")
+            c, _o = editor.one_selected(ed)
+            spec.assert_true(c.effects.len == 1 && c.effects[0].package == "user.teal-orange", "on the clip")
+            t = side_of(ed)
+            press(t, "Effects")
+            spec.assert_true(shows(t, "Teal & Orange") && shows(t, "Intensity") && !shows(t, "LUT"), "by its own name, and how much of it")
+            editor.select_none(ed)
+            press(s, "Add Teal & Orange")
+            k, _p = editor.one_selected(ed)
+            spec.assert_true(k.content == Content.Layer && k.name == "Teal & Orange", "a layer when nothing is chosen")
+            text = project_file.to_text(editor.project(ed))
+            v = world()
+            v.text = text
+            other = fresh(v)
+            editor.open_named(other, "x.concat")
+            spec.assert_contains(other.notice, "user.teal-orange", "said where it is missing")
+            d = side_of(other)
+            editor.select_only(other, clips(other, 0)[0].id)
+            press(d, "Effects")
+            spec.assert_true(shows(d, "user.teal-orange (missing)"), "and there")
         }
         spec.it("adjusts a clip from a page of its own, and puts Adjust on it when first set") callback {
             ed = with_clip(world())

@@ -119,12 +119,14 @@ place_shape(p: *Project, lane: int, at: long, kind: ShapeKind) -> int {
 }
 
 // Its effects work on everything under it. An adjustment is one with nothing but Adjust on it.
-place_layer(p: *Project, lane: int, at: long, package: string) -> int {
+// Called `name`, or as its effect is.
+place_layer(p: *Project, lane: int, at: long, package: string, name: string = "") -> int {
     c = model.new_clip(model.mint(p), Content.Layer, at, LAYER_LEN)
     def = effects.find(package)
     if def >= 0 {
         if package != effects.ADJUST { c.name = effects.name_of(def) }
-        c.effects.push(effects.new_effect(model.mint(p), def))
+        if name != "" { c.name = name }
+        c.effects.push(effects.made(model.mint(p), package))
     }
     _put(p, _lane_for(p, lane, at, LAYER_LEN), c)
     return c.id
@@ -424,7 +426,7 @@ add_effect(p: *Project, clip: int, package: string) -> string {
     def = effects.find(package)
     if i < 0 || def < 0 { return "no such clip or effect" }
     if !model.has_picture(p, p.timelines[model.current(p)].lanes[i].clips[j]) { return "there is no picture to put it on" }
-    p.timelines[model.current(p)].lanes[i].clips[j].effects.push(effects.new_effect(model.mint(p), def))
+    p.timelines[model.current(p)].lanes[i].clips[j].effects.push(effects.made(model.mint(p), package))
     return ""
 }
 

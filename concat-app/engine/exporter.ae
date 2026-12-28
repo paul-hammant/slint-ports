@@ -12,6 +12,7 @@ import core.model
 import core.model (Project, Timeline)
 import engine.compose
 import engine.compose (Fonts)
+import engine.luts (Library)
 import engine.picture (Picture)
 import engine.sound
 import soundkit.wav
@@ -47,6 +48,7 @@ struct Job {
     s: Settings
     enc: Encoder
     fonts: Fonts
+    looks: *Library
     source: fn
     at: int
     total: int
@@ -57,13 +59,14 @@ struct Job {
 
 // The whole timeline showing, as it is now: `p` is the job's own copy, so the
 // person can go on editing. `sound` is |media: int| -> Sound.
-start(p: @keep *Project, s: Settings, enc: @keep Encoder, fonts: @keep Fonts, source: @keep fn, sound: fn) -> *Job {
+start(p: @keep *Project, s: Settings, enc: @keep Encoder, fonts: @keep Fonts, looks: *Library, source: @keep fn, sound: fn) -> *Job {
     j = heap.new(Job)
     j.p = p
     j.tl = p.timelines[model.current(p)]
     j.s = s
     j.enc = enc
     j.fonts = fonts
+    j.looks = looks
     j.source = source
     j.error = ""
     long end = model.timeline_end(j.tl)
@@ -90,7 +93,7 @@ engine_sound(p: *Project, tl: Timeline, n: int, l: float[], r: float[], heard: f
 // One frame more.
 step(j: *Job) {
     if j.done { return }
-    pic = compose.frame(j.p, j.tl, j.at * model.frame_len(j.tl), j.s.width, j.s.height, j.fonts, j.source)
+    pic = compose.frame(j.p, j.tl, j.at * model.frame_len(j.tl), j.s.width, j.s.height, j.fonts, j.looks, j.source)
     f = j.enc.frame
     string why = call(f, pic)
     if why != "" { j.error = why  _end(j, false)  return }

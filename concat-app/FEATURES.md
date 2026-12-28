@@ -28,6 +28,9 @@ Back to [the README](README.md).
   photographs.
 - Adjust, a page for every clip with a picture: temperature and tint, light and its tones,
   sharpness, fade and vignette, three wheels and four curves, all with keys but the curves.
+- LUTs from `.cube` files, read as the original reads them, those for ACEScct in log. A copy is
+  kept for every project, in `~/.config/concat-aether/luts`; a project names the look it uses
+  and says when that is not here.
 - All 29 of its transitions, checked the same way. One lies half either side of its cut, and
   both clips run on through it, or are held at a frame where a file has no more.
 - Undo and redo, and the original's `.concat` project format. Opening a project
@@ -36,7 +39,7 @@ Back to [the README](README.md).
 
 ## Not ported
 
-Mask tracking, LUTs and custom effects; captions, speech, voices, transcripts and every
+Mask tracking and custom effects; captions, speech, voices, transcripts and every
 AI feature; voiceover recording; stickers, templates and nested timelines; the audio page, pitch and loudness;
 HDR; the GPU renderer; movable panels, themes, languages and accounts.
 

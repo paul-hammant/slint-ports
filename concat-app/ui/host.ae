@@ -7,6 +7,7 @@
 
 exports ( desktop )
 
+import core.cube
 import core.model (Media, Project)
 import core.project_file
 import engine.exporter
@@ -25,7 +26,8 @@ const KEPT: int = 12                 // how many projects are remembered
 
 desktop() -> Host {
     lib = media.open_library()
-    list = _recent_file()
+    list = _own("recent")
+    kept = _own("luts")
     return Host {
         now: || { return os.now_monotonic_ms() },
         choose_file: |title: string| { return ui.open_file(title, "") },
@@ -40,17 +42,45 @@ desktop() -> Host {
         save: |p: ptr, file: string| { return project_file.save(p as *Project, file) },
         recent: || { return _recent(list) },
         remember: |file: string| { _remember(list, file) },
+        luts: || { return _luts(kept) },
+        keep_lut: |file: string| { return _keep_lut(kept, file) },
         encoder: exporter.ffmpeg()
     }
 }
 
-// $XDG_CONFIG_HOME/concat-aether/recent: a path to a line, the last opened first.
-_recent_file() -> string {
+// $XDG_CONFIG_HOME/concat-aether: `recent` has a path to a line, the last opened first;
+// `luts` is a folder of the looks brought in.
+_own(name: string) -> string {
     dir = os_getenv("XDG_CONFIG_HOME")
-    if dir != null { return "${dir}/concat-aether/recent" }
+    if dir != null { return "${dir}/concat-aether/${name}" }
     home = os_getenv("HOME")
     if home == null { return "" }
-    return "${home}/.config/concat-aether/recent"
+    return "${home}/.config/concat-aether/${name}"
+}
+
+_luts(dir: string) -> string[] {
+    string[] out = []
+    list, err = fs.list_dir(dir)
+    if err != "" { return out }
+    for (i = 0; i < fs.dir_list_count(list); i++) {
+        name = "${fs.dir_list_get(list, i)}"
+        if string.ends_with(string.to_lower(name), ".cube") == 1 { out.push("${dir}/${name}") }
+    }
+    fs.dir_list_free(list)
+    // By name, however the folder has them.
+    for (i = 1; i < out.len; i++) { for (k = i; k > 0 && string.compare(out[k], out[k - 1]) < 0; k--) { string held = out[k]  out[k] = out[k - 1]  out[k - 1] = held } }
+    return out
+}
+
+// A copy in that folder, instead of any that a project would call the same.
+_keep_lut(dir: string, file: string) -> string {
+    if dir == "" { return "" }
+    text, err = fs.read(file)
+    if err != "" { return "" }
+    to = "${dir}/${cube.name_of(file)}.cube"
+    if fs.mkdir_p(dir) != "" || fs.write_atomic(to, string.bytes(text)) != "" { return "" }
+    for k in _luts(dir) { if k != to && cube.id_of(k) == cube.id_of(to) { fs.delete(k) } }
+    return to
 }
 
 // Those that are still there.

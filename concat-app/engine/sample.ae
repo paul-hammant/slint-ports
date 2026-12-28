@@ -5,12 +5,14 @@
 // looks differ about: a sky, a low sun, water, leaves, stone in shade, and a face's
 // colours. The original's cards are photographs; none of them is here.
 
-exports ( seen_through )
+exports ( seen_through, seen_by )
 
+import core.cube (Table)
 import core.effects
 import core.model (Effect)
 import engine.cuts
 import engine.grade
+import engine.luts
 import engine.picture
 import engine.picture (Picture)
 import std.math
@@ -74,10 +76,8 @@ _set_as_shown(d: int) -> Effect {
     return e
 }
 
-// `w` by `h`, through the filter or effect of that name.
-seen_through(package: string, w: int, h: int) -> Picture {
+_drawn(w: int, h: int, screen: int) -> Picture {
     p = picture.new_picture(w, h)
-    screen = _told(package, "screen", -1.0) as int
     for (y = 0; y < h; y++) {
         for (x = 0; x < w; x++) {
             hex = _view((x + 0.5) / h, (y + 0.5) / h, w / (h * 1.0), screen)
@@ -88,6 +88,19 @@ seen_through(package: string, w: int, h: int) -> Picture {
             p.px[i + 3] = 255 as byte
         }
     }
+    return p
+}
+
+// The same view by a table that was brought in; as it is, for one that cannot be read.
+seen_by(t: *Table, w: int, h: int) -> Picture {
+    p = _drawn(w, h, -1)
+    if t != null { luts.apply(p, t, 1.0) }
+    return p
+}
+
+// `w` by `h`, through the filter or effect of that name.
+seen_through(package: string, w: int, h: int) -> Picture {
+    p = _drawn(w, h, _told(package, "screen", -1.0) as int)
     d = effects.find(package)
     if d >= 0 && effects.is_transition(d) {
         // To the same view the other way round, in two colours.

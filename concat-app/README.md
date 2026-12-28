@@ -31,6 +31,9 @@ keyframes, and a film at the end of it. It is a port of
 ![The Transitions page, and a page curl in the preview](screenshots/transitions.png)
 *Night turned over like a page, to dawn.*
 
+![A look from a .cube file on a film](screenshots/lut.png)
+*A LUT brought in from a file: its card on the Adjust page, and how much of it at the right.*
+
 ![A speed curve in the inspector](screenshots/speed.png)
 *A film slowed to a quarter in its middle, and its speed on a graph of doublings.*
 

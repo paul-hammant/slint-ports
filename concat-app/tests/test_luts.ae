@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+//
+// Looks from .cube files: reading them, what they are called, and a picture through one.
+
+import core.cube
+import core.cube (Table)
+import core.edits
+import core.effects
+import core.model
+import core.model (Project, Media, MediaKind)
+import core.project_file
+import engine.compose
+import engine.compose (Fonts)
+import engine.luts
+import engine.luts (Library)
+import engine.picture
+import engine.picture (Picture)
+import std.spec
+import std.string
+
+const S: long = 705600000
+
+// `n` a side, each colour as `row` writes it: |r: float, g: float, b: float| -> string.
+cube_of(n: int, head: string, row: fn) -> string {
+    out = "${head}LUT_3D_SIZE ${n}\n"
+    k = 1.0 / (n - 1)
+    for (b = 0; b < n; b++) { for (g = 0; g < n; g++) { for (r = 0; r < n; r++) { string line = call(row, r * k, g * k, b * k)  out = "${out}${line}\n" } } }
+    return out
+}
+same(n: int, head: string) -> string { return cube_of(n, head, |r: float, g: float, b: float| { return "${r} ${g} ${b}" }) }
+flat_cube() -> string { return cube_of(2, "", |_r: float, _g: float, _b: float| { return "0.123456 5e-1 .25" }) }
+read(text: string) -> *Table { t, why = cube.parse(text, "x")  spec.assert_str_eq(why, "", "reads")  return t }
+wrong(text: string) -> string { _t, why = cube.parse(text, "x")  return why }
+
+many() -> Picture {
+    p = picture.new_picture(16, 16)
+    for (i = 0; i < 256; i++) { p.px[i * 4] = i as byte  p.px[i * 4 + 1] = (255 - i) as byte  p.px[i * 4 + 2] = (i * 7 % 256) as byte  p.px[i * 4 + 3] = 255 as byte }
+    return p
+}
+// The furthest that any level is from what it was.
+off(a: Picture, b: Picture) -> int {
+    most = 0
+    for (i = 0; i < a.px.len; i++) { d = (a.px[i] as int) - (b.px[i] as int)  if d < 0 { d = -d }  if d > most { most = d } }
+    return most
+}
+colour(p: Picture) -> int { c, _a = picture.pixel(p, 3, 3)  return c }
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "a .cube file") {
+        spec.it("is read with whatever else tools put in one") callback {
+            t = read("\xef\xbb\xbfTITLE \"id\"\r\n# rows\r\n\r\nLUT_IN_VIDEO_RANGE\r\n${same(3, "")}")
+            spec.assert_true(t.size == 3 && t.v.len == 81 && !t.log, "")
+            spec.assert_true(t.v[3] == cube.ONE / 2 && t.v[80] == cube.ONE, "red changing fastest")
+        }
+        spec.it("is taken to 0 to 1 from the range it says") callback {
+            twice = |r: float, g: float, b: float| { return "${r * 2.0} ${g * 2.0} ${b * 2.0}" }
+            t = read(cube_of(2, "LUT_3D_INPUT_RANGE 0.0 2.0\n", twice))
+            spec.assert_true(t.v[3] == cube.ONE && t.v[0] == 0, "DaVinci's way")
+            u = read(cube_of(2, "DOMAIN_MIN -2 0 0\nDOMAIN_MAX 2 2 2\n", twice))
+            spec.assert_true(u.v[0] == cube.ONE / 2 && u.v[3] == cube.ONE && u.v[1] == 0, "Adobe's, a colour at a time")
+        }
+        spec.it("says what is wrong with it, and where") callback {
+            spec.assert_contains(wrong("${same(3, "")}0 0 0\n"), "28 rows", "one too many")
+            spec.assert_contains(wrong("LUT_1D_SIZE 4\n"), "1D", "")
+            spec.assert_contains(wrong("LUT_3D_SIZE 2\n0 0\n"), "line 2", "a short row")
+            spec.assert_contains(wrong("LUT_3D_SIZE 2\n0 0 0x\n"), "line 2", "no number")
+            spec.assert_contains(wrong("LUT_3D_SIZE 2\nLUT_3D_INPUT_RANGE 0.0\n"), "line 2", "half a range")
+            spec.assert_contains(wrong("LUT_3D_SIZE 1\n"), "out of range", "")
+            spec.assert_contains(wrong("not one\n"), "no LUT_3D_SIZE", "")
+            spec.assert_contains(wrong(cube_of(66, "", |_r: float, _g: float, _b: float| { return "0 0 0" })), "66", "more than is read")
+        }
+        spec.it("is for log when its title or its name says ACEScct") callback {
+            spec.assert_true(read(same(2, "TITLE \"Film, ACEScct\"\n")).log, "its title")
+            t, _why = cube.parse(same(2, ""), "warm_acescct_v1")
+            spec.assert_true(t.log, "its name")
+        }
+        spec.it("is called what the original would call it") callback {
+            spec.assert_str_eq(cube.id_of("/a.b/Teal & Orange v2.cube"), "user.teal-orange-v2", "")
+            spec.assert_str_eq(cube.name_of("/a.b/Teal & Orange v2.cube"), "Teal & Orange v2", "")
+            spec.assert_str_eq(cube.id_of("--.cube"), "user.look", "with nothing to go by")
+        }
+    }
+    spec.describe(fw, "a picture through one") {
+        spec.it("is as it was by one that changes nothing, on a screen's levels or in log") callback {
+            p = many()
+            luts.apply(p, read(same(33, "")), 1.0)
+            spec.assert_true(off(p, many()) <= 1, "by ${off(p, many())}")
+            q = many()
+            luts.apply(q, read(same(33, "TITLE \"ACEScct\"\n")), 1.0)
+            spec.assert_true(off(q, many()) <= 1, "in log, by ${off(q, many())}")
+        }
+        spec.it("comes out as it says, between its colours too, and by as much as is asked") callback {
+            p = many()
+            luts.apply(p, read(flat_cube()), 1.0)
+            spec.assert_eq(colour(p), 0x1f8040, "one colour everywhere")
+            swap = read(cube_of(2, "", |r: float, g: float, b: float| { return "${b} ${g * 0.5} ${r}" }))
+            q = picture.new_picture(8, 8)
+            picture.fill(q, 0x204060)
+            luts.apply(q, swap, 1.0)
+            spec.assert_eq(colour(q), 0x602020, "red for blue, and half the green")
+            h = picture.new_picture(8, 8)
+            picture.fill(h, 0x000000)
+            luts.apply(h, read(cube_of(2, "", |_r: float, _g: float, _b: float| { return "1 1 1" })), 0.5)
+            spec.assert_true((colour(h) & 255) > 185 && (colour(h) & 255) < 195, "half of white, in light: ${colour(h) & 255}")
+        }
+        spec.it("is so on a clip, by the look its effect names, and is left alone when that is not here") callback {
+            p = model.new_project(16, 16, 30, 1)
+            m = edits.add_media(p, Media { id: 0, path: "a", name: "a", kind: MediaKind.Video, length: S * 10, rate_num: 30, rate_den: 1, width: 16, height: 16, sound: false })
+            v = edits.place_media(p, m, 0, 0)
+            asked = 0
+            lib = luts.new_library(|_file: string| { asked = asked + 1  return flat_cube() })
+            luts.add(lib, "/x/Flat Look.cube", null)
+            spec.assert_true(asked == 0 && luts.name_of(lib, "user.flat-look") == "Flat Look", "not read before it is wanted")
+            spec.assert_str_eq(edits.add_effect(p, v, "user.flat-look"), "", "put on")
+            source = |_m: int, _at: long, w: int, h: int| { q = picture.new_picture(w, h)  picture.fill(q, 0x405060)  return q }
+            fonts = Fonts { regular: null, bold: null, italic: null }
+            spec.assert_eq(colour(compose.frame(p, p.timelines[0], 0, 16, 16, fonts, lib, source)), 0x1f8040, "through it")
+            compose.frame(p, p.timelines[0], 0, 16, 16, fonts, lib, source)
+            spec.assert_eq(asked, 1, "and read once")
+            spec.assert_eq(colour(compose.frame(p, p.timelines[0], 0, 16, 16, fonts, null, source)), 0x405060, "without it")
+            text = project_file.to_text(p)
+            spec.assert_contains(text, "\"package\":\"user.flat-look\"", "in the file by its name")
+            spec.assert_str_eq(project_file.left_out(text), "", "")
+            q, _e = project_file.from_text(text)
+            spec.assert_str_eq(project_file.to_text(q), text, "kept whether it is here or not")
+        }
+        spec.it("goes by the later of two of one name") callback {
+            lib = luts.new_library(|_file: string| { return "" })
+            luts.add(lib, "/x/A look.cube", read(flat_cube()))
+            luts.add(lib, "/x/a-LOOK.cube", null)
+            spec.assert_true(luts.count(lib) == 1 && luts.times_at(lib, 0) == 2, "one")
+            spec.assert_true(luts.table_of(lib, "user.a-look") == null, "which cannot be read")
+        }
+    }
+    return spec.run_summary(fw)
+}

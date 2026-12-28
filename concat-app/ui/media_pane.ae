@@ -10,6 +10,7 @@ exports ( media_pane )
 
 import core.effect_table (Sort)
 import core.effects
+import engine.luts
 import core.model
 import core.model (Clip, Media, MediaKind, ShapeKind)
 import engine.picture (Picture)
@@ -18,7 +19,7 @@ import scenekit.menu
 import scenekit.menu (MenuItem, window_xy)
 import scenekit.paint
 import scenekit.scene
-import scenekit.scene (element, clipped, within, rectangle, bordered, tint, wash, image_at, text_at, text_in, text_elided, touch_area, clicked, double_clicked, right_clicked, dragged, scrolled, hovering, width_of, height_of)
+import scenekit.scene (element, clipped, within, rectangle, bordered, tint, wash, image_at, text_at, text_in, text_elided, lines_of, touch_area, clicked, double_clicked, right_clicked, dragged, scrolled, hovering, width_of, height_of)
 import ui.editor
 import ui.editor (Editor, Page)
 import ui.icons
@@ -68,6 +69,10 @@ media_pane(_ctx: ptr, ed: @keep *Editor) {
         names, counts = _shelves(kind)
         _side(_ctx, title, names, counts, ed.shelf) callback |i: int| { ed.shelf = i  ed.bin_y = 0.0  editor.changed(ed) }
     }
+    if ed.page == Page.Layers {
+        left = SIDE
+        _side(_ctx, "Adjust", ["Adjustment layer", "LUTs"], [0, luts.count(ed.looks)], ed.shelf) callback |i: int| { ed.shelf = i  ed.bin_y = 0.0  editor.changed(ed) }
+    }
     if left > 0.0 { tint(_ctx, SIDE, TABS, 1.0, h - TABS, tokens.WHITE, tokens.LINE) }
     clipped(_ctx, left + 1.0, TABS + 1.0, w - left - 1.0, h - TABS - 2.0) callback |root: ptr| {
         touch_area(root, "Bin") {
@@ -84,7 +89,8 @@ media_pane(_ctx: ptr, ed: @keep *Editor) {
             if ed.page == Page.Shapes { _shapes(ed, inner - 16.0) }
             if ed.page == Page.Effects { _looks(ed, inner - 16.0, Sort.Effect) }
             if ed.page == Page.Filters { _looks(ed, inner - 16.0, Sort.Filter) }
-            if ed.page == Page.Layers { _layers(ed, inner - 16.0) }
+            if ed.page == Page.Layers && ed.shelf == 0 { _layers(ed, inner - 16.0) }
+            if ed.page == Page.Layers && ed.shelf == 1 { _luts(ed, inner - 16.0) }
             if ed.page == Page.Transitions { _looks(ed, inner - 16.0, Sort.Transition) }
         }
     }
@@ -328,9 +334,25 @@ _looks(_ctx: ptr, ed: *Editor, w: float, kind: Sort) {
     }
 }
 
-_look(_ctx: ptr, ed: *Editor, d: int) {
-    string package = effects.package_of(d)
-    string name = effects.name_of(d)
+// Those a person has brought in, each on that view.
+_luts(_ctx: ptr, ed: *Editor, w: float) {
+    button(_ctx, 0.0, 0.0, 160.0, 28.0, "Import a LUT (.cube)", icons.IMPORT, false, "Import LUT") callback { editor.import_lut(ed) }
+    n = luts.count(ed.looks)
+    said = "Click a LUT to put it on the selected clip, or on a layer when none is."
+    if n == 0 { said = "No LUTs yet. Import a .cube file from any grading tool to use it here." }
+    y = 40.0
+    for line in lines_of(_ctx, said, tokens.FS_SM, w) { text_at(_ctx, 2.0, y, line, tokens.FS_SM, paint.REGULAR, tokens.DIM)  y = y + 15.0 }
+    across = (w / CELL_W) as int
+    if across < 1 { across = 1 }
+    for (i = 0; i < n; i++) {
+        string package = luts.package_at(ed.looks, i)
+        element(_ctx, (i % across) * CELL_W, y + (i / across) * CELL_H, TILE_W, CELL_H - 6.0) { _example(ed, package, luts.name_at(ed.looks, i), || { editor.add_effect_or_layer(ed, package) }) }
+    }
+}
+
+_look(_ctx: ptr, ed: *Editor, d: int) { _example(_ctx, ed, effects.package_of(d), effects.name_of(d), || { _add(ed, d) }) }
+
+_example(_ctx: ptr, ed: *Editor, package: string, name: string, press: @keep fn) {
     wash(_ctx, 0.0, 0.0, TILE_W, TILE_H, tokens.R_SM, tokens.WELL, 1.0)
     Picture pic = editor.card_of(ed, package)
     if pic.w > 0 {
@@ -340,7 +362,7 @@ _look(_ctx: ptr, ed: *Editor, d: int) {
     ink = tokens.MUTED
     if hovering(_ctx, "Add ${name}") { ink = tokens.FG  bordered(_ctx, 0.0, 0.0, TILE_W, TILE_H, tokens.R_SM, 2.0, tokens.ACCENT, 1.0) }
     text_elided(_ctx, 0.0, TILE_H + 10.0, TILE_W, name, tokens.FS_SM, paint.REGULAR, ink)
-    touch_area(_ctx, "Add ${name}") { clicked() callback { _add(ed, d) } }
+    touch_area(_ctx, "Add ${name}") { clicked() callback { call(press) } }
 }
 
 _add(ed: *Editor, d: int) {
