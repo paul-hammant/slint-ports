@@ -33,6 +33,14 @@ Back to [the README](README.md).
   comes to the very chain the original says it does. A clip's are worked out once, out of the
   way, and it sounds as it did until then. A setting is one thing for all of the clip.
 - Sound layers: effects on the sum of all that is heard while one runs, by a strength and fades.
+- Voiceovers: words recorded over the film as it plays, from a microphone of your choosing with its
+  level and its gain, counted in or not, with the film silent or not, and a script that scrolls.
+  A take is one clip however often it is paused, on a lane over the film where it was spoken; it is
+  written as it is heard, and one that a crash cut off is put back in the bin. The pane takes the
+  bin's place, where the original's floats. A take begins at the frame that the sound card says was
+  heard with the film's first, by half a second of comparing its clock with the microphone's. With
+  this repository's pretend sound card that is some 30 ms early; no real one has been tried. If the film's
+  sound runs dry meanwhile, it says how far out the take may be.
 - Timelines in timelines: a clip that is another timeline, placed, masked, sped up and given effects
   as a film is, over what is under it. The original keeps these in its project files but neither
   makes nor draws them; a file that has one looks different here. Made from the clips chosen, or
@@ -57,7 +65,7 @@ Back to [the README](README.md).
 ## Not ported
 
 Cutting people out by a model; effects a project carries with it, and those from the original's Hub; captions, speech, voices, transcripts and every
-AI feature; voiceover recording; stickers and templates; the audio page, pitch and loudness;
+AI feature; stickers and templates; the audio page, pitch and loudness;
 HDR; the GPU renderer; movable panels, themes, languages and accounts.
 
 Pictures are composed on the CPU and decoded on the window's thread: 1080p previews

@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// voice.ae: a voiceover as it stands: its microphone, the take under way, the one before it,
+// and what is remembered from one day to the next.
+
+exports ( Voiceover, Phase, Heard, Reeled, Manners, new_voiceover, manners_of, text_of, gain_of, is_taking, LEAST_GAIN, MOST_GAIN )
+
+import engine.listener
+import engine.listener (Listener)
+import soundkit.microphone (Input, Device)
+import std.math
+import std.strbuilder
+import std.string
+
+enum Phase { Ready, Counting, Recording, Paused }
+
+// A microphone, or why there is none.
+struct Heard { input: Input  error: string }
+// A file to write a take in: `put` is |xs: float[], n: int| { }, of one channel, and `end`
+// || -> string, "" or what went wrong.
+struct Reeled { path: string  put: fn  end: fn  error: string }
+
+const LEAST_GAIN: float = -12.0
+const MOST_GAIN: float = 18.0
+
+// What is remembered.
+struct Manners {
+    microphone: string   // its name, "" for the computer's own choice
+    count_in: bool
+    mute: bool           // the film is silent while a take is recorded
+    gain: float          // decibels
+    pace: int            // the script's: slow, steady, fast
+}
+
+struct Voiceover {
+    open: bool
+    phase: Phase
+    ear: *Listener
+    manners: Manners
+    devices: Device[]
+    device: int
+    trouble: string      // why there is no microphone, or what last went wrong
+    script: string
+    opened: long         // when the microphone was, in milliseconds, and when it last gave anything
+    came: long
+    said: bool           // that nothing but silence comes of it
+    // The take
+    until: long          // the end of the count-in
+    reel: Reeled
+    timeline: int        // where it is to go
+    start: long          // in frames of sound, as is `held`: where the film was when it began
+    held: long           // and when this stretch of it did
+    pressed: long        // milliseconds
+    told: bool           // that the playhead stays with it
+    // The one before
+    lane: int
+    last: int            // its file, 0 for none
+    last_start: long
+}
+
+new_voiceover(rate: int, m: Manners) -> *Voiceover {
+    v = heap.new(Voiceover)
+    v.phase = Phase.Ready
+    v.ear = listener.new_listener(rate)
+    v.manners = m
+    v.ear.gain = gain_of(m.gain)
+    v.trouble = ""
+    v.script = ""
+    return v
+}
+
+is_taking(v: *Voiceover) -> bool { return v.phase == Phase.Recording || v.phase == Phase.Paused }
+gain_of(decibels: float) -> float { return math.pow(10.0, decibels / 20.0) }
+
+// A name and what it is to a line. What is not there, or makes no sense, is as it was at first.
+manners_of(text: string) -> Manners {
+    m = Manners { microphone: "", count_in: true, mute: true, gain: 0.0, pace: 1 }
+    rest = text
+    while rest != "" {
+        cut = string.index_of(rest, "\n")
+        line = rest
+        if cut >= 0 { line = string.substring(rest, 0, cut)  rest = string.substring(rest, cut + 1, string.length(rest)) } else { rest = "" }
+        eq = string.index_of(line, "=")
+        if eq < 0 { continue }
+        name = string.substring(line, 0, eq)
+        string v = string.substring(line, eq + 1, string.length(line))
+        if name == "microphone" { m.microphone = v }
+        if name == "count-in" { m.count_in = v != "no" }
+        if name == "mute" { m.mute = v != "no" }
+        if name == "gain" { g, err = string.to_float(v)  if err == "" && g >= LEAST_GAIN && g <= MOST_GAIN { m.gain = g } }
+        if name == "pace" { if v == "slow" { m.pace = 0 }  if v == "fast" { m.pace = 2 } }
+    }
+    return m
+}
+
+const PACES[] = ["slow", "steady", "fast"]
+_yes(b: bool) -> string { if b { return "yes" } return "no" }
+text_of(m: Manners) -> string {
+    sb = strbuilder.new(128)
+    strbuilder.append(sb, "microphone=${m.microphone}\ncount-in=${_yes(m.count_in)}\nmute=${_yes(m.mute)}\npace=${PACES[m.pace]}\n")
+    strbuilder.append_format(sb, "gain=%.1f\n", m.gain)
+    return strbuilder.finish(sb)
+}

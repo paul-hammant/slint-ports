@@ -21,8 +21,12 @@ import engine.thumbs
 import engine.treated (Done)
 import scenekit.menu
 import scenekit.menu (menu_layer, Skin)
+import scenekit.question
 import scenekit.scene
 import scenekit.scene (Surface, headless, press, press_double, press_right, drag_to, wheel, has_touch, shows, refresh, pointer_down, pointer_move, pointer_up, touch_box)
+import engine.voice
+import engine.voice (Heard, Reeled, Phase)
+import soundkit.microphone (Input, Device)
 import soundkit.speaker (Output)
 import soundkit.wav (Sound)
 import std.fs
@@ -40,16 +44,30 @@ import ui.media_pane (media_pane)
 import ui.preview_pane (preview_pane)
 import ui.start_screen (start_screen)
 import ui.timeline_pane (timeline_pane)
+import ui.voiceover
+import ui.voiceover_pane (voiceover_pane)
 import ui.title_bar (title_bar)
 
 const S: long = 705600000
 
 // What the mock was asked for, a word each; and what it is to answer.
-struct World { asked: string  file: string  save_to: string  text: string  refuse: string  bad: string  recent: string[]  clock: long  played: int  held: int  frames: int  pack: string  shaken: string }
+struct World { asked: string  file: string  save_to: string  text: string  refuse: string  bad: string  recent: string[]  clock: long  played: int  held: int  frames: int  pack: string  shaken: string     // The microphone and its tapes
+    mic_waiting: int
+    mic_given: long
+    mic_open: int
+    no_mic: string
+    heard: long          // of the sound card's
+    own_time: bool       // which does not keep time with the microphone
+    tape: float[]
+    lost: string[]
+    kept_setting: string
+}
 
 world() -> *World {
     w = heap.new(World)
     w.asked = ""
+    w.no_mic = ""
+    w.kept_setting = ""
     w.file = ""
     w.save_to = ""
     w.text = ""
@@ -106,6 +124,28 @@ mock(w: @keep *World) -> Host {
         },
         shake: |file: string| { w.asked = "${w.asked}shake:${file} "  return w.shaken },
         keep_shake: |file: string, text: string| { w.asked = "${w.asked}keep-shake:${file} "  w.shaken = text },
+        inputs: || { Device[] ds = []  ds.push(Device { id: "a", name: "Desk" })  ds.push(Device { id: "b", name: "Headset" })  return ds },
+        microphone: |id: string| {
+            w.asked = "${w.asked}listen:${id} "
+            if w.no_mic == "" { w.mic_open = w.mic_open + 1 }
+            return Heard { error: w.no_mic, input: Input {
+                channels: 1,
+                read: |into: float[], n: int| { k = n  if k > w.mic_waiting { k = w.mic_waiting }  for (i = 0; i < k; i++) { into[i] = 0.25 }  w.mic_waiting = w.mic_waiting - k  w.mic_given = w.mic_given + k  return k },
+                taken_at: |_ns: long| { return w.mic_given },
+                lost: || { long z = 0  return z },
+                close: || { w.mic_open = w.mic_open - 1 }
+            } }
+        },
+        reel: |project: string| {
+            w.asked = "${w.asked}reel:${project} "
+            float[] none_ = []
+            w.tape = none_
+            return Reeled { path: "take.wav", put: |xs: float[], n: int| { for (i = 0; i < n; i++) { w.tape.push(xs[i]) } }, end: || { w.asked = "${w.asked}end "  return "" }, error: w.refuse }
+        },
+        drop: |file: string| { w.asked = "${w.asked}drop:${file} " },
+        lost: |_p: string| { string[] out = []  for f in w.lost { out.push(f) }  return out },
+        setting: |_n: string| { return w.kept_setting },
+        keep_setting: |_n: string, text: string| { w.kept_setting = text },
         encoder: Encoder {
             begin: |s: Settings, num: int, den: int, _wav: string| { w.asked = "${w.asked}encode:${s.path}:${s.width}x${s.height}@${num}/${den} "  return w.refuse },
             frame: |_p: Picture| { w.frames = w.frames + 1  return "" },
@@ -115,11 +155,12 @@ mock(w: @keep *World) -> Host {
 }
 
 // A sound card whose queue the test plays off.
-card(w: @keep *World) -> Output { return Output { push: |_l: float[], _r: float[], n: int| { w.held = w.held + n  return n }, queued: || { return w.held }, flush: || { w.held = 0 }, heard_at: |_ns: long| { long z = 0  return z } } }
+card(w: @keep *World) -> Output { return Output { push: |_l: float[], _r: float[], n: int| { w.held = w.held + n  return n }, queued: || { return w.held }, flush: || { w.held = 0 }, heard_at: |_ns: long| { return w.heard } } }
 
 editor_with(p: @keep *Project, w: @keep *World) -> *Editor {
     ed = editor.new_editor(p, mock(w), Fonts { regular: null, bold: null, italic: null }, card(w))
     ed.started = true
+    voiceover.attach(ed)
     return ed
 }
 fresh(w: @keep *World) -> *Editor { return editor_with(model.new_project(1920, 1080, 30, 1), w) }
@@ -130,6 +171,7 @@ bin_of(ed: @keep *Editor) -> *Surface { return live(ed, headless(440, 420) callb
 side_of(ed: @keep *Editor) -> *Surface { return live(ed, headless(300, 1400) callback |root: ptr| { inspector(root, ed) }) }
 stage_(ed: @keep *Editor) -> *Surface { return live(ed, headless(740, 450) callback |root: ptr| { preview_pane(root, ed) }) }
 bar_of(ed: @keep *Editor) -> *Surface { return live(ed, headless(1400, 32) callback |root: ptr| { title_bar(root, ed) }) }
+voice_of(ed: @keep *Editor) -> *Surface { return live(ed, headless(440, 420) callback |root: ptr| { voiceover_pane(root, ed) }) }
 menu_of(ed: @keep *Editor) -> *Surface {
     return live(ed, headless(1400, 900) callback |root: ptr| { menu_layer(root, ed.menu, Skin { ground: 0, line: 0, ink: 0, dim: 0, hot: 0, hot_ink: 0, width: 200.0, size: 12.0, row: 26.0 }, || { editor.changed(ed) }) })
 }
@@ -164,6 +206,17 @@ set_to(ed: *Editor, i: int, key: string) -> float { c, _o = editor.one_selected(
 
 // All that a surface says, line after line.
 texts(s: *Surface) -> string { out = ""  for t in s.said { out = "${out}${t} " }  return out }
+
+// So many frames spoken, in as many milliseconds as they take, with the film going on.
+speak(ed: *Editor, w: *World, frames: int) {
+    w.mic_waiting = w.mic_waiting + frames
+    w.clock = w.clock + frames / 48
+    w.held = 0
+    editor.tick(ed)
+    if editor.is_playing(ed) && !w.own_time { w.heard = ed.at.began + frames }
+    voiceover.step(ed)
+    editor.changed(ed)
+}
 
 main() {
     fw = spec.init()
@@ -1550,6 +1603,206 @@ main() {
             spec.assert_contains(ed.notice, "it is in Timeline 2", "and says why")
             press_double(s, "Clip Timeline 1 ${c.id}")
             spec.assert_true(editor.project(ed).showing == c.nest, "opened by two presses")
+        }
+    }
+    spec.describe(fw, "a voiceover") {
+        spec.it("opens its microphone from the tray, and shuts it with the pane") callback {
+            w = world()
+            ed = with_clip(w)
+            s = timeline_of(ed)
+            press(s, "Record voiceover")
+            v = voice_of(ed)
+            spec.assert_true(ed.voice.open && w.mic_open == 1 && has_touch(v, "Record") && has_touch(v, "Microphone"), "")
+            press(v, "Microphone")
+            press(menu_of(ed), "Menu Headset")
+            spec.assert_contains(w.asked, "listen:b", "the other")
+            spec.assert_contains(w.kept_setting, "microphone=Headset", "remembered")
+            spec.assert_eq(w.mic_open, 1, "and only that")
+            press(v, "Close voiceover")
+            spec.assert_true(!ed.voice.open && w.mic_open == 0, "")
+            press(s, "Record voiceover")
+            spec.assert_true(ed.voice.device == 1, "the one that was used last")
+        }
+        spec.it("counts in, records with the film silent, and lands where it was spoken") callback {
+            w = world()
+            ed = with_clip(w)
+            editor.seek(ed, S)
+            voiceover.toggle(ed)
+            v = voice_of(ed)
+            s = timeline_of(ed)
+            press(v, "Record")
+            spec.assert_true(ed.voice.phase == Phase.Counting && !editor.is_playing(ed) && voiceover.count(ed) == 3, "three")
+            speak(ed, w, 48 * 1500)
+            spec.assert_eq(voiceover.count(ed), 2, "two")
+            speak(ed, w, 48 * 1600)
+            spec.assert_true(ed.voice.phase == Phase.Recording && editor.is_playing(ed) && ed.hushed, "rolling")
+            speak(ed, w, 24000)
+            spec.assert_true(has_touch(s, "Stop recording") && w.tape.len == 24000, "written as it comes: ${w.tape.len}")
+            press(v, "Stop take")
+            spec.assert_true(!editor.is_playing(ed) && !ed.hushed, "and heard again")
+            c, one = editor.one_selected(ed)
+            spec.assert_true(one && c.start == S && model.clip_name(editor.project(ed), c) == "take.wav", "at the playhead")
+            i, _j = model.find_clip(editor.project(ed), c.id)
+            spec.assert_true(i == 1, "over the film's lane")
+            editor.undo(ed)
+            spec.assert_true(editor.project(ed).media.len == 1 && clips(ed, 1).len == 0, "all of it one step")
+        }
+        spec.it("begins at the frame that was heard with the film's first") callback {
+            w = world()
+            ed = with_clip(w)
+            voiceover.toggle(ed)
+            voiceover.set_count_in(ed, false)
+            w.own_time = true
+            w.heard = -1
+            voiceover.record(ed)
+            speak(ed, w, 480)
+            spec.assert_eq(w.tape.len, 0, "not until it is known")
+            // The film's 100th is heard with the microphone's 960th; and again, 24000 on.
+            w.heard = 100
+            speak(ed, w, 480)
+            spec.assert_eq(w.tape.len, 0, "nor by one look")
+            w.heard = 24100
+            speak(ed, w, 24000)
+            spec.assert_eq(w.tape.len, 24100, "from the 860th")
+        }
+        spec.it("says so when the film ran dry under it") callback {
+            w = world()
+            ed = with_clip(w)
+            voiceover.toggle(ed)
+            voiceover.set_count_in(ed, false)
+            voiceover.record(ed)
+            speak(ed, w, 24000)
+            w.own_time = true
+            for (i = 0; i < 14; i++) { w.heard = ed.at.began + w.mic_given + 1200 - 4800  speak(ed, w, 1200) }
+            voiceover.stop(ed)
+            spec.assert_contains(ed.notice, "it may be 100 ms out", "")
+            spec.assert_eq(clips(ed, 1).len, 1, "and it is there")
+        }
+        spec.it("pauses and goes on with the film, by whichever button, and holds the playhead") callback {
+            w = world()
+            ed = with_clip(w)
+            voiceover.toggle(ed)
+            voiceover.set_count_in(ed, false)
+            v = voice_of(ed)
+            press(v, "Record")
+            speak(ed, w, 4800)
+            editor.toggle_play(ed)
+            spec.assert_true(ed.voice.phase == Phase.Paused && !editor.is_playing(ed), "Space")
+            long at = editor.playhead(ed)
+            editor.to_start(ed)
+            spec.assert_true(editor.playhead(ed) == at && string.contains(ed.notice, "stays with the take") == 1, "refused, and said why")
+            n = w.tape.len
+            speak(ed, w, 4800)
+            spec.assert_eq(w.tape.len, n, "nothing is written")
+            press(v, "Resume")
+            spec.assert_true(ed.voice.phase == Phase.Recording && editor.is_playing(ed), "")
+            press(v, "Pause")
+            press(v, "Stop take")
+            c, _one = editor.one_selected(ed)
+            spec.assert_true(c.start == 0 && clips(ed, 1).len == 1, "one clip")
+        }
+        spec.it("goes again: the one under way thrown away, one that has landed taken out") callback {
+            w = world()
+            ed = with_clip(w)
+            voiceover.toggle(ed)
+            voiceover.set_count_in(ed, false)
+            v = voice_of(ed)
+            press(v, "Retake")
+            spec.assert_true(ed.voice.phase == Phase.Ready, "nothing to take again")
+            press(v, "Record")
+            speak(ed, w, 4800)
+            press(v, "Retake")
+            spec.assert_contains(w.asked, "end drop:take.wav", "its file too")
+            spec.assert_true(ed.voice.phase == Phase.Recording && editor.playhead(ed) == 0, "from where it began")
+            speak(ed, w, 4800)
+            voiceover.stop(ed)
+            spec.assert_eq(clips(ed, 1).len, 1, "landed")
+            w.asked = ""
+            press(v, "Retake")
+            spec.assert_true(clips(ed, 1).len == 0 && editor.project(ed).media.len == 1, "taken out")
+            spec.assert_true(string.contains(w.asked, "drop") == 0, "but its file is there for undo")
+        }
+        spec.it("is kept when the pane is closed, the timeline changed or the project left") callback {
+            w = world()
+            ed = with_clip(w)
+            voiceover.toggle(ed)
+            voiceover.set_count_in(ed, false)
+            voiceover.record(ed)
+            speak(ed, w, 4800)
+            first = editor.project(ed).showing
+            editor.new_timeline(ed)
+            spec.assert_true(ed.voice.phase == Phase.Ready && editor.project(ed).showing != first, "")
+            spec.assert_true(editor.project(ed).timelines[0].lanes[1].clips.len == 1, "in the one that it was spoken over")
+            voiceover.record(ed)
+            speak(ed, w, 4800)
+            spec.assert_false(editor.is_playing(ed), "with no film it only records")
+            keying.toggle_pane(ed)
+            spec.assert_true(ed.voice.open && !ed.keys_open, "the keyframes wait for it")
+            voiceover.close(ed)
+            spec.assert_true(clips(ed, 0).len == 1 && w.mic_open == 0, "landed")
+            voiceover.toggle(ed)
+            keying.toggle_pane(ed)
+            spec.assert_true(!ed.voice.open && ed.keys_open, "one pane at a time")
+            voiceover.toggle(ed)
+            voiceover.record(ed)
+            speak(ed, w, 4800)
+            n = editor.project(ed).media.len
+            editor.leave(ed)
+            spec.assert_true(question.is_asking(ed.asking) && ed.voice.phase == Phase.Ready, "asked of all there is")
+            question.pick(ed.asking, 1)
+            spec.assert_true(!ed.started && w.mic_open == 0, "and nobody listens then")
+        }
+        spec.it("says what is wrong: no microphone, nowhere to write, silence, or one that has gone") callback {
+            w = world()
+            ed = with_clip(w)
+            w.no_mic = "it is in use"
+            voiceover.toggle(ed)
+            v = voice_of(ed)
+            spec.assert_true(has_touch(v, "Try again") && ed.voice.trouble == "Couldn't record: it is in use", "")
+            press(v, "Record")
+            spec.assert_true(ed.voice.phase == Phase.Ready, "")
+            w.no_mic = ""
+            press(v, "Try again")
+            spec.assert_true(ed.voice.trouble == "" && w.mic_open == 1, "")
+            voiceover.set_count_in(ed, false)
+            w.refuse = "the disk is full"
+            press(v, "Record")
+            spec.assert_true(ed.voice.trouble == "Couldn't record: the disk is full" && ed.voice.phase == Phase.Ready, "")
+            w.refuse = ""
+            press(v, "Record")
+            speak(ed, w, 4800)
+            w.clock = w.clock + 2500
+            voiceover.step(ed)
+            spec.assert_true(ed.voice.trouble == "The microphone has stopped." && w.mic_open == 0, "")
+            spec.assert_eq(clips(ed, 1).len, 1, "what there was of it is kept")
+        }
+        spec.it("puts back what a project was closed without") callback {
+            w = world()
+            ed = fresh(w)
+            w.text = project_file.to_text(model.new_project(1920, 1080, 30, 1))
+            w.lost.push("/p/film audio/Voiceover 1.wav")
+            editor.open_named(ed, "/p/film.concat")
+            spec.assert_eq(editor.project(ed).media.len, 1, "in the bin")
+            spec.assert_contains(ed.notice, "back in Media", "")
+            w.text = project_file.to_text(editor.project(ed))
+            editor.open_named(ed, "/p/film.concat")
+            spec.assert_eq(editor.project(ed).media.len, 1, "and only once")
+        }
+        spec.it("keeps its gain, its pace and its script") callback {
+            w = world()
+            ed = with_clip(w)
+            voiceover.toggle(ed)
+            v = voice_of(ed)
+            press(v, "Fast")
+            press(v, "Mute timeline")
+            drag_to(v, "Input gain", 400.0, 0.0)
+            spec.assert_true(ed.voice.ear.gain > 7.0, "eighteen decibels: ${ed.voice.ear.gain}")
+            press_double(v, "Input gain")
+            spec.assert_true(ed.voice.manners.gain == 0.0 && string.contains(w.kept_setting, "pace=fast") == 1 && string.contains(w.kept_setting, "mute=no") == 1, w.kept_setting)
+            press(v, "Script")
+            spec.assert_true(ed.asking.lines, "of many lines")
+            editor.answer(ed, "One.\nTwo.")
+            spec.assert_true(ed.voice.script == "One.\nTwo." && shows(v, "Two."), "")
         }
     }
     return spec.run_summary(fw)

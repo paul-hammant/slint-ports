@@ -1,0 +1,201 @@
+// The microphone while it is open, and which of its frames go where on a take's tape: by one
+// whose every frame says which it is.
+import engine.listener
+import engine.listener (Listener)
+import engine.voice
+import soundkit.microphone (Input)
+import std.math
+import std.spec
+
+struct Mic { given: long  waiting: int  lost: long  channels: int  loud: float  shut: int }
+
+numbered(m: @keep *Mic) -> Input {
+    return Input {
+        channels: m.channels,
+        read: |into: float[], n: int| {
+            k = n
+            if k > m.waiting { k = m.waiting }
+            for (i = 0; i < k; i++) {
+                for (c = 0; c < m.channels; c++) {
+                    v = m.loud
+                    if v == 0.0 { v = (m.given + i) / 100000.0 }
+                    into[i * m.channels + c] = v
+                }
+            }
+            m.given = m.given + k
+            m.waiting = m.waiting - k
+            return k
+        },
+        taken_at: |_ns: long| { return m.given },
+        lost: || { return m.lost },
+        close: || { m.shut = m.shut + 1 }
+    }
+}
+
+struct Tape { xs: float[] }
+new_mic(channels: int) -> *Mic { m = heap.new(Mic)  m.channels = channels  return m }
+onto(t: @keep *Tape) -> fn { return |xs: float[], n: int| { for (i = 0; i < n; i++) { t.xs.push(xs[i]) } } }
+comes(v: *Listener, m: *Mic, n: int) { m.waiting = m.waiting + n  listener.hear(v) }
+// Which of the microphone's frames is there, 0 for silence.
+at(t: *Tape, i: int) -> int { return (t.xs[i] * 100000.0 + 0.5) as int }
+near(a: float, b: float) -> bool { return math.abs_float(a - b) < 0.001 }
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "a microphone") {
+        spec.it("is heard as one channel, by its gain, and is shut when it is let go") callback {
+            m = new_mic(2)
+            t = heap.new(Tape)
+            v = listener.new_listener(48000)
+            listener.listen(v, numbered(m))
+            m.loud = 0.25
+            v.gain = voice.gain_of(6.0206)
+            listener.begin(v, onto(t))
+            listener.roll(v, 0)
+            comes(v, m, 5000)
+            listener.rest(v)
+            spec.assert_true(t.xs.len == 5000 && near(t.xs[4999], 0.5), "twice as loud: ${t.xs.len}")
+            listener.shut(v)
+            listener.shut(v)
+            spec.assert_true(m.shut == 1 && !listener.hear(v), "once")
+        }
+        spec.it("shows how loud it is, up at once and down gently, and says when it is too loud") callback {
+            m = new_mic(1)
+            v = listener.new_listener(48000)
+            listener.listen(v, numbered(m))
+            spec.assert_true(near(listener.meter(1.0), 1.0) && near(listener.meter(0.1), 0.6667) && listener.meter(0.0) == 0.0, "sixty decibels of it")
+            m.loud = 0.1
+            comes(v, m, 100)
+            spec.assert_true(near(v.level, 0.6667) && near(v.rms, 0.6667) && !listener.is_clipping(v), "")
+            m.loud = 0.0001
+            comes(v, m, 100)
+            spec.assert_true(near(v.level, 0.5667), "down by a little")
+            m.loud = 1.0
+            comes(v, m, 100)
+            spec.assert_true(listener.is_clipping(v), "too loud")
+            m.loud = 0.1
+            comes(v, m, 95000)
+            spec.assert_true(listener.is_clipping(v), "said for two seconds")
+            comes(v, m, 2000)
+            spec.assert_false(listener.is_clipping(v), "and no more")
+        }
+    }
+    spec.describe(fw, "a take") {
+        spec.it("begins at the frame that was heard with the film's first, once that is known") callback {
+            m = new_mic(1)
+            t = heap.new(Tape)
+            v = listener.new_listener(48000)
+            listener.listen(v, numbered(m))
+            comes(v, m, 100)
+            listener.begin(v, onto(t))
+            listener.roll(v, 0)
+            comes(v, m, 100)
+            spec.assert_true(t.xs.len == 0 && listener.is_waiting(v), "kept until then")
+            // By two looks, either side of it.
+            listener.look(v, 140)
+            listener.look(v, 160)
+            spec.assert_true(t.xs.len == 0 && near(listener.seconds(v), 100.0 / 48000.0), "though the clock goes on")
+            listener.line_up(v)
+            spec.assert_true(t.xs.len == 50 && at(t, 0) == 150, "from the 150th")
+            comes(v, m, 100)
+            spec.assert_true(t.xs.len == 150 && at(t, 149) == 299, "and as it comes")
+            listener.rest(v)
+            comes(v, m, 100)
+            spec.assert_eq(t.xs.len, 150, "until it is told to rest")
+        }
+        spec.it("begins with a silence when that was before it was listened to, or has yet to come") callback {
+            m = new_mic(1)
+            t = heap.new(Tape)
+            v = listener.new_listener(48000)
+            listener.listen(v, numbered(m))
+            comes(v, m, 100)
+            listener.begin(v, onto(t))
+            listener.roll(v, 0)
+            listener.look(v, 90)
+            listener.line_up(v)
+            comes(v, m, 10)
+            spec.assert_true(t.xs.len == 20 && at(t, 9) == 0 && at(t, 10) == 100, "ten of it")
+            u = heap.new(Tape)
+            listener.begin(v, onto(u))
+            listener.roll(v, 0)
+            listener.look(v, 130)
+            listener.line_up(v)
+            comes(v, m, 10)
+            spec.assert_eq(u.xs.len, 0, "not yet")
+            comes(v, m, 20)
+            spec.assert_true(u.xs.len == 10 && at(u, 0) == 130, "now")
+        }
+        spec.it("goes on after a pause where the film does, whatever was heard by then") callback {
+            m = new_mic(1)
+            t = heap.new(Tape)
+            v = listener.new_listener(48000)
+            listener.listen(v, numbered(m))
+            listener.begin(v, onto(t))
+            listener.roll(v, 0)
+            comes(v, m, 100)
+            listener.rest(v)
+            spec.assert_eq(t.xs.len, 100, "with nothing known, from the first there was")
+            comes(v, m, 100)
+            // The film had got to its 110th; ten were still on their way.
+            listener.roll(v, 110)
+            listener.look(v, 200)
+            listener.line_up(v)
+            comes(v, m, 50)
+            spec.assert_true(t.xs.len == 160 && at(t, 99) == 99 && at(t, 105) == 0 && at(t, 110) == 200, "")
+            listener.rest(v)
+            // And to its 150th, ten before what there is.
+            listener.roll(v, 150)
+            listener.look(v, 250)
+            listener.line_up(v)
+            comes(v, m, 50)
+            spec.assert_true(t.xs.len == 200 && at(t, 159) == 249 && at(t, 160) == 260, "no word is there twice")
+        }
+        spec.it("says how far the film slipped from it, and not for one look that is out") callback {
+            m = new_mic(1)
+            t = heap.new(Tape)
+            v = listener.new_listener(48000)
+            listener.listen(v, numbered(m))
+            listener.begin(v, onto(t))
+            listener.roll(v, 0)
+            listener.look(v, 1000)
+            listener.line_up(v)
+            for (i = 0; i < 12; i++) { listener.look(v, 1000 + (i % 2 * 2 - 1) * 700) }
+            spec.assert_eq_long(v.slip, 0, "either side of it")
+            for (i = 0; i < 12; i++) { listener.look(v, 4000) }
+            for (i = 0; i < 12; i++) { listener.look(v, 1000) }
+            spec.assert_eq_long(v.slip, 3000, "at its worst")
+            listener.begin(v, onto(t))
+            spec.assert_eq_long(v.slip, 0, "and the next starts afresh")
+        }
+        spec.it("has a silence as long as what was lost, so that the rest is in its place") callback {
+            m = new_mic(1)
+            t = heap.new(Tape)
+            v = listener.new_listener(48000)
+            listener.listen(v, numbered(m))
+            listener.begin(v, onto(t))
+            listener.roll(v, 0)
+            listener.look(v, 0)
+            listener.line_up(v)
+            m.lost = 30
+            comes(v, m, 100)
+            m.given = 130
+            comes(v, m, 10)
+            spec.assert_true(t.xs.len == 140 && at(t, 99) == 99 && at(t, 129) == 0 && at(t, 130) == 130, "")
+        }
+    }
+    spec.describe(fw, "what is remembered") {
+        spec.it("is as the original has it at first, and is read back as it was written") callback {
+            m = voice.manners_of("")
+            spec.assert_true(m.count_in && m.mute && m.gain == 0.0 && m.pace == 1 && m.microphone == "", "")
+            m.microphone = "Desk = left"
+            m.count_in = false
+            m.gain = -4.5
+            m.pace = 2
+            n = voice.manners_of(voice.text_of(m))
+            spec.assert_true(n.microphone == "Desk = left" && !n.count_in && n.mute && near(n.gain, -4.5) && n.pace == 2, "")
+            n = voice.manners_of("gain=400\npace=soon\nnothing\n")
+            spec.assert_true(n.gain == 0.0 && n.pace == 1, "no nonsense")
+        }
+    }
+    return spec.run_summary(fw)
+}

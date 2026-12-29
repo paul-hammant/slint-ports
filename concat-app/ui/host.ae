@@ -14,6 +14,9 @@ import engine.exporter
 import engine.media
 import engine.picture (Picture)
 import engine.treating
+import engine.voice (Heard, Reeled)
+import soundkit.microphone
+import soundkit.tape
 import soundkit.wav (Sound)
 import std.bytes
 import std.fs
@@ -61,8 +64,56 @@ desktop() -> Host {
         keep_shake: |file: string, text: string| { _keep_shake(file, text) },
         apart: |work: @keep fn, done: @keep fn| { return worker.run(work, done) },
         treat: |chain: string, s: Sound| { return treating.by_ffmpeg(chain, s) },
+        inputs: || { return microphone.inputs() },
+        microphone: |id: string| { mic, err = microphone.microphone(id, RATE)  return Heard { input: mic, error: err } },
+        reel: |project: string| { return _reel(project) },
+        drop: |file: string| { fs.delete(file) },
+        lost: |project: string| { return _lost(project) },
+        setting: |name: string| { t, _e = fs.read(_own(name))  return t },
+        keep_setting: |name: string, text: string| { fs.mkdir_p(_own(""))  fs.write_atomic(_own(name), string.bytes(text)) },
         encoder: exporter.ffmpeg()
     }
+}
+
+const RATE: int = 48000
+const TAKE: string = "Voiceover "
+
+// A project's takes are in a folder beside it and named for it, as the original's are in the
+// project's own; those of one that has not been saved are with this program's own things.
+_takes(project: string) -> string {
+    if project != "" { return "${string.substring(project, 0, string.length(project) - 7)} audio" }
+    dir = os_getenv("XDG_DATA_HOME")
+    if dir != null { return "${dir}/concat-aether/Unsaved voiceovers" }
+    home = os_getenv("HOME")
+    if home == null { return "" }
+    return "${home}/.local/share/concat-aether/Unsaved voiceovers"
+}
+_no_reel(why: string) -> Reeled { return Reeled { path: "", put: |_x: float[], _n: int| { return }, end: || { return "" }, error: why } }
+
+// Over nothing that is there.
+_reel(project: string) -> Reeled {
+    dir = _takes(project)
+    if dir == "" { return _no_reel("there is nowhere to keep it") }
+    err = fs.mkdir_p(dir)
+    if err != "" { return _no_reel("${dir}: ${err}") }
+    n = 1
+    while fs.file_exists("${dir}/${TAKE}${n}.wav") == 1 { n = n + 1 }
+    file = "${dir}/${TAKE}${n}.wav"
+    t, bad = tape.start(file, 1, RATE)
+    if bad != "" { return _no_reel(bad) }
+    return Reeled { path: file, put: |xs: float[], k: int| { tape.write(t, xs, k) }, end: || { return tape.end(t, RATE) }, error: "" }
+}
+
+// One that was taken out of a project is older than its last save. One that it never had is not.
+_lost(project: string) -> string[] {
+    string[] out = []
+    long saved = fs.file_mtime(project)
+    dir = _takes(project)
+    for name in _inside(dir) {
+        if string.starts_with(name, TAKE) == 0 || string.ends_with(name, ".wav") == 0 { continue }
+        if fs.file_mtime("${dir}/${name}") >= saved { out.push("${dir}/${name}") }
+    }
+    return out
 }
 
 // $XDG_CONFIG_HOME/concat-aether: `recent` has a path to a line, the last opened first;

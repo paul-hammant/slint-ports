@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// voiceover_pane.ae: the microphone and how loud it is, a take's clock and its buttons, and
+// what is to be read. It takes the bin's place while it is open, as the keyframes do; the
+// original's floats over the editor.
+
+exports ( voiceover_pane )
+
+import engine.listener
+import engine.voice
+import engine.voice (Voiceover, Phase)
+import scenekit.menu
+import scenekit.menu (MenuItem)
+import scenekit.paint
+import scenekit.scene
+import scenekit.scene (element, clipped, within, tint, wash, circle, text_at, text_in, text_elided, touch_area, clicked, hovering, width_of, height_of)
+import std.strbuilder
+import ui.editor
+import ui.editor (Editor)
+import ui.icons
+import ui.tokens
+import ui.voiceover
+import ui.widgets (icon, icon_button, button, choice, switch_, rail, segments)
+
+const HEAD: float = 36.0
+const PAD: float = 14.0
+const SCRIPT: float = 17.0           // how large it is read
+const LINE: float = 23.0
+const SPEEDS[] = [9.0, 14.0, 22.0]   // of it a second
+const SPEED_NAMES[] = ["Slow", "Steady", "Fast"]
+
+voiceover_pane(_ctx: ptr, ed: @keep *Editor) {
+    v = ed.voice
+    w = width_of(_ctx)
+    h = height_of(_ctx)
+    in_w = w - 2.0 * PAD
+    taking = voice.is_taking(v)
+    wash(_ctx, 0.0, 0.0, w, h, tokens.R_LG, tokens.PANEL, 1.0)
+    ink = tokens.FG
+    if taking { ink = tokens.DANGER }
+    icon(_ctx, icons.MICROPHONE, PAD, 11.0, 14.0, ink)
+    text_at(_ctx, PAD + 22.0, HEAD / 2.0, "Voiceover", tokens.FS, paint.BOLD, tokens.FG)
+    if v.phase == Phase.Recording { text_at(_ctx, 112.0, HEAD / 2.0, "Recording", tokens.FS_SM, paint.BOLD, tokens.DANGER) }
+    if v.phase == Phase.Paused { text_at(_ctx, 112.0, HEAD / 2.0, "Paused", tokens.FS_SM, paint.BOLD, tokens.MUTED) }
+    icon_button(_ctx, w - 32.0, 6.0, 24.0, 24.0, icons.CLOSE, 12.0, false, true, "Close voiceover") callback { voiceover.close(ed) }
+    tint(_ctx, 0.0, HEAD, w, 1.0, tokens.WHITE, tokens.LINE)
+    if v.trouble != "" { element(_ctx, PAD, HEAD + 10.0, in_w, 80.0) { _trouble(ed) } } else { element(_ctx, PAD, HEAD + 10.0, in_w, 80.0) { _microphone(ed) } }
+    element(_ctx, PAD, HEAD + 98.0, in_w, 52.0) { _buttons(ed) }
+    element(_ctx, PAD, HEAD + 156.0, in_w, 52.0) { _choices(ed) }
+    tint(_ctx, 0.0, HEAD + 214.0, w, 1.0, tokens.WHITE, tokens.LINE)
+    top = HEAD + 222.0
+    text_at(_ctx, PAD, top + 13.0, "Teleprompter", tokens.FS, paint.REGULAR, tokens.MUTED)
+    segments(_ctx, w - PAD - 170.0, top, 170.0, SPEED_NAMES[..], v.manners.pace) callback |i: int| { voiceover.set_pace(ed, i) }
+    if h - top - 44.0 > 10.0 { clipped(_ctx, PAD, top + 34.0, in_w, h - top - 44.0) callback |root: ptr| { _script(root, ed, in_w, h - top - 44.0) } }
+}
+
+_trouble(_ctx: ptr, ed: *Editor) {
+    w = width_of(_ctx)
+    wash(_ctx, 0.0, 0.0, w, 74.0, tokens.R_SM, tokens.DANGER, 0.16)
+    y = 14.0
+    for line in scene.lines_of(_ctx, ed.voice.trouble, tokens.FS, w - 20.0) { if y < 40.0 { text_at(_ctx, 10.0, y, line, tokens.FS, paint.REGULAR, tokens.FG)  y = y + 17.0 } }
+    if !ed.voice.ear.open { button(_ctx, 10.0, 44.0, 88.0, 24.0, "Try again", "", false, "Try again") callback { voiceover.retry(ed) } }
+}
+
+_decibels(v: float) -> string {
+    sb = strbuilder.new(16)
+    strbuilder.append_format(sb, "%+.1f dB", v)
+    return strbuilder.finish(sb)
+}
+
+_microphone(_ctx: ptr, ed: *Editor) {
+    v = ed.voice
+    w = width_of(_ctx)
+    name = "The computer's own choice"
+    if v.devices.len > v.device { name = v.devices[v.device].name }
+    choice(_ctx, 0.0, 0.0, w, 26.0, name, "Microphone") callback |x: float, y: float| {
+        if v.phase != Phase.Ready { return }
+        MenuItem[] m = []
+        for (i = 0; i < v.devices.len; i++) { m.push(menu.item(i, v.devices[i].name, "", i == v.device)) }
+        editor.open_menu(ed, m, x, y) callback |i: int| { voiceover.choose_microphone(ed, i) }
+    }
+    // Its mean filled, its loudest marked.
+    bar = w - 44.0
+    wash(_ctx, 0.0, 36.0, bar, 8.0, 4.0, tokens.WELL, 1.0)
+    if v.ear.rms > 0.02 { wash(_ctx, 0.0, 36.0, bar * v.ear.rms, 8.0, 4.0, tokens.ACCENT, 1.0) }
+    if v.ear.level > 0.02 { wash(_ctx, (bar - 2.0) * v.ear.level, 35.0, 2.0, 10.0, 1.0, tokens.FG, 1.0) }
+    element(_ctx, w - 34.0, 32.0, 34.0, 16.0) {
+        fill = tokens.WELL
+        ink = tokens.DIM
+        if listener.is_clipping(v.ear) { fill = tokens.DANGER  ink = tokens.WHITE }
+        wash(0.0, 0.0, 34.0, 16.0, tokens.R_XS, fill, 1.0)
+        text_in("CLIP", 9.0, paint.BOLD, paint.CENTER, ink)
+    }
+    text_at(_ctx, 0.0, 67.0, "Input gain", tokens.FS, paint.REGULAR, tokens.MUTED)
+    text_at(_ctx, w - 52.0, 67.0, _decibels(v.manners.gain), tokens.FS_SM, paint.REGULAR, tokens.MUTED)
+    span = voice.MOST_GAIN - voice.LEAST_GAIN
+    rail(_ctx, 76.0, 54.0, w - 140.0, (v.manners.gain - voice.LEAST_GAIN) / span, "Input gain",
+        |pos: float, _phase: int| { voiceover.set_gain(ed, voice.LEAST_GAIN + (pos * span * 2.0 + 0.5) as int / 2.0) }, || { voiceover.set_gain(ed, 0.0) })
+}
+
+// Minutes, seconds and tenths.
+_time(s: float) -> string {
+    n = (s * 10.0) as int
+    two = "${n / 10 % 60}"
+    if n / 10 % 60 < 10 { two = "0${two}" }
+    return "${n / 600}:${two}.${n % 10}"
+}
+
+_buttons(_ctx: ptr, ed: *Editor) {
+    v = ed.voice
+    w = width_of(_ctx)
+    counting = v.phase == Phase.Counting
+    said = _time(voiceover.clock(ed))
+    ink = tokens.MUTED
+    if v.phase == Phase.Recording { ink = tokens.FG }
+    if counting { said = "${voiceover.count(ed)}"  ink = tokens.ACCENT }
+    text_at(_ctx, 0.0, 26.0, said, 30.0, paint.BOLD, ink)
+    x = w - 250.0
+    again = tokens.DIM
+    if voiceover.can_retake(ed) { again = tokens.FG }
+    element(_ctx, x, 12.0, 82.0, 28.0) {
+        if hovering("Retake") && voiceover.can_retake(ed) { wash(0.0, 0.0, 82.0, 28.0, tokens.R_SM, tokens.FIELD_HOVER, 1.0) }
+        icon(icons.UNDO, 9.0, 7.0, 14.0, again)
+        text_at(30.0, 14.0, "Retake", tokens.FS, paint.BOLD, again)
+        touch_area("Retake") { clicked() callback { voiceover.retake(ed) } }
+    }
+    label = "Record"
+    if v.phase == Phase.Recording { label = "Pause" }
+    if v.phase == Phase.Paused { label = "Resume" }
+    element(_ctx, x + 94.0, 0.0, 52.0, 52.0) {
+        fill = tokens.FIELD
+        if hovering(label) { fill = tokens.FIELD_HOVER }
+        circle(26.0, 26.0, 26.0, fill)
+        if v.phase == Phase.Recording { wash(18.0, 17.0, 5.0, 18.0, 1.5, tokens.FG, 1.0)  wash(29.0, 17.0, 5.0, 18.0, 1.5, tokens.FG, 1.0) } else {
+            dot = tokens.DANGER
+            if !v.ear.open || counting { dot = tokens.FIELD_ACTIVE }
+            circle(26.0, 26.0, 10.0, dot)
+        }
+        touch_area(label) {
+            clicked() callback {
+                if v.phase == Phase.Recording { voiceover.pause(ed) } else if v.phase == Phase.Paused { voiceover.resume(ed) } else { voiceover.record(ed) }
+            }
+        }
+    }
+    done = "Stop"
+    if counting { done = "Cancel" }
+    ends = tokens.DIM
+    if v.phase != Phase.Ready { ends = tokens.FG }
+    element(_ctx, x + 158.0, 12.0, 82.0, 28.0) {
+        if hovering("${done} take") && v.phase != Phase.Ready { wash(0.0, 0.0, 82.0, 28.0, tokens.R_SM, tokens.FIELD_HOVER, 1.0) }
+        icon(icons.STOP, 9.0, 7.0, 14.0, ends)
+        text_at(30.0, 14.0, done, tokens.FS, paint.BOLD, ends)
+        touch_area("${done} take") { clicked() callback { if v.phase != Phase.Ready { voiceover.stop(ed) } } }
+    }
+}
+
+_choices(_ctx: ptr, ed: *Editor) {
+    v = ed.voice
+    w = width_of(_ctx)
+    text_at(_ctx, 0.0, 13.0, "Count in 3 seconds", tokens.FS, paint.REGULAR, tokens.MUTED)
+    switch_(_ctx, w - 30.0, 4.0, v.manners.count_in, "Count in") callback { if v.phase == Phase.Ready { voiceover.set_count_in(ed, !v.manners.count_in) } }
+    text_at(_ctx, 0.0, 39.0, "Mute timeline while recording", tokens.FS, paint.REGULAR, tokens.MUTED)
+    switch_(_ctx, w - 30.0, 30.0, v.manners.mute, "Mute timeline") callback { voiceover.set_mute(ed, !v.manners.mute) }
+}
+
+// What is to be read: from a third of the way down, and up as the take goes on.
+_script(_ctx: ptr, ed: *Editor, w: float, h: float) {
+    v = ed.voice
+    wash(_ctx, 0.0, 0.0, w, h, tokens.R_SM, tokens.WELL, 1.0)
+    if !voice.is_taking(v) { touch_area(_ctx, "Script") { clicked() callback { voiceover.write_script(ed) } } }
+    said = v.script
+    ink = tokens.FG
+    if said == "" { said = "Press to type or paste what you will read. It scrolls while you record."  ink = tokens.DIM }
+    lines = scene.lines_of(_ctx, said, SCRIPT, w - 20.0)
+    y = 18.0
+    if voice.is_taking(v) && v.script != "" {
+        up = voiceover.clock(ed) * SPEEDS[v.manners.pace]
+        if up > lines.len * LINE { up = lines.len * LINE }
+        y = h / 3.0 - up
+    }
+    for line in lines {
+        if y > -LINE && y < h + LINE { text_at(_ctx, 10.0, y, line, SCRIPT, paint.REGULAR, ink) }
+        y = y + LINE
+    }
+}

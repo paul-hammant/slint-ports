@@ -7,8 +7,9 @@ import std.list
 import std.os
 import std.spec
 import std.string
+import soundkit.wav
 import testing.surfaces
-import testing.surfaces (press, press_double, press_right, drag, turn, has, shows, wait_shows, count_like, text_inside)
+import testing.surfaces (ffmpeg, press, press_double, press_right, drag, turn, has, shows, wait_shows, count_like, text_inside)
 import uidriver
 
 // Two seconds of that with a tone, made by ffmpeg.
@@ -199,6 +200,34 @@ main() {
             spec.assert_true(press("Timeline") && has("Key Opacity"), "how it looks, as before")
             press_double(nest)
             spec.assert_true(clip_like("Clip card.mp4") != "", "and there it is")
+        }
+        spec.it("records a voiceover in time with the film, on the disk and on the timeline") callback {
+            // Only where window.sh gave it a microphone that hears what it plays.
+            if os.getenv("PULSE_SERVER") == null { print("      (no PulseAudio: skipped)\n")  return }
+            spec.assert_true(ffmpeg(["-f", "lavfi", "-i", "color=c=navy:s=320x180:r=30:d=3", "-f", "lavfi", "-i", "aevalsrc='if(between(t,1,1.3),0.5*sin(2*PI*880*t),0)':s=48000:d=3", "-shortest", "-pix_fmt", "yuv420p", "${out}/beep.mp4"]), "a film that beeps once")
+            press("New timeline")
+            uidriver.answer_prompt("open", "${out}/beep.mp4")
+            press("Import")
+            spec.assert_true(wait_shows("beep.mp4", 50), "in the bin")
+            press_double("File beep.mp4")
+            sleep(500)
+            press("Record voiceover")
+            spec.assert_true(has("Microphone") && press("Count in") && press("Mute timeline"), "the pane")
+            sleep(1500)
+            press("Record")
+            spec.assert_true(wait_shows("Recording", 30), "under way")
+            sleep(2000)
+            press("Stop recording")
+            spec.assert_true(clip_like("Clip Voiceover 1.wav") != "", "a clip of it")
+            slipped = shows("Voiceover added, but the film's sound ran dry while it was recorded: it may be") || !wait_shows("Voiceover added to the timeline", 20)
+            press("Close voiceover")
+            s, err = wav.read("${os.getenv("XDG_DATA_HOME")}/concat-aether/Unsaved voiceovers/Voiceover 1.wav")
+            spec.assert_ok(err, "a file of it")
+            first = -1
+            for (i = 0; i < s.frames && first < 0; i++) { if s.samples[i] > 0.1 { first = i } }
+            // On a machine with too much to do the film's sound may run dry, which is said.
+            if slipped { spec.assert_true(first > 0, "it is there") } else { spec.assert_true(first > 48000 - 1920 && first < 48000 + 1920, "within a picture of where it was heard: ${first / 48}") }
+            println("      (the beep is at ${first / 48} ms of the take; slipped: ${slipped})")
         }
         spec.it("exports a film that reads back, and saves the project") callback {
             press("New timeline")

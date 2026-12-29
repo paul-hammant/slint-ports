@@ -1,0 +1,205 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// listener.ae: a microphone that is open: how loud it is, and which of its frames go on a
+// tape. A take is one tape however often it is paused. Each stretch of it goes at a frame of
+// the tape, and begins at a frame of the microphone's, which may be known only a moment
+// after it was heard: until then what comes in is kept.
+
+exports ( Listener, new_listener, listen, shut, hear, begin, roll, look, line_up, rest, is_waiting, is_clipping, now_at, seconds, meter )
+
+import soundkit.microphone (Input)
+import std.math
+
+const BLOCK: int = 2048
+const STRETCH: int = 12              // looks, for them to say anything
+const CLIP: float = 0.999            // what a converter could not hold
+
+struct Listener {
+    mic: Input
+    open: bool
+    rate: int
+    gain: float
+    level: float         // the loudest just now, as the meter has it, and the mean
+    rms: float
+    clipped: long        // the last frame that was too loud, -1 for none
+    sounded: bool        // it has given something other than silence
+    read: long           // frames of it so far, those that nobody read in time as well
+    lost: long
+    // The take
+    put: fn              // |xs: float[], n: int| { }, on the tape
+    on: bool
+    known: bool          // where in the microphone's frames this stretch of it begins
+    first: long
+    looks: int           // how often it was looked for, and what those came to
+    looked: float
+    slip: long           // the furthest that the two have come apart since, in frames
+    at: long             // and where on the tape
+    kept: float[]        // what has come since it was asked for
+    kept_from: long
+    written: long
+}
+
+_nobody() -> Input {
+    return Input { channels: 0, read: |_i: float[], _n: int| { return 0 }, taken_at: |_t: long| { long z = 0  return z }, lost: || { long z = 0  return z }, close: || { return } }
+}
+
+new_listener(rate: int) -> *Listener {
+    v = heap.new(Listener)
+    v.mic = _nobody()
+    v.rate = rate
+    v.gain = 1.0
+    v.clipped = -1
+    v.put = |_xs: float[], _n: int| { return }
+    return v
+}
+
+listen(v: *Listener, mic: @keep Input) {
+    shut(v)
+    v.mic = mic
+    v.open = true
+}
+
+shut(v: *Listener) {
+    if v.open { f = v.mic.close  call(f) }
+    v.mic = _nobody()
+    v.open = false
+    v.on = false
+    v.level = 0.0
+    v.rms = 0.0
+    v.clipped = -1
+    v.sounded = false
+    v.read = 0
+    v.lost = 0
+}
+
+// Sixty decibels along the meter, so that a voice fills most of it and not its first tenth.
+meter(v: float) -> float {
+    if v <= 0.001 { return 0.0 }
+    return math.min_float(1.0 + 20.0 * math.log(v) / 2.302585093 / 60.0, 1.0)
+}
+
+// All that has come since the last time. True if any has.
+hear(v: *Listener) -> bool {
+    if !v.open { return false }
+    ch = v.mic.channels
+    read = v.mic.read
+    float[] mono = []
+    top = 0.0
+    sum = 0.0
+    while ch > 0 {
+        xs = make([]float, BLOCK * ch)
+        int n = call(read, xs, BLOCK)
+        for (i = 0; i < n; i++) {
+            s = 0.0
+            for (k = 0; k < ch; k++) { s = s + xs[i * ch + k] }
+            s = s / ch * v.gain
+            if s != 0.0 { v.sounded = true }
+            loud = math.abs_float(s)
+            if loud >= CLIP { v.clipped = v.read + mono.len  if s > 0.0 { s = 1.0 } else { s = -1.0 } }
+            if loud > top { top = loud }
+            sum = sum + s * s
+            mono.push(s)
+        }
+        if n < BLOCK { break }
+    }
+    heard = mono.len
+    // What there was no room for came after what there was, and is a silence as long.
+    f = v.mic.lost
+    long lost = call(f)
+    for (long i = v.lost; i < lost; i++) { mono.push(0.0) }
+    v.lost = lost
+    // Up at once, down gently.
+    v.level = math.max_float(meter(top), v.level * 0.85)
+    if heard > 0 { v.rms = meter(math.sqrt(sum / heard)) }
+    if v.on { for x in mono { v.kept.push(x) } }
+    v.read = v.read + mono.len
+    if v.on && v.known { _write(v) }
+    return heard > 0
+}
+
+is_clipping(v: *Listener) -> bool { return v.clipped >= 0 && v.read - v.clipped < v.rate * 2 }
+
+// How many frames it had heard at that moment.
+now_at(v: *Listener, ns: long) -> long { f = v.mic.taken_at  long n = call(f, ns)  return n }
+
+// A tape to write on from its start.
+begin(v: *Listener, put: @keep fn) { v.put = put  v.written = 0  v.on = false  v.slip = 0 }
+
+// From here on it is wanted, to go at that frame of the tape.
+roll(v: *Listener, at: long) {
+    float[] none_ = []
+    v.kept = none_
+    v.kept_from = v.read
+    v.at = at
+    v.on = true
+    v.known = false
+    v.looks = 0
+    v.looked = 0.0
+}
+is_waiting(v: *Listener) -> bool { return v.on && !v.known }
+
+// That frame of the microphone's goes there, as near as one look at two clocks can say: each
+// moves on by as much as its device takes at a time, so that one look may be out by most of a
+// picture, and many are not.
+// Once that is settled it is looked at still: when either runs dry for a moment, what was the
+// same frame no longer is.
+look(v: *Listener, frame: long) {
+    if !v.on { return }
+    v.looks = v.looks + 1
+    v.looked = v.looked + frame
+    if !v.known || v.looks < STRETCH { return }
+    long by = math.abs_float(v.looked / v.looks - v.first) as long
+    if by > v.slip { v.slip = by }
+    v.looks = 0
+    v.looked = 0.0
+}
+
+// So it is as all of those have it, or the first there was when there were none; and goes on
+// the tape.
+line_up(v: *Listener) {
+    if !is_waiting(v) { return }
+    v.first = v.kept_from
+    if v.looks > 0 { v.first = math.floor(v.looked / v.looks + 0.5) as long }
+    v.known = true
+    v.looks = 0
+    v.looked = 0.0
+    _write(v)
+}
+
+// No more of it for now.
+rest(v: *Listener) {
+    if !v.on { return }
+    hear(v)
+    line_up(v)
+    v.on = false
+}
+
+// The frames kept, each in its place: a gap before them is silence, and what would go where
+// there is something already is dropped.
+_write(v: *Listener) {
+    float[] out = []
+    for (i = 0; i < v.kept.len; i++) {
+        long f = v.kept_from + i
+        if f < v.first { continue }
+        long to = v.at + f - v.first
+        while v.written + out.len < to { out.push(0.0) }
+        if v.written + out.len == to { out.push(v.kept[i]) }
+    }
+    v.kept_from = v.kept_from + v.kept.len
+    float[] none_ = []
+    v.kept = none_
+    if out.len == 0 { return }
+    put = v.put
+    n = out.len
+    call(put, out, n)
+    v.written = v.written + n
+}
+
+// How long it is, with what is kept.
+seconds(v: *Listener) -> float {
+    long n = v.written
+    if is_waiting(v) { n = n + v.kept.len }
+    return n / (v.rate * 1.0)
+}

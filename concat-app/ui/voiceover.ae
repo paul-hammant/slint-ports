@@ -1,0 +1,346 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// voiceover.ae: words recorded over the film, and laid on the timeline where they were
+// spoken. The film rolls from the playhead, silent unless asked otherwise, and the take and
+// the film are one run: whatever would move the one without the other moves both, or neither.
+// A take is one clip, with its pauses cut out, as the film paused with them.
+//
+// The original lays a take by when it told the film to start and when the microphone first
+// answered. Here the sound card and the microphone each say which frame was heard at a
+// moment, so that a take begins at the very frame that the film did.
+
+exports ( attach, toggle, close, record, pause, resume, stop, retake, retry, step, choose_microphone, set_count_in, set_mute, set_gain, set_pace, write_script, can_retake, count, clock )
+
+import core.edits
+import core.model
+import core.model (Project, Media)
+import engine.listener
+import engine.voice
+import engine.voice (Voiceover, Phase, Heard, Reeled)
+import soundkit.microphone (Device)
+import soundkit.transport
+import std.path
+import std.string
+import ui.editor
+import ui.editor (Editor, Verb, Found)
+
+const SLIP_MS: int = 40              // more than a picture, and it can be seen
+const COUNT_MS: long = 3000
+const SILENT_MS: long = 4000         // for so long, and it is being kept from us
+const GONE_MS: long = 2000           // and so long with nothing at all, and it is not there
+const LOOK_MS: long = 500            // the clocks are compared for so long
+
+// What a take has to say to the rest of the app.
+attach(ed: *Editor) { ed.minder = |verb: Verb| { return _mind(ed, verb) } }
+
+// True when that is seen to here, or is not to be.
+_mind(ed: *Editor, verb: Verb) -> bool {
+    v = ed.voice
+    if verb == Verb.Opened { _find_lost(ed)  return false }
+    if verb == Verb.Leave { close(ed)  v.last = 0  v.lane = 0  return false }
+    if v.phase == Phase.Ready {
+        if verb == Verb.Pane && v.open { close(ed) }
+        return false
+    }
+    if verb == Verb.Stop { stop(ed)  return false }
+    if verb == Verb.Play {
+        if v.phase == Phase.Recording { pause(ed) } else if v.phase == Phase.Paused { resume(ed) } else { stop(ed) }
+        return true
+    }
+    if v.phase == Phase.Counting { return false }
+    // Once is enough: a drag along the ruler asks dozens of times.
+    if !v.told { v.told = true  editor.say(ed, "The playhead stays with the take. Stop the take to move it.") }
+    return true
+}
+
+// ── The microphone ─────────────────────────────────────────────────────────
+
+// The tray's button: the pane, or the end of the take.
+toggle(ed: *Editor) {
+    v = ed.voice
+    if v.phase != Phase.Ready { stop(ed)  return }
+    if v.open { close(ed)  return }
+    v.open = true
+    retry(ed)
+}
+
+// The one that was used last, and the computer's own choice when it is not there.
+retry(ed: *Editor) {
+    v = ed.voice
+    listener.shut(v.ear)
+    v.trouble = ""
+    f = ed.host.inputs
+    Device[] found = call(f)
+    v.device = 0
+    id = ""
+    for (i = 0; i < found.len; i++) { if v.manners.microphone != "" && found[i].name == v.manners.microphone { v.device = i  id = found[i].id } }
+    v.devices = found
+    g = ed.host.microphone
+    Heard h = call(g, id)
+    if h.error != "" { v.trouble = "Couldn't record: ${h.error}" } else {
+        listener.listen(v.ear, h.input)
+        v.opened = editor.now(ed)
+        v.came = v.opened
+        v.said = false
+    }
+    editor.changed(ed)
+}
+
+choose_microphone(ed: *Editor, i: int) {
+    v = ed.voice
+    if v.phase != Phase.Ready || i < 0 || i >= v.devices.len { return }
+    v.manners.microphone = v.devices[i].name
+    _keep(ed)
+    retry(ed)
+}
+
+// A take that is under way is kept.
+close(ed: *Editor) {
+    v = ed.voice
+    if !v.open { return }
+    if v.phase != Phase.Ready { stop(ed) }
+    listener.shut(v.ear)
+    v.open = false
+    v.trouble = ""
+    v.last = 0
+    editor.changed(ed)
+}
+
+_keep(ed: *Editor) { f = ed.host.keep_setting  call(f, "voiceover", voice.text_of(ed.voice.manners))  editor.changed(ed) }
+set_count_in(ed: *Editor, on: bool) { ed.voice.manners.count_in = on  _keep(ed) }
+set_mute(ed: *Editor, on: bool) { ed.voice.manners.mute = on  if voice.is_taking(ed.voice) { ed.hushed = on }  _keep(ed) }
+set_pace(ed: *Editor, i: int) { ed.voice.manners.pace = i  _keep(ed) }
+set_gain(ed: *Editor, decibels: float) {
+    d = decibels
+    if d < voice.LEAST_GAIN { d = voice.LEAST_GAIN }
+    if d > voice.MOST_GAIN { d = voice.MOST_GAIN }
+    ed.voice.manners.gain = d
+    ed.voice.ear.gain = voice.gain_of(d)
+    _keep(ed)
+}
+write_script(ed: *Editor) { editor.ask_lines(ed, "What you will read. It scrolls while you record.", ed.voice.script) callback |s: string| { ed.voice.script = string.copy(s)  editor.changed(ed) } }
+
+// ── A take ─────────────────────────────────────────────────────────────────
+
+record(ed: *Editor) {
+    v = ed.voice
+    if v.phase != Phase.Ready || !v.ear.open { return }
+    if !v.manners.count_in { _begin(ed)  return }
+    v.phase = Phase.Counting
+    v.until = editor.now(ed) + COUNT_MS
+    editor.changed(ed)
+}
+
+// Seconds of the count-in that are left.
+count(ed: *Editor) -> int {
+    long left = ed.voice.until - editor.now(ed)
+    if left <= 0 { return 1 }
+    return ((left + 999) / 1000) as int
+}
+clock(ed: *Editor) -> float { return listener.seconds(ed.voice.ear) }
+
+_begin(ed: *Editor) {
+    v = ed.voice
+    v.phase = Phase.Ready
+    f = ed.host.reel
+    Reeled r = call(f, ed.path)
+    if r.error != "" { v.trouble = "Couldn't record: ${r.error}"  editor.changed(ed)  return }
+    v.reel = r
+    v.trouble = ""
+    v.told = false
+    v.timeline = editor.project(ed).showing
+    if editor.is_playing(ed) { transport.stop(ed.at) }
+    editor.on_frame(ed)
+    v.start = transport.position(ed.at)
+    listener.hear(v.ear)
+    listener.begin(v.ear, r.put)
+    _roll(ed, 0)
+}
+
+// The film from where it is, and the take from there with it, at that frame of the tape. At
+// the film's end there is nothing to roll, and only the take goes on.
+_roll(ed: *Editor, at: long) {
+    v = ed.voice
+    v.phase = Phase.Recording
+    v.pressed = editor.now(ed)
+    v.held = transport.position(ed.at)
+    ed.hushed = v.manners.mute
+    listener.hear(v.ear)
+    listener.roll(v.ear, at)
+    if v.held * editor.FRAME < editor.length(ed) { transport.play(ed.at) } else { listener.line_up(v.ear) }
+    editor.changed(ed)
+}
+
+_halt(ed: *Editor) {
+    if editor.is_playing(ed) { transport.stop(ed.at) }
+    ed.hushed = false
+}
+
+pause(ed: *Editor) {
+    v = ed.voice
+    if v.phase != Phase.Recording { return }
+    listener.rest(v.ear)
+    _halt(ed)
+    v.phase = Phase.Paused
+    editor.changed(ed)
+}
+
+resume(ed: *Editor) {
+    v = ed.voice
+    if v.phase != Phase.Paused { return }
+    long at = transport.position(ed.at)
+    // Once the film is over the take is longer than what is left of it.
+    if at * editor.FRAME < editor.length(ed) { at = at - v.start } else { at = v.ear.written }
+    _roll(ed, at)
+}
+
+// The end of its tape: its file, "" when there is none.
+_end(ed: *Editor) -> string {
+    v = ed.voice
+    taking = voice.is_taking(v)
+    v.phase = Phase.Ready
+    if !taking { return "" }
+    listener.rest(v.ear)
+    _halt(ed)
+    editor.on_frame(ed)
+    f = v.reel.end
+    string why = call(f)
+    if why == "" && v.ear.written == 0 { why = "nothing came of the microphone" }
+    if v.ear.written == 0 { _drop(ed, v.reel.path) }
+    if why != "" { editor.say(ed, "Couldn't record: ${why}") }
+    if v.ear.written == 0 { return "" }
+    return v.reel.path
+}
+_drop(ed: *Editor, file: string) { f = ed.host.drop  call(f, file) }
+
+stop(ed: *Editor) {
+    v = ed.voice
+    file = _end(ed)
+    if file != "" { _land(ed, file) }
+    editor.changed(ed)
+}
+
+// Into the bin and on the timeline, as one step: on the lane of the one before if it is free.
+_land(ed: *Editor, file: string) {
+    v = ed.voice
+    f = ed.host.probe
+    Found got = call(f, file)
+    if got.error != "" { editor.say(ed, "Couldn't record: ${got.error}")  return }
+    media = 0
+    clip = 0
+    lane = 0
+    ok = editor.run(ed, "Voiceover", |p: *Project| {
+        shown = p.showing
+        if model.timeline_index(p, v.timeline) >= 0 { p.showing = v.timeline }
+        media = edits.add_media(p, got.media)
+        from = 0
+        lanes = p.timelines[model.current(p)].lanes
+        for (i = 0; i < lanes.len; i++) { if lanes[i].id == v.lane && !lanes[i].locked && !model.overlaps(lanes[i], v.start * editor.FRAME, got.media.length, -1) { from = i } }
+        clip = edits.place_media(p, media, from, v.start * editor.FRAME)
+        i, _j = model.find_clip(p, clip)
+        if i >= 0 { lane = p.timelines[model.current(p)].lanes[i].id }
+        p.showing = shown
+        if clip == 0 { return "it could not be placed" }
+        return ""
+    })
+    if !ok { return }
+    v.lane = lane
+    v.last = media
+    v.last_start = v.start
+    editor.select_only(ed, clip)
+    ms = (v.ear.slip / (editor.RATE / 1000)) as int
+    if ms <= SLIP_MS { editor.say(ed, "Voiceover added to the timeline") } else {
+        editor.say(ed, "Voiceover added, but the film's sound ran dry while it was recorded: it may be ${ms} ms out from there on.")
+    }
+}
+
+can_retake(ed: *Editor) -> bool {
+    v = ed.voice
+    if voice.is_taking(v) { return true }
+    return v.phase == Phase.Ready && v.ear.open && v.last > 0 && model.media_index(editor.project(ed), v.last) >= 0
+}
+
+// The one under way is thrown away, with its file; one that has landed is taken out again,
+// which undo puts back, so that its file stays. Then again from where it began.
+retake(ed: *Editor) {
+    if !can_retake(ed) { return }
+    v = ed.voice
+    long from = v.last_start
+    if voice.is_taking(v) {
+        from = v.start
+        v.phase = Phase.Ready
+        listener.rest(v.ear)
+        _halt(ed)
+        f = v.reel.end
+        string _w = call(f)
+        _drop(ed, v.reel.path)
+    } else {
+        media = v.last
+        editor.run(ed, "Retake voiceover", |p: *Project| { return edits.remove_media(p, media) })
+        v.last = 0
+    }
+    editor.seek(ed, from * editor.FRAME)
+    record(ed)
+}
+
+// ── As time goes on ────────────────────────────────────────────────────────
+
+// Called from the window's timer. True when there is something new for the pane to show.
+step(ed: *Editor) -> bool {
+    v = ed.voice
+    if !v.open { return false }
+    long t = editor.now(ed)
+    if v.phase == Phase.Counting && t >= v.until { _begin(ed) }
+    if !v.ear.open { return false }
+    if listener.hear(v.ear) { v.came = t }
+    if v.phase == Phase.Recording { _line_up(ed, t) }
+    if t - v.came > GONE_MS {
+        stop(ed)
+        listener.shut(v.ear)
+        v.trouble = "The microphone has stopped."
+        editor.changed(ed)
+        return true
+    }
+    if !v.said && !v.ear.sounded && t - v.opened > SILENT_MS {
+        v.said = true
+        editor.say(ed, "Only silence is reaching this. If the system is keeping the microphone from it, allow it in the system's settings.")
+    }
+    return true
+}
+
+// Which of the microphone's frames was heard with the film's first.
+_line_up(ed: *Editor, t: long) {
+    v = ed.voice
+    long ns = t * 1000000
+    at, ok = transport.heard(ed.at, ns)
+    if ok && editor.is_playing(ed) { listener.look(v.ear, listener.now_at(v.ear, ns) - (at - v.held)) }
+    if !listener.is_waiting(v.ear) { return }
+    if !editor.is_playing(ed) || t - v.pressed >= LOOK_MS { listener.line_up(v.ear) }
+}
+
+// ── Takes that were lost ───────────────────────────────────────────────────
+
+// Those that a project was closed without, by a crash or by not saving it, are put in its
+// bin. Where they were to go went with it.
+_find_lost(ed: *Editor) {
+    f = ed.host.lost
+    string[] files = call(f, ed.path)
+    Media[] found = []
+    probe = ed.host.probe
+    for file in files {
+        had = false
+        for m in editor.project(ed).media { if path.basename(m.path) == path.basename(file) { had = true } }
+        if had { continue }
+        Found got = call(probe, file)
+        if got.error == "" && got.media.length > 0 { found.push(got.media) }
+    }
+    if found.len == 0 { return }
+    before = ed.notice
+    editor.run(ed, "Voiceovers put back", |p: *Project| { for m in found { edits.add_media(p, m) }  return "" })
+    said = "A voiceover still recording when this project last closed is back in Media."
+    if found.len > 1 { said = "${found.len} voiceovers still recording when this project last closed are back in Media." }
+    if before != "" { said = "${before} ${said}" }
+    editor.say(ed, said)
+}

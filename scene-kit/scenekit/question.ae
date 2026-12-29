@@ -4,11 +4,11 @@
 // The app asks and is told the answer; what is asked is plain state, so a test
 // answers it with no window. `show_asked` puts it in one.
 
-exports ( Question, new_question, ask, confirm, choose, pick, unsaved, answer, cancel, is_asking, show_asked, watch_typing )
+exports ( Question, new_question, ask, ask_lines, confirm, choose, pick, unsaved, answer, cancel, is_asking, show_asked, watch_typing )
 
 import std.string
 import ui
-import ui (textfield, hstack, vstack, spacer, btn, margin, width, bg_color, corner_radius, text, text_color, font_bold)
+import ui (textfield, textarea, hstack, vstack, spacer, btn, margin, width, bg_color, corner_radius, text, text_color, font_bold)
 
 struct Question {
     title: string        // "" while nothing is asked
@@ -16,6 +16,7 @@ struct Question {
     done: fn             // |text: string| { }
     buttons: string[]    // of a choice: what they say, the first of them to do nothing; none for a text
     chosen: fn           // |i: int| { }
+    lines: bool          // of a text: more than one line of it
     typing: bool         // a native field has the keys
     shown: int           // the overlay it is in, 0 while there is none
 }
@@ -33,10 +34,13 @@ new_question() -> *Question {
 
 ask(q: *Question, title: string, text: string, done: @keep fn) {
     _no_buttons(q)
+    q.lines = false
     q.title = title
     q.text = text
     q.done = done
 }
+// The same of a text of any length, where Enter begins another line.
+ask_lines(q: *Question, title: string, text: string, done: @keep fn) { ask(q, title, text, done)  q.lines = true }
 
 _no_buttons(q: *Question) { string[] none_ = []  q.buttons = none_ }
 
@@ -124,17 +128,27 @@ show_asked(q: *Question, answered: @keep fn, cancelled: @keep fn, picked: @keep 
         return
     }
     typed = q.text
+    wide = 300
+    if q.lines { wide = 460 }
     card = ui.root_vstack(0) {
-        width(300)
+        width(wide)
         bg_color(0.13, 0.133, 0.153, 1.0)
         corner_radius(8.0)
         vstack(10) {
             margin(16, 16, 16, 16)
             text(q.title) { text_color(1.0, 1.0, 1.0)  font_bold() }
-            field = textfield("") callback |s: string| { typed = s }
-            ui.set_text(field, q.text)
-            watch_typing(q, field)
-            ui.on_submit(field) callback |s: string| { call(answered, s) }
+            if q.lines {
+                box = textarea("") callback |s: string| { typed = string.copy(s) }
+                ui.textarea_wrap(box, true)
+                ui.textarea_set_text(box, q.text)
+                ui.style_height(box, 220)
+                watch_typing(q, box)
+            } else {
+                field = textfield("") callback |s: string| { typed = s }
+                ui.set_text(field, q.text)
+                watch_typing(q, field)
+                ui.on_submit(field) callback |s: string| { call(answered, s) }
+            }
             hstack(8) {
                 spacer()
                 btn("Cancel") callback { call(cancelled) }

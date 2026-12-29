@@ -10,6 +10,7 @@
 // Host.
 
 exports (
+    Verb, minded, settle, on_frame, ask_lines, FRAME,
     Editor, Host, Found, Page, new_editor, watch, changed, moved, now, say, notice_off,
     run, drag_run, begin_drag, end_drag, undo, redo, timeline, project, length, rate_text,
     select, select_only, select_none, is_selected, one_selected, forget_gone,
@@ -57,6 +58,8 @@ import engine.sample
 import engine.thumbs
 import engine.thumbs (Thumbs)
 import scenekit.menu
+import engine.voice
+import engine.voice (Voiceover)
 import scenekit.menu (Menu, MenuItem)
 import scenekit.paint
 import scenekit.question
@@ -93,8 +96,20 @@ struct Host {
     keep_shake: fn       // |path, text| { }
     apart: fn(@keep fn, @keep fn) -> bool    // |work: || -> ptr, done: |ptr| { }|, on a thread of its own
     treat: fn            // |chain: string, s: Sound| -> Done, by FFmpeg's filters
+    inputs: fn           // || -> Device[], the microphones, the computer's own choice first
+    microphone: fn       // |id: string| -> Heard
+    reel: fn             // |project: string| -> Reeled, a new file beside that one for a take
+    drop: fn             // |path| { }, a take that is not wanted
+    lost: fn             // |project: string| -> string[], takes made since it was saved
+    setting: fn          // |name| -> string, as it was kept, "" for nothing
+    keep_setting: fn     // |name, text| { }
     encoder: Encoder
 }
+
+// What the rest of the app is about to do, for a take that is under way to have its say in:
+// play or pause, move the playhead, stop for good, close the project, open the keyframes; and
+// that a project has been opened.
+enum Verb { Play, Seek, Stop, Leave, Pane, Opened }
 
 enum Page { Media, Text, Shapes, Effects, Filters, Layers, Transitions, Sounds }
 
@@ -180,6 +195,9 @@ struct Editor {
     export_size: int     // 0 the timeline's, then heights
     export_mbps: float
     job: *Job
+    voice: *Voiceover    // words recorded over the film
+    minder: fn           // |verb: Verb| -> bool, true when it has been seen to
+    hushed: bool         // nothing is heard, while they are
     treater: *Treater    // the clips that have effects on their sound
     steadier: *Steadier  // what is known of the shake of the files that are held steady
     following: *Following    // a mask that is being made to go with something
@@ -198,6 +216,10 @@ new_editor(p: @keep *Project, host: @keep Host, fonts: @keep Fonts, out: @keep O
     string[] files = call(kept)
     for f in files { looks.add(ed.looks, f, null) }
     read_effects(ed, false)
+    remembered = host.setting
+    string manners = call(remembered, "voiceover")
+    ed.voice = voice.new_voiceover(RATE, voice.manners_of(manners))
+    ed.minder = |_v: Verb| { return false }
     ed.path = ""
     ed.notice = ""
     ed.export_path = ""
@@ -229,6 +251,7 @@ new_editor(p: @keep *Project, host: @keep Host, fonts: @keep Fonts, out: @keep O
         return pic
     }
     ed.at = transport.new_transport(RATE, out) callback |from: long, n: int, l: float[], r: float[]| {
+        if ed.hushed { return }
         d = ed.doc.project
         sound.mix(d, d.timelines[model.current(d)], from, n, RATE, l, r, |c: Clip| { return treated.source_of(ed.treater, d, ed.looks, c, |m: int| { return _sound(ed, m) }) }, |c: Clip| { return treated.sound_of(ed.treater, d, ed.looks, c) })
     }
@@ -341,9 +364,16 @@ _put_head(ed: *Editor, t: long) {
     transport.locate(ed.at, model.to_frame(timeline(ed), to) / FRAME)
 }
 
-seek(ed: *Editor, t: long) { _put_head(ed, t)  moved(ed) }
+minded(ed: *Editor, verb: Verb) -> bool { f = ed.minder  bool seen = call(f, verb)  return seen }
+// A take that is under way is landed, so that what is asked next is asked of all there is.
+settle(ed: *Editor) { minded(ed, Verb.Stop) }
+// The playhead where a picture begins.
+on_frame(ed: *Editor) { _put_head(ed, playhead(ed)) }
+
+seek(ed: *Editor, t: long) { if minded(ed, Verb.Seek) { return }  _put_head(ed, t)  moved(ed) }
 
 toggle_play(ed: *Editor) {
+    if minded(ed, Verb.Play) { return }
     if ed.at.playing { transport.stop(ed.at)  _put_head(ed, playhead(ed))  changed(ed)  return }
     if length(ed) <= 0 { return }
     if playhead(ed) >= length(ed) - model.frame_len(timeline(ed)) { _put_head(ed, 0) }
@@ -988,7 +1018,7 @@ add_lane(ed: *Editor, bottom: bool) {
 remove_lane(ed: *Editor, lane: int) { run(ed, "Delete track", |p: *Project| { return edits.remove_lane(p, lane) }) }
 move_lane(ed: *Editor, lane: int, by: int) { run(ed, "Move track", |p: *Project| { return edits.move_lane(p, lane, lane + by) }) }
 
-_stop(ed: *Editor) { if ed.at.playing { transport.stop(ed.at) } }
+_stop(ed: *Editor) { settle(ed)  if ed.at.playing { transport.stop(ed.at) } }
 
 new_timeline(ed: *Editor) { _stop(ed)  if run(ed, "New timeline", |p: *Project| { return edits.add_timeline(p) }) { select_none(ed)  to_start(ed) } }
 // That timeline in the one that shows, at the playhead; and the clips chosen in one of their own.
@@ -1048,6 +1078,7 @@ set_ground(ed: *Editor, hex: int) { run(ed, "Background", |p: *Project| { p.time
 
 open_menu(ed: *Editor, items: @keep MenuItem[], x: float, y: float, pick: @keep fn) { menu.show(ed.menu, items, x, y, pick)  changed(ed) }
 close_menu(ed: *Editor) { menu.put_away(ed.menu)  changed(ed) }
+ask_lines(ed: *Editor, what: string, text: string, done: @keep fn) { question.ask_lines(ed.asking, what, text, done)  changed(ed) }
 ask(ed: *Editor, what: string, text: string, done: @keep fn) { question.ask(ed.asking, what, text, done)  changed(ed) }
 
 // `done` is |hex: int|, told only of a colour.
@@ -1088,6 +1119,7 @@ is_dirty(ed: *Editor) -> bool { return document.is_dirty(ed.doc) }
 // Another project in place of this one.
 adopt(ed: *Editor, p: @keep *Project, file: string) {
     _stop(ed)
+    minded(ed, Verb.Leave)
     ed.doc = document.new_document(p)
     ed.path = file
     ed.notice = ""
@@ -1111,12 +1143,13 @@ new_project(ed: *Editor) {
 
 // `go`, || { }, now, or once what is not saved has been, or been given up; or never.
 before_leaving(ed: *Editor, go: @keep fn) {
+    settle(ed)
     if !ed.started || !is_dirty(ed) { call(go)  return }
     question.unsaved(ed.asking, || { save_project(ed)  return !is_dirty(ed) }, go)
     changed(ed)
 }
 // Back to the start screen.
-leave(ed: *Editor) { before_leaving(ed, || { _stop(ed)  ed.started = false  changed(ed) }) }
+leave(ed: *Editor) { before_leaving(ed, || { _stop(ed)  minded(ed, Verb.Leave)  ed.started = false  changed(ed) }) }
 
 open_project(ed: *Editor) { before_leaving(ed, || { _choose_project(ed) }) }
 _choose_project(ed: *Editor) {
@@ -1137,6 +1170,7 @@ open_named(ed: *Editor, file: string) {
     away = _missing_luts(ed, p)
     if away != "" && lost == "" { say(ed, "Not here, and not drawn until imported on the Adjust page: ${away}") }
     if lost != "" { say(ed, "This port does not know, and would not save: ${lost}") }
+    minded(ed, Verb.Opened)
 }
 
 _remember(ed: *Editor, file: string) { f = ed.host.remember  call(f, file) }
