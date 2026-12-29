@@ -26,15 +26,17 @@ main() { own.push(K { v: 1 })  println("${m.f(3)} ${own.len}") }
 `ae run main.ae --lib .` says `Type mismatch in assignment to 'own': expected array, got int`, at
 the module's line. Here the variable is called something else, in `concat-app/tests/test_picture.ae`.
 
-## A parameter called `map` is not found by a closure
+## A closure does not capture a variable that has a built-in's name
 
-A closure that calls a function it was given under that name does not compile. Under any other
-name it does.
+A parameter or a local called `sleep`, `free`, `exit` or `atoi` is C's function of that name to a
+closure that uses it, and its value is wrong. One called `map`, `filter`, `each`, `append`,
+`clock_ns` or `println` does not compile. Without a closure they are variables like any other.
 
 ```aether
-twice(map: fn) -> float { again = |f: float| { float s = call(map, f)  return s }  float v = call(again, 2.0)  return v }
-main() { println("${twice(|x: float| { return x * 2.0 })}") }
+f(sleep: int) -> int { g = |k: int| { return k + sleep }  int v = call(g, 2)  return v }
+main() { println("${f(3)}") }
 ```
 
-`ae run` gets as far as the C compiler, which says `'map' undeclared (first use in this function)`.
-Here it is called `place`, in `concat-app/engine/stretch.ae`.
+`ae run` prints a number such as 1141959058, and not 5, after a warning from the C compiler. With
+`map` in the place of `sleep` that says `'map' undeclared (first use in this function)`. Here what
+was to be `map` is called `place`, in `concat-app/engine/stretch.ae`.
