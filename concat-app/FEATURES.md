@@ -35,6 +35,10 @@ Back to [the README](README.md).
 - All 25 of the original's effects on sound, by FFmpeg's own filters as the original has them: each
   comes to the very chain the original says it does. A clip's are worked out once, out of the
   way, and it sounds as it did until then. A setting is one thing for all of the clip.
+- Treatments: loudness brought to a broadcast level, noise taken out and a voice lifted, each a switch
+  on a clip's Audio page with its settings under it, or on all the clips that are chosen.
+- Level meters beside the lanes, on a scale of decibels, with the loudest of the last moment and a
+  light for a sound that was too loud. They show what is heard, not what was made ahead of it.
 - Sound layers: effects on the sum of all that is heard while one runs, by a strength and fades.
 - Voiceovers: words recorded over the film as it plays, from a microphone of your choosing with its
   level and its gain, counted in or not, with the film silent or not, and a script that scrolls.
@@ -68,7 +72,8 @@ Back to [the README](README.md).
 ## Not ported
 
 Cutting people out by a model; effects a project carries with it, and those from the original's Hub; captions, speech, voices, transcripts and every
-AI feature; stickers and templates; the audio page and loudness;
+AI feature; stickers and templates; beats and pauses found in a sound, and
+a choice of the sound tracks of a file that has several;
 HDR; the GPU renderer; movable panels, themes, languages and accounts.
 
 Pictures are composed on the CPU and decoded on the window's thread: 1080p previews

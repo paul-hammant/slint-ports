@@ -25,6 +25,7 @@ import ui.editor
 import ui.editor (Editor)
 import ui.icons
 import ui.keying
+import ui.level_meters (level_meters, METERS_W)
 import ui.tokens
 import ui.voiceover
 import ui.widgets (icon, icon_button, diamond)
@@ -34,15 +35,18 @@ const TRAY_H: float = 40.0
 const BAR: float = 17.0              // a clip's name
 
 timeline_pane(_ctx: ptr, ed: @keep *Editor) {
-    w = width_of(_ctx)
+    whole = width_of(_ctx)
     h = height_of(_ctx)
     top = TABS_H + TRAY_H + editor.RULER_H
+    w = whole
+    if ed.meters { w = whole - METERS_W }
     ed.lanes_w = w - editor.HEAD_W
     ed.lanes_h = h - top
     tl = editor.timeline(ed)
-    wash(_ctx, 0.0, 0.0, w, h, tokens.R_LG, tokens.PANEL, 1.0)
-    _tabs(_ctx, ed, w)
-    element(_ctx, 0.0, TABS_H, w, TRAY_H) { _tray(ed, w) }
+    wash(_ctx, 0.0, 0.0, whole, h, tokens.R_LG, tokens.PANEL, 1.0)
+    _tabs(_ctx, ed, whole)
+    element(_ctx, 0.0, TABS_H, whole, TRAY_H) { _tray(ed, whole) }
+    if ed.meters { clipped(_ctx, w, top - editor.RULER_H, METERS_W, h - top + editor.RULER_H) callback |root: ptr| { level_meters(root, ed.levels, h - top + editor.RULER_H, editor.RULER_H, || { editor.clear_clipped(ed) }) } }
     tint(_ctx, 0.0, top, w, h - top, tokens.LANE, 1.0)
     clipped(_ctx, 0.0, top, editor.HEAD_W, h - top) callback |root: ptr| { _headers(root, ed, tl) }
     clipped(_ctx, editor.HEAD_W, top - editor.RULER_H, w - editor.HEAD_W, h - top + editor.RULER_H) callback |root: ptr| { _lanes(root, ed, tl) }
@@ -108,6 +112,9 @@ _tray(_ctx: ptr, ed: *Editor, w: float) {
     does = "Record voiceover"
     if ed.voice.phase != Phase.Ready { mic = icons.STOP  does = "Stop recording" }
     icon_button(_ctx, 408.0, 7.0, 26.0, 26.0, mic, 15.0, ed.voice.open, true, does) callback { voiceover.toggle(ed) }
+    shows_ = "Show the level meters"
+    if ed.meters { shows_ = "Hide the level meters" }
+    icon_button(_ctx, w - 130.0, 7.0, 26.0, 26.0, icons.METERS, 15.0, ed.meters, true, shows_) callback { editor.show_meters(ed, !ed.meters) }
     icon_button(_ctx, w - 98.0, 7.0, 26.0, 26.0, icons.FIT, 15.0, false, true, "Zoom to fit") callback { editor.fit(ed) }
     icon_button(_ctx, w - 66.0, 7.0, 26.0, 26.0, icons.MINUS, 14.0, false, true, "Zoom out") callback { editor.zoom_by(ed, 1.0 / 1.4) }
     icon_button(_ctx, w - 34.0, 7.0, 26.0, 26.0, icons.PLUS, 14.0, false, true, "Zoom in") callback { editor.zoom_by(ed, 1.4) }

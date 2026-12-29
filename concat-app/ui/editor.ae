@@ -10,6 +10,7 @@
 // Host.
 
 exports (
+    treat, show_meters, clear_clipped, step_meters,
     Verb, minded, settle, on_frame, ask_lines, FRAME,
     Editor, Host, Found, Page, new_editor, watch, changed, moved, now, say, notice_off,
     run, drag_run, begin_drag, end_drag, undo, redo, timeline, project, length, rate_text,
@@ -58,6 +59,8 @@ import engine.sample
 import engine.thumbs
 import engine.thumbs (Thumbs)
 import scenekit.menu
+import engine.levels
+import engine.levels (Levels)
 import engine.voice
 import engine.voice (Voiceover)
 import scenekit.menu (Menu, MenuItem)
@@ -198,6 +201,9 @@ struct Editor {
     voice: *Voiceover    // words recorded over the film
     minder: fn           // |verb: Verb| -> bool, true when it has been seen to
     hushed: bool         // nothing is heard, while they are
+    levels: *Levels      // how loud it is as it is heard
+    meters: bool         // shown
+    levels_at: long      // milliseconds, when they were last looked at
     treater: *Treater    // the clips that have effects on their sound
     steadier: *Steadier  // what is known of the shake of the files that are held steady
     following: *Following    // a mask that is being made to go with something
@@ -219,6 +225,9 @@ new_editor(p: @keep *Project, host: @keep Host, fonts: @keep Fonts, out: @keep O
     remembered = host.setting
     string manners = call(remembered, "voiceover")
     ed.voice = voice.new_voiceover(RATE, voice.manners_of(manners))
+    ed.levels = levels.new_levels()
+    string put_away = call(remembered, "meters")
+    ed.meters = put_away != "hidden"
     ed.minder = |_v: Verb| { return false }
     ed.path = ""
     ed.notice = ""
@@ -254,6 +263,7 @@ new_editor(p: @keep *Project, host: @keep Host, fonts: @keep Fonts, out: @keep O
         if ed.hushed { return }
         d = ed.doc.project
         sound.mix(d, d.timelines[model.current(d)], from, n, RATE, l, r, |c: Clip| { return treated.source_of(ed.treater, d, ed.looks, c, |m: int| { return _sound(ed, m) }) }, |c: Clip| { return treated.sound_of(ed.treater, d, ed.looks, c) })
+        if ed.meters { levels.note(ed.levels, from, n, l, r) }
     }
     return ed
 }
@@ -368,6 +378,27 @@ minded(ed: *Editor, verb: Verb) -> bool { f = ed.minder  bool seen = call(f, ver
 // A take that is under way is landed, so that what is asked next is asked of all there is.
 settle(ed: *Editor) { minded(ed, Verb.Stop) }
 // The playhead where a picture begins.
+// The meters, that much further on. True while there is anything for them to show.
+step_meters(ed: *Editor) -> bool {
+    long t = now(ed)
+    secs = (t - ed.levels_at) / 1000.0
+    ed.levels_at = t
+    if !ed.meters { levels.forget(ed.levels)  return false }
+    if !is_playing(ed) { levels.forget(ed.levels)  if levels.still(ed.levels) { return false } }
+    levels.tick(ed.levels, transport.position(ed.at), secs)
+    return true
+}
+show_meters(ed: *Editor, on: bool) {
+    ed.meters = on
+    ed.levels = levels.new_levels()
+    f = ed.host.keep_setting
+    said = "shown"
+    if !on { said = "hidden" }
+    call(f, "meters", said)
+    changed(ed)
+}
+clear_clipped(ed: *Editor) { ed.levels.clipped = false  changed(ed) }
+
 on_frame(ed: *Editor) { _put_head(ed, playhead(ed)) }
 
 seek(ed: *Editor, t: long) { if minded(ed, Verb.Seek) { return }  _put_head(ed, t)  moved(ed) }
@@ -757,6 +788,9 @@ cut_for(ed: *Editor) -> (Clip, bool) {
     }
     return best, far >= 0
 }
+
+// For every clip that is chosen and has sound to have it, or none.
+treat(ed: *Editor, name: string, package: string, on: bool) { run(ed, name, |p: *Project| { return edits.treat(p, ed.selected, package, on) }) }
 
 add_effect(ed: *Editor, id: int, package: string) { run(ed, "Add effect", |p: *Project| { return edits.add_effect(p, id, package) }) }
 

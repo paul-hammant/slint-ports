@@ -6,7 +6,7 @@
 // its own settings. The inspector, the file and the compositor read these; what each
 // does to a picture is in assets/effects, by engine/looks.ae.
 
-exports ( join, forget, shelves, INTENSITY, count, find, package_of, name_of, group_of, note_of, sort_of, is_filter, is_transition, is_effect, is_sound, on_sound, param_count, param_at, new_effect, made, is_lut, value_of, with_value, value_text, choices_of, ADJUST, PANEL, panel_of, id_on
+exports ( join, forget, shelves, INTENSITY, count, find, package_of, name_of, group_of, note_of, sort_of, is_filter, is_transition, is_effect, is_sound, on_sound, is_treatment, TREATMENTS, param_count, param_at, new_effect, made, is_lut, value_of, with_value, value_text, choices_of, ADJUST, PANEL, panel_of, id_on
 )
 
 import core.effect_table
@@ -57,6 +57,10 @@ note_of(d: int) -> string { return _def(d).note }
 sort_of(d: int) -> Sort { return _def(d).sort }
 is_filter(d: int) -> bool { return _def(d).sort == Sort.Filter }
 is_transition(d: int) -> bool { return _def(d).sort == Sort.Transition }
+// What most recordings of a voice want: each a switch on a clip's own page of sound, and so on
+// no shelf. A layer over all that is heard has no such page, and lists them with the others.
+const TREATMENTS[] = ["concat.loudness", "concat.denoise", "concat.enhance-voice"]
+is_treatment(package: string) -> bool { for t in TREATMENTS { if t == package { return true } }  return false }
 is_sound(d: int) -> bool { return _def(d).sort == Sort.Sound }
 is_effect(d: int) -> bool { return _def(d).sort == Sort.Effect }
 
@@ -72,7 +76,7 @@ shelves(kind: Sort) -> (string[], int[]) {
     counts.push(0)
     for (n = 0; n < count(); n++) {
         i = (n + effect_table.DEFS.len) % count()
-        if sort_of(i) != kind { continue }
+        if sort_of(i) != kind || is_treatment(package_of(i)) { continue }
         counts[0] = counts[0] + 1
         string shelf = group_of(i)
         at = -1

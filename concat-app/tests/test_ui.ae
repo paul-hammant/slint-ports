@@ -702,7 +702,7 @@ main() {
             near(ed.px, 56.0, 0.01, "closer")
             near(editor.x_of(ed, editor.playhead(ed)), was, 0.5, "the playhead where it was")
             press(s, "Zoom to fit")
-            near(ed.px, 94.0, 0.1, "ten seconds across it all")
+            near(ed.px, 88.0, 0.1, "ten seconds across it all")
         }
         spec.it("takes the clip's menu, with only what applies") callback {
             ed = with_clip(world())
@@ -1588,6 +1588,83 @@ main() {
             spec.assert_false(q.timelines[0].lanes[0].clips[0].keep_pitch, "and reads it")
             editor.undo(ed)
             spec.assert_true(string.contains(project_file.to_text(editor.project(ed)), "keep_pitch") == 0, "nothing is said of what is as usual")
+        }
+    }
+    spec.describe(fw, "treatments") {
+        spec.it("are switches on a clip's sound, with their settings under them, and on no shelf") callback {
+            w = world()
+            ed = with_clip(w)
+            s = side_of(ed)
+            press(s, "Audio")
+            press(s, "Normalize loudness")
+            c, _o = editor.one_selected(ed)
+            spec.assert_true(c.effects.len == 1 && c.effects[0].package == "concat.loudness" && has_touch(s, "Target"), "on")
+            spec.assert_false(has_touch(s, "Remove Normalize Loudness"), "and not among the effects as well")
+            press(s, "Add sound effect")
+            m = menu_of(ed)
+            spec.assert_true(has_touch(m, "Menu Echo") && !has_touch(m, "Menu Enhance Voice"), "nor offered there")
+            press(m, "Menu Echo")
+            press(s, "Reduce noise")
+            press(s, "Normalize loudness")
+            c, _o = editor.one_selected(ed)
+            spec.assert_true(c.effects.len == 2 && c.effects[0].package == "concat.echo" && c.effects[1].package == "concat.denoise", "off, with the rest as it was")
+            b = bin_of(ed)
+            press(b, "Audio page")
+            spec.assert_true(!has_touch(b, "Clean") && !has_touch(b, "Add Enhance Voice") && has_touch(b, "Add Echo"), "")
+            editor.select_none(ed)
+            press(b, "Space")
+            press(b, "Add Hall")
+            press(s, "Add sound effect")
+            press(m, "Menu Normalize Loudness")
+            spec.assert_true(has_touch(s, "Remove Normalize Loudness"), "but a layer has it with its others")
+        }
+        spec.it("are given to several clips at once, or taken from them all, in one step") callback {
+            w = world()
+            ed = with_clip(w)
+            first, _o = editor.one_selected(ed)
+            editor.treat(ed, "Reduce noise", "concat.denoise", true)
+            editor.add_to_timeline(ed, editor.project(ed).media[0].id)
+            editor.add_title(ed, "Hello", |c: Clip| { return c })
+            int[] all = []
+            for l in editor.timeline(ed).lanes { for c in l.clips { all.push(c.id) } }
+            ed.selected = all
+            s = side_of(ed)
+            p = editor.project(ed)
+            spec.assert_true(ed.selected.len == 3 && edits.treatable(p, ed.selected).len == 2 && shows(s, "3 clips chosen"), "two of three have sound")
+            spec.assert_eq(edits.treated_by(p, ed.selected, "concat.denoise"), 1, "and one has it")
+            press(s, "Reduce noise")
+            spec.assert_eq(edits.treated_by(editor.project(ed), ed.selected, "concat.denoise"), 2, "both")
+            j, k = model.find_clip(editor.project(ed), first.id)
+            spec.assert_eq(clips(ed, j)[k].effects.len, 1, "and not twice")
+            press(s, "Reduce noise")
+            spec.assert_eq(edits.treated_by(editor.project(ed), ed.selected, "concat.denoise"), 0, "neither")
+            editor.undo(ed)
+            spec.assert_eq(edits.treated_by(editor.project(ed), ed.selected, "concat.denoise"), 2, "in one step")
+        }
+    }
+    spec.describe(fw, "the level meters") {
+        spec.it("follow what is heard, light when it is too loud, and can be put away") callback {
+            w = world()
+            ed = with_clip(w)
+            s = timeline_of(ed)
+            wide = ed.lanes_w
+            spec.assert_false(editor.step_meters(ed), "nothing plays")
+            editor.set_volume(ed, clips(ed, 0)[0].id, 2.0)
+            editor.toggle_play(ed)
+            editor.tick(ed)
+            w.held = 0
+            spec.assert_true(editor.step_meters(ed) && ed.levels.left.shown > 0.99 && ed.levels.clipped, "twice a half: ${ed.levels.left.shown}")
+            press(s, "Too loud lights")
+            spec.assert_false(ed.levels.clipped, "seen")
+            editor.toggle_play(ed)
+            w.clock = w.clock + 100
+            spec.assert_true(editor.step_meters(ed) && ed.levels.left.shown < 0.99, "they fall")
+            for (i = 0; i < 60; i++) { w.clock = w.clock + 100  editor.step_meters(ed) }
+            spec.assert_false(editor.step_meters(ed), "and are at rest")
+            press(s, "Hide the level meters")
+            spec.assert_true(ed.lanes_w == wide + 60.0 && !has_touch(s, "Too loud lights") && w.kept_setting == "hidden", "the lanes have their room")
+            press(s, "Show the level meters")
+            spec.assert_true(has_touch(s, "Too loud lights"), "")
         }
     }
     spec.describe(fw, "timelines in timelines") {

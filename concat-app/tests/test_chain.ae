@@ -5,6 +5,7 @@
 // what FFmpeg makes of them, and the mix they are heard in.
 
 import core.chain
+import core.document
 import core.edits
 import core.effect_table (Sort)
 import core.effects
@@ -358,6 +359,22 @@ main() {
             spec.assert_str_eq(project_file.left_out(text), "", "")
             q, _e = project_file.from_text(text)
             spec.assert_str_eq(project_file.to_text(q), text, "")
+        }
+        spec.it("comes to a project that has been dragged on meanwhile, whose older self is gone") callback {
+            p, v = film()
+            edits.set_speed(p, v, 2.0)
+            d = document.new_document(p)
+            k = treated.new_treater(|work: @keep fn, done: @keep fn| { return worker.run(work, done) }, |_c: string, s: Sound| { return Done { sound: s, why: "" } })
+            document.edit(d, "Volume", "a drag", 0, |q: *Project| { return edits.set_speed(q, v, 1.9) })
+            came = 0
+            heard = |_m: int| { return tone(440.0, 48000 * 4) }
+            treated.work(k, d.project, kept, heard, || { came = came + 1 })
+            // The same drag: each frees the project before it, which the work was begun for.
+            for (i = 0; i < 20; i++) { document.edit(d, "Volume", "a drag", i, |q: *Project| { return edits.change_clips(q, [v][..], |c: Clip| { n = c  n.volume = 0.5 + i / 100.0  return n }) }) }
+            for (i = 0; i < 6000 && came == 0; i++) { sleep(1)  worker.drain(0) }
+            spec.assert_eq(came, 1, "come")
+            c = d.project.timelines[0].lanes[0].clips[0]
+            spec.assert_true(!treated.is_waiting(k, d.project, kept, c) && treated.sound_of(k, d.project, kept, c).frames > 90000, "and of use to it as it is now")
         }
         spec.it("is done on a thread, with what was there when that began") callback {
             p, v = film()

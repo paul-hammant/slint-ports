@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// levels.ae: how loud the film is as it is heard, left and right: up at once and down at a
+// steady rate, the loudest of the last moment held, and whether it was ever too loud. The sound
+// is made a little ahead, so what it came to is kept until that is heard.
+
+exports ( Levels, Side, new_levels, note, tick, forget, still, scale, decibels, FLOOR )
+
+import std.math
+
+const FLOOR: float = -60.0           // decibels, a meter's 0; its 1 is none
+const FALL: float = 0.4              // of a meter in a second: 24 decibels
+const HOLD: float = 1.5              // seconds
+const AHEAD: long = 48000            // what is further on than this is from before a jump back
+
+struct Side { shown: float  held: float  held_for: float }
+// The loudest in some frames, up to `end`.
+struct Made { end: long  l: float  r: float }
+struct Levels { left: Side  right: Side  clipped: bool  made: Made[] }
+
+_at_rest() -> Side { return Side { shown: 0.0, held: 0.0, held_for: 0.0 } }
+new_levels() -> *Levels {
+    v = heap.new(Levels)
+    v.left = _at_rest()
+    v.right = _at_rest()
+    return v
+}
+
+// A sample's place on a meter, and what a place on one stands for.
+scale(v: float) -> float {
+    if v <= 0.0 { return 0.0 }
+    return math.max_float(0.0, math.min_float(1.0, 1.0 - 20.0 * math.log(v) / 2.302585093 / FLOOR))
+}
+decibels(at: float) -> float { return FLOOR * (1.0 - at) }
+
+// `n` frames made, from `from`.
+note(v: *Levels, from: long, n: int, l: float[], r: float[]) {
+    a = 0.0
+    b = 0.0
+    for (i = 0; i < n; i++) {
+        x = math.abs_float(l[i])
+        y = math.abs_float(r[i])
+        if x > a { a = x }
+        if y > b { b = y }
+    }
+    v.made.push(Made { end: from + n, l: a, r: b })
+}
+
+// What is made and not heard will not be.
+forget(v: *Levels) { Made[] none_ = []  v.made = none_ }
+
+_tick(s: Side, level: float, secs: float) -> Side {
+    now = scale(level)
+    k = s
+    k.shown = math.max_float(now, math.max_float(s.shown - FALL * secs, 0.0))
+    if now >= s.held { k.held = now  k.held_for = 0.0  return k }
+    k.held_for = s.held_for + secs
+    if k.held_for > HOLD { k.held = math.max_float(s.held - FALL * secs, k.shown) }
+    return k
+}
+
+// So many seconds on, when all up to frame `heard` has been.
+tick(v: *Levels, heard: long, secs: float) {
+    a = 0.0
+    b = 0.0
+    Made[] left = []
+    for m in v.made {
+        if m.end > heard { if m.end < heard + AHEAD { left.push(m) }  continue }
+        if m.l > a { a = m.l }
+        if m.r > b { b = m.r }
+    }
+    v.made = left
+    v.left = _tick(v.left, a, secs)
+    v.right = _tick(v.right, b, secs)
+    if a >= 1.0 || b >= 1.0 { v.clipped = true }
+}
+
+still(v: *Levels) -> bool { return v.left.shown <= 0.0 && v.left.held <= 0.0 && v.right.shown <= 0.0 && v.right.held <= 0.0 }

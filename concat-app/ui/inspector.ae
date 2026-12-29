@@ -34,7 +34,7 @@ import ui.numbers (Number, shown, from_shown, percent, fine)
 import ui.speed_graph (speed_graph)
 import ui.steadying
 import ui.tokens
-import ui.widgets (icon, icon_button, button, choice, switch_, rail, value_box, segments, swatch, key_cluster, unit, near, KEY_W)
+import ui.widgets (icon, icon_button, button, choice, switch_, switch_of, rail, value_box, segments, swatch, key_cluster, unit, near, KEY_W)
 
 const HEAD: float = 44.0
 const ROW: float = 34.0
@@ -48,6 +48,14 @@ inspector(_ctx: ptr, ed: @keep *Editor) {
     if !one {
         said = "Choose a clip to see its settings"
         if ed.selected.len > 1 { said = "${ed.selected.len} clips chosen" }
+        sounded = edits.treatable(editor.project(ed), ed.selected)
+        if ed.selected.len > 1 && sounded.len > 0 {
+            element(_ctx, 0.0, 0.0, w, HEAD) { text_in(said, tokens.FS, paint.BOLD, paint.CENTER, tokens.FG) }
+            tint(_ctx, 0.0, HEAD, w, 1.0, tokens.WHITE, tokens.LINE)
+            Clip[] none_ = []
+            _treatments(column(_ctx, tokens.PAD, HEAD + 4.0, w - 2.0 * tokens.PAD), ed, sounded, none_)
+            return
+        }
         element(_ctx, 0.0, 0.0, w, h) { text_in(said, tokens.FS, paint.REGULAR, paint.CENTER, tokens.DIM) }
         return
     }
@@ -486,6 +494,7 @@ _sound(_ctx: ptr, ed: *Editor, c: Clip) {
         if phase == scene.DRAG_END { editor.end_drag(ed) }
     }, || { keying.set_number(ed, "Level", animate.of_clip("volume"), 1.0) })
     _toggle(_ctx, "Mute", c.muted) callback { editor.change(ed, "Mute", |k: Clip| { n = k  n.muted = !k.muted  return n }) }
+    _treatments(_ctx, ed, [c.id][..], [c][..])
     _section(_ctx, "Fades")
     secs = Number { scale: 1.0, step: 0.02, lo: 0.0, hi: model.seconds(c.len), places: 2, mark: "s" }
     _number(_ctx, ed, "Fade in", model.seconds(c.fade_in), secs) callback |v: float| { editor.set_fade(ed, c.id, false, model.ticks(v)) }
@@ -496,6 +505,25 @@ _sound(_ctx: ptr, ed: *Editor, c: Clip) {
         gap(_ctx, 6.0)
         button(stacked(_ctx, 30.0), 0.0, 0.0, 130.0, 28.0, "Detach audio", icons.WAVEFORM, false, "Detach audio") callback { editor.detach(ed, c.id) }
     } else { _speed(_ctx, ed, c) }
+}
+
+const TREATED[] = ["Normalize loudness", "Reduce noise", "Enhance voice"]
+const TREATED_NOTES[] = ["Brings the clip to a broadcast level without riding the fader.", "Takes the room's hiss and hum out from under the voice.", "Lifts speech out of the mix: a little presence, a little control."]
+
+// What most voices want, a switch to each and its settings under it; over several clips only
+// the switches, as each keeps its own settings. `one` is the clip when there is one.
+_treatments(_ctx: ptr, ed: *Editor, ids: int[], one: Clip[]) {
+    _section(_ctx, "Treatments")
+    if one.len == 0 { _said(_ctx, "These switches act on all ${ids.len} chosen clips that have sound. Each keeps its own settings.") }
+    for (i = 0; i < TREATED.len; i++) {
+        package = effects.TREATMENTS[i]
+        name = TREATED[i]
+        much = edits.treated_by(editor.project(ed), ids, package) / (ids.len * 1.0)
+        r = _row(_ctx, name)
+        switch_of(r, width_of(r) - 30.0, 8.0, much, name) callback { editor.treat(ed, name, package, much < 1.0) }
+        _said(_ctx, TREATED_NOTES[i])
+        for c in one { for e in c.effects { if e.package == package { _settings(_ctx, ed, c, e) } } }
+    }
 }
 
 // What has its effects done to all that is heard.
@@ -521,11 +549,11 @@ _effects(_ctx: ptr, ed: *Editor, c: Clip, heard: bool) {
     if heard { label = "Add sound effect" }
     choice(head, width_of(head) - 86.0, 6.0, 86.0, 28.0, "Add", label) callback |x: float, y: float| {
         MenuItem[] m = []
-        for (i = 0; i < effects.count(); i++) { if (heard && effects.is_sound(i)) || (!heard && effects.is_effect(i)) { m.push(menu.item(i, effects.name_of(i), effects.group_of(i), false)) } }
+        for (i = 0; i < effects.count(); i++) { if (heard && effects.is_sound(i) && (c.content == Content.SoundLayer || !effects.is_treatment(effects.package_of(i)))) || (!heard && effects.is_effect(i)) { m.push(menu.item(i, effects.name_of(i), effects.group_of(i), false)) } }
         editor.open_menu(ed, m, x - 120.0, y) callback |i: int| { editor.add_effect(ed, c.id, effects.package_of(i)) }
     }
     n = 0
-    for (i = 0; i < c.effects.len; i++) { if effects.on_sound(c.effects[i]) == heard { _effect(_ctx, ed, c, c.effects[i])  n = n + 1 } }
+    for (i = 0; i < c.effects.len; i++) { if effects.on_sound(c.effects[i]) == heard && (c.content == Content.SoundLayer || !effects.is_treatment(c.effects[i].package)) { _effect(_ctx, ed, c, c.effects[i])  n = n + 1 } }
     if n == 0 { within(stacked(_ctx, 24.0)) { text_at(0.0, 10.0, "None yet. They run from the top down.", tokens.FS, paint.REGULAR, tokens.DIM) } }
     if !heard { return }
     _said(_ctx, editor.treating_said(ed, c))

@@ -6,7 +6,7 @@
 // project, on the timeline showing, and gives back "" or why it cannot.
 
 exports (
-    place_nest, gather,    hold_effect, hold_effect_new,
+    place_nest, gather, treatable, treated_by, treat,    hold_effect, hold_effect_new,
     add_media, remove_media, place_media, place_title, place_shape, place_layer, remove_clips, move_clips, trim_start, trim_end,
     split_clips, duplicate_clips, set_speed, set_speed_curve, detach_sound, ripple_close, add_lane, remove_lane, move_lane, add_timeline, remove_timeline,
     rename_timeline, add_effect, remove_effect, set_param, add_mask, remove_mask, move_mask, change_mask, reshape_mask, toggle_effect, change_clips, set_cut, STILL_LEN, holds
@@ -437,6 +437,42 @@ add_effect(p: *Project, clip: int, package: string) -> string {
     c = p.timelines[model.current(p)].lanes[i].clips[j]
     if effects.is_sound(def) { if !model.has_sound(p, c) && c.content != Content.SoundLayer { return "there is no sound to put it on" } } else if !model.has_picture(p, c) { return "there is no picture to put it on" }
     p.timelines[model.current(p)].lanes[i].clips[j].effects.push(effects.made(model.mint(p), package))
+    return ""
+}
+
+// Of those clips, the ones with a sound that a treatment can be done to.
+treatable(p: *Project, ids: int[]) -> int[] {
+    int[] out = []
+    for id in ids {
+        i, j = model.find_clip(p, id)
+        if i >= 0 { if model.has_sound(p, p.timelines[model.current(p)].lanes[i].clips[j]) { out.push(id) } }
+    }
+    return out
+}
+_has(c: Clip, package: string) -> bool { for e in c.effects { if e.package == package { return true } }  return false }
+// How many of them have it.
+treated_by(p: *Project, ids: int[], package: string) -> int {
+    n = 0
+    for id in ids {
+        i, j = model.find_clip(p, id)
+        if i >= 0 { if _has(p.timelines[model.current(p)].lanes[i].clips[j], package) { n = n + 1 } }
+    }
+    return n
+}
+// For every one of them to have it, or none. One that is so already is as it was, its settings
+// too, and so is whatever else is on any.
+treat(p: *Project, ids: int[], package: string, on: bool) -> string {
+    if effects.find(package) < 0 { return "no such effect" }
+    t = model.current(p)
+    for id in treatable(p, ids) {
+        i, j = model.find_clip(p, id)
+        c = p.timelines[t].lanes[i].clips[j]
+        if _has(c, package) == on { continue }
+        Effect[] out = []
+        for e in c.effects { if e.package != package { out.push(e) } }
+        if on { out.push(effects.made(model.mint(p), package)) }
+        p.timelines[t].lanes[i].clips[j].effects = out
+    }
     return ""
 }
 

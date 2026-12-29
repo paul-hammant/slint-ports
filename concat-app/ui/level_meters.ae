@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// level_meters.ae: the column at the lanes' right: a bar to each side on a scale of decibels,
+// green, then yellow past -18 and red past -6, and the loudest of the last moment as a line
+// and a number. The lights over the bars are red once the film was too loud, until pressed.
+
+exports ( level_meters, METERS_W )
+
+import engine.levels
+import engine.levels (Levels, Side)
+import scenekit.paint
+import scenekit.scene
+import scenekit.scene (element, tint, wash, text_in, touch_area, clicked)
+import std.math
+import ui.tokens
+
+const METERS_W: float = 60.0
+const BAR: float = 7.0
+const PAIR: float = 16.0
+const MARKS: float = 8.0             // where the numbers begin, the ticks, and the bars
+const TICKS: float = 29.0
+const BARS: float = 35.0
+// Where on a bar each colour is whole, and where it has come from the one before.
+const STOPS[] = [0.0, 0.64, 0.72, 0.86, 0.92, 1.0]
+const HUES[] = [0x34c759, 0x34c759, 0xffd60a, 0xffd60a, 0xff453a, 0xff453a]
+
+// `ruler` is how tall the band over the lanes is; `cleared` || { }, for the lights.
+level_meters(_ctx: ptr, v: *Levels, h: float, ruler: float, cleared: @keep fn) {
+    wash(_ctx, 0.0, 0.0, METERS_W, h, 0.0, tokens.PANEL, 1.0)
+    tint(_ctx, 0.0, 0.0, 1.0, h, tokens.WHITE, tokens.LINE)
+    tint(_ctx, 0.0, ruler - 1.0, METERS_W, 1.0, tokens.WHITE, tokens.LINE)
+    held = math.max_float(v.left.held, v.right.held)
+    said = "–"
+    if held > 0.0 { said = "${math.floor(levels.decibels(held) + 0.5) as int}" }
+    ink = tokens.MUTED
+    light = tokens.WELL
+    if v.clipped { ink = tokens.DANGER  light = tokens.DANGER }
+    element(_ctx, BARS + PAIR / 2.0 - 16.0, 0.0, 32.0, ruler - 1.0) { text_in(said, tokens.FS_SM, paint.REGULAR, paint.CENTER, ink) }
+    // Taller than they look, for a pointer to find.
+    element(_ctx, BARS, ruler + 3.0, PAIR, 11.0) {
+        wash(0.0, 4.0, BAR, 3.0, 1.0, light, 1.0)
+        wash(BAR + 2.0, 4.0, BAR, 3.0, 1.0, light, 1.0)
+        touch_area("Too loud lights") { clicked() callback { call(cleared) } }
+    }
+    top = ruler + 13.0
+    tall = h - 22.0 - top
+    if tall < 20.0 { return }
+    // As many numbers as there is room for.
+    apart = 30
+    if tall >= 70.0 { apart = 12 }
+    for (db = 0; db >= -60; db = db - 6) {
+        named = db % apart == 0 || (tall >= 140.0 && db == -6)
+        if !named && tall < 60.0 { continue }
+        y = math.floor(top + tall * db / levels.FLOOR + 0.5)
+        if named {
+            tint(_ctx, TICKS, y, 4.0, 1.0, tokens.WHITE, tokens.STRONG)
+            element(_ctx, MARKS, y - 6.0, 18.0, 12.0) { text_in("${db}", 9.0, paint.REGULAR, paint.RIGHT, tokens.DIM) }
+        } else { tint(_ctx, TICKS + 2.0, y, 2.0, 1.0, tokens.WHITE, tokens.LINE) }
+    }
+    _bar(_ctx, BARS, top, tall, v.left)
+    _bar(_ctx, BARS + BAR + 2.0, top, tall, v.right)
+    element(_ctx, BARS - 2.0, h - 18.0, BAR + 4.0, 12.0) { text_in("L", 9.0, paint.REGULAR, paint.CENTER, tokens.MUTED) }
+    element(_ctx, BARS + BAR, h - 18.0, BAR + 4.0, 12.0) { text_in("R", 9.0, paint.REGULAR, paint.CENTER, tokens.MUTED) }
+}
+
+_hue(at: float) -> int {
+    i = 0
+    while i + 2 < STOPS.len && STOPS[i + 1] <= at { i = i + 1 }
+    much = (at - STOPS[i]) / (STOPS[i + 1] - STOPS[i])
+    out = 0
+    for (k = 16; k >= 0; k = k - 8) {
+        a = (HUES[i] >> k) & 255
+        b = (HUES[i + 1] >> k) & 255
+        out = out | ((a + (b - a) * much + 0.5) as int << k)
+    }
+    return out
+}
+
+// Its colours are painted the whole way up and faintly, and what is lit of them over that: a
+// colour is the same level however far it is lit.
+const STEP: float = 3.0
+_bar(_ctx: ptr, x: float, top: float, tall: float, s: Side) {
+    wash(_ctx, x, top, BAR, tall, 2.0, tokens.WELL, 1.0)
+    lit = s.shown * tall
+    for (up = 0.0; up < tall; up = up + STEP) {
+        far = math.min_float(STEP, tall - up)
+        hue = _hue((up + far / 2.0) / tall)
+        on = math.max_float(0.0, math.min_float(far, lit - up))
+        if on < far { tint(_ctx, x, top + tall - up - far, BAR, far - on, hue, 0.13) }
+        if on > 0.0 { tint(_ctx, x, top + tall - up - on, BAR, on, hue, 1.0) }
+    }
+    if s.held > 0.0 { tint(_ctx, x, math.max_float(top, math.min_float(top + tall * (1.0 - s.held) - 1.0, top + tall - 2.0)), BAR, 2.0, tokens.FG, 0.9) }
+}

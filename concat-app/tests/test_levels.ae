@@ -1,0 +1,76 @@
+// The level meters: where a sample is on them, how they rise, hold and fall, and that they show
+// what is heard and not what has been made.
+import engine.levels
+import engine.levels (Levels)
+import std.math
+import std.spec
+
+near(a: float, b: float, what: string) { spec.assert_true(math.abs_float(a - b) < 0.0005, "${what}: ${a} is ${b}") }
+// A block of 100 frames from there, as loud as that.
+made(v: *Levels, from: long, l: float, r: float) {
+    a = make([]float, 100)
+    b = make([]float, 100)
+    a[40] = -l
+    b[60] = r
+    levels.note(v, from, 100, a, b)
+}
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "a meter") {
+        spec.it("has full scale at its top and sixty decibels down at its foot") callback {
+            near(levels.scale(1.0), 1.0, "the top")
+            near(levels.scale(0.0), 0.0, "nothing")
+            near(levels.scale(0.5), 1.0 - 6.0206 / 60.0, "six down")
+            near(levels.scale(0.0001), 0.0, "below it")
+            near(levels.scale(2.0), 1.0, "over it")
+            near(levels.decibels(levels.scale(0.5)), -6.0206, "and back")
+        }
+        spec.it("rises at once, falls steadily, and holds its loudest for a while") callback {
+            v = levels.new_levels()
+            made(v, 0, 1.0, 0.0)
+            levels.tick(v, 100, 0.033)
+            near(v.left.shown, 1.0, "up")
+            near(v.right.shown, 0.0, "and the other is as it was")
+            levels.tick(v, 100, 0.5)
+            near(v.left.shown, 1.0 - 12.0 / 60.0, "twelve decibels in half a second")
+            near(v.left.held, 1.0, "held")
+            levels.tick(v, 100, 1.1)
+            spec.assert_true(v.left.held < 1.0 && v.left.held >= v.left.shown, "and then let go")
+            for (i = 0; i < 40; i++) { levels.tick(v, 100, 0.1) }
+            spec.assert_true(levels.still(v), "to nothing")
+        }
+        spec.it("shows a sound when it is heard, and not when it is made") callback {
+            v = levels.new_levels()
+            made(v, 0, 0.1, 0.1)
+            made(v, 100, 0.5, 0.25)
+            levels.tick(v, 100, 0.03)
+            near(v.left.shown, levels.scale(0.1), "the first")
+            levels.tick(v, 199, 0.0)
+            near(v.left.shown, levels.scale(0.1), "nor the next until it is over")
+            levels.tick(v, 200, 0.0)
+            near(v.left.shown, levels.scale(0.5), "then")
+            near(v.right.shown, levels.scale(0.25), "")
+            made(v, 200, 1.0, 1.0)
+            levels.forget(v)
+            levels.tick(v, 400, 0.0)
+            near(v.left.shown, levels.scale(0.5), "never, when it was stopped before")
+            // Made far on, before a jump back to the start.
+            made(v, 480000, 1.0, 1.0)
+            levels.tick(v, 0, 0.0)
+            levels.tick(v, 480200, 0.0)
+            spec.assert_false(v.clipped, "nor then")
+        }
+        spec.it("says that it was too loud until it is told that that is known") callback {
+            v = levels.new_levels()
+            made(v, 0, 0.99, 0.0)
+            levels.tick(v, 100, 0.0)
+            spec.assert_false(v.clipped, "not quite")
+            made(v, 100, 0.0, 1.0)
+            levels.tick(v, 200, 0.0)
+            levels.tick(v, 200, 9.0)
+            spec.assert_true(v.clipped, "by either side, and long after")
+        }
+    }
+    return spec.run_summary(fw)
+}

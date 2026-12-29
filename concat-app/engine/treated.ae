@@ -28,6 +28,7 @@ struct Done { sound: Sound  why: string }
 struct Made { key: string  done: Done }
 
 struct Treater {
+    more: bool           // one has come since they were last looked through
     apart: fn(@keep fn, @keep fn) -> bool                // |work: || -> ptr, done: |ptr| { }| -> bool, on a thread of its own
     treat: fn                // |chain: string, s: Sound| -> Done
     made: Made[]
@@ -152,7 +153,14 @@ trouble(k: *Treater, p: *Project, kept: *Library, c: Clip) -> string {
     return k.made[i].done.why
 }
 
-_keep(k: *Treater, p: *Project, kept: *Library, key: string, d: Done) {
+// Whatever project it was begun for may be gone when it comes: an edit that joins the one
+// before frees what that made. So it is only put with the others here.
+_keep(k: *Treater, key: string, d: Done) { k.made.push(Made { key: key, done: d })  k.more = true }
+
+// Lets go of those that nothing in the project as it is now has a use for.
+_tidy(k: *Treater, p: *Project, kept: *Library) {
+    if !k.more { return }
+    k.more = false
     string[] used = []
     for t in p.timelines { for l in t.lanes { for c in l.clips { one, _chain = _asked(p, t, kept, c)  if one != "" { used.push(one) }  if c.content == Content.Nest { used.push(_nest_key(p, kept, c)) } } } }
     // The last few that no clip has now, and every one that some clip has.
@@ -166,7 +174,6 @@ _keep(k: *Treater, p: *Project, kept: *Library, key: string, d: Done) {
     }
     Made[] back = []
     for (i = out.len - 1; i >= 0; i--) { back.push(out[i]) }
-    back.push(Made { key: key, done: d })
     k.made = back
 }
 
@@ -226,6 +233,7 @@ _did(t: *Task, treat: fn) -> Done {
 // and `after` || { } once it has come.
 work(k: *Treater, p: *Project, kept: *Library, heard: fn, after: @keep fn) {
     if k.busy != "" { return }
+    _tidy(k, p, kept)
     n = _next(k, p, kept, _showing(p))
     if !n.any { return }
     key = n.key
@@ -242,10 +250,10 @@ work(k: *Treater, p: *Project, kept: *Library, heard: fn, after: @keep fn) {
     }, |v: @keep ptr| {
         d = v as *Done
         k.busy = ""
-        _keep(k, p, kept, key, Done { sound: d.sound, why: d.why })
+        _keep(k, key, Done { sound: d.sound, why: d.why })
         call(after)
     })
-    if !gone { k.busy = ""  _keep(k, p, kept, key, Done { sound: _none(), why: "no thread to do it on" }) }
+    if !gone { k.busy = ""  _keep(k, key, Done { sound: _none(), why: "no thread to do it on" }) }
 }
 // The timelines in it first, the deepest before all; then the clips, and then the layers over
 // them: each when all that it is made of is there.
@@ -279,7 +287,7 @@ _next(k: *Treater, p: *Project, kept: *Library, tl: Timeline) -> Next {
 settle(k: *Treater, p: *Project, kept: *Library, heard: fn) {
     while true {
         n = _next(k, p, kept, _showing(p))
-        if !n.any { return }
-        _keep(k, p, kept, n.key, _did(_task(k, p, kept, n, heard), k.treat))
+        if !n.any { _tidy(k, p, kept)  return }
+        _keep(k, n.key, _did(_task(k, p, kept, n, heard), k.treat))
     }
 }
