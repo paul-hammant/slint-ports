@@ -60,11 +60,13 @@ Back to [the README](README.md).
 - Effects, filters and transitions from folders, as the original keeps its own: a manifest and a
   WGSL shader, compiled here and run on the processor. [`EFFECTS.md`](EFFECTS.md) says how to make
   one; the app's own are kept and run the same way.
-- Effects, filters and transitions by the graphics card, through OpenGL 4.1, with the processor for
+- Whole pictures by the graphics card, through OpenGL 4.1: clips laid, turned, masked and mixed over
+  each other, with their effects, filters, LUTs and transitions, and brought back once, when all of
+  it is done. The preview and the export are both made so, with the processor for
   whatever that cannot do and where there is none that will do. The original's shaders are turned
   into OpenGL's language here, a person's own as well, so nothing is made beforehand. The View menu
-  turns it off, as `CONCAET_GPU=off` does; what is under and over an effect, titles and shapes, and
-  the window itself are drawn by the processor. Only Linux, and nobody has tried a real card yet:
+  turns it off, as `CONCAET_GPU=off` does. Titles and shapes are drawn, films read and the
+  window itself painted by the processor. Only Linux, and nobody has tried a real card yet:
   `./card-speed.sh` says what yours does.
 - LUTs from `.cube` files, read as the original reads them, those for ACEScct in log. A copy is
   kept for every project, in `~/.config/concaet/luts`; a project names the look it uses
@@ -80,7 +82,7 @@ Back to [the README](README.md).
 Cutting people out by a model; effects a project carries with it, and those from the original's Hub; captions, speech, voices, transcripts and every
 AI feature; stickers and templates; beats and pauses found in a sound, and
 a choice of the sound tracks of a file that has several;
-HDR; layers put together by the graphics card; movable panels, themes, languages and accounts.
+HDR; movable panels, themes, languages and accounts.
 
 Pictures are composed on the CPU and decoded on the window's thread: 1080p previews
 well at half size, and 4K sources or many layers will drop frames. Importing reads a

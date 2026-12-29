@@ -26,7 +26,7 @@ commits that were ported. Neither author has a part in these ports or endorses t
 | Port | Screenshots | Uses | Tests | Original |
 |---|---|---|---|---|
 | [`daw-app/`](daw-app/README.md), a digital audio workstation | 9 | `scene-kit`; `std.audio`, `contrib.midi`, and an engine of its own | 808 | [Device DAW's window](https://github.com/devicedaw/device/blob/2988be7fbffcc00a51604752149894da3efd2ad3/crates/dstudio-app/ui/app.slint) and [engine](https://github.com/devicedaw/device/tree/2988be7fbffcc00a51604752149894da3efd2ad3/engine/src) |
-| [`concaet-app/`](concaet-app/README.md), Concaet, a video editor | 16 | `scene-kit`; `contrib.avcodec` over FFmpeg, and a compositor of its own | 364 | [Concat's window](https://github.com/jub0t/Concat/blob/06ae7e561e48d07a0c448d37b9db7037ec70e9dd/src/crates/concat/ui/app.slint) and [core](https://github.com/jub0t/Concat/tree/06ae7e561e48d07a0c448d37b9db7037ec70e9dd/src/crates/concat-core/src) |
+| [`concaet-app/`](concaet-app/README.md), Concaet, a video editor | 16 | `scene-kit`; `contrib.avcodec` over FFmpeg, and a compositor of its own | 370 | [Concat's window](https://github.com/jub0t/Concat/blob/06ae7e561e48d07a0c448d37b9db7037ec70e9dd/src/crates/concat/ui/app.slint) and [core](https://github.com/jub0t/Concat/tree/06ae7e561e48d07a0c448d37b9db7037ec70e9dd/src/crates/concat-core/src) |
 
 [![The studio, with its demo song](daw-app/screenshots/song.png)](daw-app/README.md)
 [![The editor, with its demo film](concaet-app/screenshots/editor.png)](concaet-app/README.md)
@@ -92,7 +92,7 @@ aether-ui also has macOS and Windows backends; the apps have only been run on Li
 | [`build.sh`](build.sh) | builds the apps |
 | [`run-tests.sh`](run-tests.sh) | every test |
 | [`screenshots.sh`](screenshots.sh) | makes the pictures again |
-| [`card-speed.sh`](card-speed.sh) | times Concaet's effects by your graphics card and by the processor, and says whether they look the same |
+| [`card-speed.sh`](card-speed.sh) | times Concaet's effects and whole frames by your graphics card and by the processor, and says whether they look the same |
 | [`check-docs.sh`](check-docs.sh) | that the links, numbers and excerpts in these pages are right |
 | [`CHECK.md`](CHECK.md) | how a port is checked, and what that leaves out |
 | [`GAPS.md`](GAPS.md) | what is still in the way in Aether and aether-ui |

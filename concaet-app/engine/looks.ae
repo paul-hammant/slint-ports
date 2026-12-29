@@ -7,7 +7,7 @@
 // first are kept as the original wrote them, in assets/effects, and each is read when it is
 // first wanted, as a table is: a large one is megabytes of text.
 
-exports ( Library, new_library, add, count, package_at, name_at, times_at, find, name_of, add_pack, drop_packs, pack_of, any_pack, round_of, change, cross )
+exports ( Library, new_library, add, count, package_at, name_at, times_at, find, name_of, add_pack, drop_packs, pack_of, any_pack, round_of, change, asked, cross )
 
 import core.cube
 import core.cube (Table)
@@ -113,10 +113,20 @@ change(l: *Library, p: Picture, e: Effect, scale: float, time: float, into: floa
     if !e.on || _is_idle(e) { return }
     // The original's own weighs dozens of pixels for each; three runs of a mean are as smooth.
     if e.package == BLUR { picture.box_blur(p, (effects.value_of(e, "radius") * scale + 0.5) as int)  return }
-    k = any_pack(l, e.package)
-    if k != null { if k.sort != Sort.Sound { packs.treat(k, e, p, scale, time, into) }  return }
-    t = _table_of(l, e.package)
-    if t != null { _through(p, t, effects.value_of(e, effects.INTENSITY) / 100.0) }
+    a = asked(l, e)
+    if a.pack != null { packs.treat(a.pack, e, p, scale, time, into) } else if a.table != null { _through(p, a.table, a.amount) }
+}
+// What an effect is done by: one of the two, or neither when it is `idle`.
+struct Asked { idle: bool  pack: *Pack  table: *Table  amount: float }
+asked(l: *Library, e: Effect) -> Asked {
+    a = Asked { idle: true, pack: null, table: null, amount: 1.0 }
+    if !e.on || _is_idle(e) { return a }
+    a.pack = any_pack(l, e.package)
+    if a.pack != null { a.idle = a.pack.sort == Sort.Sound  if a.idle { a.pack = null }  return a }
+    a.table = _table_of(l, e.package)
+    a.amount = effects.value_of(e, effects.INTENSITY) / 100.0
+    a.idle = a.table == null || a.amount <= 0.0
+    return a
 }
 // One that is there to be set, and has not been: none of a filter, or an Adjust at rest.
 _is_idle(e: Effect) -> bool {

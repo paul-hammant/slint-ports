@@ -1,0 +1,190 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+//
+// plate.ae: a picture that is being put together, in memory or on the graphics card, and all that
+// engine/compose.ae does to one. What it is asked for is the same on either. When there is
+// something that the card will not do, the plate is taken down, it is done by the processor, and
+// from then on the plate is in memory.
+
+exports ( Plate, blank, laid, filled, copied, part, over, blend, change, within, cross, inked, taken, let_go, came_down, was_lost )
+
+import core.effects
+import core.model (Effect, Blend)
+import engine.gpu
+import engine.gpu (Sheet)
+import engine.looks
+import engine.looks (Library)
+import engine.mask
+import engine.mask (Stack)
+import engine.packs
+import engine.picture
+import engine.picture (Picture)
+import engine.placing
+
+struct Plate {
+    w: int
+    h: int
+    up: bool                 // on the card: `s`, and else `p`
+    s: Sheet
+    p: Picture
+}
+
+_nowhere() -> Sheet { return Sheet { id: 0, w: 0, h: 0, deep: 0, bytes: true } }
+_plate(w: int, h: int) -> *Plate {
+    k = heap.new(Plate)
+    k.w = w
+    k.h = h
+    k.s = _nowhere()
+    return k
+}
+_on(s: Sheet) -> *Plate { k = _plate(s.w, s.h)  k.up = true  k.s = s  return k }
+_in(p: Picture) -> *Plate { k = _plate(p.w, p.h)  k.p = p  return k }
+
+// Nothing at all, on the card if `up` and it has pictures as large: which is then entered, and
+// stays so.
+blank(w: int, h: int, up: bool) -> *Plate {
+    if !up || !gpu.fits(w, h) { return _in(picture.new_picture(w, h)) }
+    s = gpu.sheet(w, h, true)
+    gpu.clear(s, 0.0, 0.0, 0.0, 0.0)
+    return _on(s)
+}
+// A picture that is somebody else's, and stays as it is.
+laid(p: Picture, up: bool) -> *Plate {
+    if up && gpu.fits(p.w, p.h) { return _on(gpu.of_bytes(p.w, p.h, p.px as ptr)) }
+    return _in(picture.part(p, 0, 0, p.w, p.h))
+}
+filled(w: int, h: int, hex: int, up: bool) -> *Plate {
+    if up && gpu.fits(w, h) {
+        s = gpu.sheet(w, h, true)
+        gpu.clear(s, ((hex >> 16) & 255) / 255.0, ((hex >> 8) & 255) / 255.0, (hex & 255) / 255.0, 1.0)
+        return _on(s)
+    }
+    p = picture.new_picture(w, h)
+    picture.fill(p, hex)
+    return _in(p)
+}
+part(k: *Plate, x: int, y: int, w: int, h: int) -> *Plate {
+    if !k.up { return _in(picture.part(k.p, x, y, w, h)) }
+    s = gpu.sheet(w, h, true)
+    gpu.copy(k.s, x, y, s)
+    return _on(s)
+}
+copied(k: *Plate) -> *Plate { return part(k, 0, 0, k.w, k.h) }
+
+let_go(k: *Plate) { if k.up { gpu.let_go(k.s) }  heap.free(k) }
+
+// How many have come down from the card: one to a picture when it can do all of it.
+var downs: int = 0
+came_down() -> int { return downs }
+// Whether any was lost on its way, since this was last asked: what became of it is no picture.
+var lost: bool = false
+was_lost() -> bool { was = lost  lost = false  return was }
+_down(k: *Plate) {
+    if !k.up { return }
+    downs = downs + 1
+    p = picture.new_picture(k.w, k.h)
+    if !gpu.bytes_of(k.s, p.px as ptr) { lost = true }
+    gpu.let_go(k.s)
+    k.up = false
+    k.s = _nowhere()
+    k.p = p
+}
+// The picture that has come of it, and no more plate.
+taken(k: *Plate) -> Picture { _down(k)  p = k.p  heap.free(k)  return p }
+
+// `s` in the place of what it has, if that is `ok`.
+_now(k: *Plate, s: Sheet, ok: bool) -> bool { if ok { gpu.let_go(k.s)  k.s = s }  return ok }
+
+// `src` over it: see engine/picture.ae.
+over(k: *Plate, src: *Plate, cx: float, cy: float, w: float, h: float, degrees: float, opacity: float, flip_h: bool, flip_v: bool, cut: Stack, how: Blend) {
+    if w < 0.5 || h < 0.5 || src.w < 1 || src.h < 1 { return }
+    if k.up && src.up {
+        s, ok = placing.over(k.s, src.s, cx, cy, w, h, degrees, opacity, flip_h, flip_v, cut, how)
+        if _now(k, s, ok) { return }
+    }
+    _down(k)
+    _down(src)
+    picture.over(k.p, src.p, cx, cy, w, h, degrees, opacity, flip_h, flip_v, cut, how)
+}
+// One as large as it is, over all of it.
+blend(k: *Plate, src: *Plate, opacity: float, how: Blend) {
+    if k.up && src.up {
+        s, ok = placing.over(k.s, src.s, k.w / 2.0, k.h / 2.0, k.w * 1.0, k.h * 1.0, 0.0, opacity, false, false, mask.whole(), how)
+        if _now(k, s, ok) { return }
+    }
+    _down(k)
+    _down(src)
+    picture.blend_all(k.p, src.p, opacity, how)
+}
+
+// An effect on it: see looks.change.
+change(kept: *Library, k: *Plate, e: Effect, scale: float, time: float, into: float) {
+    if k.up {
+        a = looks.asked(kept, e)
+        if a.idle { return }
+        s = _nowhere()
+        ok = false
+        if a.pack != null { q, good = packs.treat_sheet(a.pack, e, k.s, scale, time, into)  s = q  ok = good } else if a.table != null { q, good = placing.through(k.s, a.table, a.amount)  s = q  ok = good }
+        if _now(k, s, ok) { return }
+        _down(k)
+    }
+    looks.change(kept, k.p, e, scale, time, into)
+}
+
+// `was` again wherever the masks do not cover it.
+within(k: *Plate, was: *Plate, where: Stack, flip_h: bool, flip_v: bool) {
+    if k.up && was.up {
+        s, ok = placing.within(k.s, was.s, where, flip_h, flip_v)
+        if _now(k, s, ok) { return }
+    }
+    _down(k)
+    _down(was)
+    picture.within(k.p, was.p, where, flip_h, flip_v)
+}
+
+// From one to another by a transition: see looks.cross. Both are let go of.
+cross(kept: *Library, e: Effect, one: *Plate, two: *Plate, scale: float, progress: float, time: float) -> *Plate {
+    if one.up && two.up {
+        p = looks.any_pack(kept, e.package)
+        if p == null { if progress < 0.5 { let_go(two)  return one }  let_go(one)  return two }
+        s, ok = packs.across_sheet(p, e, one.s, two.s, scale, progress, time)
+        if ok { let_go(one)  let_go(two)  return _on(s) }
+    }
+    _down(one)
+    _down(two)
+    out = _in(looks.cross(kept, e, one.p, two.p, scale, progress, time))
+    let_go(one)
+    let_go(two)
+    return out
+}
+
+// What the processor draws, |on: Picture| { }, over it: words and shapes.
+inked(k: *Plate, draw: fn) {
+    if !k.up { call(draw, k.p)  return }
+    p = picture.new_picture(k.w, k.h)
+    call(draw, p)
+    // No more of it is sent up than there is ink on.
+    top = 0
+    while top < p.h { if _inky(p, 0, top, p.w, 1) { break }  top = top + 1 }
+    if top == p.h { return }
+    low = p.h
+    while !_inky(p, 0, low - 1, p.w, 1) { low = low - 1 }
+    left = 0
+    while !_inky(p, left, top, 1, low - top) { left = left + 1 }
+    right = p.w
+    while !_inky(p, right - 1, top, 1, low - top) { right = right - 1 }
+    w = right - left
+    h = low - top
+    ink = laid(picture.part(p, left, top, w, h), true)
+    over(k, ink, left + w / 2.0, top + h / 2.0, w * 1.0, h * 1.0, 0.0, 1.0, false, false, mask.whole(), Blend.Normal)
+    let_go(ink)
+}
+// Whether anything is drawn in that part of it.
+_inky(p: Picture, x: int, y: int, w: int, h: int) -> bool {
+    px = p.px
+    for (r = y; r < y + h; r++) {
+        i = (r * p.w + x) * 4 + 3
+        for (k = 0; k < w; k++) { if px[i] as int != 0 { return true }  i = i + 4 }
+    }
+    return false
+}

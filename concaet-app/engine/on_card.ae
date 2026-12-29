@@ -5,7 +5,7 @@
 // picture's bytes. Each shader is made the first time that it is wanted, and one that the card
 // will not have is said to be so once: engine/packs.ae then does without the card.
 
-exports ( Wanted, Step, Source, Numbers, taken_from, draw )
+exports ( Wanted, Step, Source, Numbers, Laid, taken_from, draw, draw_sheets )
 
 import engine.glsl
 import engine.glsl (Written)
@@ -82,24 +82,22 @@ _unlit(k: int, from: Sheet, name: string, to: Sheet) -> bool {
     return gpu.spread_over(ends[k], to)
 }
 
-// Every step in turn, and the last into `to`, as the sources are. `table` is of colours, `side`
-// of them each way, and `numbers` |block: string| -> Numbers. False when the card would not, and
-// then `to` is as it was.
-draw(steps: Step[], sources: Source[], table: ptr, side: int, numbers: fn, bytes: bool, to: ptr) -> bool {
+// Whether the card will have them all, and there is one: it is then entered.
+_may(steps: Step[]) -> bool {
     if !gpu.enter() { return false }
     ok = _ends()
     for q in steps { if ok && !_ready(q.by) { ok = false } }
-    if !ok { gpu.leave()  return false }
+    if !ok { gpu.leave() }
+    return ok
+}
+
+// Every step in turn over what is `given`, in light. `table` is of colours, `side` of them each
+// way, and `numbers` |block: string| -> Numbers. What the last comes to; the rest are let go of,
+// and that too when it did not go well.
+_steps(steps: Step[], given: Named[], table: ptr, side: int, numbers: fn) -> (Sheet, bool) {
     Named[] known = []
-    for p in sources {
-        if bytes {
-            raw = gpu.of_bytes(p.w, p.h, p.px)
-            lit = gpu.sheet(p.w, p.h, false)
-            if !_unlit(0, raw, "levels", lit) { ok = false }
-            gpu.let_go(raw)
-            known.push(Named { name: p.name, s: lit, wide: p.wide, tall: p.tall })
-        } else { known.push(Named { name: p.name, s: gpu.of_floats(p.w, p.h, p.px), wide: p.wide, tall: p.tall }) }
-    }
+    for n in given { known.push(n) }
+    ok = true
     uses = false
     for q in steps { for n in q.by.how.pics { if n == "lut_texture" { uses = true } } }
     if uses { known.push(Named { name: "lut_texture", s: gpu.of_table(side, table), wide: side, tall: side }) }
@@ -120,15 +118,52 @@ draw(steps: Step[], sources: Source[], table: ptr, side: int, numbers: fn, bytes
         ok = gpu.spread_over(q.by.shader, on)
         known.push(Named { name: q.name, s: on, wide: q.wide, tall: q.tall })
     }
+    last = known[known.len - 1].s
+    for (i = 0; i < known.len; i++) { if i < known.len - 1 || !ok { gpu.let_go(known[i].s) } }
+    return last, ok
+}
+_lit(s: Sheet) -> Sheet { lit = gpu.sheet(s.w, s.h, false)  _ok = _unlit(0, s, "levels", lit)  return lit }
+
+// The last step into `to`, as the sources are: bytes or numbers. False when the card would not,
+// and then `to` is as it was.
+draw(steps: Step[], sources: Source[], table: ptr, side: int, numbers: fn, bytes: bool, to: ptr) -> bool {
+    if !_may(steps) { return false }
+    Named[] given = []
+    for p in sources {
+        if bytes {
+            raw = gpu.of_bytes(p.w, p.h, p.px)
+            given.push(Named { name: p.name, s: _lit(raw), wide: p.wide, tall: p.tall })
+            gpu.let_go(raw)
+        } else { given.push(Named { name: p.name, s: gpu.of_floats(p.w, p.h, p.px), wide: p.wide, tall: p.tall }) }
+    }
+    last, ok = _steps(steps, given, table, side, numbers)
     if ok {
-        last = known[known.len - 1].s
         if bytes {
             seen = gpu.sheet(last.w, last.h, true)
             ok = _unlit(1, last, "light", seen) && gpu.bytes_of(seen, to)
             gpu.let_go(seen)
         } else { ok = gpu.floats_of(last, to) }
+        gpu.let_go(last)
     }
-    for n in known { gpu.let_go(n.s) }
     gpu.leave()
     return ok
+}
+
+// The same from sheets of bytes that are on the card already, which stay, to another there.
+struct Laid { name: string  s: Sheet  wide: int  tall: int }
+draw_sheets(steps: Step[], sources: Laid[], table: ptr, side: int, numbers: fn) -> (Sheet, bool) {
+    none_ = Sheet { id: 0, w: 0, h: 0, deep: 0, bytes: true }
+    if !_may(steps) { return none_, false }
+    Named[] given = []
+    for p in sources { given.push(Named { name: p.name, s: _lit(p.s), wide: p.wide, tall: p.tall }) }
+    last, ok = _steps(steps, given, table, side, numbers)
+    seen = none_
+    if ok {
+        seen = gpu.sheet(last.w, last.h, true)
+        ok = _unlit(1, last, "light", seen)
+        gpu.let_go(last)
+        if !ok { gpu.let_go(seen) }
+    }
+    gpu.leave()
+    return seen, ok
 }

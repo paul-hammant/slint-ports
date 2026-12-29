@@ -24,6 +24,12 @@ unit() {   # unit part file
     local card=off; [ "$name" = concaet-app-test_card ] && card=on
     if (cd "$ROOT/$1" && CONCAET_GPU=$card timeout 120 "$OUT/$name") >"$OUT/$name.log" 2>&1; then
         echo "ok   $name: $(grep passing "$OUT/$name.log" | tr -s ' ')"
+        # And what puts pictures together, by the card as well.
+        case "$name" in concaet-app-test_picture|concaet-app-test_animate|concaet-app-test_luts|concaet-app-test_looks)
+            if (cd "$ROOT/$1" && CONCAET_GPU=on timeout 120 "$OUT/$name") >"$OUT/$name-card.log" 2>&1; then echo "ok   $name, by the card: $(grep passing "$OUT/$name-card.log" | tr -s ' ')"; else
+                echo "FAIL $name, by the card"; grep -E 'FAIL|✗|panic' "$OUT/$name-card.log" | cut -c1-300 | head -30; return 1
+            fi ;;
+        esac
     else
         [ $? = 124 ] && echo "FAIL $name ran out of time" || echo "FAIL $name"
         grep -E 'FAIL|✗|panic' "$OUT/$name.log" | cut -c1-300 | head -30; return 1
@@ -70,7 +76,7 @@ parts=("$@"); [ ${#parts[@]} -gt 0 ] || parts=(scene-kit daw-app concaet-app)
 jobs=(); port=9341
 for part in "${parts[@]}"; do
     for t in "$ROOT/$part"/tests/test_*.ae; do turn unit "$part" "tests/$(basename "$t")" & jobs+=($!); done
-    if [ "$part" = concaet-app ]; then for t in packs steady chain; do turn watched thread "$part" "tests/test_$t.ae" & jobs+=($!); done; turn watched address "$part" tests/test_chain.ae & jobs+=($!); fi
+    if [ "$part" = concaet-app ]; then for t in packs steady chain; do turn watched thread "$part" "tests/test_$t.ae" & jobs+=($!); done; for t in chain picture; do turn watched address "$part" "tests/test_$t.ae" & jobs+=($!); done; fi
     if [ "$part" = daw-app ]; then for t in desk errand; do turn watched thread "$part" "tests/test_$t.ae" & jobs+=($!); done; fi
     port=$((port + 1))
     if [ -f "$ROOT/$part/main.ae" ]; then turn app "$part" $port & jobs+=($!); fi

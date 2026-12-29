@@ -5,7 +5,7 @@
 // It has a context of its own from EGL and needs no window. The toolkit may have one of its own
 // on the same thread: whatever was there is put back after each piece of work.
 
-exports ( Shader, Sheet, is_here, why_not, called, turn_off, turn_on, use, enter, leave, shader, sheet, of_floats, of_bytes, of_table, let_go, begin, picture, numbers, spread_over, floats_of, bytes_of )
+exports ( Shader, Sheet, is_here, why_not, called, turn_off, turn_on, use, enter, leave, shader, sheet, of_floats, of_bytes, of_table, let_go, clear, copy, begin, picture, numbers, spread_over, spread_in, spared, fits, floats_of, bytes_of )
 
 import std.bytes
 import std.os (os_getenv)
@@ -41,6 +41,14 @@ extern glActiveTexture(unit: int)
 extern glTexParameteri(target: int, name: int, v: int)
 extern glTexImage2D(target: int, level: int, inner: int, w: int, h: int, border: int, format: int, kind: int, data: ptr)
 extern glTexImage3D(target: int, level: int, inner: int, w: int, h: int, d: int, border: int, format: int, kind: int, data: ptr)
+extern glTexSubImage2D(target: int, level: int, x: int, y: int, w: int, h: int, format: int, kind: int, data: ptr)
+extern glCopyTexSubImage2D(target: int, level: int, to_x: int, to_y: int, x: int, y: int, w: int, h: int)
+extern glClearColor(r: f32, g: f32, b: f32, a: f32)
+extern glClear(mask: int)
+extern glGetIntegerv(name: int, out: ptr)
+extern glEnable(what: int)
+extern glDisable(what: int)
+extern glScissor(x: int, y: int, w: int, h: int)
 extern glPixelStorei(name: int, v: int)
 extern glReadPixels(x: int, y: int, w: int, h: int, format: int, kind: int, out: ptr)
 extern glGenFramebuffers(n: int, out: ptr)
@@ -96,6 +104,7 @@ struct Card {
     surface: ptr
     context: ptr
     frame: int
+    most: int                // the longest side of a picture; 0 until it is asked
     inside: int              // how many have come in and not gone out
     // What was there before
     was_api: int
@@ -106,7 +115,7 @@ struct Card {
 }
 var card: Card[] = []
 
-_card() -> int { if card.len == 0 { card.push(Card { tried: false, opened: false, any: false, idle: false, here: false, why: "", name: "", display: null, surface: null, context: null, frame: 0, inside: 0, was_api: 0, was_display: null, was_draw: null, was_read: null, was_context: null }) } return 0 }
+_card() -> int { if card.len == 0 { card.push(Card { tried: false, opened: false, any: false, idle: false, here: false, why: "", name: "", display: null, surface: null, context: null, frame: 0, most: 0, inside: 0, was_api: 0, was_display: null, was_draw: null, was_read: null, was_context: null }) } return 0 }
 
 // Whether there is one that can be used: asked for the first time, it is looked for.
 is_here() -> bool {
@@ -227,7 +236,11 @@ shader(text: string) -> (Shader, string) {
 
 // ── Pictures ───────────────────────────────────────────────────────────────
 
+// Where a sheet is worked on: a place that no picture of a shader's is ever in.
+_apart() { glActiveTexture(33984 + 15) }
+
 _texture(target_: int) -> int {
+    _apart()
     int[1] id = [0]
     glGenTextures(1, id[0..] as ptr)
     glBindTexture(target_, id[0])
@@ -240,28 +253,76 @@ _texture(target_: int) -> int {
     glPixelStorei(3333, 1)
     return id[0]
 }
-// One to draw on, of floats or of bytes.
-sheet(w: int, h: int, bytes: bool) -> Sheet {
+
+// Sheets that nothing is on, for the next that is as large: one frame wants what the last did.
+// No more than so many bytes of them.
+const SPARE: long = 268435456
+var spare: Sheet[] = []
+_flat(w: int, h: int, bytes: bool) -> Sheet {
+    _apart()
+    for (i = 0; i < spare.len; i++) {
+        q = spare[i]
+        if q.w != w || q.h != h || q.bytes != bytes { continue }
+        Sheet[] left = []
+        for (k = 0; k < spare.len; k++) { if k != i { left.push(spare[k]) } }
+        spare = left
+        glBindTexture(TEXTURE_2D, q.id)
+        return q
+    }
     id = _texture(TEXTURE_2D)
     if bytes { glTexImage2D(TEXTURE_2D, 0, RGBA8, w, h, 0, RGBA, BYTES, null) } else { glTexImage2D(TEXTURE_2D, 0, RGBA32F, w, h, 0, RGBA, FLOATS, null) }
     return Sheet { id: id, w: w, h: h, deep: 0, bytes: bytes }
 }
-of_floats(w: int, h: int, px: ptr) -> Sheet {
-    id = _texture(TEXTURE_2D)
-    glTexImage2D(TEXTURE_2D, 0, RGBA32F, w, h, 0, RGBA, FLOATS, px)
-    return Sheet { id: id, w: w, h: h, deep: 0, bytes: false }
-}
-of_bytes(w: int, h: int, px: ptr) -> Sheet {
-    id = _texture(TEXTURE_2D)
-    glTexImage2D(TEXTURE_2D, 0, RGBA8, w, h, 0, RGBA, BYTES, px)
-    return Sheet { id: id, w: w, h: h, deep: 0, bytes: true }
-}
+_gone(id_: int) { int[1] id = [id_]  glDeleteTextures(1, id[0..] as ptr) }
+
+// One to draw on, of floats or of bytes. What is on it is anything.
+sheet(w: int, h: int, bytes: bool) -> Sheet { return _flat(w, h, bytes) }
+of_floats(w: int, h: int, px: ptr) -> Sheet { q = _flat(w, h, false)  glTexSubImage2D(TEXTURE_2D, 0, 0, 0, w, h, RGBA, FLOATS, px)  return q }
+of_bytes(w: int, h: int, px: ptr) -> Sheet { q = _flat(w, h, true)  glTexSubImage2D(TEXTURE_2D, 0, 0, 0, w, h, RGBA, BYTES, px)  return q }
 of_table(side: int, px: ptr) -> Sheet {
     id = _texture(TEXTURE_3D)
     glTexImage3D(TEXTURE_3D, 0, RGB32F, side, side, side, 0, RGB, FLOATS, px)
     return Sheet { id: id, w: side, h: side, deep: side, bytes: false }
 }
-let_go(s: Sheet) { int[1] id = [s.id]  glDeleteTextures(1, id[0..] as ptr) }
+let_go(s: Sheet) {
+    if s.deep > 0 { _gone(s.id)  return }
+    spare.push(s)
+    // Those let go of longest ago go first.
+    long all = 0
+    for q in spare { all = all + _bytes_in(q) }
+    n = 0
+    while n < spare.len {
+        if all <= SPARE { break }
+        all = all - _bytes_in(spare[n])
+        _gone(spare[n].id)
+        n = n + 1
+    }
+    if n == 0 { return }
+    Sheet[] left = []
+    for (k = n; k < spare.len; k++) { left.push(spare[k]) }
+    spare = left
+}
+_bytes_in(s: Sheet) -> long { long n = s.w  n = n * s.h * 4  if s.bytes { return n } return n * 4 }
+// How many bytes of the card's the spare ones have.
+spared() -> long { long all = 0  for q in spare { all = all + _bytes_in(q) }  return all }
+// Whether the card has pictures that large.
+fits(w: int, h: int) -> bool {
+    if card[0].most == 0 { int[1] n = [0]  glGetIntegerv(3379, n[0..] as ptr)  card[0].most = n[0] }
+    return w <= card[0].most && h <= card[0].most
+}
+// All of one colour, 0 to 1.
+clear(s: Sheet, r: float, g: float, b: float, a: float) {
+    _onto(s)
+    glClearColor(r as f32, g as f32, b as f32, a as f32)
+    glClear(16384)
+}
+// What of the one is from (x, y) on, as much as the other holds.
+copy(from: Sheet, x: int, y: int, to: Sheet) {
+    _onto(from)
+    _apart()
+    glBindTexture(TEXTURE_2D, to.id)
+    glCopyTexSubImage2D(TEXTURE_2D, 0, 0, 0, x, y, to.w, to.h)
+}
 
 // ── Drawing ────────────────────────────────────────────────────────────────
 
@@ -270,7 +331,6 @@ begin(s: Shader) { glUseProgram(s.prog) }
 picture(s: Shader, slot: int, name: string, p: Sheet, wide: int, tall: int) {
     glActiveTexture(33984 + slot)
     if p.deep > 0 { glBindTexture(TEXTURE_3D, p.id) } else { glBindTexture(TEXTURE_2D, p.id) }
-    glActiveTexture(33984)
     glUniform1i(glGetUniformLocation(s.prog, "t_${name}"), slot)
     glUniform3i(glGetUniformLocation(s.prog, "z_${name}"), wide, tall, p.deep)
 }
@@ -284,6 +344,14 @@ numbers(s: Shader, name: string, v: float[]) {
 _onto(to: Sheet) {
     glBindFramebuffer(FRAMEBUFFER, card[0].frame)
     glFramebufferTexture2D(FRAMEBUFFER, 36064, TEXTURE_2D, to.id, 0)
+}
+// Only within `x`, `y`, `w` and `h` of it.
+spread_in(s: Shader, to: Sheet, x: int, y: int, w: int, h: int) -> bool {
+    glEnable(3089)
+    glScissor(x, y, w, h)
+    ok = spread_over(s, to)
+    glDisable(3089)
+    return ok
 }
 // False when the card would not.
 spread_over(s: Shader, to: Sheet) -> bool {

@@ -1,0 +1,282 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+//
+// placing.ae: what engine/picture.ae, engine/mask.ae and engine/looks.ae do to pictures, done by
+// the graphics card: one laid over another, turned, masked and mixed; one kept inside a mask; and
+// one through a table of colours. Each is the same sum on the same levels, to the same rounding,
+// so that a film is the same whoever draws it.
+
+exports ( over, within, through )
+
+import core.cube
+import core.cube (Table)
+import core.model (Blend, MaskShape, MaskMode)
+import engine.gpu
+import engine.gpu (Shader, Sheet)
+import engine.mask (Stack, Cut)
+import std.math
+
+const MASKS: string = <<GLSL
+#version 410 core
+uniform vec2 whole_size;
+out vec4 level;
+// Four vectors to a mask: its shape, how it cuts, whether it is the other way about and its
+// band; its radius, middle and half width; half height, turn and the picture's proportion; that
+// again, its opacity and how much it is grown.
+uniform vec4 g_cuts[32];
+float heart(vec2 p) {
+    p.x = abs(p.x);
+    if (p.y + p.x > 1.0) return length(p - vec2(0.25, 0.75)) - 0.35355339059327373;
+    float m = max(p.x + p.y, 0.0) * 0.5;
+    float a = p.x * p.x + (p.y - 1.0) * (p.y - 1.0);
+    float b = (p.x - m) * (p.x - m) + (p.y - m) * (p.y - m);
+    float d = sqrt(min(a, b));
+    return p.x < p.y ? -d : d;
+}
+float star(vec2 p) {
+    const vec2 k = vec2(0.809017, -0.58778524);
+    const float inner = 0.45;
+    p.x = abs(p.x);
+    p -= k * max(dot(k, p), 0.0) * 2.0;
+    vec2 j = vec2(-k.x, k.y);
+    p -= j * max(dot(j, p), 0.0) * 2.0;
+    p.x = abs(p.x);
+    p.y -= 1.0;
+    vec2 b = vec2(-inner * k.y, inner * k.x - 1.0);
+    float h = clamp(dot(p, b) / dot(b, b), 0.0, 1.0);
+    float far = length(p - b * h);
+    return p.y * b.x - p.x * b.y < 0.0 ? -far : far;
+}
+float edge(int shape, vec2 p, vec2 half_, float radius) {
+    if (shape == 0) return p.y;
+    if (shape == 1) return abs(p.y) - half_.y;
+    if (shape == 2) {
+        float a = length(p / half_);
+        float b = length(p / (half_ * half_));
+        return b <= 0.000000001 ? -min(half_.x, half_.y) : a * (a - 1.0) / b;
+    }
+    if (shape == 3) {
+        vec2 q = abs(p) - half_ + radius;
+        return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius;
+    }
+    if (shape == 4) return heart(vec2(p.x / half_.x * 0.6035534, 0.5517767 - p.y / half_.y * 0.5517767)) * min(half_.x / 0.6035534, half_.y / 0.5517767);
+    return star(vec2(p.x / half_.x, -p.y / half_.y)) * min(half_.x, half_.y);
+}
+float coverage(int n, vec2 at) {
+    if (n == 0) return 1.0;
+    float kept = g_cuts[0].y == 0.0 ? 0.0 : 1.0;
+    for (int i = 0; i < n; i++) {
+        vec4 a = g_cuts[i * 4], b = g_cuts[i * 4 + 1], c = g_cuts[i * 4 + 2], d = g_cuts[i * 4 + 3];
+        vec2 p = (at - 0.5 - b.yz) * vec2(c.w, d.x);
+        vec2 q = vec2(p.x * c.y + p.y * c.z, -p.x * c.z + p.y * c.y);
+        float far = edge(int(a.x), q, vec2(b.w, c.x), b.x) - d.z;
+        float t = clamp((far + a.w * 0.5) / a.w, 0.0, 1.0);
+        float some = 1.0 - t * t * (3.0 - 2.0 * t);
+        if (a.z != 0.0) some = 1.0 - some;
+        some *= d.y;
+        if (a.y == 0.0) kept = kept + some - kept * some;
+        else if (a.y == 1.0) kept = kept * (1.0 - some);
+        else kept = kept * (1.0 - d.y + some);
+    }
+    return kept;
+}
+GLSL
+
+// Levels are 0 to 255 in the sums, as they are in bytes; `NEAR` keeps one that is whole from being
+// taken for the one below it.
+const OVER: string = <<GLSL
+uniform sampler2D t_under;
+uniform sampler2D t_top;
+// Its middle and its size here; its turn and how many of its pixels go to one; how strong it is,
+// how many masks cut it, how it is mixed; and whether it is flipped.
+uniform vec4 g_place[4];
+const float NEAR = 0.004;
+void main() {
+    level = texelFetch(t_under, ivec2(gl_FragCoord.xy), 0);
+    ivec2 size = textureSize(t_top, 0);
+    vec2 d = gl_FragCoord.xy - g_place[0].xy;
+    vec2 turn = g_place[1].xy;
+    vec2 at = vec2(d.x * turn.x + d.y * turn.y, -d.x * turn.y + d.y * turn.x) * g_place[1].zw + vec2(size) * 0.5 - 0.5;
+    vec2 q = floor(at * 256.0 + 0.02);
+    if (any(lessThan(q, vec2(-128.0))) || any(greaterThanEqual(q, vec2(size) * 256.0 - 128.0))) return;
+    vec2 whole = floor(q / 256.0);
+    vec2 f = (q - whole * 256.0) / 256.0;
+    ivec2 a = max(ivec2(whole), ivec2(0)), b = min(ivec2(whole) + 1, size - 1);
+    vec4 c = mix(mix(texelFetch(t_top, a, 0), texelFetch(t_top, ivec2(b.x, a.y), 0), f.x), mix(texelFetch(t_top, ivec2(a.x, b.y), 0), texelFetch(t_top, b, 0), f.x), f.y);
+    c = floor(c * 255.0 + NEAR);
+    float there = floor(c.a * g_place[2].x / 256.0 + 0.0001);
+    int cuts = int(g_place[2].y);
+    if (cuts > 0) {
+        vec2 seen = (at + 0.5) / vec2(size);
+        if (g_place[3].x != 0.0) seen.x = 1.0 - seen.x;
+        if (g_place[3].y != 0.0) seen.y = 1.0 - seen.y;
+        there = floor(there * coverage(cuts, seen) + 0.5);
+    }
+    int how = int(g_place[2].z);
+    if (there <= 0.0) return;
+    if (there >= 255.0 && how == 0) { level = vec4(c.rgb / 255.0, 1.0); return; }
+    float al = there / 255.0;
+    float all_ = al + level.a * (1.0 - al);
+    vec3 top = pow(c.rgb / 255.0, vec3(2.4));
+    vec3 under = pow(level.rgb, vec3(2.4)) * level.a;
+    vec3 lit = top * al + under * (1.0 - al);
+    if (how == 1) lit = top * al * under + under * (1.0 - al);
+    if (how == 2) lit = top * al * (1.0 - under) + under;
+    if (how == 3) lit = top * al + under;
+    if (how == 4) lit = max(top, under) * al + under * (1.0 - al);
+    if (how == 5) lit = min(top, under) * al + under * (1.0 - al);
+    level = vec4(pow(clamp(lit / all_, 0.0, 1.0), vec3(1.0 / 2.4)), all_);
+}
+GLSL
+
+const WITHIN: string = <<GLSL
+uniform sampler2D t_was;
+uniform sampler2D t_now;
+uniform vec4 g_place[1];
+void main() {
+    ivec2 i = ivec2(gl_FragCoord.xy);
+    vec4 was = texelFetch(t_was, i, 0) * 255.0;
+    vec4 now = texelFetch(t_now, i, 0) * 255.0;
+    vec2 at = gl_FragCoord.xy / whole_size;
+    if (g_place[0].x != 0.0) at.x = 1.0 - at.x;
+    if (g_place[0].y != 0.0) at.y = 1.0 - at.y;
+    float some = floor(coverage(int(g_place[0].z), at) * 256.0 + 0.5);
+    level = now / 255.0;
+    if (some >= 256.0) return;
+    float a = was.a * (256.0 - some), b = now.a * some;
+    if (a + b > 0.0) level.rgb = floor((was.rgb * a + now.rgb * b) / (a + b) + 0.5) / 255.0;
+    level.a = floor((a + b + 128.0) / 256.0) / 255.0;
+}
+GLSL
+
+const THROUGH: string = <<GLSL
+#version 410 core
+uniform vec2 whole_size;
+out vec4 level;
+uniform sampler2D t_from;
+uniform sampler3D t_table;
+// How many levels a side, whether it is read by ACEScct's, and how much of it there is to be.
+uniform vec4 g_way[1];
+vec3 to_log(vec3 v) { return mix((log2(max(v, 1e-9)) + 9.72) / 17.52, v * 10.5402377416545 + 0.0729055341958355, lessThanEqual(v, vec3(0.0078125))); }
+vec3 from_log(vec3 v) { return mix(exp2(v * 17.52 - 9.72), (v - 0.0729055341958355) / 10.5402377416545, lessThanEqual(v, vec3(0.155251141552511))); }
+vec3 at(ivec3 p) { return texelFetch(t_table, p, 0).rgb; }
+void main() {
+    level = texelFetch(t_from, ivec2(gl_FragCoord.xy), 0);
+    if (level.a == 0.0) return;
+    vec3 x = level.rgb;
+    if (g_way[0].y != 0.0) x = to_log(pow(x, vec3(2.4)));
+    x *= g_way[0].x - 1.0;
+    ivec3 p = clamp(ivec3(x), ivec3(0), ivec3(int(g_way[0].x) - 2));
+    vec3 f = x - vec3(p);
+    vec3 a = mix(mix(at(p), at(p + ivec3(1, 0, 0)), f.x), mix(at(p + ivec3(0, 1, 0)), at(p + ivec3(1, 1, 0)), f.x), f.y);
+    vec3 b = mix(mix(at(p + ivec3(0, 0, 1)), at(p + ivec3(1, 0, 1)), f.x), mix(at(p + ivec3(0, 1, 1)), at(p + ivec3(1, 1, 1)), f.x), f.y);
+    vec3 c = clamp(mix(a, b, f.z), 0.0, 1.0);
+    if (g_way[0].y != 0.0) c = pow(clamp(from_log(c), 0.0, 1.0), vec3(1.0 / 2.4));
+    c = floor(c * 255.0 + 0.5) / 255.0;
+    if (g_way[0].z < 1.0) c = pow(mix(pow(level.rgb, vec3(2.4)), pow(c, vec3(2.4)), g_way[0].z), vec3(1.0 / 2.4));
+    level.rgb = c;
+}
+GLSL
+
+// The three, made when one is first wanted; 0 for one that the card will not have.
+var ours: Shader[] = []
+_ours(k: int) -> Shader {
+    if ours.len == 0 {
+        for text in ["${MASKS}${OVER}", "${MASKS}${WITHIN}", THROUGH] { s, _why = gpu.shader(text)  ours.push(s) }
+    }
+    return ours[k]
+}
+
+_mode(m: MaskMode) -> float { if m == MaskMode.Add { return 0.0 } if m == MaskMode.Subtract { return 1.0 } return 2.0 }
+_shape(s: MaskShape) -> float {
+    if s == MaskShape.Linear { return 0.0 }
+    if s == MaskShape.Mirror { return 1.0 }
+    if s == MaskShape.Circle { return 2.0 }
+    if s == MaskShape.Rectangle { return 3.0 }
+    if s == MaskShape.Heart { return 4.0 }
+    return 5.0
+}
+_how(b: Blend) -> float {
+    if b == Blend.Multiply { return 1.0 }
+    if b == Blend.Screen { return 2.0 }
+    if b == Blend.Add { return 3.0 }
+    if b == Blend.Lighten { return 4.0 }
+    if b == Blend.Darken { return 5.0 }
+    return 0.0
+}
+_yes(b: bool) -> float { if b { return 1.0 } return 0.0 }
+_cut_by(s: Shader, by: Stack) {
+    float[] v = []
+    for c in by.cuts {
+        for x in [_shape(c.shape), _mode(c.mode), _yes(c.invert), c.band, c.radius, c.x, c.y, c.hw, c.hh, c.co, c.si, c.aw, c.ah, c.opacity, c.grow, 0.0] { v.push(x) }
+    }
+    if v.len > 0 { gpu.numbers(s, "cuts", v) }
+}
+_none() -> Sheet { return Sheet { id: 0, w: 0, h: 0, deep: 0, bytes: true } }
+_drawn(s: Shader, w: int, h: int) -> (Sheet, bool) {
+    to = gpu.sheet(w, h, true)
+    if gpu.spread_over(s, to) { return to, true }
+    gpu.let_go(to)
+    return _none(), false
+}
+
+// `top` over `under` as picture.over has it, on a sheet of its own; both stay. False when the card
+// would not.
+over(under: Sheet, top: Sheet, cx: float, cy: float, w: float, h: float, degrees: float, opacity: float, flip_h: bool, flip_v: bool, cut: Stack, how: Blend) -> (Sheet, bool) {
+    s = _ours(0)
+    if s.prog == 0 { return _none(), false }
+    a = degrees * 0.017453292519943295
+    sx = top.w / w
+    sy = top.h / h
+    if flip_h { sx = -sx }
+    if flip_v { sy = -sy }
+    gpu.begin(s)
+    gpu.picture(s, 0, "under", under, under.w, under.h)
+    gpu.picture(s, 1, "top", top, top.w, top.h)
+    gpu.numbers(s, "place", [cx, cy, w, h, math.cos(a), math.sin(a), sx, sy, math.floor(opacity * 256.0 + 0.5), cut.cuts.len * 1.0, _how(how), 0.0, _yes(flip_h), _yes(flip_v), 0.0, 0.0][..])
+    _cut_by(s, cut)
+    // What it does not reach is as it was, and is no work for the shader.
+    rx = (math.abs_float(w * math.cos(a)) + math.abs_float(h * math.sin(a))) / 2.0
+    ry = (math.abs_float(w * math.sin(a)) + math.abs_float(h * math.cos(a))) / 2.0
+    x0 = _held(math.floor(cx - rx), under.w)
+    x1 = _held(math.ceil(cx + rx), under.w)
+    y0 = _held(math.floor(cy - ry), under.h)
+    y1 = _held(math.ceil(cy + ry), under.h)
+    if x1 - x0 == under.w && y1 - y0 == under.h { all_, good = _drawn(s, under.w, under.h)  return all_, good }
+    to = gpu.sheet(under.w, under.h, true)
+    gpu.copy(under, 0, 0, to)
+    if x1 <= x0 || y1 <= y0 { return to, true }
+    if gpu.spread_in(s, to, x0, y0, x1 - x0, y1 - y0) { return to, true }
+    gpu.let_go(to)
+    return _none(), false
+}
+_held(v: float, most: int) -> int { if v <= 0.0 { return 0 } if v >= most { return most } return v as int }
+
+// `now` where the masks cover it and `was` elsewhere, as picture.within has it.
+within(now: Sheet, was: Sheet, where: Stack, flip_h: bool, flip_v: bool) -> (Sheet, bool) {
+    s = _ours(1)
+    if s.prog == 0 { return _none(), false }
+    gpu.begin(s)
+    gpu.picture(s, 0, "was", was, was.w, was.h)
+    gpu.picture(s, 1, "now", now, now.w, now.h)
+    gpu.numbers(s, "place", [_yes(flip_h), _yes(flip_v), where.cuts.len * 1.0, 0.0][..])
+    _cut_by(s, where)
+    to, ok = _drawn(s, now.w, now.h)
+    return to, ok
+}
+
+// Through a table, `amount` of it, as engine/looks.ae has it.
+through(from: Sheet, t: *Table, amount: float) -> (Sheet, bool) {
+    s = _ours(2)
+    if s.prog == 0 { return _none(), false }
+    f = make([]f32, t.v.len)
+    for (i = 0; i < t.v.len; i++) { f[i] = (t.v[i] / (cube.ONE * 1.0)) as f32 }
+    table = gpu.of_table(t.size, f as ptr)
+    gpu.begin(s)
+    gpu.picture(s, 0, "from", from, from.w, from.h)
+    gpu.picture(s, 1, "table", table, t.size, t.size)
+    gpu.numbers(s, "way", [t.size * 1.0, _yes(t.log), amount, 0.0][..])
+    to, ok = _drawn(s, from.w, from.h)
+    gpu.let_go(table)
+    return to, ok
+}

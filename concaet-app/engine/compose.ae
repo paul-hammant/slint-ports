@@ -11,11 +11,13 @@ import core.animate
 import core.effects
 import core.model
 import core.model (Effect, Blend, Project, Timeline, Lane, Clip, Content, MediaKind, ShapeKind, Align, Title, Shape)
-import engine.looks
+import engine.gpu
 import engine.looks (Library)
 import engine.mask
 import engine.picture
 import engine.picture (Picture, Path)
+import engine.plate
+import engine.plate (Plate)
 import std.math
 import std.string
 import vg.font
@@ -61,26 +63,32 @@ const CAP: float = 0.7
 // The picture at `t`, `w` by `h`. `kept` is what effects there are, null for none. `source` is |c: Clip, at: long, w: int, h: int|
 // -> Picture: that moment of its file, no larger than asked, 0 wide when it cannot be read.
 frame(p: *Project, tl: Timeline, t: long, w: int, h: int, fonts: Fonts, kept: *Library, source: fn) -> Picture {
-    out = picture.new_picture(w, h)
-    picture.fill(out, tl.ground)
-    return _lanes(p, tl, t, out, fonts, kept, source)
+    // Up on the graphics card at the beginning, and down at the end, if there is one.
+    up = gpu.enter()
+    out = plate.taken(_lanes(p, tl, t, plate.filled(w, h, tl.ground, up), fonts, kept, source))
+    if up {
+        gpu.leave()
+        // One that the card lost is made again without it, as are all from then on.
+        if plate.was_lost() { gpu.turn_off("it lost a picture")  return plate.taken(_lanes(p, tl, t, plate.filled(w, h, tl.ground, false), fonts, kept, source)) }
+    }
+    return out
 }
 // What is on the lanes over what is there; which for a timeline in another is nothing at all, so
 // that what is under it shows where it has nothing.
-_lanes(p: *Project, tl: Timeline, t: long, out_: Picture, fonts: Fonts, kept: *Library, source: fn) -> Picture {
+_lanes(p: *Project, tl: Timeline, t: long, out_: *Plate, fonts: Fonts, kept: *Library, source: fn) -> *Plate {
     out = out_
-    w = out.w
     h = out.h
     for l in tl.lanes {
         if !l.visible { continue }
         n, b, from, len = model.cut_at(l, t)
         if n >= 0 {
             // All there is so far with the one clip over it, and with the other.
-            one = picture.part(out, 0, 0, w, h)
-            two = picture.part(out, 0, 0, w, h)
+            one = plate.copied(out)
+            two = plate.copied(out)
             if model.has_picture(p, l.clips[b]) { _draw(p, tl, l.clips[b], t, len / 2, one, fonts, kept, source) }
             if model.has_picture(p, l.clips[n]) { _draw(p, tl, l.clips[n], t, len / 2, two, fonts, kept, source) }
-            out = looks.cross(kept, l.clips[n].cut, one, two, h / (tl.height * 1.0), (t - from) / (len * 1.0), model.seconds(t))
+            plate.let_go(out)
+            out = plate.cross(kept, l.clips[n].cut, one, two, h / (tl.height * 1.0), (t - from) / (len * 1.0), model.seconds(t))
             continue
         }
         for c in l.clips { if t >= c.start && t < model.clip_end(c) && model.has_picture(p, c) { _draw(p, tl, c, t, 0, out, fonts, kept, source) } }
@@ -107,7 +115,7 @@ _moment(p: *Project, tl: Timeline, c: Clip, t: long, past: long) -> long {
 }
 
 // Its place, its keys and its effects stay as they are at its ends.
-_draw(p: *Project, tl: Timeline, still: Clip, at_: long, past: long, out: Picture, fonts: Fonts, kept: *Library, source: fn) {
+_draw(p: *Project, tl: Timeline, still: Clip, at_: long, past: long, out: *Plate, fonts: Fonts, kept: *Library, source: fn) {
     long t = at_
     if t < still.start { t = still.start }
     if past > 0 && t > model.clip_end(still) - model.frame_len(tl) { t = model.clip_end(still) - model.frame_len(tl) }
@@ -116,11 +124,10 @@ _draw(p: *Project, tl: Timeline, still: Clip, at_: long, past: long, out: Pictur
     opacity = c.opacity
     if c.content == Content.Layer {
         // Its effects on all that is under it, as much as it is opaque.
-        held = out
-        copy = picture.new_picture(out.w, out.h)
-        picture.blend_all(copy, out, 1.0, Blend.Normal)
+        copy = _own(out)
         for e in c.effects { _apply(copy, kept, c, e, k, t, out.w * 1.0, out.h * 1.0) }
-        picture.blend_all(held, copy, opacity, Blend.Normal)
+        plate.blend(out, copy, opacity, Blend.Normal)
+        plate.let_go(copy)
         return
     }
     if model.is_framed(c) {
@@ -136,47 +143,61 @@ _draw(p: *Project, tl: Timeline, still: Clip, at_: long, past: long, out: Pictur
         aw = _least(dw / kw, mw)
         ah = _least(dh / kh, mh)
         long at = model.source_at(c, _moment(p, tl, c, at_, past))
-        s = picture.new_picture(0, 0)
+        s = null as *Plate
         if c.content == Content.Nest {
             inner, _ok = model.nested(p, c)
-            s = _lanes(p, inner, at, picture.new_picture(aw, ah), fonts, kept, source)
-        } else { Picture q = call(source, c, at, aw, ah)  s = q }
-        if s.w < 1 { return }
+            s = _lanes(p, inner, at, plate.blank(aw, ah, out.up), fonts, kept, source)
+        } else {
+            Picture q = call(source, c, at, aw, ah)
+            if q.w < 1 { return }
+            s = plate.laid(q, out.up)
+        }
         if kw < 1.0 || kh < 1.0 {
             x = (c.crop.left * s.w) as int
             y = (c.crop.top * s.h) as int
-            s = picture.part(s, x, y, _at_least_one((kw * s.w + 0.5) as int, s.w - x), _at_least_one((kh * s.h + 0.5) as int, s.h - y))
+            less = plate.part(s, x, y, _at_least_one((kw * s.w + 0.5) as int, s.w - x), _at_least_one((kh * s.h + 0.5) as int, s.h - y))
+            plate.let_go(s)
+            s = less
         }
         if c.effects.len > 0 {
-            own = picture.new_picture(s.w, s.h)
-            picture.blend_all(own, s, 1.0, Blend.Normal)
-            for e in c.effects { _apply(own, kept, c, e, s.h / (mh * kh), t, dw, dh) }
+            own = _own(s)
+            plate.let_go(s)
+            for e in c.effects { _apply(own, kept, c, e, own.h / (mh * kh), t, dw, dh) }
             s = own
         }
-        picture.over(out, s, out.w * (0.5 + c.x), out.h * (0.5 + c.y), dw, dh, c.rotation, opacity, c.flip_h, c.flip_v, mask.new_stack(c.masks, dw, dh), c.blend)
+        plate.over(out, s, out.w * (0.5 + c.x), out.h * (0.5 + c.y), dw, dh, c.rotation, opacity, c.flip_h, c.flip_v, mask.new_stack(c.masks, dw, dh), c.blend)
+        plate.let_go(s)
         return
     }
-    if c.effects.len == 0 && c.blend == Blend.Normal { _figure(out, c, fonts, opacity)  return }
-    layer = picture.new_picture(out.w, out.h)
-    _figure(layer, c, fonts, 1.0)
+    if c.effects.len == 0 && c.blend == Blend.Normal { plate.inked(out) callback |on: Picture| { _figure(on, c, fonts, opacity) }  return }
+    layer = plate.blank(out.w, out.h, out.up)
+    plate.inked(layer) callback |on: Picture| { _figure(on, c, fonts, 1.0) }
     for e in c.effects { _apply(layer, kept, c, e, k, t, out.w * 1.0, out.h * 1.0) }
-    picture.blend_all(out, layer, opacity, c.blend)
+    plate.blend(out, layer, opacity, c.blend)
+    plate.let_go(layer)
+}
+// The same again, with no colour where it is clear: what effects are done to.
+_own(k: *Plate) -> *Plate {
+    own = plate.blank(k.w, k.h, k.up)
+    plate.blend(own, k, 1.0, Blend.Normal)
+    return own
 }
 
 // One of the clip's effects on its picture, which is seen `w` by `h`: only inside the mask
 // that it is held to, if it is to one.
-_apply(p: Picture, kept: *Library, c: Clip, e: Effect, scale: float, t: long, w: float, h: float) {
+_apply(p: *Plate, kept: *Library, c: Clip, e: Effect, scale: float, t: long, w: float, h: float) {
     if e.mask != 0 && e.on {
         for m in c.masks {
             if m.id == e.mask {
-                was = picture.part(p, 0, 0, p.w, p.h)
-                looks.change(kept, p, e, scale, model.seconds(t), model.seconds(t - c.start))
-                picture.within(p, was, mask.only(m, w, h), c.flip_h, c.flip_v)
+                was = plate.copied(p)
+                plate.change(kept, p, e, scale, model.seconds(t), model.seconds(t - c.start))
+                plate.within(p, was, mask.only(m, w, h), c.flip_h, c.flip_v)
+                plate.let_go(was)
                 return
             }
         }
     }
-    looks.change(kept, p, e, scale, model.seconds(t), model.seconds(t - c.start))
+    plate.change(kept, p, e, scale, model.seconds(t), model.seconds(t - c.start))
 }
 
 _least(want: float, most: int) -> int {
