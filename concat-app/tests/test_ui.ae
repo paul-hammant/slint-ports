@@ -1566,6 +1566,30 @@ main() {
             spec.assert_true(thumbs.thumb(t, "f", 400, 1920, 1080).w == 96, "the nearest, until its own is made")
         }
     }
+    spec.describe(fw, "a pitch that is kept") {
+        spec.it("is what a clip has at another speed, unless told to go with it") callback {
+            w = world()
+            ed = with_clip(w)
+            s = side_of(ed)
+            c, _o = editor.one_selected(ed)
+            spec.assert_true(c.keep_pitch && has_touch(s, "Change pitch with speed"), "")
+            press(s, "2x")
+            c, _o = editor.one_selected(ed)
+            spec.assert_contains(editor.treating_said(ed, c), "Being worked out", "")
+            editor.treat_sounds(ed)
+            spec.assert_str_eq(editor.treating_said(ed, c), "", "done")
+            spec.assert_true(string.contains(w.asked, "treat:") == 0, "here, and not by FFmpeg")
+            press(s, "Change pitch with speed")
+            c, _o = editor.one_selected(ed)
+            spec.assert_false(c.keep_pitch, "")
+            text = project_file.to_text(editor.project(ed))
+            spec.assert_contains(text, "\"keep_pitch\":false", "as the original writes it")
+            q, _e = project_file.from_text(text)
+            spec.assert_false(q.timelines[0].lanes[0].clips[0].keep_pitch, "and reads it")
+            editor.undo(ed)
+            spec.assert_true(string.contains(project_file.to_text(editor.project(ed)), "keep_pitch") == 0, "nothing is said of what is as usual")
+        }
+    }
     spec.describe(fw, "timelines in timelines") {
         spec.it("puts the clips chosen in one of their own, opens it, and undoes it") callback {
             ed = with_clip(world())

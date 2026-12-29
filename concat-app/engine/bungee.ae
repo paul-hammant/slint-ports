@@ -1,0 +1,245 @@
+// Copyright (C) 2020-2026 Parabola Research Limited
+// SPDX-License-Identifier: MPL-2.0
+// Ported to Aether from github.com/bungee-audio-stretch/bungee at 61f52bf, as Concat has it.
+//
+// bungee.ae: sound made longer or shorter with its pitch as it was. It is taken apart in
+// grains, each wherever in the sound it is asked for, and those are laid down again a HOP
+// apart. The phases of a grain are turned twice over. Across its frequencies, by how much
+// slower it is to go: that is what puts an attack where it belongs in the grain, and does
+// not leave it as far from the middle as it was. And from the grain before, a peak at a
+// time, so that a note goes on without a seam; but not where one has only just begun.
+//
+// Only what the original's stretcher is asked for is here: two channels, of one rate, at one
+// pitch. Its LICENSE is beside this file.
+
+exports ( Grains, new_grains, specify, lay, HOP, SIZE, HALF )
+
+import soundkit.fft
+import std.math
+
+const HOP: int = 256
+const SIZE: int = 2048
+const HALF: int = 1024
+const BINS: int = 1025
+const ROOM: int = 1040               // a little past the last bin, which some looks go to
+const LAP: int = 512                 // a grain is heard so far either side of its middle
+
+// A grain's phases, an angle being a turn in 65536 parts; the energy of each bin; and how far
+// each was turned.
+struct Spectrum { phase: int[]  energy: float[]  turned: int[] }
+
+struct Grains {
+    now: Spectrum
+    last: Spectrum
+    peaks: int[]         // of each partial, and the bin after its last
+    ends: int[]
+    by: int[]
+    begun: bool
+    was_back: bool       // the grain before went backwards
+    position: float
+    hop: int             // how far on in the sound this grain is
+    speed: float
+    out_by: float        // what rounding the hops has put it out by
+    window: float[]
+    lap: float[]
+    turns: float[]
+    cosines: float[]     // of every angle there is
+    re: float[]
+    im: float[]
+}
+
+_spectrum() -> Spectrum { return Spectrum { phase: make([]int, ROOM), energy: make([]float, ROOM), turned: make([]int, ROOM) } }
+
+new_grains() -> *Grains {
+    g = heap.new(Grains)
+    g.now = _spectrum()
+    g.last = _spectrum()
+    g.peaks = make([]int, ROOM)
+    g.ends = make([]int, ROOM)
+    g.by = make([]int, ROOM)
+    tau = 2.0 * math.pi()
+    three = 1.5 * tau
+    g.window = make([]float, SIZE)
+    for (i = 0; i < SIZE; i++) { g.window[i] = three / (three + 8.0) / SIZE * (1.0 + math.cos(tau * i / SIZE)) }
+    g.lap = make([]float, 2 * LAP)
+    for (i = 0; i < 2 * LAP; i++) { g.lap[i] = 0.25 * (1.0 + math.cos(tau * i / (2 * LAP))) }
+    g.turns = make([]float, SIZE)
+    fft.turns(g.turns, SIZE)
+    g.cosines = make([]float, 65536)
+    for (i = 0; i < 65536; i++) { g.cosines[i] = math.cos(tau * i / 65536.0) }
+    g.re = make([]float, SIZE)
+    g.im = make([]float, SIZE)
+    return g
+}
+
+_angle(v: int) -> int { return (v << 16) >> 16 }
+_round(v: float) -> int {
+    if v < 0.0 { return -(math.floor(0.5 - v) as int) }
+    return math.floor(v + 0.5) as int
+}
+
+// The next grain, with its middle there in the sound, which goes at that speed. It is given
+// the frame that the middle comes to: HALF before it, and as many from it on, are what `lay`
+// is to have. The first has nothing before it to go on from, and `first` says so.
+specify(g: *Grains, position: float, speed: float, first: bool) -> int {
+    far = position - g.position
+    if first {
+        far = speed * HOP
+        g.hop = _round(far)
+        g.out_by = _round(position) - position
+    } else {
+        g.out_by = g.out_by - far
+        g.hop = _round(-g.out_by)
+        g.out_by = g.out_by + g.hop
+    }
+    g.begun = !first
+    g.speed = far / HOP
+    g.position = position
+    return _round(position)
+}
+
+// Lays that grain down round frame `at` of l and r: `left` and `right` are its SIZE frames.
+// What is outside them is dropped.
+lay(g: *Grains, left: float[], right: float[], l: float[], r: float[], at: long) {
+    held = g.last
+    g.last = g.now
+    g.now = held
+    re = g.re
+    im = g.im
+    // Its middle first, and its first half last. The two sides are one complex sound's.
+    for (i = 0; i < SIZE; i++) {
+        k = (i + HALF) % SIZE
+        re[i] = left[k] * g.window[i]
+        im[i] = right[k] * g.window[i]
+    }
+    fft.transform(re, im, g.turns, SIZE, -1.0)
+    phase = g.now.phase
+    energy = g.now.energy
+    for (k = 0; k < BINS; k++) {
+        j = (SIZE - k) % SIZE
+        // The left's and the right's added up: (a + b*) / 2 and (a - b*) / 2i.
+        x = 0.5 * (re[k] + re[j] + im[k] + im[j])
+        y = 0.5 * (im[k] - im[j] - re[k] + re[j])
+        energy[k] = x * x + y * y
+        phase[k] = _angle((math.atan2(y, x) * 65536.0 / (2.0 * math.pi())) as int)
+    }
+    n = _partials(g)
+    if g.begun { _drop_new(g, n) }
+    _turn(g, n)
+    turned = g.now.turned
+    back = g.hop < 0
+    for (k = 0; k < BINS; k++) {
+        c = g.cosines[turned[k] & 65535]
+        s = g.cosines[(turned[k] - 16384) & 65535]
+        j = (SIZE - k) % SIZE
+        // Of the left, a + bi, and of the right, p + qi.
+        a = 0.5 * (re[k] + re[j])
+        b = 0.5 * (im[k] - im[j])
+        p = 0.5 * (im[k] + im[j])
+        q = 0.5 * (re[j] - re[k])
+        if back { b = -b  q = -q }
+        if j == k {
+            // The ends are of real numbers only.
+            re[k] = a * c - b * s
+            im[k] = p * c - q * s
+            continue
+        }
+        a2 = a * c - b * s
+        b2 = a * s + b * c
+        p2 = p * c - q * s
+        q2 = p * s + q * c
+        re[k] = a2 - q2
+        im[k] = b2 + p2
+        re[j] = a2 + q2
+        im[j] = p2 - b2
+    }
+    fft.transform(re, im, g.turns, SIZE, 1.0)
+    for (i = -LAP; i < LAP; i++) {
+        long to = at + i
+        if to < 0 || to >= l.len { continue }
+        w = g.lap[(i + 2 * LAP) % (2 * LAP)]
+        l[to as int] = l[to as int] + re[(i + SIZE) % SIZE] * w
+        r[to as int] = r[to as int] + im[(i + SIZE) % SIZE] * w
+    }
+}
+
+// Each peak, and the bin after the last that goes with it: as far as the next rise.
+_partials(g: *Grains) -> int {
+    e = g.now.energy
+    e[BINS] = -1.0
+    e[BINS + 1] = 0.0
+    n = 0
+    m = 1
+    while m < BINS + 1 {
+        while e[m] < e[m + 1] { m = m + 1 }
+        g.peaks[n] = m
+        m = m + 1
+        while !(e[m] < e[m + 1]) { m = m + 1 }
+        g.ends[n] = m
+        m = m + 1
+        n = n + 1
+    }
+    e[BINS] = 0.0
+    return n
+}
+
+// One that is a good deal louder than it was has only just begun, and goes with the louder of
+// those beside it: but for the loudest of all.
+const BEGINS: float = 1.5            // less is better for attacks, and more for notes
+_drop_new(g: *Grains, n: int) {
+    e = g.now.energy
+    was = g.last.energy
+    loudest = 0
+    for (i = 1; i < n; i++) { if e[g.peaks[i]] > e[g.peaks[loudest]] { loudest = i } }
+    // The original leaves out the last. There that is only ever a trace of its rounding, up where
+    // all is nearly flat; here, with twice the digits, it may be a note.
+    for (i = 1; i < n; i++) {
+        if i == loudest || e[g.peaks[i]] <= BEGINS * was[g.peaks[i]] { continue }
+        if e[g.ends[i - 1]] > e[g.ends[i]] { g.ends[i - 1] = g.ends[i] } else { g.ends[i] = g.ends[i - 1] }
+    }
+}
+
+// How far each bin is turned.
+_turn(g: *Grains, n: int) {
+    phase = g.now.phase
+    turned = g.now.turned
+    slow = g.speed
+    if slow < 0.0 { slow = -slow }
+    much = -32768
+    if slow > 256.0 / 32768.0 { much = _round(-256.0 / slow) }
+    turned[0] = 0
+    for (m = 1; m < BINS; m++) {
+        d = _angle(phase[m - 1] - phase[m])
+        turned[m] = _angle(turned[m - 1] + ((d * much) >> 8) + d)
+    }
+    // From the grain before, each peak as far as its own pitch goes in a hop.
+    each = g.hop << 21
+    share = 0
+    if g.hop != 0 {
+        twice = g.hop * 2
+        half = g.hop
+        if half < 0 { half = -half }
+        share = (16777216 + half) / twice
+    }
+    was = g.last.phase
+    for (i = 0; i < n; i++) {
+        p = g.peaks[i]
+        if !g.begun { g.by[i] = _angle(-turned[p])  continue }
+        now = phase[p]
+        then = was[p]
+        far = (now << 16) - (then << 16) - p * each
+        goes = ((p << 29) + (far >> 15) * share) >> 16
+        // Backwards, a phase is the other way about.
+        if g.hop < 0 { now = -now }
+        if g.was_back { then = -then }
+        g.by[i] = _angle(g.last.turned[p] - _angle(now - then) + goes - turned[p])
+    }
+    k = 0
+    for (i = 0; i < n; i++) {
+        turned[k] = _angle(turned[k] + g.by[i])
+        k = k + 1
+        while k < g.ends[i] { turned[k] = _angle(turned[k] + g.by[i])  k = k + 1 }
+    }
+    turned[BINS - 1] = turned[BINS - 2]
+    g.was_back = g.hop < 0
+}

@@ -22,7 +22,7 @@ commits that were ported. Neither author has a part in these ports or endorses t
 | Port | Screenshots | Uses | Tests | Original |
 |---|---|---|---|---|
 | [`daw-app/`](daw-app/README.md), a digital audio workstation | 9 | `scene-kit`; `std.audio`, `contrib.midi`, and an engine of its own | 808 | [Device DAW's window](https://github.com/devicedaw/device/blob/2988be7fbffcc00a51604752149894da3efd2ad3/crates/dstudio-app/ui/app.slint) and [engine](https://github.com/devicedaw/device/tree/2988be7fbffcc00a51604752149894da3efd2ad3/engine/src) |
-| [`concat-app/`](concat-app/README.md), a video editor | 16 | `scene-kit`; `contrib.avcodec` over FFmpeg, and a compositor of its own | 338 | [Concat's window](https://github.com/jub0t/Concat/blob/06ae7e561e48d07a0c448d37b9db7037ec70e9dd/src/crates/concat/ui/app.slint) and [core](https://github.com/jub0t/Concat/tree/06ae7e561e48d07a0c448d37b9db7037ec70e9dd/src/crates/concat-core/src) |
+| [`concat-app/`](concat-app/README.md), a video editor | 16 | `scene-kit`; `contrib.avcodec` over FFmpeg, and a compositor of its own | 348 | [Concat's window](https://github.com/jub0t/Concat/blob/06ae7e561e48d07a0c448d37b9db7037ec70e9dd/src/crates/concat/ui/app.slint) and [core](https://github.com/jub0t/Concat/tree/06ae7e561e48d07a0c448d37b9db7037ec70e9dd/src/crates/concat-core/src) |
 
 [![The studio, with its demo song](daw-app/screenshots/song.png)](daw-app/README.md)
 [![The editor, with its demo film](concat-app/screenshots/editor.png)](concat-app/README.md)
@@ -109,5 +109,7 @@ those use, in [`shader_library.ae`](concat-app/engine/shader_library.ae).
 
 Both apps stay under the GNU Affero General Public License, AGPL-3.0-or-later, as their
 originals are, and so is `scene-kit`: [LICENSE](LICENSE). Copyright in the originals stays with
-their authors, named at the head of each file and in each app's README. Aether,
+their authors, named at the head of each file and in each app's README. One file,
+[`bungee.ae`](concat-app/engine/bungee.ae), is ported from Bungee and stays under its
+[MPL-2.0](concat-app/engine/LICENSE-Bungee.txt). Aether,
 aether-ui and ae2d are MIT, as [`vendor/`](vendor/README.md) says of each.

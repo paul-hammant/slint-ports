@@ -12,6 +12,9 @@ Back to [the README](README.md).
   handles in the preview or by number; detached audio.
 - Speed, one or one that changes: a curve through points on a graph of doublings, eased or
   straight, or one of six ready-made shapes. The film strip, the wave and the sound follow it.
+- A voice at another speed is as high as it was, unless asked to go up and down with it. The
+  stretcher is Bungee, as the original's is, ported here, and gives back what the C++ does. It is
+  worked out once for a clip, out of the way; until then the pitch goes with the speed.
 - Keyframes on place, size, turn, opacity, volume, every number of a mask and every
   setting of an effect: diamonds in the inspector and on the ruler, and a pane with
   the dopesheet and the curves. Eases are CSS's cubic timings, as in the original.
@@ -65,7 +68,7 @@ Back to [the README](README.md).
 ## Not ported
 
 Cutting people out by a model; effects a project carries with it, and those from the original's Hub; captions, speech, voices, transcripts and every
-AI feature; stickers and templates; the audio page, pitch and loudness;
+AI feature; stickers and templates; the audio page and loudness;
 HDR; the GPU renderer; movable panels, themes, languages and accounts.
 
 Pictures are composed on the CPU and decoded on the window's thread: 1080p previews

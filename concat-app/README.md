@@ -190,6 +190,10 @@ it makes.
 Copyright 2026 Jareer Abdullah and Concat contributors. AGPL-3.0-or-later, see
 [LICENSE](LICENSE). The Hanken Grotesk typeface is under the
 [SIL Open Font Licence](assets/fonts/LICENSE-HankenGrotesk.txt), the icons are
-[Lucide's](assets/LICENSE-Lucide.txt). This is not the official Concat, and its author does
-not endorse it. Concat's name and logo are not licensed with its source, so this port has no
-logo, and needs a name of its own before anyone distributes it.
+[Lucide's](assets/LICENSE-Lucide.txt), and the time stretcher is ported from
+[Bungee](https://github.com/bungee-audio-stretch/bungee), © Parabola Research Limited, whose file
+[`engine/bungee.ae`](engine/bungee.ae) stays under the [MPL-2.0](engine/LICENSE-Bungee.txt).
+
+This is not the official Concat, and its author does not endorse it. Concat's name and logo are
+not licensed with its source, so this port has no logo, and needs a name of its own before
+anyone distributes it.

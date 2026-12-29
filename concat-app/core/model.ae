@@ -11,7 +11,7 @@
 exports (
     SECOND, MediaKind, Content, ShapeKind, Align, LaneSize, Media, Title, Shape, Effect, Param, Key, Track, Mask, MaskShape, MaskMode, Blend, Crop, Steady, Clip, Lane, Timeline, Project,
     new_project, new_clip, new_steady, new_title, new_shape, new_mask, new_lane, new_timeline, mint, copy_project, copy_lane, copy_clip, copy_tracks, current,
-    nested, reached, has_within, is_framed, frame_of, media_index, timeline_index, find_clip, clip_end, lane_end, timeline_end, overlaps, source_at, has_ramp, mean_speed, first_free, before_of, cut_at, cut_id, CUT_IDS,
+    is_stretched, nested, reached, has_within, is_framed, frame_of, media_index, timeline_index, find_clip, clip_end, lane_end, timeline_end, overlaps, source_at, has_ramp, mean_speed, first_free, before_of, cut_at, cut_id, CUT_IDS,
     seconds, ticks, frame_len, to_frame, timecode, from_timecode, has_picture, has_sound, clip_name, check, lanes_of, MIN_LEN, MAX_SPEED, MIN_SPEED
 )
 
@@ -155,6 +155,7 @@ struct Clip {
     volume: float
     fade_in: long
     fade_out: long
+    keep_pitch: bool         // at another speed it is as high as it was
     muted: bool
     effects: Effect[]
     masks: Mask[]            // the top one first
@@ -191,7 +192,7 @@ new_clip(id: int, content: Content, start: long, len: long) -> Clip {
         id: id, name: "", start: start, len: len, offset: 0, content: content, media: 0, nest: 0, sound_only: false, speed: 1.0, ramp: retime.no_ramp(),
         title: new_title(), shape: new_shape(ShapeKind.Square), x: 0.0, y: 0.0, scale: 1.0, stretch_x: 1.0, stretch_y: 1.0, rotation: 0.0, opacity: 1.0,
         blend: Blend.Normal, crop: Crop { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 }, steady: new_steady(),
-        flip_h: false, flip_v: false, volume: 1.0, fade_in: 0, fade_out: 0, muted: false, effects: none_, masks: no_masks, tracks: no_keys, cut: Effect { id: 0, package: "concat.dissolve", on: true, params: no_params, tracks: no_keys, mask: 0 }, cut_len: 0
+        flip_h: false, flip_v: false, volume: 1.0, fade_in: 0, fade_out: 0, keep_pitch: true, muted: false, effects: none_, masks: no_masks, tracks: no_keys, cut: Effect { id: 0, package: "concat.dissolve", on: true, params: no_params, tracks: no_keys, mask: 0 }, cut_len: 0
     }
 }
 
@@ -374,6 +375,8 @@ source_at(c: Clip, t: long) -> long {
     if has_ramp(c) { return retime.source_of(c.ramp, c.offset + t - c.start) }
     return ((c.offset + t - c.start) * c.speed) as long
 }
+// Its sound is made longer or shorter, and not only played slower or faster.
+is_stretched(c: Clip) -> bool { return c.keep_pitch && (has_ramp(c) || c.speed < 0.999999 || c.speed > 1.000001) }
 has_ramp(c: Clip) -> bool { return c.ramp.keys.len > 0 }
 // Its speed, or what one that changes comes to over all of it.
 mean_speed(c: Clip) -> float {

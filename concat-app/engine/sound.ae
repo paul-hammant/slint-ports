@@ -9,8 +9,10 @@ exports ( mix, bare, beneath, whole, layers, strength_at, as_it_is, clip_gain )
 
 import core.animate
 import core.model
+import engine.stretch
 import core.model (Project, Timeline, Clip, Content, Track)
 import soundkit.wav (Sound)
+import std.math
 
 // The square of how far through it is, as the original has it: that is heard as even, where a
 // straight line hangs on and then drops at the very end.
@@ -47,7 +49,7 @@ _mixed(p: *Project, tl: Timeline, from: long, n: int, rate: int, l: float[], r: 
         for (k = 0; k < lane.clips.len; k++) {
             c = lane.clips[k]
             if c.start >= b || c.muted || !model.has_sound(p, c) { continue }
-            if c.effects.len > 0 {
+            if c.effects.len > 0 || model.is_stretched(c) {
                 Sound done = call(treated, c)
                 if done.frames > 0 { _add_treated(c, done, a, tick, n, l, r)  continue }
             }
@@ -148,10 +150,41 @@ bare(c: Clip, s: Sound, rate: int) -> Sound {
     n = (c.len / tick) as int
     l = make([]float, n)
     r = make([]float, n)
-    _add(k, s, 0, tick, n, l, r)
+    if model.is_stretched(c) { _stretch(k, s, rate, n, l, r) } else { _add(k, s, 0, tick, n, l, r) }
     xs = make([]float, n * 2)
     for (i = 0; i < n; i++) { xs[i * 2] = l[i]  xs[i * 2 + 1] = r[i] }
     return Sound { rate: rate, channels: 2, frames: n, samples: xs }
+}
+
+// At its speed and as high as it was: only of what the clip shows of its file.
+_stretch(c: Clip, s: Sound, rate: int, n: int, l: float[], r: float[]) {
+    long tick = model.SECOND / rate
+    long first = model.source_at(c, 0)
+    float span = (model.source_at(c, c.len) - first) / (tick * 1.0)
+    least = 0.0
+    most = span
+    if span < 0.0 { least = span  most = 0.0 }
+    step = s.rate / (rate * 1.0)
+    from = first / (tick * 1.0) * step
+    if s.rate == rate { from = math.floor(from + 0.5) }      // on its frames, and so exactly them
+    xs = s.samples
+    ch = s.channels
+    other = 0
+    if ch > 1 { other = 1 }
+    stretch.stretched(n, |f: float| { return (model.source_at(c, (f * tick) as long) - first) / (tick * 1.0) }, |at: long, a: float[], b: float[]| {
+        for (i = 0; i < a.len; i++) {
+            a[i] = 0.0
+            b[i] = 0.0
+            q = (at + i) * 1.0
+            pos = from + q * step
+            if q < least || q >= most || pos < 0.0 { continue }
+            k = pos as int
+            if k + 1 >= s.frames { continue }
+            w = pos - k
+            a[i] = xs[k * ch] + (xs[(k + 1) * ch] - xs[k * ch]) * w
+            b[i] = xs[k * ch + other] + (xs[(k + 1) * ch + other] - xs[k * ch + other]) * w
+        }
+    }, l, r)
 }
 
 _add_treated(c: Clip, s: Sound, a: long, tick: long, n: int, l: float[], r: float[]) {

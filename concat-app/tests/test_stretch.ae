@@ -1,0 +1,185 @@
+// The stretcher, by the original's own measures: a pip on every second of a sound has to be
+// heard within a millisecond of where the time says, at its own pitch; a chord stays a chord.
+// And by the C++ that it was ported from, a sample at a time.
+import core.model
+import core.model (Clip, Content)
+import core.retime (SpeedPoint)
+import core.retime
+import engine.sound
+import engine.stretch
+import soundkit.wav (Sound)
+import std.math
+import std.spec
+
+const RATE: int = 48000
+const S: long = 705600000
+const TAU: float = 6.283185307179586
+
+// Mono; a 20 ms sine at each whole second.
+pips(seconds: int) -> float[] {
+    xs = make([]float, seconds * RATE)
+    for (s = 0; s < seconds; s++) { for (i = 0; i < 960; i++) { xs[s * RATE + i] = 0.5 * math.sin(TAU * 1000.0 * i / RATE) } }
+    return xs
+}
+// Of that, `n` frames by a map; and only as far as `limit`.
+made(xs: float[], n: int, place: fn, limit: int) -> float[] {
+    l = make([]float, n)
+    r = make([]float, n)
+    stretch.stretched(n, place, |from: long, a: float[], b: float[]| {
+        for (i = 0; i < a.len; i++) { long f = from + i  a[i] = 0.0  if f >= 0 && f < limit { a[i] = xs[f as int] }  b[i] = a[i] }
+    }, l, r)
+    return l
+}
+// Where each burst begins, in seconds: at three tenths of its own peak.
+onsets(xs: float[]) -> float[] {
+    float[] out = []
+    at = 0
+    while at < xs.len {
+        if math.abs_float(xs[at]) < 0.02 { at = at + 1  continue }
+        begin = at
+        quiet = 0
+        top = 0.0
+        while at < xs.len && quiet < RATE / 10 {
+            v = math.abs_float(xs[at])
+            if v > top { top = v }
+            if v >= 0.02 { quiet = 0 } else { quiet = quiet + 1 }
+            at = at + 1
+        }
+        while math.abs_float(xs[begin]) < 0.3 * top { begin = begin + 1 }
+        out.push(begin / (RATE * 1.0))
+    }
+    return out
+}
+near(a: float, b: float, by: float, what: string) { spec.assert_true(math.abs_float(a - b) <= by, "${what}: ${a} is ${b}") }
+placed(xs: float[], want: float[], ms: float, what: string) {
+    got = onsets(xs)
+    spec.assert_eq(got.len, want.len, "${what}: all of them, and nothing else")
+    for (i = 0; i < got.len && i < want.len; i++) { near(got[i], want[i], ms / 1000.0, what) }
+}
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "a sound stretched") {
+        spec.it("has every sound in its place, at every speed") callback {
+            xs = pips(4)
+            for v in [0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 4.0] {
+                float[] want = []
+                for (i = 0; i < 4; i++) { want.push(i / v) }
+                // A pip is less than a grain at four times the speed.
+                ms = 1.0
+                if v == 4.0 { ms = 3.0 }
+                placed(made(xs, (4.3 / v * RATE) as int, |f: float| { return f * v }, xs.len), want, ms, "${v}x")
+            }
+        }
+        spec.it("does when its speed changes") callback {
+            // At its own speed, at half of it from the second second, and twice from the sixth.
+            xs = pips(8)
+            float[] want = [0.0, 1.0, 2.0, 4.0, 6.0, 6.5, 7.0, 7.5]
+            placed(made(xs, 8 * RATE + 4800, |f: float| {
+                t = f / RATE
+                if t < 2.0 { return f }
+                if t < 6.0 { return (2.0 + (t - 2.0) * 0.5) * RATE }
+                return (4.0 + (t - 6.0) * 2.0) * RATE
+            }, xs.len), want, 1.0, "and there is no drift")
+        }
+        spec.it("is as high as it was") callback {
+            xs = pips(1)
+            for v in [0.25, 0.5, 2.0, 4.0] {
+                out = made(xs, (0.5 / v * RATE) as int, |f: float| { return f * v }, xs.len)
+                long_ = (0.02 / v * RATE) as int
+                n = 0
+                for (i = long_ / 4; i < long_ * 3 / 4; i++) { if (out[i] < 0.0) != (out[i + 1] < 0.0) { n = n + 1 } }
+                near(n / 2.0 / (long_ / 2 / (RATE * 1.0)), 1000.0, 30.0, "${v}x")
+            }
+        }
+        spec.it("has nothing in it from past where it was cut") callback {
+            out = made(pips(5), 10 * RATE, |f: float| { return f * 0.5 }, RATE * 5 / 2)
+            spec.assert_eq(onsets(out).len, 3, "of five")
+            top = 0.0
+            for (i = (5.2 * RATE) as int; i < out.len; i++) { if math.abs_float(out[i]) > top { top = math.abs_float(out[i]) } }
+            spec.assert_true(top < 0.001, "nor a trace: ${top}")
+        }
+        spec.it("keeps a chord clean") callback {
+            xs = make([]float, RATE * 4)
+            tones = [55.0, 220.0, 330.0, 1760.0]
+            for (i = 0; i < xs.len; i++) { for f in tones { xs[i] = xs[i] + 0.2 * math.sin(TAU * f * i / RATE) } }
+            for v in [0.5, 2.0] {
+                out = made(xs, (3.2 / v * RATE) as int, |f: float| { return f * v }, xs.len)
+                spec.assert_true(astray(out, tones[..]) < 0.0003, "${v}x")
+            }
+        }
+        spec.it("is what the original's own C++ makes of it") callback {
+            l0 = make([]float, RATE)
+            r0 = make([]float, RATE)
+            for (i = 0; i < RATE; i++) {
+                t = i / (RATE * 1.0)
+                l0[i] = 0.4 * math.sin(TAU * (200.0 * t + 300.0 * t * t))
+                r0[i] = 0.2 * math.sin(TAU * 330.0 * t) + 0.2 * math.sin(TAU * 1100.0 * t)
+            }
+            same_as(l0, r0, 0.6, [0.25094, 0.29955, -0.39559, -0.38575, 0.30052, 0.34809][..], [-0.06064, 0.16428, -0.13827, -0.26972, 0.18345, -0.0163][..])
+            same_as(l0, r0, 1.7, [0.09587, 0.26164, 0.40552, 0.03883, -0.38936, 0.37957][..], [0.0348, -0.18624, 0.08413, 0.11397, -0.19802, 0.08237][..])
+        }
+    }
+    spec.describe(fw, "a clip at another speed") {
+        spec.it("is as long as it says, from where it begins in its file, and in place") callback {
+            s = Sound { rate: RATE, channels: 1, frames: 6 * RATE, samples: pips(6) }
+            c = model.new_clip(1, Content.Media, S * 9, S * 4)
+            c.speed = 0.5
+            c.offset = S * 2
+            b = sound.bare(c, s, RATE)
+            spec.assert_true(b.frames == 4 * RATE && b.channels == 2, "")
+            placed(left(b), [0.0, 2.0][..], 1.0, "from its first second")
+            c.keep_pitch = false
+            b = sound.bare(c, s, RATE)
+            n = 0
+            for (i = 100; i < 1060; i++) { if (b.samples[i * 2] < 0.0) != (b.samples[i * 2 + 2] < 0.0) { n = n + 1 } }
+            spec.assert_true(n > 17 && n < 22, "and lower, if it is to be: ${n}")
+        }
+        spec.it("is so of a file of another rate, by a curve, and backwards") callback {
+            xs = make([]float, 44100 * 4)
+            for (q = 0; q < 4; q++) { for (i = 0; i < 882; i++) { xs[q * 44100 + i] = 0.5 * math.sin(TAU * 1000.0 * i / 44100.0) } }
+            s = Sound { rate: 44100, channels: 1, frames: xs.len, samples: xs }
+            c = model.new_clip(1, Content.Media, 0, S * 2)
+            c.speed = 2.0
+            placed(left(sound.bare(c, s, RATE)), [0.0, 0.5, 1.0, 1.5][..], 1.0, "44100")
+            SpeedPoint[] ps = [SpeedPoint { at: 0.0, speed: 0.5, eased: false }, SpeedPoint { at: 1.0, speed: 2.0, eased: false }]
+            c.speed = 1.0
+            c.ramp, c.len = retime.ramp_of(ps, 0, 0, S * 4)
+            float[] want = []
+            for (q = 0; q < 4; q++) { long t = 0  while model.source_at(c, t) < S * q { t = t + S / 10000 }  want.push(model.seconds(t)) }
+            placed(left(sound.bare(c, s, RATE)), want, 1.0, "by a curve")
+            for (i = 0; i < c.ramp.keys.len; i++) { c.ramp.keys[i].source = S * 4 - c.ramp.keys[i].source  c.ramp.keys[i].leave = -c.ramp.keys[i].leave  c.ramp.keys[i].arrive = -c.ramp.keys[i].arrive }
+            spec.assert_true(onsets(left(sound.bare(c, s, RATE))).len == 4, "all of them backwards")
+        }
+    }
+    return spec.run_summary(fw)
+}
+
+left(s: Sound) -> float[] { xs = make([]float, s.frames)  for (i = 0; i < s.frames; i++) { xs[i] = s.samples[i * 2] }  return xs }
+
+same_as(l0: float[], r0: float[], v: float, l1: float[], r1: float[]) {
+    l = make([]float, 28000)
+    r = make([]float, 28000)
+    stretch.stretched(28000, |f: float| { return f * v }, |from: long, a: float[], b: float[]| {
+        for (i = 0; i < a.len; i++) { long f = from + i  a[i] = 0.0  b[i] = 0.0  if f >= 0 && f < RATE { a[i] = l0[f as int]  b[i] = r0[f as int] } }
+    }, l, r)
+    for (i = 0; i < 6; i++) { near(l[5000 + i * 4000], l1[i], 0.0002, "left ${i} at ${v}x")  near(r[5000 + i * 4000], r1[i], 0.0002, "right ${i} at ${v}x") }
+}
+
+// The share of a second of it, from its middle, that is none of those tones.
+astray(xs: float[], tones: float[]) -> float {
+    from = (xs.len - RATE) / 2
+    w = make([]float, RATE)
+    all = 0.0
+    for (i = 0; i < RATE; i++) { w[i] = xs[from + i] * (0.5 - 0.5 * math.cos(TAU * i / RATE))  all = all + w[i] * w[i] }
+    of_them = 0.0
+    for f in tones {
+        for (b = -3; b <= 3; b++) {
+            re = 0.0
+            im = 0.0
+            for (i = 0; i < RATE; i++) { a = TAU * (f + b) * i / RATE  re = re + w[i] * math.cos(a)  im = im + w[i] * math.sin(a) }
+            of_them = of_them + re * re + im * im
+        }
+    }
+    return 1.0 - of_them / (all * RATE / 2.0)
+}

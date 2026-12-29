@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
 //
-// treated.ae: clips whose sound has effects on it, and layers that have them on all that is
+// treated.ae: clips whose sound has effects on it, or is at another speed and in tune, and layers that have them on all that is
 // heard. FFmpeg does each, as the original has it do, to all of it at once and away from the
 // window; what comes of it is kept for as long as what it was made of is as it was. Until then
 // it sounds as it did.
@@ -60,15 +60,17 @@ _key(path: string, c: Clip, chain: string) -> string {
     strbuilder.append(sb, "${path}|${c.offset}|${c.len}|")
     strbuilder.append_format(sb, "%.9g|", c.speed)
     for k in c.ramp.keys { strbuilder.append(sb, "${k.at}:${k.source}:${k.bent}")  strbuilder.append_format(sb, ":%.9g", k.leave)  strbuilder.append_format(sb, ":%.9g ", k.arrive) }
+    if model.is_stretched(c) { strbuilder.append(sb, "|in tune") }
     strbuilder.append(sb, "|${chain}")
     return strbuilder.finish(sb)
 }
 // What it is known by and its chain, both "" for one with nothing to be done.
 _asked(p: *Project, tl: Timeline, kept: *Library, c: Clip) -> (string, string) {
     layer = c.content == Content.SoundLayer
-    if c.effects.len == 0 || (!layer && !model.has_sound(p, c)) || (layer && c.opacity <= 0.0) { return "", "" }
+    tuned = model.is_stretched(c)
+    if (c.effects.len == 0 && !tuned) || (!layer && !model.has_sound(p, c)) || (layer && c.opacity <= 0.0) { return "", "" }
     chain = _chain(kept, c)
-    if chain == "" { return "", "" }
+    if chain == "" && !tuned { return "", "" }
     if layer { return "layer|${c.len}|${chain}${_all_of(p, tl, kept, c.start, model.clip_end(c), c.id)}", chain }
     return _key(_file_of(p, kept, c), c, chain), chain
 }
@@ -171,21 +173,24 @@ _keep(k: *Treater, p: *Project, kept: *Library, key: string, d: Done) {
 // What was there of each when one was begun, for the thread that it is done on: nothing of the
 // project's or the library's, which go on being changed here.
 struct Heard { id: int  s: Sound }
+// `whole` is for all that is in the timeline that the clip is, and nothing done to it.
 // `files` are by their file, `nests` by their timeline and `done` by their clip.
-struct Task { p: *Project  c: Clip  chain: string  files: Heard[]  nests: Heard[]  done: Heard[] }
+struct Task { p: *Project  c: Clip  chain: string  whole: bool  files: Heard[]  nests: Heard[]  done: Heard[] }
 _of(hs: Heard[], id: int) -> Sound { for h in hs { if h.id == id { return h.s } }  return _none() }
 
-_task(k: *Treater, p: *Project, kept: *Library, c: Clip, chain: string, heard: fn) -> *Task {
+_task(k: *Treater, p: *Project, kept: *Library, n: Next, heard: fn) -> *Task {
     t = heap.new(Task)
-    t.chain = chain
+    c = n.c
+    t.chain = n.chain
+    t.whole = n.whole
     t.c = model.copy_clip(c)
-    if c.content != Content.SoundLayer && chain != "" { _bring(t, k, p, kept, c, heard)  return t }
+    if c.content != Content.SoundLayer && !n.whole { _bring(t, k, p, kept, c, heard)  return t }
     t.p = model.copy_project(p)
     from = _home(p, c)
-    if chain == "" { inner, _ok = model.nested(p, c)  from = inner }
+    if n.whole { inner, _ok = model.nested(p, c)  from = inner }
     for l in from.lanes {
         for q in l.clips {
-            if q.effects.len > 0 { t.done.push(Heard { id: q.id, s: sound_of(k, p, kept, q) }) }
+            if q.effects.len > 0 || model.is_stretched(q) { t.done.push(Heard { id: q.id, s: sound_of(k, p, kept, q) }) }
             if model.has_sound(p, q) { _bring(t, k, p, kept, q, heard) }
         }
     }
@@ -205,13 +210,14 @@ _did(t: *Task, treat: fn) -> Done {
     of_ = |c: Clip| { if c.content == Content.Nest { return _of(t.nests, c.nest) } return _of(t.files, c.media) }
     done = |c: Clip| { return _of(t.done, c.id) }
     // A timeline is put together, and that is all.
-    if t.chain == "" { inner, _ok = model.nested(t.p, t.c)  return Done { sound: sound.whole(t.p, inner, RATE, of_, done), why: "" } }
+    if t.whole { inner, _ok = model.nested(t.p, t.c)  return Done { sound: sound.whole(t.p, inner, RATE, of_, done), why: "" } }
     raw = _none()
     if t.c.content == Content.SoundLayer { raw = sound.beneath(t.p, _home(t.p, t.c), t.c, RATE, of_, done) } else {
         Sound s = call(of_, t.c)
         if s.frames > 0 { raw = sound.bare(t.c, s, RATE) }
     }
     if raw.frames < 1 { return Done { sound: _none(), why: "" } }
+    if t.chain == "" { return Done { sound: raw, why: "" } }
     Done d = call(treat, t.chain, raw)
     return d
 }
@@ -220,9 +226,10 @@ _did(t: *Task, treat: fn) -> Done {
 // and `after` || { } once it has come.
 work(k: *Treater, p: *Project, kept: *Library, heard: fn, after: @keep fn) {
     if k.busy != "" { return }
-    c, key, chain, any = _next(k, p, kept)
-    if !any { return }
-    t = _task(k, p, kept, c, chain, heard)
+    n = _next(k, p, kept, _showing(p))
+    if !n.any { return }
+    key = n.key
+    t = _task(k, p, kept, n, heard)
     k.busy = key
     treat = k.treat
     apart = k.apart
@@ -242,37 +249,37 @@ work(k: *Treater, p: *Project, kept: *Library, heard: fn, after: @keep fn) {
 }
 // The timelines in it first, the deepest before all; then the clips, and then the layers over
 // them: each when all that it is made of is there.
-_next(k: *Treater, p: *Project, kept: *Library) -> (Clip, string, string, bool) { c, key, chain, any = _next_in(k, p, kept, _showing(p))  return c, key, chain, any }
-_next_in(k: *Treater, p: *Project, kept: *Library, tl: Timeline) -> (Clip, string, string, bool) {
+struct Next { c: Clip  key: string  chain: string  whole: bool  any: bool }
+_next(k: *Treater, p: *Project, kept: *Library, tl: Timeline) -> Next {
     for l in tl.lanes {
         for c in l.clips {
             inner, ok = model.nested(p, c)
             if !ok || !model.has_sound(p, c) { continue }
-            d, key, chain, any = _next_in(k, p, kept, inner)
-            if any { return d, key, chain, true }
+            d = _next(k, p, kept, inner)
+            if d.any { return d }
             nest = _nest_key(p, kept, c)
-            if _find(k, nest) < 0 { return c, nest, "", true }
+            if _find(k, nest) < 0 { return Next { c: c, key: nest, chain: "", whole: true, any: true } }
         }
     }
     for l in tl.lanes {
         for c in l.clips {
             if c.content == Content.SoundLayer { continue }
             key, chain = _asked(p, tl, kept, c)
-            if key != "" && _find(k, key) < 0 { return c, key, chain, true }
+            if key != "" && _find(k, key) < 0 { return Next { c: c, key: key, chain: chain, whole: false, any: true } }
         }
     }
     for c in sound.layers(tl) {
         key, chain = _asked(p, tl, kept, c)
-        if key != "" && _find(k, key) < 0 { return c, key, chain, true }
+        if key != "" && _find(k, key) < 0 { return Next { c: c, key: key, chain: chain, whole: false, any: true } }
     }
-    return model.new_clip(0, Content.Layer, 0, model.SECOND), "", "", false
+    return Next { c: model.new_clip(0, Content.Layer, 0, model.SECOND), key: "", chain: "", whole: false, any: false }
 }
 
 // All that are left, here and now: for a film that is to be written.
 settle(k: *Treater, p: *Project, kept: *Library, heard: fn) {
     while true {
-        c, key, chain, any = _next(k, p, kept)
-        if !any { return }
-        _keep(k, p, kept, key, _did(_task(k, p, kept, c, chain, heard), k.treat))
+        n = _next(k, p, kept, _showing(p))
+        if !n.any { return }
+        _keep(k, p, kept, n.key, _did(_task(k, p, kept, n, heard), k.treat))
     }
 }

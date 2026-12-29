@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// stretch.ae: a clip at another speed and still in tune. Each grain comes from where the
+// clip's own time says that it does, so that a speed that changes puts every sound where the
+// picture is, with nothing to make up for. Nothing from before the clip's start in its file
+// is heard, nor from past its end: a cut stays a cut.
+
+exports ( stretched )
+
+import engine.bungee
+import engine.bungee (HOP, SIZE, HALF)
+import std.math
+
+const BEFORE: int = 4                // grains ahead of the first, for it to go on from
+
+// `n` frames. `place` is |frame: float| -> float, which of the sound's own is heard then, and
+// `read` |from: long, l: float[], r: float[]| { }, as many of those as there is room for.
+stretched(n: int, place: fn, read: fn, l: float[], r: float[]) {
+    g = bungee.new_grains()
+    left = make([]float, SIZE)
+    right = make([]float, SIZE)
+    float first = call(place, 0.0)
+    float later = call(place, HOP * 1.0)
+    begins = (later - first) / HOP
+    // Past the end it goes on as it went.
+    end = n * 1.0
+    float last = call(place, end)
+    float sooner = call(place, end - HOP)
+    ends = (last - sooner) / HOP
+    if n < HOP { ends = begins }
+    at_ = |f: float| {
+        if f < 0.0 { return first + f * begins }
+        if f > end { return last + (f - end) * ends }
+        float s = call(place, f)
+        return s
+    }
+    for (k = -BEFORE; (k - 2) * HOP < n; k++) {
+        float at = call(at_, k * HOP * 1.0)
+        float next = call(at_, (k + 1) * HOP * 1.0)
+        long mid = bungee.specify(g, at, (next - at) / HOP, k == -BEFORE)
+        call(read, mid - HALF, left, right)
+        bungee.lay(g, left, right, l, r, k * HOP)
+    }
+}

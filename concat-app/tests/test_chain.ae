@@ -268,11 +268,32 @@ main() {
             t = edits.place_shape(p, 2, 0, model.ShapeKind.Square)
             spec.assert_contains(edits.add_effect(p, t, "concat.radio"), "no sound", "")
         }
+        spec.it("is worked out for a clip at another speed too, with no effects on it and none asked of FFmpeg") callback {
+            p, v = film()
+            edits.set_speed(p, v, 2.0)
+            asked = 0
+            k = treated.new_treater(|_w: @keep fn, _d: @keep fn| { return false }, |_c: string, s: Sound| { asked = asked + 1  return Done { sound: s, why: "" } })
+            c = |i: int| { return p.timelines[0].lanes[0].clips[i] }
+            Clip a = call(c, 0)
+            spec.assert_true(treated.is_waiting(k, p, kept, a), "")
+            treated.settle(k, p, kept, |_m: int| { return tone(440.0, 48000 * 4) })
+            Sound s = treated.sound_of(k, p, kept, a)
+            n = 0
+            for (i = 24000; i < 48000; i++) { if (s.samples[i * 2] < 0.0) != (s.samples[i * 2 + 2] < 0.0) { n = n + 1 } }
+            spec.assert_true(s.frames == 96000 && asked == 0, "two seconds of it")
+            spec.assert_true(n >= 438 && n <= 442, "at 440: ${n}")
+            // Heard in the sum, in place of what it was played from.
+            near_(heard_at(p, 48000, |_k: Clip| { return level(0.0, 48000 * 4) }, |c2: Clip| { return treated.sound_of(k, p, kept, c2) }), s.samples[96008], "in the sum")
+            edits.change_clips(p, [v][..], |q: Clip| { n2 = q  n2.keep_pitch = false  return n2 })
+            Clip b = call(c, 0)
+            spec.assert_true(!treated.is_waiting(k, p, kept, b) && treated.sound_of(k, p, kept, b).frames == 0, "nor when its pitch may go")
+        }
         spec.it("is as fast as it is played, and begins where it does") callback {
             p, v = film()
             edits.set_speed(p, v, 2.0)
             c = p.timelines[0].lanes[0].clips[0]
             c.offset = S / 2
+            c.keep_pitch = false
             xs = make([]float, 48000 * 4)
             for (i = 0; i < xs.len; i++) { xs[i] = i / 48000.0 }
             b = sound.bare(c, Sound { rate: 48000, channels: 1, frames: xs.len, samples: xs }, 48000)
