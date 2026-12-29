@@ -7,10 +7,14 @@ Two desktop apps, a music studio and a video editor, written in
 neither is the C++ of the studio's engine. Each is the core of its original and not all
 of it.
 
-| Upstream | Its port here | Licence, of both |
-|---|---|---|
-| **[github.com/jub0t/Concat](https://github.com/jub0t/Concat)**, © 2026 Jareer Abdullah and Concat contributors | [`concat-app/`](concat-app/README.md) | **GNU Affero GPL**, [AGPL-3.0-or-later](concat-app/LICENSE) |
-| **[github.com/devicedaw/device](https://github.com/devicedaw/device)**, © 2026 Chris Laupama and the Device DAW contributors | [`daw-app/`](daw-app/README.md) | **GNU Affero GPL**, [AGPL-3.0-or-later](daw-app/LICENSE) |
+| Upstream | Whose it is | Written in | Its port here, in Aether and aether-ui | Licence, of both |
+|---|---|---|---|---|
+| **[github.com/jub0t/Concat](https://github.com/jub0t/Concat)** | **Jareer Abdullah**, © 2026, and Concat contributors | Rust, and the Slint UI framework | [`concat-app/`](concat-app/README.md) | **GNU Affero GPL**, [AGPL-3.0-or-later](concat-app/LICENSE) |
+| **[github.com/devicedaw/device](https://github.com/devicedaw/device)** | **Chris Laupama**, © 2026, and the Device DAW contributors | Rust, the Slint UI framework, and C++ | [`daw-app/`](daw-app/README.md) | **GNU Affero GPL**, [AGPL-3.0-or-later](daw-app/LICENSE) |
+
+Concat is the work of Jareer Abdullah, who designed it and wrote it in Rust with the Slint UI
+framework. The port here is neither now: every line of the app is Aether, and its window is
+aether-ui's. What it does and how it looks are still Concat's.
 
 The Affero GPL asks that whoever passes on a changed version, or lets people use one over a
 network, offers them its source under the same licence.

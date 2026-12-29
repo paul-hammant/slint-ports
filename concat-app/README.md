@@ -2,7 +2,8 @@
 
 A video editor: films, stills, titles and shapes on lanes, with effects, masks and
 keyframes, and a film at the end of it. It is a port of
-[Concat](https://github.com/jub0t/Concat/blob/06ae7e561e48d07a0c448d37b9db7037ec70e9dd/README.md) from Rust and Slint.
+**Jareer Abdullah**'s [Concat](https://github.com/jub0t/Concat/blob/06ae7e561e48d07a0c448d37b9db7037ec70e9dd/README.md), which is written in
+Rust with the Slint UI framework. This is neither now: it is Aether, with aether-ui.
 
 ![The demo film in the preview, over its eight clips on five lanes](screenshots/editor.png)
 *The demo film, which is all shapes and titles, where the sun has come up.*
