@@ -24,8 +24,9 @@ own, by `[[wgsl.pass]]`: [`concat.halation`](assets/effects/concat.halation) doe
 
 ## What differs from the original
 
-- Shaders run on the processor, all its cores at once, and not on a graphics card. In a preview
-  half the size of the film, on four cores, nearly all take 5 to 50 ms a frame. A long blur takes
-  up to 150, and plays with frames dropped. It exports as it should.
+- A shader is read and checked here, and then run by the graphics card, through OpenGL, or by all the
+  processor's cores where there is no card that will do. The two are held to the same picture. By
+  the processor, in a preview half the size of the film on four cores, nearly all take 5 to 50 ms a
+  frame, and a long blur up to 250, which plays with frames dropped. It exports as it should.
 - A title's reveal and `[[replaces]]` are not read, and a choice's values are 0, 1, 2 and on.
 - A project names the effects it uses and does not carry them: import them wherever it is opened.

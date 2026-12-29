@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+//
+// on_card.ae: an effect's passes done by the graphics card, from a picture's bytes to a
+// picture's bytes. Each shader is made the first time that it is wanted, and one that the card
+// will not have is said to be so once: engine/packs.ae then does without the card.
+
+exports ( Wanted, Step, Source, Numbers, taken_from, draw )
+
+import engine.glsl
+import engine.glsl (Written)
+import engine.gpu
+import engine.gpu (Shader, Sheet)
+import engine.wgsl (Tree)
+
+// A pass of an effect, by what it is called in the shader.
+struct Wanted { t: *Tree  entry: string  state: int  shader: Shader  how: Written }
+const UNTRIED: int = 0
+const READY: int = 1
+const REFUSED: int = 2
+
+taken_from(t: *Tree, entry: string) -> *Wanted {
+    k = heap.new(Wanted)
+    k.t = t
+    k.entry = entry
+    return k
+}
+
+// What a pass is drawn as: how many pixels, how large it says that it is, and under what name
+// those after it find it.
+struct Step { by: *Wanted  w: int  h: int  wide: int  tall: int  name: string }
+// A picture from outside, `w` by `h`: four bytes to a pixel, or four numbers in light.
+struct Source { name: string  px: ptr  w: int  h: int  wide: int  tall: int }
+// What the host gives under one name.
+struct Numbers { v: float[] }
+struct Named { name: string  s: Sheet  wide: int  tall: int }
+
+const LIT: string = <<GLSL
+#version 410 core
+uniform vec2 whole_size;
+uniform sampler2D t_levels;
+out vec4 light;
+void main() {
+    vec4 c = texelFetch(t_levels, ivec2(gl_FragCoord.xy), 0);
+    light = vec4(pow(c.rgb, vec3(2.4)), c.a);
+}
+GLSL
+const SEEN: string = <<GLSL
+#version 410 core
+uniform vec2 whole_size;
+uniform sampler2D t_light;
+out vec4 level;
+float bound(float v) { return v > 0.0 ? min(v, 1.0) : 0.0; }
+void main() {
+    vec4 c = texelFetch(t_light, ivec2(gl_FragCoord.xy), 0);
+    level = vec4(pow(vec3(bound(c.r), bound(c.g), bound(c.b)), vec3(1.0 / 2.4)), bound(c.a));
+}
+GLSL
+var ends: Shader[] = []
+_ends() -> bool {
+    if ends.len == 0 {
+        for text in [LIT, SEEN] { s, why = gpu.shader(text)  if why != "" { gpu.turn_off("its shaders do not work: ${why}") }  ends.push(s) }
+    }
+    return ends[0].prog != 0 && ends[1].prog != 0
+}
+
+_ready(k: *Wanted) -> bool {
+    if k.state == UNTRIED {
+        k.state = REFUSED
+        how, no = glsl.write(k.t, k.entry)
+        if no == "" {
+            s, why = gpu.shader(how.text)
+            if why == "" { k.state = READY  k.shader = s  k.how = how }
+        }
+    }
+    return k.state == READY
+}
+
+_unlit(k: int, from: Sheet, name: string, to: Sheet) -> bool {
+    gpu.begin(ends[k])
+    gpu.picture(ends[k], 0, name, from, from.w, from.h)
+    return gpu.spread_over(ends[k], to)
+}
+
+// Every step in turn, and the last into `to`, as the sources are. `table` is of colours, `side`
+// of them each way, and `numbers` |block: string| -> Numbers. False when the card would not, and
+// then `to` is as it was.
+draw(steps: Step[], sources: Source[], table: ptr, side: int, numbers: fn, bytes: bool, to: ptr) -> bool {
+    if !gpu.enter() { return false }
+    ok = _ends()
+    for q in steps { if ok && !_ready(q.by) { ok = false } }
+    if !ok { gpu.leave()  return false }
+    Named[] known = []
+    for p in sources {
+        if bytes {
+            raw = gpu.of_bytes(p.w, p.h, p.px)
+            lit = gpu.sheet(p.w, p.h, false)
+            if !_unlit(0, raw, "levels", lit) { ok = false }
+            gpu.let_go(raw)
+            known.push(Named { name: p.name, s: lit, wide: p.wide, tall: p.tall })
+        } else { known.push(Named { name: p.name, s: gpu.of_floats(p.w, p.h, p.px), wide: p.wide, tall: p.tall }) }
+    }
+    uses = false
+    for q in steps { for n in q.by.how.pics { if n == "lut_texture" { uses = true } } }
+    if uses { known.push(Named { name: "lut_texture", s: gpu.of_table(side, table), wide: side, tall: side }) }
+    for q in steps {
+        if !ok { break }
+        on = gpu.sheet(q.w, q.h, false)
+        gpu.begin(q.by.shader)
+        for (i = 0; i < q.by.how.pics.len; i++) {
+            for n in known { if n.name == q.by.how.pics[i] { gpu.picture(q.by.shader, i, n.name, n.s, n.wide, n.tall) } }
+        }
+        for b in q.by.how.blocks {
+            Numbers v = call(numbers, b.name)
+            // No more of them than it takes.
+            n = b.n
+            if v.v.len < n { n = v.v.len }
+            gpu.numbers(q.by.shader, b.name, v.v[0..n])
+        }
+        ok = gpu.spread_over(q.by.shader, on)
+        known.push(Named { name: q.name, s: on, wide: q.wide, tall: q.tall })
+    }
+    if ok {
+        last = known[known.len - 1].s
+        if bytes {
+            seen = gpu.sheet(last.w, last.h, true)
+            ok = _unlit(1, last, "light", seen) && gpu.bytes_of(seen, to)
+            gpu.let_go(seen)
+        } else { ok = gpu.floats_of(last, to) }
+    }
+    for n in known { gpu.let_go(n.s) }
+    gpu.leave()
+    return ok
+}

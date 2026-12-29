@@ -34,7 +34,7 @@ import std.math
 import std.spec
 import std.string
 import ui.editor
-import ui.editor (Editor, Host, Found, Page)
+import ui.editor (Editor, Host, Found, Page, Drawer)
 import ui.export_dialog (export_dialog)
 import ui.inspector (inspector)
 import ui.keyframes_pane (keyframes_pane)
@@ -60,6 +60,8 @@ struct World { asked: string  file: string  save_to: string  text: string  refus
     own_time: bool       // which does not keep time with the microphone
     tape: float[]
     lost: string[]
+    card: string
+    no_card: bool
     kept_setting: string
 }
 
@@ -67,6 +69,7 @@ world() -> *World {
     w = heap.new(World)
     w.asked = ""
     w.no_mic = ""
+    w.card = ""
     w.kept_setting = ""
     w.file = ""
     w.save_to = ""
@@ -146,6 +149,8 @@ mock(w: @keep *World) -> Host {
         lost: |_p: string| { string[] out = []  for f in w.lost { out.push(f) }  return out },
         setting: |_n: string| { return w.kept_setting },
         keep_setting: |_n: string, text: string| { w.kept_setting = text },
+        drawer: || { return Drawer { name: w.card, why: "there is none", on: w.card != "" && !w.no_card } },
+        use_card: |on: bool| { w.no_card = !on },
         encoder: Encoder {
             begin: |s: Settings, num: int, den: int, _wav: string| { w.asked = "${w.asked}encode:${s.path}:${s.width}x${s.height}@${num}/${den} "  return w.refuse },
             frame: |_p: Picture| { w.frames = w.frames + 1  return "" },
@@ -1640,6 +1645,27 @@ main() {
             spec.assert_eq(edits.treated_by(editor.project(ed), ed.selected, "concat.denoise"), 0, "neither")
             editor.undo(ed)
             spec.assert_eq(edits.treated_by(editor.project(ed), ed.selected, "concat.denoise"), 2, "in one step")
+        }
+    }
+    spec.describe(fw, "what effects are drawn by") {
+        spec.it("is the graphics card, unless there is none or it is told otherwise") callback {
+            w = world()
+            w.card = "A Card 5"
+            ed = with_clip(w)
+            t = bar_of(ed)
+            m = menu_of(ed)
+            press(t, "View")
+            press(m, "Menu Effects on the graphics card")
+            spec.assert_true(w.no_card && ed.notice == "Effects are drawn by the processor." && w.kept_setting == "processor", "off, and remembered")
+            press(t, "View")
+            press(m, "Menu Effects on the graphics card")
+            spec.assert_true(!w.no_card && ed.notice == "Effects are drawn by A Card 5.", ed.notice)
+            w.card = ""
+            editor.use_card(ed, true)
+            spec.assert_str_eq(ed.notice, "Effects are drawn by the processor: there is none.", "it says why")
+            w.kept_setting = "processor"
+            fresh(w)
+            spec.assert_true(w.no_card, "and is so the next time")
         }
     }
     spec.describe(fw, "the level meters") {

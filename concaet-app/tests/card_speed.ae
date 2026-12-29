@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+//
+// card_speed.ae: how long each effect takes by the graphics card and by the processor, and
+// whether the two look the same: ../card-speed.sh runs it.
+
+import core.effects
+import core.model (Effect)
+import engine.gpu
+import engine.packs
+import engine.packs (Pack)
+import engine.picture
+import engine.picture (Picture)
+import std.fs
+import std.os
+import std.string
+
+struct Timed { name: string  card: float  cpu: float  apart: float }
+
+some(k: int, w: int, h: int) -> Picture {
+    q = picture.new_picture(w, h)
+    for (y = 0; y < h; y++) {
+        for (x = 0; x < w; x++) {
+            i = (y * w + x) * 4
+            q.px[i] = ((x * k + y) % 251) as byte
+            q.px[i + 1] = (120 + (x / 64 + y / 64) % 2 * 90) as byte
+            q.px[i + 2] = (y * 255 / h) as byte
+            q.px[i + 3] = 255 as byte
+        }
+    }
+    return q
+}
+// The quickest of `times`, in milliseconds, and what came of it.
+run(p: *Pack, e: Effect, cut: bool, a: Picture, b: Picture, times: int, scale: float) -> (float, Picture) {
+    least = 1000000.0
+    out = a
+    for (i = 0; i < times; i++) {
+        q = picture.part(a, 0, 0, a.w, a.h)
+        t = os.now_monotonic_ns()
+        if cut { q = packs.across(p, e, a, b, scale, 0.4, 0.5) } else { packs.treat(p, e, q, scale, 0.5, 0.2) }
+        took = (os.now_monotonic_ns() - t) / 1000000.0
+        if took < least { least = took }
+        out = q
+    }
+    return least, out
+}
+one_place(v: float) -> string { n = (v * 10.0 + 0.5) as int  return "${n / 10}.${n % 10}" }
+padded(s: string, n: int) -> string { out = s  while string.length(out) < n { out = " ${out}" }  return out }
+
+at(w: int, h: int, scale: float) {
+    a = some(1, w, h)
+    b = some(3, w, h)
+    Timed[] all = []
+    for (d = 0; d < effects.count(); d++) {
+        string id = effects.package_of(d)
+        if effects.is_sound(d) { continue }
+        text, err = fs.read("assets/effects/${id}/effect.toml")
+        if err != "" { continue }
+        p, _why = packs.read(text, |file: string| { s, _e = fs.read("assets/effects/${id}/${file}")  return s })
+        e = effects.new_effect(1, d)
+        cut = effects.is_transition(d)
+        gpu.use(true)
+        card, x = run(p, e, cut, a, b, 4, scale)
+        gpu.use(false)
+        cpu, y = run(p, e, cut, a, b, 2, scale)
+        n = 0
+        for (i = 0; i < x.px.len; i++) { q = (x.px[i] as int) - (y.px[i] as int)  if q > 2 || q < -2 { n = n + 1 } }
+        all.push(Timed { name: string.replace_all(id, "concat.", ""), card: card, cpu: cpu, apart: n * 100.0 / x.px.len })
+    }
+    for (i = 1; i < all.len; i++) { for (k = i; k > 0 && all[k].cpu > all[k - 1].cpu; k--) { held = all[k]  all[k] = all[k - 1]  all[k - 1] = held } }
+    println("\n${w} x ${h}, the slowest first       processor      card   (milliseconds)")
+    late = 0
+    late_card = 0
+    sum = 0.0
+    sum_card = 0.0
+    for (i = 0; i < all.len; i++) {
+        t = all[i]
+        if i < 12 { println("  ${padded(t.name, 26)} ${padded(one_place(t.cpu), 16)} ${padded(one_place(t.card), 9)}") }
+        if t.cpu > 33.3 { late = late + 1 }
+        if t.card > 33.3 { late_card = late_card + 1 }
+        sum = sum + t.cpu
+        sum_card = sum_card + t.card
+    }
+    println("  ${padded("all ${all.len} together", 26)} ${padded(one_place(sum), 16)} ${padded(one_place(sum_card), 9)}")
+    println("  ${padded("too slow for 30 a second", 26)} ${padded("${late}", 16)} ${padded("${late_card}", 9)}")
+    odd = ""
+    for t in all { if t.apart > 0.5 { odd = "${odd} ${t.name} (${one_place(t.apart)}%)" } }
+    if odd == "" { println("  They all look the same both ways.") } else { println("  Not the same both ways:${odd}") }
+}
+
+main() {
+    if !gpu.turn_on() { println("There is no graphics card that will do: ${gpu.why_not()}")  exit(1) }
+    println("The card: ${gpu.called()}")
+    at(960, 540, 0.5)
+    at(1920, 1080, 1.0)
+    exit(0)
+}

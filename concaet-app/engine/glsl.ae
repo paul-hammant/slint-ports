@@ -1,0 +1,639 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+//
+// glsl.ae: an effect's shader for a GPU, in OpenGL's language, from the tree that engine/wgsl.ae
+// makes of it. engine/shader.ae is the same thing for the processor, and has said by then what is
+// wrong with one that is wrong; what this cannot say in the other language it only declines.
+//
+// A name of the shader's own has a letter before it, so that none is one of OpenGL's: `f_` for
+// what it does, `v_` for a value, `s_` for a struct, `m_` for a part of one, `t_` for a picture.
+// Only what an entry comes to use is written.
+
+exports ( Written, Block, write )
+
+import engine.wgsl
+import engine.wgsl (Tree, Node, Kind)
+import std.math
+import std.strbuilder
+import std.string
+
+// So many numbers of the host's under that name, four to a vector: `g_name`.
+struct Block { name: string  n: int }
+struct Written { text: string  pics: string[]  blocks: Block[] }
+
+// What is said, and its type as OpenGL has it. A figure of no type yet is "whole" or "point".
+struct Said { s: string  t: string }
+struct Local { name: string  t: string }
+
+struct Writer {
+    t: *Tree
+    err: string
+    locals: Local[]
+    head: string             // structs, constants and what the host gives, as they are met
+    shapes: string[]         // those that are written, and the like
+    steady: Local[]
+    held: Local[]
+    pics: string[]
+    blocks: Block[]
+    wanted: string[]         // functions, in the order that they were met
+    gives: string            // what the one that is being written gives
+    loops: int
+}
+
+_no(w: *Writer, why: string) -> Said { if w.err == "" { w.err = why } return Said { s: "0", t: "int" } }
+
+// ── Types ──────────────────────────────────────────────────────────────────
+
+// The numbers of a vector, or the number itself.
+_elem(t: string) -> string {
+    if string.starts_with(t, "vec") == 1 { return "float" }
+    if string.starts_with(t, "ivec") == 1 { return "int" }
+    if string.starts_with(t, "uvec") == 1 { return "uint" }
+    if string.starts_with(t, "bvec") == 1 { return "bool" }
+    return t
+}
+_is_vec(t: string) -> bool { return _elem(t) != t }
+_is_mat(t: string) -> bool { return string.starts_with(t, "mat") == 1 }
+_is_array(t: string) -> bool { return string.ends_with(t, "]") == 1 }
+_digit(s: string, at: int) -> int { return (string.char_at(s, at) & 255) - 48 }
+_many(t: string) -> int { if _is_vec(t) { return _digit(t, string.length(t) - 1) } return 1 }
+_vec(e: string, n: int) -> string {
+    if n == 1 { return e }
+    if e == "int" || e == "whole" { return "ivec${n}" }
+    if e == "uint" { return "uvec${n}" }
+    if e == "bool" { return "bvec${n}" }
+    return "vec${n}"
+}
+_firm(t: string) -> string { if t == "whole" { return "int" } if t == "point" { return "float" } return t }
+_common(a: string, b: string) -> string {
+    if a == b { return a }
+    if a == "whole" && b != "bool" { return b }
+    if b == "whole" && a != "bool" { return a }
+    if a == "point" && b == "float" { return b }
+    if b == "point" && a == "float" { return a }
+    return ""
+}
+// Of an array, what it is of.
+_part_of(t: string) -> string { return string.substring(t, 0, _bracket(t)) }
+_bracket(t: string) -> int {
+    at = -1
+    for (i = 0; i < string.length(t); i++) { if (string.char_at(t, i) & 255) == 91 { at = i } }
+    return at
+}
+_length(t: string) -> int { return string.to_int(string.substring(t, _bracket(t) + 1, string.length(t) - 1)) or 0 }
+
+_type(w: *Writer, node: int) -> string {
+    nd = w.t.nodes[node]
+    s = nd.s
+    if s == "f32" { return "float" }
+    if s == "i32" { return "int" }
+    if s == "u32" { return "uint" }
+    if s == "bool" { return "bool" }
+    if string.starts_with(s, "vec") == 1 {
+        n = _digit(s, 3)
+        if string.length(s) == 5 {
+            c = string.char_at(s, 4) & 255
+            if c == 105 { return _vec("int", n) }
+            if c == 117 { return _vec("uint", n) }
+            return _vec("float", n)
+        }
+        if nd.kind == Kind.Type && nd.n > 0 { return _vec(_type(w, w.t.kids[nd.from]), n) }
+        return ""
+    }
+    if string.starts_with(s, "mat") == 1 { return string.substring(s, 0, 6) }
+    if s == "array" {
+        if nd.n < 1 || nd.a < 0 { return "" }
+        many = _whole(w, nd.a)
+        return "${_type(w, w.t.kids[nd.from])}[${many}]"
+    }
+    for k in w.t.structs {
+        if k.name != s { continue }
+        _shape(w, s)
+        return "s_${s}"
+    }
+    _e = _no(w, "the type ${s}")
+    return "float"
+}
+// A number of things, which may be a sum on constants.
+_whole(w: *Writer, node: int) -> int {
+    nd = w.t.nodes[node]
+    if nd.kind == Kind.Num { return nd.v as int }
+    if nd.kind == Kind.Name { for c in w.t.consts { if c.name == nd.s && c.init >= 0 { return _whole(w, c.init) } } }
+    if nd.kind == Kind.Bin {
+        a = _whole(w, nd.a)
+        b = _whole(w, nd.b)
+        if nd.s == "+" { return a + b }
+        if nd.s == "-" { return a - b }
+        if nd.s == "*" { return a * b }
+        if nd.s == "/" && b != 0 { return a / b }
+    }
+    if nd.kind == Kind.Call && nd.n == 1 { return _whole(w, w.t.kids[nd.from]) }
+    _e = _no(w, "a length")
+    return 1
+}
+_shape(w: *Writer, name: string) {
+    for s in w.shapes { if s == name { return } }
+    w.shapes.push(name)
+    body = ""
+    for k in w.t.structs {
+        if k.name != name { continue }
+        for (i = 0; i < k.n; i++) { p = w.t.nodes[w.t.kids[k.from + i]]  body = "${body} ${_type(w, p.a)} m_${p.s};" }
+    }
+    w.head = "${w.head}struct s_${name} {${body} };\n"
+}
+// The parts of a struct, by its type.
+_parts(w: *Writer, t: string) -> Local[] {
+    Local[] out = []
+    for k in w.t.structs {
+        if "s_${k.name}" != t { continue }
+        for (i = 0; i < k.n; i++) { p = w.t.nodes[w.t.kids[k.from + i]]  out.push(Local { name: p.s, t: _type(w, p.a) }) }
+    }
+    return out
+}
+// How many numbers it is, and one of it made of the host's from number `from` on.
+_size(w: *Writer, t: string) -> int {
+    if _is_array(t) { return _length(t) * _size(w, _part_of(t)) }
+    if _is_mat(t) { return _digit(t, 3) * _digit(t, 5) }
+    if string.starts_with(t, "s_") == 1 { n = 0  for p in _parts(w, t) { n = n + _size(w, p.t) }  return n }
+    return _many(t)
+}
+_from_host(w: *Writer, t: string, block: string, from: int) -> string {
+    string[] of_ = []
+    if _is_array(t) {
+        part = _part_of(t)
+        each = _size(w, part)
+        for (i = 0; i < _length(t); i++) { of_.push(_from_host(w, part, block, from + i * each)) }
+    } else if string.starts_with(t, "s_") == 1 {
+        at = from
+        for p in _parts(w, t) { of_.push(_from_host(w, p.t, block, at))  at = at + _size(w, p.t) }
+    } else {
+        n = _size(w, t)
+        for (i = from; i < from + n; i++) { of_.push("g_${block}[${i / 4}].${string.substring("xyzw", i % 4, i % 4 + 1)}") }
+        if t == "float" { return of_[0] }
+        if t == "bool" { return "(${of_[0]} != 0.0)" }
+    }
+    return "${t}(${_listed(of_)})"
+}
+_nothing(w: *Writer, t: string) -> string {
+    string[] of_ = []
+    if _is_array(t) { for (i = 0; i < _length(t); i++) { of_.push(_nothing(w, _part_of(t))) } } else if string.starts_with(t, "s_") == 1 { for p in _parts(w, t) { of_.push(_nothing(w, p.t)) } } else if _elem(t) == "bool" { of_.push("false") } else { of_.push("0") }
+    return "${t}(${_listed(of_)})"
+}
+_listed(these: string[]) -> string {
+    sb = strbuilder.new(64)
+    for (i = 0; i < these.len; i++) { if i > 0 { strbuilder.append(sb, ", ") }  strbuilder.append(sb, these[i]) }
+    return strbuilder.finish(sb)
+}
+
+// ── Values ─────────────────────────────────────────────────────────────────
+
+_figure(v: float) -> string {
+    sb = strbuilder.new(32)
+    strbuilder.append_format(sb, "%.9g", v)
+    string s = strbuilder.finish(sb)
+    if string.index_of(s, ".") < 0 && string.index_of(s, "e") < 0 && string.index_of(s, "n") < 0 { return "${s}.0" }
+    return s
+}
+_count(v: float) -> string {
+    sb = strbuilder.new(32)
+    strbuilder.append_format(sb, "%.0f", v)
+    return strbuilder.finish(sb)
+}
+
+// As that kind of number, and as many of them as `n`.
+_as(e: Said, elem: string, n: int) -> Said {
+    to = _vec(elem, n)
+    if e.t == to { return e }
+    if _is_vec(e.t) || n == 1 || elem != "bool" { return Said { s: "${to}(${e.s})", t: to } }
+    return Said { s: "${to}(${e.s})", t: to }
+}
+_as_type(e: Said, t: string) -> Said {
+    if e.t == t || t == "" { return e }
+    if _is_mat(t) || _is_array(t) || string.starts_with(t, "s_") == 1 { return e }
+    return _as(e, _elem(t), _many(t))
+}
+
+_wide(a: int, b: int) -> int { if a > b { return a } return b }
+
+_binary(w: *Writer, op: string, a_: Said, b_: Said) -> Said {
+    a = a_
+    b = b_
+    if _is_mat(a.t) || _is_mat(b.t) { return _with_matrix(w, op, a, b) }
+    n = _wide(_many(a.t), _many(b.t))
+    if op == "&&" || op == "||" { return Said { s: "(${a.s} ${op} ${b.s})", t: "bool" } }
+    if op == "<<" || op == ">>" { a = _as(a, _firm(_elem(a.t)), n)  return Said { s: "(${a.s} ${op} ${_as(b, "uint", n).s})", t: a.t } }
+    both = _common(_elem(a.t), _elem(b.t))
+    if both == "" { return _no(w, "`${op}` of ${a.t} and ${b.t}") }
+    compares = op == "<" || op == ">" || op == "<=" || op == ">=" || op == "==" || op == "!="
+    if both == "whole" && n == 1 {
+        if compares { return Said { s: "(${a.s} ${op} ${b.s})", t: "bool" } }
+        return Said { s: "(${a.s} ${op} ${b.s})", t: "whole" }
+    }
+    loose = both == "point" && n == 1
+    both = _firm(both)
+    if compares {
+        a = _as(a, both, n)
+        b = _as(b, both, n)
+        if n == 1 { return Said { s: "(${a.s} ${op} ${b.s})", t: "bool" } }
+        f = "equal"
+        if op == "<" { f = "lessThan" }
+        if op == ">" { f = "greaterThan" }
+        if op == "<=" { f = "lessThanEqual" }
+        if op == ">=" { f = "greaterThanEqual" }
+        if op == "!=" { f = "notEqual" }
+        return Said { s: "${f}(${a.s}, ${b.s})", t: _vec("bool", n) }
+    }
+    if both == "bool" {
+        if op != "&" && op != "|" { return _no(w, "`${op}` of truths") }
+        if n == 1 { return Said { s: "(${a.s} ${op}${op} ${b.s})", t: "bool" } }
+        return Said { s: "bvec${n}(uvec${n}(${a.s}) ${op} uvec${n}(${b.s}))", t: _vec("bool", n) }
+    }
+    out = _vec(both, n)
+    if op == "%" && both == "float" { return Said { s: "left_over(${_as(a, both, n).s}, ${_as(b, both, n).s})", t: out } }
+    a = _as(a, both, _many(a.t))
+    b = _as(b, both, _many(b.t))
+    if loose { out = "point" }
+    return Said { s: "(${a.s} ${op} ${b.s})", t: out }
+}
+
+_with_matrix(w: *Writer, op: string, a: Said, b: Said) -> Said {
+    said = "(${a.s} ${op} ${b.s})"
+    if op != "*" {
+        if a.t != b.t { return _no(w, "`${op}` of ${a.t} and ${b.t}") }
+        return Said { s: said, t: a.t }
+    }
+    if _is_mat(a.t) && _is_mat(b.t) { return Said { s: said, t: "mat${_digit(b.t, 3)}x${_digit(a.t, 5)}" } }
+    if _is_mat(a.t) {
+        if _is_vec(b.t) { return Said { s: said, t: "vec${_digit(a.t, 5)}" } }
+        return Said { s: "(${a.s} * ${_as(b, "float", 1).s})", t: a.t }
+    }
+    if _is_vec(a.t) { return Said { s: said, t: "vec${_digit(b.t, 3)}" } }
+    return Said { s: "(${_as(a, "float", 1).s} * ${b.s})", t: b.t }
+}
+
+_value(w: *Writer, node: int) -> Said {
+    if w.err != "" { return Said { s: "0", t: "int" } }
+    nd = w.t.nodes[node]
+    if nd.kind == Kind.Num {
+        if nd.a == 0 { return Said { s: _count(nd.v), t: "whole" } }
+        if nd.a == 1 { return Said { s: _figure(nd.v), t: "point" } }
+        if nd.a == 2 { return Said { s: _count(nd.v), t: "int" } }
+        if nd.a == 3 { return Said { s: "${_count(nd.v)}u", t: "uint" } }
+        return Said { s: _figure(nd.v), t: "float" }
+    }
+    if nd.kind == Kind.Bool { if nd.a == 1 { return Said { s: "true", t: "bool" } } return Said { s: "false", t: "bool" } }
+    if nd.kind == Kind.Name { return _named(w, nd.s) }
+    if nd.kind == Kind.Bin { a = _value(w, nd.a)  b = _value(w, nd.b)  return _binary(w, nd.s, a, b) }
+    if nd.kind == Kind.Un {
+        a = _value(w, nd.a)
+        if nd.s == "!" && _is_vec(a.t) { return Said { s: "not(${a.s})", t: a.t } }
+        return Said { s: "(${nd.s}${a.s})", t: a.t }
+    }
+    if nd.kind == Kind.Member {
+        a = _value(w, nd.a)
+        for p in _parts(w, a.t) { if p.name == nd.s { return Said { s: "${a.s}.m_${nd.s}", t: p.t } } }
+        if _is_vec(a.t) { return Said { s: "${a.s}.${nd.s}", t: _vec(_elem(a.t), string.length(nd.s)) } }
+        return _no(w, "`.${nd.s}` of ${a.t}")
+    }
+    if nd.kind == Kind.Index {
+        a = _value(w, nd.a)
+        i = _value(w, nd.b)
+        t = _elem(a.t)
+        if _is_mat(a.t) { t = "vec${_digit(a.t, 5)}" }
+        if _is_array(a.t) { t = _part_of(a.t) }
+        return Said { s: "${a.s}[${i.s}]", t: t }
+    }
+    if nd.kind == Kind.Call { return _call(w, node) }
+    return _no(w, "a value")
+}
+
+_named(w: *Writer, name: string) -> Said {
+    for (i = w.locals.len - 1; i >= 0; i--) { if w.locals[i].name == name { return Said { s: "v_${name}", t: w.locals[i].t } } }
+    for k in w.steady { if k.name == name { return Said { s: "v_${name}", t: k.t } } }
+    for c in w.t.consts {
+        if c.name != name { continue }
+        // Where it is written nothing of the function's own is known.
+        mine = w.locals
+        Local[] none_ = []
+        w.locals = none_
+        v = _value(w, c.init)
+        t = _firm(v.t)
+        if c.type >= 0 { t = _type(w, c.type) }
+        w.head = "${w.head}const ${t} v_${name} = ${_as_type(v, t).s};\n"
+        w.steady.push(Local { name: name, t: t })
+        w.locals = mine
+        return Said { s: "v_${name}", t: t }
+    }
+    for k in w.held { if k.name == name { return Said { s: "v_${name}", t: k.t } } }
+    for g in w.t.globals {
+        if g.name != name || g.type < 0 { continue }
+        t = _type(w, g.type)
+        n = _size(w, t)
+        w.blocks.push(Block { name: name, n: n })
+        w.head = "${w.head}uniform vec4 g_${name}[${(n + 3) / 4}];\n${t} v_${name};\n"
+        w.held.push(Local { name: name, t: t })
+        return Said { s: "v_${name}", t: t }
+    }
+    return _no(w, "`${name}`")
+}
+
+// ── Calls ──────────────────────────────────────────────────────────────────
+
+_call(w: *Writer, node: int) -> Said {
+    nd = w.t.nodes[node]
+    s = nd.s
+    if string.starts_with(s, "texture") == 1 { return _picture(w, nd) }
+    Said[] a = []
+    for (i = 0; i < nd.n; i++) { a.push(_value(w, w.t.kids[nd.from + i])) }
+    if w.err != "" { return Said { s: "0", t: "int" } }
+    for f in w.t.fns {
+        if f.name != s { continue }
+        _want(w, s)
+        string[] of_ = []
+        for (i = 0; i < a.len && i < f.n; i++) { of_.push(_as_type(a[i], _type(w, w.t.nodes[w.t.kids[f.from + i]].a)).s) }
+        t = "void"
+        if f.gives >= 0 { t = _type(w, f.gives) }
+        return Said { s: "f_${s}(${_listed(of_)})", t: t }
+    }
+    if s == "bitcast" && nd.a >= 0 {
+        t = _type(w, w.t.kids[w.t.nodes[nd.a].from])
+        from = _firm(_elem(a[0].t))
+        to = _elem(t)
+        if from == to { return a[0] }
+        f = t
+        if from == "float" { f = "floatBitsToInt"  if to == "uint" { f = "floatBitsToUint" } }
+        if to == "float" { f = "intBitsToFloat"  if from == "uint" { f = "uintBitsToFloat" } }
+        return Said { s: "${f}(${a[0].s})", t: t }
+    }
+    made = _made(w, node, a)
+    if made.t != "" { return made }
+    return _built_in(w, s, a)
+}
+
+_want(w: *Writer, name: string) { for k in w.wanted { if k == name { return } }  w.wanted.push(name) }
+
+// One of a type, of these; of no type when it is not one that is called.
+_made(w: *Writer, node: int, a: Said[]) -> Said {
+    nd = w.t.nodes[node]
+    s = nd.s
+    t = ""
+    if nd.a >= 0 { t = _type(w, nd.a) } else {
+        is_type = s == "f32" || s == "i32" || s == "u32" || s == "bool" || (string.length(s) == 5 && string.starts_with(s, "vec") == 1 && wgsl.is_word_of_type(string.substring(s, 0, 4)))
+        for k in w.t.structs { if k.name == s { is_type = true } }
+        if is_type { t = _type(w, node) }
+    }
+    // As its parts are.
+    of_parts = s == "array" || s == "vec2" || s == "vec3" || s == "vec4"
+    if t == "" && string.starts_with(s, "mat") == 1 && wgsl.is_word_of_type(s) { t = s }
+    if t == "" && of_parts && a.len > 0 {
+        both = _elem(a[0].t)
+        for q in a { both = _common(both, _elem(q.t))  if both == "" { return _no(w, "`${s}` of numbers that are not alike") } }
+        t = ""
+        if s == "array" { t = "${_vec(_firm(both), _many(a[0].t))}[${a.len}]" }
+        if s != "array" { t = _vec(_firm(both), _digit(s, 3)) }
+    }
+    if t == "" { return Said { s: "", t: "" } }
+    if a.len == 0 { return Said { s: _nothing(w, t), t: t } }
+    string[] of_ = []
+    parts = _parts(w, t)
+    for (i = 0; i < a.len; i++) {
+        if _is_array(t) { of_.push(_as_type(a[i], _part_of(t)).s) } else if parts.len > i { of_.push(_as_type(a[i], parts[i].t).s) } else { of_.push(a[i].s) }
+    }
+    return Said { s: "${t}(${_listed(of_)})", t: t }
+}
+const SAME[] = ["floor", "ceil", "trunc", "fract", "sqrt", "exp", "log", "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh", "exp2", "log2", "radians", "degrees", "normalize"]
+const OF_TWO[] = ["min", "max", "clamp", "mix", "step", "smoothstep", "pow", "atan2", "fma", "distance", "dot", "reflect", "cross"]
+
+_built_in(w: *Writer, s: string, a: Said[]) -> Said {
+    if a.len == 0 { return _no(w, "`${s}`") }
+    x = a[0]
+    n = _many(x.t)
+    if s == "select" && a.len == 3 {
+        both = _common(_elem(a[0].t), _elem(a[1].t))
+        if both == "" { return _no(w, "`select`") }
+        both = _firm(both)
+        p = _as(a[0], both, n)
+        q = _as(a[1], both, n)
+        if !_is_vec(a[2].t) { return Said { s: "(${a[2].s} ? ${q.s} : ${p.s})", t: p.t } }
+        if both != "float" { return _no(w, "`select` of ${p.t} by several") }
+        return Said { s: "mix(${p.s}, ${q.s}, ${a[2].s})", t: p.t }
+    }
+    if s == "all" || s == "any" { if !_is_vec(x.t) { return x } return Said { s: "${s}(${x.s})", t: "bool" } }
+    if s == "abs" || s == "sign" { x = _as(x, _firm(_elem(x.t)), n)  return Said { s: "${s}(${x.s})", t: x.t } }
+    if s == "transpose" { return Said { s: "transpose(${x.s})", t: "mat${_digit(x.t, 5)}x${_digit(x.t, 3)}" } }
+    if s == "determinant" { return Said { s: "determinant(${x.s})", t: "float" } }
+    for k in SAME { if k == s && a.len == 1 { x = _as(x, "float", n)  return Said { s: "${s}(${x.s})", t: x.t } } }
+    if a.len == 1 {
+        x = _as(x, "float", n)
+        if s == "round" { return Said { s: "roundEven(${x.s})", t: x.t } }
+        if s == "inverseSqrt" { return Said { s: "inversesqrt(${x.s})", t: x.t } }
+        if s == "saturate" { return Said { s: "clamp(${x.s}, 0.0, 1.0)", t: x.t } }
+        if s == "length" { return Said { s: "length(${x.s})", t: "float" } }
+        return _no(w, "`${s}`")
+    }
+    known = false
+    for k in OF_TWO { if k == s { known = true } }
+    if !known { return _no(w, "`${s}`") }
+    both = _elem(x.t)
+    for q in a { n = _wide(n, _many(q.t))  both = _common(both, _elem(q.t))  if both == "" { return _no(w, "`${s}` of numbers that are not alike") } }
+    both = _firm(both)
+    if s != "min" && s != "max" && s != "clamp" && s != "dot" { both = "float" }
+    string[] of_ = []
+    for q in a { of_.push(_as(q, both, n).s) }
+    t = _vec(both, n)
+    if s == "fma" { return Said { s: "(${of_[0]} * ${of_[1]} + ${of_[2]})", t: t } }
+    f = s
+    if s == "pow" { f = "raised" }
+    if s == "atan2" { f = "atan" }
+    if s == "distance" || s == "dot" { if s == "dot" && both != "float" { return _no(w, "`dot` of whole numbers") }  t = "float" }
+    return Said { s: "${f}(${_listed(of_)})", t: t }
+}
+
+_picture(w: *Writer, nd: Node) -> Said {
+    name = w.t.nodes[w.t.kids[nd.from]].s
+    deep = false
+    found = false
+    for g in w.t.globals { if g.name == name && g.type >= 0 { found = true  deep = w.t.nodes[g.type].s == "texture_3d" } }
+    if !found { return _no(w, "the picture `${name}`") }
+    had = false
+    for p in w.pics { if p == name { had = true } }
+    if !had {
+        w.pics.push(name)
+        kind = "sampler2D"
+        if deep { kind = "sampler3D" }
+        w.head = "${w.head}uniform ${kind} t_${name};\nuniform ivec3 z_${name};\n"
+    }
+    if nd.s == "textureDimensions" { if deep { return Said { s: "uvec3(z_${name})", t: "uvec3" } } return Said { s: "uvec2(z_${name}.xy)", t: "uvec2" } }
+    if nd.s == "textureLoad" {
+        if deep { return _no(w, "`textureLoad` of a table") }
+        at = _value(w, w.t.kids[nd.from + 1])
+        return Said { s: "one_of(t_${name}, z_${name}.xy, ${_as(at, "int", 2).s})", t: "vec4" }
+    }
+    where = _value(w, w.t.kids[nd.from + 2])
+    n = 2
+    if deep { n = 3 }
+    return Said { s: "textureLod(t_${name}, ${_as(where, "float", n).s}, 0.0)", t: "vec4" }
+}
+
+// ── Statements ─────────────────────────────────────────────────────────────
+
+_block(w: *Writer, node: int) -> string {
+    if node < 0 { return "{ }" }
+    nd = w.t.nodes[node]
+    if nd.kind != Kind.Block { return "{ ${_statement(w, node)} }" }
+    had = w.locals.len
+    sb = strbuilder.new(256)
+    strbuilder.append(sb, "{\n")
+    for (i = 0; i < nd.n && w.err == ""; i++) { strbuilder.append(sb, _statement(w, w.t.kids[nd.from + i]))  strbuilder.append(sb, "\n") }
+    strbuilder.append(sb, "}")
+    _forget(w, had)
+    return strbuilder.finish(sb)
+}
+_forget(w: *Writer, had: int) {
+    Local[] left = []
+    for (i = 0; i < had; i++) { left.push(w.locals[i]) }
+    w.locals = left
+}
+// Without the `;` that ends it, for the head of a `for`.
+_bare(w: *Writer, node: int) -> string {
+    if node < 0 { return "" }
+    s = _statement(w, node)
+    return string.substring(s, 0, string.length(s) - 1)
+}
+
+_statement(w: *Writer, node: int) -> string {
+    nd = w.t.nodes[node]
+    if nd.kind == Kind.Block { return _block(w, node) }
+    if nd.kind == Kind.Let || nd.kind == Kind.Var {
+        t = ""
+        said = ""
+        if nd.a >= 0 { t = _type(w, nd.a) }
+        if nd.b >= 0 {
+            v = _value(w, nd.b)
+            if t == "" { t = _firm(v.t) }
+            said = _as_type(v, t).s
+        } else { said = _nothing(w, t) }
+        w.locals.push(Local { name: nd.s, t: t })
+        return "${t} v_${nd.s} = ${said};"
+    }
+    if nd.kind == Kind.Set {
+        to = _value(w, nd.a)
+        v = _value(w, nd.b)
+        if nd.s != "" { v = _binary(w, nd.s, to, v) }
+        return "${to.s} = ${_as_type(v, to.t).s};"
+    }
+    if nd.kind == Kind.Do { return "${_value(w, nd.a).s};" }
+    if nd.kind == Kind.If {
+        out = "if (${_value(w, nd.a).s}) ${_block(w, nd.b)}"
+        if nd.c >= 0 { out = "${out} else ${_block(w, nd.c)}" }
+        return out
+    }
+    if nd.kind == Kind.For {
+        had = w.locals.len
+        first = _bare(w, nd.a)
+        until = ""
+        if nd.b >= 0 { until = _value(w, nd.b).s }
+        step = _bare(w, nd.c)
+        out = "for (${first}; ${until}; ${step}) ${_block(w, w.t.kids[nd.from])}"
+        _forget(w, had)
+        return out
+    }
+    if nd.kind == Kind.While { return "while (${_value(w, nd.a).s}) ${_block(w, nd.b)}" }
+    if nd.kind == Kind.Loop {
+        w.loops = w.loops + 1
+        name = "again${w.loops}"
+        then = ""
+        if nd.b >= 0 { then = "if (${name}) ${_block(w, nd.b)} ${name} = true;" }
+        return "{ bool ${name} = false; for (;;) { ${then} ${_block(w, nd.a)} } }"
+    }
+    if nd.kind == Kind.Switch { return _switch(w, nd) }
+    if nd.kind == Kind.Break { return "break;" }
+    if nd.kind == Kind.Next { return "continue;" }
+    if nd.kind == Kind.BreakIf { return "if (${_value(w, nd.a).s}) break;" }
+    if nd.kind == Kind.Return { if nd.a < 0 { return "return;" } return "return ${_as_type(_value(w, nd.a), w.gives).s};" }
+    _e = _no(w, "a statement")
+    return ";"
+}
+
+_switch(w: *Writer, nd: Node) -> string {
+    on = _value(w, nd.a)
+    t = _firm(on.t)
+    out = "switch (${on.s}) {"
+    for (i = 0; i < nd.n; i++) {
+        k = w.t.nodes[w.t.kids[nd.from + i]]
+        for (j = 0; j < k.n; j++) { out = "${out} case ${_as_type(_value(w, w.t.kids[k.from + j]), t).s}:" }
+        if k.s == "default" { out = "${out} default:" }
+        out = "${out} ${_block(w, k.a)} break;"
+    }
+    return "${out} }"
+}
+
+// ── The whole of it ────────────────────────────────────────────────────────
+
+const HEAD: string = <<GLSL
+#version 410 core
+precision highp float;
+precision highp int;
+uniform vec2 whole_size;
+out vec4 drawn;
+float left_over(float a, float b) { return a - b * trunc(a / b); }
+vec2 left_over(vec2 a, vec2 b) { return a - b * trunc(a / b); }
+vec3 left_over(vec3 a, vec3 b) { return a - b * trunc(a / b); }
+vec4 left_over(vec4 a, vec4 b) { return a - b * trunc(a / b); }
+float raised(float a, float b) { return b == 2.0 ? a * a : b == 3.0 ? a * a * a : b == 4.0 ? a * a * a * a : pow(a, b); }
+vec2 raised(vec2 a, vec2 b) { return vec2(raised(a.x, b.x), raised(a.y, b.y)); }
+vec3 raised(vec3 a, vec3 b) { return vec3(raised(a.xy, b.xy), raised(a.z, b.z)); }
+vec4 raised(vec4 a, vec4 b) { return vec4(raised(a.xy, b.xy), raised(a.zw, b.zw)); }
+vec4 one_of(sampler2D t, ivec2 size, ivec2 at) {
+    return texelFetch(t, clamp(at, ivec2(0), size - 1) * textureSize(t, 0) / size, 0);
+}
+
+GLSL
+
+// `fn entry(uv, ...)` as a fragment shader, and "" or what of it could not be said. Any more that
+// it takes are numbers of the host's under its own name. A picture `x` is `t_x`, and as large as
+// `z_x` says.
+write(t: *Tree, entry: string) -> (Written, string) {
+    w = heap.new(Writer)
+    w.t = t
+    w.err = ""
+    w.head = ""
+    w.gives = ""
+    w.wanted.push(entry)
+    before = ""
+    bodies = ""
+    extra = 0
+    for (i = 0; i < w.wanted.len && w.err == ""; i++) {
+        found = false
+        for f in t.fns {
+            if f.name != w.wanted[i] || found { continue }
+            found = true
+            Local[] mine = []
+            string[] takes = []
+            for (k = 0; k < f.n; k++) {
+                p = t.nodes[t.kids[f.from + k]]
+                type = _type(w, p.a)
+                mine.push(Local { name: p.s, t: type })
+                takes.push("${type} v_${p.s}")
+            }
+            w.locals = mine
+            w.gives = "void"
+            if f.gives >= 0 { w.gives = _type(w, f.gives) }
+            said = "${w.gives} f_${f.name}(${_listed(takes)})"
+            before = "${before}${said};\n"
+            bodies = "${bodies}${said} ${_block(w, f.body)}\n"
+            if i == 0 { extra = f.n - 1 }
+        }
+        if !found { _e = _no(w, "`${w.wanted[i]}`") }
+    }
+    more = ""
+    if extra > 0 {
+        w.blocks.push(Block { name: entry, n: extra })
+        w.head = "${w.head}uniform vec4 g_${entry}[${(extra + 3) / 4}];\n"
+        for (k = 0; k < extra; k++) { more = "${more}, ${_from_host(w, "float", entry, k)}" }
+    }
+    fill = ""
+    for k in w.held { fill = "${fill}v_${k.name} = ${_from_host(w, k.t, k.name, 0)};\n" }
+    out = Written { text: "${HEAD}${w.head}${before}${bodies}void main() {\n${fill}drawn = f_${entry}(gl_FragCoord.xy / whole_size${more});\n}\n", pics: w.pics[..], blocks: w.blocks[..] }
+    return out, w.err
+}

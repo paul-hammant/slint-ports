@@ -22,6 +22,9 @@ import engine.picture
 import engine.picture (Picture)
 import engine.shader
 import engine.shader (Program, Slot)
+import engine.gpu
+import engine.on_card
+import engine.on_card (Wanted, Step, Source, Numbers)
 import engine.shader_library
 import engine.wgsl
 import engine.wgsl (Tree)
@@ -39,7 +42,8 @@ const SOLID[] = ["source", "from_texture", "to_texture"]
 
 // One picture on the way: `across` and `down` say how many times smaller it is.
 // `solid` is `prog` for a picture that nothing shows through, as nearly all are.
-struct Pass { name: string  prog: *Program  solid: *Program  across: *Program  down: *Program }
+// `card` is the same for the graphics card.
+struct Pass { name: string  prog: *Program  solid: *Program  across: *Program  down: *Program  card: *Wanted }
 
 struct Pack {
     id: string
@@ -285,7 +289,7 @@ _read(r: *Reader, o: ptr, load: fn) {
         prog, bad = shader.compile(t, entry)
         if bad != "" { _no(r, "${file}, ${bad}")  return }
         full, _e = shader.compile_for(t, entry, SOLID)
-        one = Pass { name: r.names[i], prog: prog, solid: full, across: null, down: null }
+        one = Pass { name: r.names[i], prog: prog, solid: full, across: null, down: null, card: on_card.taken_from(t, entry) }
         if i < r.names.len - 1 { one.across = _shrink(r, words, r.shrinks[i * 2])  one.down = _shrink(r, words, r.shrinks[i * 2 + 1]) }
         p.passes.push(one)
         // Each reads only those before it.
@@ -360,7 +364,7 @@ _try(r: *Reader) {
     Param[] ps = []
     for s in r.p.settings { if s.kind != Knob.Curve { ps.push(Param { key: s.key, value: s.start }) } }
     ok = true
-    if r.p.sort == Sort.Transition { ok = _across(r.p, ps, q, q, 1.0, 0.5, 0.0) != null } else { ok = _treat(r.p, ps, q, 1.0, 0.0, 0.0) }
+    if r.p.sort == Sort.Transition { ok = _across(r.p, ps, q, q, 1.0, 0.5, 0.0) != null } else { float[] frame = [32.0, 32.0, 0.0, _strength(r.p, ps), 0.0]  ok = _treat_here(r.p, ps, q, frame) }
     if !ok { _no(r, "its shader has a loop that goes on and on") }
 }
 
@@ -419,6 +423,38 @@ _smaller(by: *Program, params: float[]) -> int {
     return n
 }
 
+// How many pixels a pass is drawn as, and how large it says that it is.
+_size_of(k: Pass, params: float[], frame: float[], w: int, h: int) -> (int, int, int, int) {
+    a = _smaller(k.across, params)
+    d = _smaller(k.down, params)
+    wide_ = ((frame[0] as int) + a - 1) / a
+    tall = ((frame[1] as int) + d - 1) / d
+    // No finer than what there is to see it with.
+    return _least(wide_, w), _least(tall, h), wide_, tall
+}
+
+// The same as `_passes` by the graphics card, from bytes to bytes or from numbers to numbers.
+// False when there is none, or it would not.
+_by_card(p: *Pack, ps: Param[], w: int, h: int, one: ptr, two: ptr, frame: float[], progress: float, bytes: bool, to: ptr) -> bool {
+    if !gpu.is_here() { return false }
+    params = _filled(p, ps)
+    Step[] steps = []
+    for k in p.passes {
+        pw, ph, wide_, tall = _size_of(k, params, frame, w, h)
+        steps.push(Step { by: k.card, w: pw, h: ph, wide: wide_, tall: tall, name: "${k.name}_picture" })
+    }
+    Source[] from = []
+    names = ["source", "to_texture"]
+    if two != null { names[0] = "from_texture" }
+    from.push(Source { name: names[0], px: one, w: w, h: h, wide: frame[0] as int, tall: frame[1] as int })
+    if two != null { from.push(Source { name: names[1], px: two, w: w, h: h, wide: frame[0] as int, tall: frame[1] as int }) }
+    return on_card.draw(steps, from, p.deep, _side(p), |g: string| {
+        v = make([]float, 0)
+        if g == "params" { for x in params { v.push(x) } } else if g == "frame" { for x in frame { v.push(x) } } else { v.push(progress) }
+        return Numbers { v: v }
+    }, bytes, to)
+}
+
 // The passes over pictures in light, `one` and for a transition `two`, all `w` by `h`; what
 // comes of the last, to be let go of, or null when it did not end.
 // `w` by `h` pixels of a picture that is as large as `frame` says.
@@ -432,13 +468,7 @@ _passes(p: *Pack, ps: Param[], w: int, h: int, one: ptr, two: ptr, solid: bool, 
         k = p.passes[i]
         prog = k.prog
         if solid { prog = k.solid }
-        a = _smaller(k.across, params)
-        d = _smaller(k.down, params)
-        wide_ = ((frame[0] as int) + a - 1) / a
-        tall = ((frame[1] as int) + d - 1) / d
-        // No finer than what there is to see it with.
-        pw = _least(wide_, w)
-        ph = _least(tall, h)
+        pw, ph, wide_, tall = _size_of(k, params, frame, w, h)
         Field[] fields = []
         for s in prog.pics {
             f = wide.field(1, 1, 0, nothing[0..] as ptr)
@@ -508,9 +538,14 @@ _seen_rows(from: ptr, p: Picture, top: int, past: int) {
 _level(v: f32) -> byte { if !(v > 0.0) { return 0 as byte } if v >= 1.0 { return 255 as byte } return light.level_of(v as float) as byte }
 
 _treat(p: *Pack, ps: Param[], q: Picture, scale: float, time: float, into: float) -> bool {
-    from = _lit(q)
     float[] frame = []
     for v in [_size(q.w, scale), _size(q.h, scale), time, _strength(p, ps), into] { frame.push(v) }
+    if _by_card(p, ps, q.w, q.h, q.px as ptr, null, frame, 0.0, true, q.px as ptr) { return true }
+    return _treat_here(p, ps, q, frame)
+}
+// By the processor.
+_treat_here(p: *Pack, ps: Param[], q: Picture, frame: @keep float[]) -> bool {
+    from = _lit(q)
     to = _passes(p, ps, q.w, q.h, from, null, _is_solid(q), frame, 0.0)
     free(from)
     if to == null { return false }
@@ -539,6 +574,9 @@ treat(p: *Pack, e: Effect, q: Picture, scale: float, time: float, into: float) {
 // From one picture to another of its size, `progress` of the way.
 across(p: *Pack, e: Effect, one: Picture, two: Picture, scale: float, progress: float, time: float) -> Picture {
     out = picture.new_picture(one.w, one.h)
+    float[] frame = []
+    for v in [_size(one.w, scale), _size(one.h, scale), time, progress] { frame.push(v) }
+    if _by_card(p, e.params, one.w, one.h, one.px as ptr, two.px as ptr, frame, progress, true, out.px as ptr) { return out }
     to = _across(p, e.params, one, two, scale, progress, time)
     if to != null { _seen(to, out)  free(to) }
     return out
@@ -557,6 +595,11 @@ through(p: *Pack, ps: Param[], n: int, from: float[], to: float[], progress: flo
     if p.sort == Sort.Transition { fourth = progress }
     for v in [n * 1.0, n * 1.0, 0.0, fourth, 0.0] { frame.push(v) }
     float[] out = []
+    if gpu.is_here() {
+        two = b
+        if p.sort != Sort.Transition { two = null }
+        if _by_card(p, ps, n, n, a, two, frame, progress, false, a) { for (k = 0; k < 4; k++) { out.push(x[((n / 2) * n + n / 2) * 4 + k] as float) }  free(a)  free(b)  return out }
+    }
     z = _passes(p, ps, n, n, a, b, from[3] == 1.0 && (to.len < 4 || to[3] == 1.0), frame, progress)
     if z != null { r = z as f32[]  for (k = 0; k < 4; k++) { out.push(r[((n / 2) * n + n / 2) * 4 + k] as float) }  free(z) }
     free(a)

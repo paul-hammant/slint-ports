@@ -9,6 +9,8 @@ in_window() (
     export FONTCONFIG_FILE="$ROOT/$1/assets/fonts.conf" SPEC_OUT="$3"
     export XDG_CONFIG_HOME="$SPEC_OUT/config" FIXTURES="$ROOT/$1/tests/fixtures"
     rm -rf "$SPEC_OUT"; mkdir -p "$SPEC_OUT"
+    # Concaet's effects by whatever OpenGL there is, beside the toolkit's own use of it.
+    export CONCAET_GPU="${CONCAET_GPU:-on}"
     export XDG_DATA_HOME="$SPEC_OUT/data" XDG_CACHE_HOME="$SPEC_OUT/cache"
     # A keyboard for it to hear: ALSA's place taken by a stand-in fed from a fifo.
     local midi="$ROOT/vendor/aether/contrib/midi/fake_seq.c" pulse=""

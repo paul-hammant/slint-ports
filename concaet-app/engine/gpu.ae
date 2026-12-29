@@ -1,0 +1,298 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+//
+// gpu.ae: fragment shaders run by the graphics card into pictures that nobody sees, by OpenGL.
+// It has a context of its own from EGL and needs no window. The toolkit may have one of its own
+// on the same thread: whatever was there is put back after each piece of work.
+
+exports ( Shader, Sheet, is_here, why_not, called, turn_off, turn_on, use, enter, leave, shader, sheet, of_floats, of_bytes, of_table, let_go, begin, picture, numbers, spread_over, floats_of, bytes_of )
+
+import std.bytes
+import std.os (os_getenv)
+import std.string
+
+// Nothing but Linux has been tried: what else has EGL would only need its name here.
+when target.platform == "linux" {
+    @link("-lEGL -lGL")
+}
+
+extern malloc(n: long) -> ptr
+extern free(p: ptr)
+extern strdup(s: string) -> ptr
+extern strlen(s: ptr) -> long
+extern eglGetDisplay(native: ptr) -> ptr
+extern eglGetPlatformDisplay(platform: int, native: ptr, attributes: ptr) -> ptr
+extern eglInitialize(display: ptr, major: ptr, minor: ptr) -> int
+extern eglBindAPI(api: int) -> int
+extern eglQueryAPI() -> int
+extern eglChooseConfig(display: ptr, attributes: ptr, configs: ptr, room: int, n: ptr) -> int
+extern eglCreateContext(display: ptr, config: ptr, share: ptr, attributes: ptr) -> ptr
+extern eglCreatePbufferSurface(display: ptr, config: ptr, attributes: ptr) -> ptr
+extern eglMakeCurrent(display: ptr, draw: ptr, read: ptr, context: ptr) -> int
+extern eglGetCurrentContext() -> ptr
+extern eglGetCurrentDisplay() -> ptr
+extern eglGetCurrentSurface(which: int) -> ptr
+extern glGetString(name: int) -> ptr
+extern glGetError() -> int
+extern glGenTextures(n: int, out: ptr)
+extern glDeleteTextures(n: int, ids: ptr)
+extern glBindTexture(target: int, id: int)
+extern glActiveTexture(unit: int)
+extern glTexParameteri(target: int, name: int, v: int)
+extern glTexImage2D(target: int, level: int, inner: int, w: int, h: int, border: int, format: int, kind: int, data: ptr)
+extern glTexImage3D(target: int, level: int, inner: int, w: int, h: int, d: int, border: int, format: int, kind: int, data: ptr)
+extern glPixelStorei(name: int, v: int)
+extern glReadPixels(x: int, y: int, w: int, h: int, format: int, kind: int, out: ptr)
+extern glGenFramebuffers(n: int, out: ptr)
+extern glBindFramebuffer(target: int, id: int)
+extern glFramebufferTexture2D(target: int, attach: int, textarget: int, tex: int, level: int)
+extern glCheckFramebufferStatus(target: int) -> int
+extern glCreateShader(kind: int) -> int
+extern glShaderSource(shader: int, count: int, strings: ptr, lengths: ptr)
+extern glCompileShader(shader: int)
+extern glGetShaderiv(shader: int, name: int, out: ptr)
+extern glGetShaderInfoLog(shader: int, room: int, len: ptr, out: ptr)
+extern glDeleteShader(shader: int)
+extern glCreateProgram() -> int
+extern glAttachShader(prog: int, shader: int)
+extern glLinkProgram(prog: int)
+extern glGetProgramiv(prog: int, name: int, out: ptr)
+extern glDeleteProgram(prog: int)
+extern glUseProgram(prog: int)
+extern glGetUniformLocation(prog: int, name: string) -> int
+extern glUniform1i(loc: int, v: int)
+extern glUniform2f(loc: int, x: f32, y: f32)
+extern glUniform3i(loc: int, x: int, y: int, z: int)
+extern glUniform4fv(loc: int, n: int, v: ptr)
+extern glGenVertexArrays(n: int, out: ptr)
+extern glBindVertexArray(id: int)
+extern glViewport(x: int, y: int, w: int, h: int)
+extern glDrawArrays(mode: int, first: int, n: int)
+
+const TEXTURE_2D: int = 3553
+const TEXTURE_3D: int = 32879
+const RGB: int = 6407
+const RGBA: int = 6408
+const BYTES: int = 5121
+const FLOATS: int = 5126
+const RGBA8: int = 32856
+const RGBA32F: int = 34836
+const RGB32F: int = 34837
+const FRAMEBUFFER: int = 36160
+
+// A picture of the card's: `deep` for a table.
+struct Sheet { id: int  w: int  h: int  deep: int  bytes: bool }
+struct Shader { prog: int }
+
+struct Card {
+    tried: bool
+    opened: bool
+    any: bool
+    idle: bool               // it is not to be used, though it is here
+    here: bool
+    why: string
+    name: string
+    display: ptr
+    surface: ptr
+    context: ptr
+    frame: int
+    inside: int              // how many have come in and not gone out
+    // What was there before
+    was_api: int
+    was_display: ptr
+    was_draw: ptr
+    was_read: ptr
+    was_context: ptr
+}
+var card: Card[] = []
+
+_card() -> int { if card.len == 0 { card.push(Card { tried: false, opened: false, any: false, idle: false, here: false, why: "", name: "", display: null, surface: null, context: null, frame: 0, inside: 0, was_api: 0, was_display: null, was_draw: null, was_read: null, was_context: null }) } return 0 }
+
+// Whether there is one that can be used: asked for the first time, it is looked for.
+is_here() -> bool {
+    i = _card()
+    if card[i].idle { return false }
+    if !card[i].tried { _open() }
+    return card[i].here
+}
+// Whether it is to be used at all, by whoever has the app.
+use(on: bool) { i = _card()  card[i].idle = !on }
+why_not() -> string { i = _card()  return card[i].why }
+called() -> string { i = _card()  return card[i].name }
+// Whatever it is, even one that is only a program: for a test to hold the one way to the other.
+turn_on() -> bool { i = _card()  card[i].any = true  if !card[i].opened { _open() }  card[i].here = card[i].opened  return card[i].here }
+turn_off(why: string) { i = _card()  card[i].tried = true  card[i].here = false  card[i].why = why }
+
+_open() {
+    card[0].tried = true
+    way = os_getenv("CONCAET_GPU")
+    asked = false
+    if way != null { asked = way == "on"  if way == "off" { card[0].why = "it is turned off"  return } }
+    was = eglQueryAPI()
+    // The computer's own choice, and without a screen the one that needs none.
+    int[1] a = [0]
+    int[1] b = [0]
+    d = eglGetDisplay(null)
+    if d == null || eglInitialize(d, a[0..] as ptr, b[0..] as ptr) == 0 {
+        d = eglGetPlatformDisplay(12765, null, null)
+        if d == null || eglInitialize(d, a[0..] as ptr, b[0..] as ptr) == 0 { card[0].why = "there is no EGL"  return }
+    }
+    card[0].display = d
+    if eglBindAPI(12450) == 0 { card[0].why = "its EGL has no OpenGL"  return }
+    int[5] asks = [12339, 1, 12352, 8, 12344]
+    ptr[1] config = [null]
+    if eglChooseConfig(d, asks[0..] as ptr, config[0..] as ptr, 1, a[0..] as ptr) == 0 || a[0] < 1 { card[0].why = "it has nothing to draw on"  eglBindAPI(was)  return }
+    int[7] kind = [12440, 4, 12539, 1, 12541, 1, 12344]
+    card[0].context = eglCreateContext(d, config[0], null, kind[0..] as ptr)
+    int[5] small = [12375, 1, 12374, 1, 12344]
+    card[0].surface = eglCreatePbufferSurface(d, config[0], small[0..] as ptr)
+    eglBindAPI(was)
+    if card[0].context == null { card[0].why = "it has no OpenGL 4.1"  return }
+    card[0].here = true
+    if !enter() { card[0].here = false  card[0].why = "its OpenGL could not be used"  return }
+    card[0].name = _words_at(glGetString(7937))
+    card[0].opened = true
+    glGenVertexArrays(1, a[0..] as ptr)
+    glBindVertexArray(a[0])
+    glGenFramebuffers(1, a[0..] as ptr)
+    card[0].frame = a[0]
+    leave()
+    // One that is no card but does what a card would by itself is slower than this is.
+    for soft in ["llvmpipe", "softpipe", "SWR", "Software"] { if string.index_of(card[0].name, soft) >= 0 && !card[0].any && !asked { card[0].here = false  card[0].why = "there is only ${card[0].name}, which is no card" } }
+}
+
+// The card's OpenGL is the one that is spoken to until `leave`.
+enter() -> bool {
+    if !is_here() { return false }
+    card[0].inside = card[0].inside + 1
+    if card[0].inside > 1 { return true }
+    card[0].was_api = eglQueryAPI()
+    card[0].was_display = eglGetCurrentDisplay()
+    card[0].was_draw = eglGetCurrentSurface(12377)
+    card[0].was_read = eglGetCurrentSurface(12378)
+    card[0].was_context = eglGetCurrentContext()
+    eglBindAPI(12450)
+    if eglMakeCurrent(card[0].display, card[0].surface, card[0].surface, card[0].context) == 0 { card[0].inside = 0  eglBindAPI(card[0].was_api)  return false }
+    return true
+}
+leave() {
+    card[0].inside = card[0].inside - 1
+    if card[0].inside > 0 { return }
+    eglMakeCurrent(card[0].display, null, null, null)
+    eglBindAPI(card[0].was_api)
+    if card[0].was_context != null { eglMakeCurrent(card[0].was_display, card[0].was_draw, card[0].was_read, card[0].was_context) }
+}
+
+_words_at(p: ptr) -> string { if p == null { return "" } return bytes.string_from_ptr(p, strlen(p) as int) }
+
+// ── Shaders ────────────────────────────────────────────────────────────────
+
+const CORNERS: string = "#version 410 core\nvoid main() { gl_Position = vec4(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0, 0.0, 1.0); }\n"
+
+_one(kind: int, text: string) -> (int, string) {
+    s = glCreateShader(kind)
+    own = strdup(text)
+    ptr[1] texts = [own]
+    int[1] n = [0]
+    glShaderSource(s, 1, texts[0..] as ptr, null)
+    free(own)
+    glCompileShader(s)
+    glGetShaderiv(s, 35713, n[0..] as ptr)
+    if n[0] != 0 { return s, "" }
+    room = malloc(2048)
+    glGetShaderInfoLog(s, 2048, null, room)
+    string why = _words_at(room)
+    free(room)
+    glDeleteShader(s)
+    return 0, why
+}
+
+// A fragment shader of that text over the whole of what is drawn on.
+shader(text: string) -> (Shader, string) {
+    v, bad = _one(35633, CORNERS)
+    if bad != "" { return Shader { prog: 0 }, bad }
+    f, why = _one(35632, text)
+    if why != "" { glDeleteShader(v)  return Shader { prog: 0 }, why }
+    p = glCreateProgram()
+    glAttachShader(p, v)
+    glAttachShader(p, f)
+    glLinkProgram(p)
+    glDeleteShader(v)
+    glDeleteShader(f)
+    int[1] n = [0]
+    glGetProgramiv(p, 35714, n[0..] as ptr)
+    if n[0] == 0 { glDeleteProgram(p)  return Shader { prog: 0 }, "it does not link" }
+    return Shader { prog: p }, ""
+}
+
+// ── Pictures ───────────────────────────────────────────────────────────────
+
+_texture(target_: int) -> int {
+    int[1] id = [0]
+    glGenTextures(1, id[0..] as ptr)
+    glBindTexture(target_, id[0])
+    glTexParameteri(target_, 10241, 9729)
+    glTexParameteri(target_, 10240, 9729)
+    glTexParameteri(target_, 10242, 33071)
+    glTexParameteri(target_, 10243, 33071)
+    glTexParameteri(target_, 32882, 33071)
+    glPixelStorei(3317, 1)
+    glPixelStorei(3333, 1)
+    return id[0]
+}
+// One to draw on, of floats or of bytes.
+sheet(w: int, h: int, bytes: bool) -> Sheet {
+    id = _texture(TEXTURE_2D)
+    if bytes { glTexImage2D(TEXTURE_2D, 0, RGBA8, w, h, 0, RGBA, BYTES, null) } else { glTexImage2D(TEXTURE_2D, 0, RGBA32F, w, h, 0, RGBA, FLOATS, null) }
+    return Sheet { id: id, w: w, h: h, deep: 0, bytes: bytes }
+}
+of_floats(w: int, h: int, px: ptr) -> Sheet {
+    id = _texture(TEXTURE_2D)
+    glTexImage2D(TEXTURE_2D, 0, RGBA32F, w, h, 0, RGBA, FLOATS, px)
+    return Sheet { id: id, w: w, h: h, deep: 0, bytes: false }
+}
+of_bytes(w: int, h: int, px: ptr) -> Sheet {
+    id = _texture(TEXTURE_2D)
+    glTexImage2D(TEXTURE_2D, 0, RGBA8, w, h, 0, RGBA, BYTES, px)
+    return Sheet { id: id, w: w, h: h, deep: 0, bytes: true }
+}
+of_table(side: int, px: ptr) -> Sheet {
+    id = _texture(TEXTURE_3D)
+    glTexImage3D(TEXTURE_3D, 0, RGB32F, side, side, side, 0, RGB, FLOATS, px)
+    return Sheet { id: id, w: side, h: side, deep: side, bytes: false }
+}
+let_go(s: Sheet) { int[1] id = [s.id]  glDeleteTextures(1, id[0..] as ptr) }
+
+// ── Drawing ────────────────────────────────────────────────────────────────
+
+begin(s: Shader) { glUseProgram(s.prog) }
+// The picture that the shader calls `t_name`, its `slot`th, and how large it is said to be.
+picture(s: Shader, slot: int, name: string, p: Sheet, wide: int, tall: int) {
+    glActiveTexture(33984 + slot)
+    if p.deep > 0 { glBindTexture(TEXTURE_3D, p.id) } else { glBindTexture(TEXTURE_2D, p.id) }
+    glActiveTexture(33984)
+    glUniform1i(glGetUniformLocation(s.prog, "t_${name}"), slot)
+    glUniform3i(glGetUniformLocation(s.prog, "z_${name}"), wide, tall, p.deep)
+}
+// The numbers that it calls `g_name`.
+numbers(s: Shader, name: string, v: float[]) {
+    many = (v.len + 3) / 4
+    f = make([]f32, many * 4)
+    for (i = 0; i < v.len; i++) { f[i] = v[i] as f32 }
+    glUniform4fv(glGetUniformLocation(s.prog, "g_${name}"), many, f as ptr)
+}
+_onto(to: Sheet) {
+    glBindFramebuffer(FRAMEBUFFER, card[0].frame)
+    glFramebufferTexture2D(FRAMEBUFFER, 36064, TEXTURE_2D, to.id, 0)
+}
+// False when the card would not.
+spread_over(s: Shader, to: Sheet) -> bool {
+    _onto(to)
+    if glCheckFramebufferStatus(FRAMEBUFFER) != 36053 { return false }
+    glViewport(0, 0, to.w, to.h)
+    glUniform2f(glGetUniformLocation(s.prog, "whole_size"), (to.w * 1.0) as f32, (to.h * 1.0) as f32)
+    glDrawArrays(4, 0, 3)
+    return glGetError() == 0
+}
+floats_of(from: Sheet, to: ptr) -> bool { _onto(from)  glReadPixels(0, 0, from.w, from.h, RGBA, FLOATS, to)  return glGetError() == 0 }
+bytes_of(from: Sheet, to: ptr) -> bool { _onto(from)  glReadPixels(0, 0, from.w, from.h, RGBA, BYTES, to)  return glGetError() == 0 }

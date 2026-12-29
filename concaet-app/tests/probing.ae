@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+//
+// probing.ae: the original's effects out of their folders, and what its own tests say that each
+// comes to, for whatever draws them to be held to.
+
+exports ( DIR, kept, at, hold_to_probes )
+
+import core.effect_table (Knob)
+import core.model (Param)
+import engine.packs
+import engine.packs (Pack)
+import std.fs
+import std.math
+import std.spec
+import std.string
+
+const DIR: string = "assets/effects"
+
+pieces(s: string, by: string) -> string[] {
+    a = string.split(s, by)
+    string[] out = []
+    for (i = 0; i < string.array_size(a); i++) { out.push(string.copy(string.array_get(a, i))) }
+    string.array_free(a)
+    return out
+}
+num(s: string) -> float { v, _e = string.to_float(s)  return v }
+four(s: string) -> float[] { float[] out = []  for w in pieces(s, " ") { out.push(num(w)) }  return out }
+
+kept(id: string) -> *Pack {
+    text, _e = fs.read("${DIR}/${id}/effect.toml")
+    p, why = packs.read(text, |file: string| { b, _q = fs.read("${DIR}/${id}/${file}")  return b })
+    spec.assert_str_eq(why, "", id)
+    return p
+}
+// At its least, its most or where it starts, with some settings over those.
+at(p: *Pack, from: string, over: string) -> Param[] {
+    Param[] out = []
+    for s in p.settings {
+        v = s.start
+        puck = string.ends_with(s.key, ".x") == 1 || string.ends_with(s.key, ".y") == 1
+        if s.key != "intensity" && !puck { if from == "min" { v = s.lo }  if from == "max" { v = s.hi } }
+        if s.kind != Knob.Curve && string.index_of(" ${over}", " ${s.key}=") < 0 { out.push(Param { key: s.key, value: v }) }
+    }
+    for one in pieces(over, " ") { kv = pieces(one, "=")  if kv.len == 2 { out.push(Param { key: kv[0], value: num(kv[1]) }) } }
+    return out
+}
+
+// Every line of probes.txt, and how many there were.
+hold_to_probes() -> int {
+    text, err = fs.read("tests/probes.txt")
+    spec.assert_str_eq(err, "", "")
+    tried = 0
+    p = kept("concat.adjust")
+    for line in pieces(text, "\n") {
+        if line == "" || string.starts_with(line, "#") == 1 { continue }
+        f = pieces(line, " | ")
+        if f[0] != p.id { p = kept(f[0]) }
+        float[] to = []
+        progress = 0.0
+        if f.len > 6 { to = four(f[6])  progress = num(f[7]) }
+        got = packs.through(p, at(p, f[1], f[2]), 8, four(f[3]), to, progress, 1.0)
+        want = four(f[4])
+        spec.assert_eq(got.len, 4, "${line} is drawn")
+        for (k = 0; k < got.len; k++) {
+            most = num(f[5]) * math.max_float(math.abs_float(want[k]), 0.01) + 0.00002
+            spec.assert_true(math.abs_float(got[k] - want[k]) <= most, "${line}: ${got[k]} for ${want[k]}")
+        }
+        tried = tried + 1
+    }
+    return tried
+}

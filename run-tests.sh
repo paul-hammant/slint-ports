@@ -20,7 +20,9 @@ unit() {   # unit part file
     if ! (cd "$ROOT/$1" && ae build "$2" --quick --lib . "${LIBS[@]}" -o "$OUT/$name") >"$OUT/$name.log" 2>&1; then
         echo "FAIL $name does not build"; grep -A4 '^error' "$OUT/$name.log" | head -20; return 1
     fi
-    if (cd "$ROOT/$1" && timeout 120 "$OUT/$name") >"$OUT/$name.log" 2>&1; then
+    # By the processor, whatever card there is, but for the test of the card.
+    local card=off; [ "$name" = concaet-app-test_card ] && card=on
+    if (cd "$ROOT/$1" && CONCAET_GPU=$card timeout 120 "$OUT/$name") >"$OUT/$name.log" 2>&1; then
         echo "ok   $name: $(grep passing "$OUT/$name.log" | tr -s ' ')"
     else
         [ $? = 124 ] && echo "FAIL $name ran out of time" || echo "FAIL $name"
@@ -32,7 +34,8 @@ unit() {   # unit part file
 # have covered, which has to see into what starts the threads; `address` for memory used when it
 # has been given back. Not where the compiler has none.
 watched() {  # watched kind part file
-    local kind="$1" name aether="$ROOT/vendor/aether"; name="$2-$(basename "$3" .ae)-$kind"
+    local kind="$1" name gl="" aether="$ROOT/vendor/aether"; name="$2-$(basename "$3" .ae)-$kind"
+    [ "$2" = concaet-app ] && gl="-lEGL -lGL"
     echo 'int main(void) { return 0; }' >"$OUT/$name.c"
     if ! { cc -fsanitize=$kind "$OUT/$name.c" -o "$OUT/$name" && "$OUT/$name"; } >/dev/null 2>&1; then
         echo "skip $name: no such sanitizer here"; return 0
@@ -40,10 +43,10 @@ watched() {  # watched kind part file
     if ! (cd "$ROOT/$2" && aetherc --lib . "${LIBS[@]}" "$3" "$OUT/$name.c" &&
           cc -fsanitize=$kind -O1 -g -fwrapv -w -I"$aether/include" -idirafter "$aether/runtime" -idirafter "$aether/runtime/actors" \
               -idirafter "$aether/std/collections" -I"$aether/std/math" -I"$aether/std/string" -I"$aether/std/fs" -I"$aether/std/os" "$OUT/$name.c" "$aether/contrib/midi/aether_midi.c" "$aether/std/worker/aether_worker.c" \
-              -L"$aether/build" -laether -o "$OUT/$name" -pthread -lm -ldl) >"$OUT/$name.log" 2>&1; then
+              -L"$aether/build" -laether -o "$OUT/$name" -pthread -lm -ldl $gl) >"$OUT/$name.log" 2>&1; then
         echo "FAIL $name does not build"; grep -A4 -E 'error|undefined' "$OUT/$name.log" | head -20; return 1
     fi
-    if (cd "$ROOT/$2" && ASAN_OPTIONS=detect_leaks=0 timeout 120 "$OUT/$name") >"$OUT/$name.log" 2>&1; then
+    if (cd "$ROOT/$2" && CONCAET_GPU=off ASAN_OPTIONS=detect_leaks=0 timeout 120 "$OUT/$name") >"$OUT/$name.log" 2>&1; then
         echo "ok   $name: nothing"
     else
         echo "FAIL $name"; grep -a -A8 -E 'WARNING: Thread|ERROR: Address|FAIL|FATAL' "$OUT/$name.log" | cut -c1-200 | head -30; return 1

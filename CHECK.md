@@ -10,6 +10,7 @@ the rest of what it wrote is in `build/tests/`.
 |---|---|---|
 | `tests/test_*.ae`, but for `test_ui` | documents, edits, undo and files; the sound of each instrument and effect, measured; pictures, masks and keyframes; decoding | nothing; Concaet's `test_media` the `ffmpeg` program |
 | `tests/test_ui.ae` | every pane pressed, dragged and typed into, against a mock of all that is outside the window | no display |
+| Concaet's `test_card` | each effect by OpenGL, held to the processor's and to the original's own numbers | EGL with OpenGL 4.1, or it says that nothing was tried; Mesa's, with no card, will do |
 | `tests/spec_app.ae` | a few journeys through the real window: play, edit, record, export, save | Xvfb; PulseAudio, for recording, or that part is left out |
 | `daw-app/tests/test_desk.ae` and `test_errand.ae`, again | that the window, the engine's thread and the assistant's never touch the same thing at once | ThreadSanitizer, or it is skipped |
 | Concaet's `test_chain`, `test_steady` and `test_packs`, again | the same of its workers; and, of the first, that nothing is used once it has been given back | ThreadSanitizer and AddressSanitizer, or they are skipped |
@@ -27,6 +28,8 @@ different sizes, and has to give the same to the last bit or near it.
 - Real sound cards, microphones and keyboards. The tests have a virtual card whose
   microphone hears its speakers, and a stand-in for ALSA's keyboards.
 - macOS and Windows.
+- A real graphics card: only Mesa's OpenGL, which is a program. `./card-speed.sh` compares the two
+  ways on whatever there is.
 - The DAW's assistant with the real Anthropic API: see below.
 - Where a port differs on purpose, each app's `FEATURES.md` says so.
 

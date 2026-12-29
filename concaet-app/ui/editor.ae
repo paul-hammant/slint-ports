@@ -10,6 +10,7 @@
 // Host.
 
 exports (
+    Drawer, drawer, use_card,
     treat, show_meters, clear_clipped, step_meters,
     Verb, minded, settle, on_frame, ask_lines, FRAME,
     Editor, Host, Found, Page, new_editor, watch, changed, moved, now, say, notice_off,
@@ -106,8 +107,12 @@ struct Host {
     lost: fn             // |project: string| -> string[], takes made since it was saved
     setting: fn          // |name| -> string, as it was kept, "" for nothing
     keep_setting: fn     // |name, text| { }
+    drawer: fn           // || -> Drawer, what effects are drawn by
+    use_card: fn         // |on: bool| { }, whether that may be the graphics card
     encoder: Encoder
 }
+// `name` is the graphics card's, "" when there is none that will do, and then `why` says so.
+struct Drawer { name: string  why: string  on: bool }
 
 // What the rest of the app is about to do, for a take that is under way to have its say in:
 // play or pause, move the playhead, stop for good, close the project, open the keyframes; and
@@ -225,6 +230,8 @@ new_editor(p: @keep *Project, host: @keep Host, fonts: @keep Fonts, out: @keep O
     remembered = host.setting
     string manners = call(remembered, "voiceover")
     ed.voice = voice.new_voiceover(RATE, voice.manners_of(manners))
+    string processor = call(remembered, "drawing")
+    if processor == "processor" { off = host.use_card  call(off, false) }
     ed.levels = levels.new_levels()
     string put_away = call(remembered, "meters")
     ed.meters = put_away != "hidden"
@@ -396,6 +403,19 @@ show_meters(ed: *Editor, on: bool) {
     if !on { said = "hidden" }
     call(f, "meters", said)
     changed(ed)
+}
+drawer(ed: *Editor) -> Drawer { f = ed.host.drawer  Drawer d = call(f)  return d }
+// Effects by the graphics card or by the processor, from now on and the next time as well.
+use_card(ed: *Editor, on: bool) {
+    f = ed.host.use_card
+    call(f, on)
+    said = "processor"
+    if on { said = "card" }
+    g = ed.host.keep_setting
+    call(g, "drawing", said)
+    ed.shown_mark = -1
+    d = drawer(ed)
+    if !on { say(ed, "Effects are drawn by the processor.") } else if d.on { say(ed, "Effects are drawn by ${d.name}.") } else { say(ed, "Effects are drawn by the processor: ${d.why}.") }
 }
 clear_clipped(ed: *Editor) { ed.levels.clipped = false  changed(ed) }
 
