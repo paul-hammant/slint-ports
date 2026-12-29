@@ -35,7 +35,7 @@ for page in $pages; do
     done < <(sed -nE 's/^<!-- from (.*) -->$/\1/p' "$page")
 done
 
-for app in daw-app concat-app; do
+for app in daw-app concaet-app; do
     row="$(grep "^| \[\`$app/\`\]" README.md | head -1)"
     pictures=$(grep -c '^!\[' "$app/README.md"); tests=$(cat "$app"/tests/*.ae | grep -c 'spec\.it(')
     [ "$(echo "$row" | cut -d'|' -f3 | tr -d ' ')" = "$pictures" ] || say "README.md: $app has $pictures screenshots"

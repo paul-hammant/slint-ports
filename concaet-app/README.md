@@ -1,9 +1,10 @@
-# concat-app
+# Concaet
 
 A video editor: films, stills, titles and shapes on lanes, with effects, masks and
 keyframes, and a film at the end of it. It is a port of
 **Jareer Abdullah**'s [Concat](https://github.com/jub0t/Concat/blob/06ae7e561e48d07a0c448d37b9db7037ec70e9dd/README.md), which is written in
-Rust with the Slint UI framework. This is neither now: it is Aether, with aether-ui.
+Rust with the Slint UI framework. This is neither now: it is Aether, with aether-ui,
+and so Concat with an *ae* in it.
 
 ![The demo film in the preview, over its eight clips on five lanes](screenshots/editor.png)
 *The demo film, which is all shapes and titles, where the sun has come up.*
@@ -11,7 +12,7 @@ Rust with the Slint UI framework. This is neither now: it is Aether, with aether
 | | |
 |---|---|
 | Upstream | **[github.com/jub0t/Concat](https://github.com/jub0t/Concat)**, © 2026 Jareer Abdullah and Concat contributors |
-| Licence | **GNU Affero GPL**, [AGPL-3.0-or-later](LICENSE), as upstream |
+| Licence | **GNU Affero GPL**, [AGPL-3.0-or-later](LICENSE), as upstream; [one file](engine/bungee.ae) [MPL-2.0](engine/LICENSE-Bungee.txt), as its own upstream |
 | Ported from | [jub0t/Concat](https://github.com/jub0t/Concat/tree/06ae7e561e48d07a0c448d37b9db7037ec70e9dd), commit `06ae7e5`: [window](https://github.com/jub0t/Concat/tree/06ae7e561e48d07a0c448d37b9db7037ec70e9dd/src/crates/concat/ui), [core](https://github.com/jub0t/Concat/tree/06ae7e561e48d07a0c448d37b9db7037ec70e9dd/src/crates/concat-core/src) |
 | Port | [`main.ae`](main.ae); `core/` the document and its edits, `engine/` decodes, composes, mixes and exports, `ui/` the panes, with [`editor.ae`](ui/editor.ae) the state behind them and [`host.ae`](ui/host.ae) all that is outside the window |
 | Uses | [`scene-kit`](../scene-kit), `contrib.avcodec`; the `ffmpeg` program, to export |
@@ -106,7 +107,7 @@ component KeyButton inherits Rectangle {
 The port, from [`ui/widgets.ae`](ui/widgets.ae). What the component takes as properties and
 gives back by a callback are a function's parameters, and what is nested in it are blocks:
 
-<!-- from concat-app/ui/widgets.ae -->
+<!-- from concaet-app/ui/widgets.ae -->
 ```
 _key_button(_ctx: ptr, x: float, y: float, d: string, ink: int, live: bool, label: string, press: @keep fn) {
     element(_ctx, x, y, 17.0, 17.0) {
@@ -150,7 +151,7 @@ for _ in 0..8 {
 
 The port, from [`core/animate.ae`](core/animate.ae):
 
-<!-- from concat-app/core/animate.ae -->
+<!-- from concaet-app/core/animate.ae -->
 ```
 for (i = 0; i < 8; i++) {
     off = _axis(k.x1, k.x2, t) - x
@@ -163,13 +164,13 @@ for (i = 0; i < 8; i++) {
 
 ## Running it
 
-    ../build.sh concat-app && ../build/concat-app.sh [Film.concat]
+    ../build.sh concaet-app && ../build/concaet-app.sh [Film.concat]
 
 It opens on a start screen, which has the demo.
 
 ## How it is checked
 
-    ../run-tests.sh concat-app
+    ../run-tests.sh concaet-app
 
 builds it and runs all of its tests. For one of them alone, which is faster:
 
@@ -181,7 +182,7 @@ the effects; long films and 4K; macOS and Windows. More in [`CHECK.md`](../CHECK
 
 The pictures are made by
 
-    ../screenshots.sh concat-app
+    ../screenshots.sh concaet-app
 
 which runs [`tests/shots.ae`](tests/shots.ae) over the demo and a film of slow colours that
 it makes.
@@ -193,8 +194,10 @@ Copyright 2026 Jareer Abdullah and Concat contributors. AGPL-3.0-or-later, see
 [SIL Open Font Licence](assets/fonts/LICENSE-HankenGrotesk.txt), the icons are
 [Lucide's](assets/LICENSE-Lucide.txt), and the time stretcher is ported from
 [Bungee](https://github.com/bungee-audio-stretch/bungee), © Parabola Research Limited, whose file
-[`engine/bungee.ae`](engine/bungee.ae) stays under the [MPL-2.0](engine/LICENSE-Bungee.txt).
+[`engine/bungee.ae`](engine/bungee.ae) stays under the [MPL-2.0](engine/LICENSE-Bungee.txt):
+being among files under the AGPL does not make it one of them.
 
-This is not the official Concat, and its author does not endorse it. Concat's name and logo are
-not licensed with its source, so this port has no logo, and needs a name of its own before
-anyone distributes it.
+This is not Concat, and its author does not endorse it. Concat's name and logo are not licensed
+with its source: this port has a name of its own, Concaet, and no logo. It still opens and
+writes Concat's projects, so what is in those is called as Concat has it: `.concat` files, and
+effects such as `concat.glow`.

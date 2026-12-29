@@ -17,6 +17,7 @@ import std.fs
 import std.math
 import std.os
 import std.spec
+import ui.host
 import std.string
 
 const S: long = 705600000
@@ -106,7 +107,7 @@ main() {
     if os.os_which("ffmpeg") != null {
         spec.describe(fw, "with FFmpeg") {
             spec.it("writes a file that reads back as what was drawn") callback {
-                dir = "${os.temp_dir()}/concat-media-test"
+                dir = "${os.temp_dir()}/concaet-media-test"
                 fs.mkdir_p(dir)
                 // Ten frames, each redder than the last, with a tone beside.
                 p, _v = one_second()
@@ -141,6 +142,22 @@ main() {
                 media.close_all(lib)
                 fs.delete(file)
             }
+        }
+    }
+    spec.describe(fw, "what was kept under the name before this one") {
+        spec.it("is moved to this one's, once, and never over what is there") callback {
+            dir = "${os.temp_dir()}/concaet-moving-test-${os.now_monotonic_ns()}"
+            spec.assert_false(host.brought_over("${dir}/old", "${dir}/new"), "with nothing there")
+            fs.mkdir_p("${dir}/old")
+            fs.write("${dir}/old/recent", "/a.concat\n")
+            spec.assert_true(host.brought_over("${dir}/old", "${dir}/new"), "moved")
+            text, _e = fs.read("${dir}/new/recent")
+            spec.assert_str_eq(text, "/a.concat\n", "all of it")
+            fs.mkdir_p("${dir}/old")
+            fs.write("${dir}/old/recent", "/b.concat\n")
+            spec.assert_false(host.brought_over("${dir}/old", "${dir}/new"), "not again")
+            text, _e = fs.read("${dir}/new/recent")
+            spec.assert_str_eq(text, "/a.concat\n", "")
         }
     }
     return spec.run_summary(fw)

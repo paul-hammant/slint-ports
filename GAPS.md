@@ -24,7 +24,7 @@ main() { own.push(K { v: 1 })  println("${m.f(3)} ${own.len}") }
 ```
 
 `ae run main.ae --lib .` says `Type mismatch in assignment to 'own': expected array, got int`, at
-the module's line. Here the variable is called something else, in `concat-app/tests/test_picture.ae`.
+the module's line. Here the variable is called something else, in `concaet-app/tests/test_picture.ae`.
 
 ## A closure does not capture a variable that has a built-in's name
 
@@ -39,4 +39,4 @@ main() { println("${f(3)}") }
 
 `ae run` prints a number such as 1141959058, and not 5, after a warning from the C compiler. With
 `map` in the place of `sleep` that says `'map' undeclared (first use in this function)`. Here what
-was to be `map` is called `place`, in `concat-app/engine/stretch.ae`.
+was to be `map` is called `place`, in `concaet-app/engine/stretch.ae`.

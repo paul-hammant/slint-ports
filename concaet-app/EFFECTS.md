@@ -5,7 +5,7 @@ be set, and a shader in WGSL gives each pixel its colour. [`examples/sweep`](exa
 whole one to start from, and all of the app's own are in [`assets/effects`](assets/effects).
 
 **To use one**, press *Import an effect* on the Effects, Filters or Transitions page and choose its
-`effect.toml`. The folder is copied to `~/.config/concat-aether/effects`, for every project. To work
+`effect.toml`. The folder is copied to `~/.config/concaet/effects`, for every project. To work
 on it, change the files there and press *Reload*. What is wrong is said with its line.
 
 | `kind` | Its shader has | It goes |

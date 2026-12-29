@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The pictures in the apps' READMEs, made again: ./screenshots.sh [daw-app] [concat-app]
+# The pictures in the apps' READMEs, made again: ./screenshots.sh [daw-app] [concaet-app]
 # Each app runs unseen and is driven by its tests/shots.ae, over songs and films made here.
 # They go to <app>/screenshots, at twice the size, for a screen that shows it.
 set -uo pipefail
@@ -21,7 +21,7 @@ shots() {  # shots part port
     for png in "$OUT/$1-files"/shots/*.png; do cp "$png" "$ROOT/$1/screenshots/" && echo "$1/screenshots/$(basename "$png")"; done
 }
 
-parts=("$@"); [ ${#parts[@]} -gt 0 ] || parts=(daw-app concat-app)
+parts=("$@"); [ ${#parts[@]} -gt 0 ] || parts=(daw-app concaet-app)
 jobs=(); port=9361
 for part in "${parts[@]}"; do port=$((port + 1)); shots "$part" $port & jobs+=($!); done
 bad=0; for j in "${jobs[@]}"; do wait "$j" || bad=1; done

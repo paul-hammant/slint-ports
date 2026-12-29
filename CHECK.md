@@ -1,17 +1,18 @@
 # How the ports are checked
 
     ./run-tests.sh                  # all of it
-    ./run-tests.sh concat-app       # one part: scene-kit, daw-app or concat-app
+    ./run-tests.sh concaet-app      # one part: scene-kit, daw-app or concaet-app
 
 The parts and their tests run side by side. What failed is said with its first errors, and
 the rest of what it wrote is in `build/tests/`.
 
 | | Checks | Needs |
 |---|---|---|
-| `tests/test_*.ae`, but for `test_ui` | documents, edits, undo and files; the sound of each instrument and effect, measured; pictures, masks and keyframes; decoding | nothing; Concat's `test_media` the `ffmpeg` program |
+| `tests/test_*.ae`, but for `test_ui` | documents, edits, undo and files; the sound of each instrument and effect, measured; pictures, masks and keyframes; decoding | nothing; Concaet's `test_media` the `ffmpeg` program |
 | `tests/test_ui.ae` | every pane pressed, dragged and typed into, against a mock of all that is outside the window | no display |
 | `tests/spec_app.ae` | a few journeys through the real window: play, edit, record, export, save | Xvfb; PulseAudio, for recording, or that part is left out |
 | `daw-app/tests/test_desk.ae` and `test_errand.ae`, again | that the window, the engine's thread and the assistant's never touch the same thing at once | ThreadSanitizer, or it is skipped |
+| Concaet's `test_chain`, `test_steady` and `test_packs`, again | the same of its workers; and, of the first, that nothing is used once it has been given back | ThreadSanitizer and AddressSanitizer, or they are skipped |
 | `./check-docs.sh` | these pages: links, the numbers in the table, and that excerpts are the files' own lines | the network, for the originals' side; `--offline` leaves that out |
 
 Edits are undone and compared with the file they began as, so a command that undoes

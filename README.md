@@ -9,12 +9,12 @@ of it.
 
 | Upstream | Whose it is | Written in | Its port here, in Aether and aether-ui | Licence, of both |
 |---|---|---|---|---|
-| **[github.com/jub0t/Concat](https://github.com/jub0t/Concat)** | **Jareer Abdullah**, © 2026, and Concat contributors | Rust, and the Slint UI framework | [`concat-app/`](concat-app/README.md) | **GNU Affero GPL**, [AGPL-3.0-or-later](concat-app/LICENSE) |
+| **[github.com/jub0t/Concat](https://github.com/jub0t/Concat)** | **Jareer Abdullah**, © 2026, and Concat contributors | Rust, and the Slint UI framework | **Concaet**, in [`concaet-app/`](concaet-app/README.md) | **GNU Affero GPL**, [AGPL-3.0-or-later](concaet-app/LICENSE) |
 | **[github.com/devicedaw/device](https://github.com/devicedaw/device)** | **Chris Laupama**, © 2026, and the Device DAW contributors | Rust, the Slint UI framework, and C++ | [`daw-app/`](daw-app/README.md) | **GNU Affero GPL**, [AGPL-3.0-or-later](daw-app/LICENSE) |
 
 Concat is the work of Jareer Abdullah, who designed it and wrote it in Rust with the Slint UI
-framework. The port here is neither now: every line of the app is Aether, and its window is
-aether-ui's. What it does and how it looks are still Concat's.
+framework. The port here is called Concaet, and is neither now: every line of the app is Aether,
+and its window is aether-ui's. What it does and how it looks are still Concat's.
 
 The Affero GPL asks that whoever passes on a changed version, or lets people use one over a
 network, offers them its source under the same licence.
@@ -26,10 +26,10 @@ commits that were ported. Neither author has a part in these ports or endorses t
 | Port | Screenshots | Uses | Tests | Original |
 |---|---|---|---|---|
 | [`daw-app/`](daw-app/README.md), a digital audio workstation | 9 | `scene-kit`; `std.audio`, `contrib.midi`, and an engine of its own | 808 | [Device DAW's window](https://github.com/devicedaw/device/blob/2988be7fbffcc00a51604752149894da3efd2ad3/crates/dstudio-app/ui/app.slint) and [engine](https://github.com/devicedaw/device/tree/2988be7fbffcc00a51604752149894da3efd2ad3/engine/src) |
-| [`concat-app/`](concat-app/README.md), a video editor | 16 | `scene-kit`; `contrib.avcodec` over FFmpeg, and a compositor of its own | 356 | [Concat's window](https://github.com/jub0t/Concat/blob/06ae7e561e48d07a0c448d37b9db7037ec70e9dd/src/crates/concat/ui/app.slint) and [core](https://github.com/jub0t/Concat/tree/06ae7e561e48d07a0c448d37b9db7037ec70e9dd/src/crates/concat-core/src) |
+| [`concaet-app/`](concaet-app/README.md), Concaet, a video editor | 16 | `scene-kit`; `contrib.avcodec` over FFmpeg, and a compositor of its own | 357 | [Concat's window](https://github.com/jub0t/Concat/blob/06ae7e561e48d07a0c448d37b9db7037ec70e9dd/src/crates/concat/ui/app.slint) and [core](https://github.com/jub0t/Concat/tree/06ae7e561e48d07a0c448d37b9db7037ec70e9dd/src/crates/concat-core/src) |
 
 [![The studio, with its demo song](daw-app/screenshots/song.png)](daw-app/README.md)
-[![The editor, with its demo film](concat-app/screenshots/editor.png)](concat-app/README.md)
+[![The editor, with its demo film](concaet-app/screenshots/editor.png)](concaet-app/README.md)
 
 ## The markup
 
@@ -73,7 +73,7 @@ which is how the tests press every pane with no window at all.
 ## Running them
 
     ./build.sh              # the first time builds the vendored Aether too
-    build/daw-app.sh        # or build/concat-app.sh
+    build/daw-app.sh        # or build/concaet-app.sh
 
 Linux, with GTK 4. On Debian or Ubuntu the packages are:
 
@@ -86,7 +86,7 @@ aether-ui also has macOS and Windows backends; the apps have only been run on Li
 
 | | |
 |---|---|
-| [`daw-app/`](daw-app/README.md), [`concat-app/`](concat-app/README.md) | an app each: `core/` its document, `engine/` its sound or pictures, `ui/` its panes, `tests/` |
+| [`daw-app/`](daw-app/README.md), [`concaet-app/`](concaet-app/README.md) | an app each: `core/` its document, `engine/` its sound or pictures, `ui/` its panes, `tests/` |
 | [`scene-kit/`](scene-kit) | what both share: a drawn element tree, menus, sound in and out |
 | [`vendor/`](vendor/README.md) | Aether, aether-ui and the ae2d it draws with |
 | [`build.sh`](build.sh) | builds the apps |
@@ -108,12 +108,12 @@ Nobody has judged the sound by ear, nor set the ports beside the originals runni
 
 Everything is on one branch. The originals are in their own repositories. Of their files,
 Concat's effects are here as it has them, in
-[`concat-app/assets/effects`](concat-app/assets/effects/README.md), and so are the shader functions
-those use, in [`shader_library.ae`](concat-app/engine/shader_library.ae).
+[`concaet-app/assets/effects`](concaet-app/assets/effects/README.md), and so are the shader functions
+those use, in [`shader_library.ae`](concaet-app/engine/shader_library.ae).
 
 Both apps stay under the GNU Affero General Public License, AGPL-3.0-or-later, as their
 originals are, and so is `scene-kit`: [LICENSE](LICENSE). Copyright in the originals stays with
 their authors, named at the head of each file and in each app's README. One file,
-[`bungee.ae`](concat-app/engine/bungee.ae), is ported from Bungee and stays under its
-[MPL-2.0](concat-app/engine/LICENSE-Bungee.txt). Aether,
+[`bungee.ae`](concaet-app/engine/bungee.ae), is not under the AGPL: it is ported from Bungee, and
+stays under Bungee's [MPL-2.0](concaet-app/engine/LICENSE-Bungee.txt) wherever it is. Aether,
 aether-ui and ae2d are MIT, as [`vendor/`](vendor/README.md) says of each.

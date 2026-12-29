@@ -5,7 +5,7 @@
 // host.ae: the world outside the window: files, FFmpeg's decoders, the
 // platform's dialogs and its clock. The only place this app touches any of them.
 
-exports ( desktop, assets )
+exports ( desktop, assets, brought_over )
 
 import core.cube
 import core.model (Media, Project)
@@ -36,7 +36,15 @@ assets() -> string {
 
 const KEPT: int = 12                 // how many projects are remembered
 
+// What was kept under the name this had before, `concat-aether`, is this one's: moved, unless
+// there is something under the new name already. Recordings stay, as projects say where they are.
+brought_over(old: string, new_: string) -> bool {
+    if fs.dir_exists(new_) == 1 || fs.dir_exists(old) == 0 { return false }
+    return fs.rename(old, new_) == ""
+}
+
 desktop() -> Host {
+    _b = brought_over(_config("concat-aether"), _config("concaet"))
     lib = media.open_library()
     list = _own("recent")
     kept = _own("luts")
@@ -83,10 +91,10 @@ const TAKE: string = "Voiceover "
 _takes(project: string) -> string {
     if project != "" { return "${string.substring(project, 0, string.length(project) - 7)} audio" }
     dir = os_getenv("XDG_DATA_HOME")
-    if dir != null { return "${dir}/concat-aether/Unsaved voiceovers" }
+    if dir != null { return "${dir}/concaet/Unsaved voiceovers" }
     home = os_getenv("HOME")
     if home == null { return "" }
-    return "${home}/.local/share/concat-aether/Unsaved voiceovers"
+    return "${home}/.local/share/concaet/Unsaved voiceovers"
 }
 _no_reel(why: string) -> Reeled { return Reeled { path: "", put: |_x: float[], _n: int| { return }, end: || { return "" }, error: why } }
 
@@ -116,17 +124,22 @@ _lost(project: string) -> string[] {
     return out
 }
 
-// $XDG_CONFIG_HOME/concat-aether: `recent` has a path to a line, the last opened first;
+// $XDG_CONFIG_HOME/concaet: `recent` has a path to a line, the last opened first;
 // `luts` is a folder of the looks brought in, and `effects` one of a folder to each effect.
 _own(name: string) -> string {
+    dir = _config("concaet")
+    if dir == "" { return "" }
+    return "${dir}/${name}"
+}
+_config(whose: string) -> string {
     dir = os_getenv("XDG_CONFIG_HOME")
-    if dir != null { return "${dir}/concat-aether/${name}" }
+    if dir != null { return "${dir}/${whose}" }
     home = os_getenv("HOME")
     if home == null { return "" }
-    return "${home}/.config/concat-aether/${name}"
+    return "${home}/.config/${whose}"
 }
 
-// $XDG_CACHE_HOME/concat-aether/stabilize has a folder to a file, by a sum of its path, as the
+// $XDG_CACHE_HOME/concaet/stabilize has a folder to a file, by a sum of its path, as the
 // original has in its project's: it can all be thrown away, and is measured again.
 _shake_at(file: string) -> string {
     dir = os_getenv("XDG_CACHE_HOME")
@@ -141,7 +154,7 @@ _shake_at(file: string) -> string {
     for (i = 0; i < string.length(file); i++) { sum = (sum ^ (by[i] as int)) * 1099511628211 }
     name = ""
     for (s = 60; s >= 0; s = s - 4) { k = ((sum >> s) & 15) as int  name = "${name}${string.substring("0123456789abcdef", k, k + 1)}" }
-    return "${dir}/concat-aether/stabilize/${name}-v1"
+    return "${dir}/concaet/stabilize/${name}-v1"
 }
 _keep_shake(file: string, text: string) {
     to = _shake_at(file)

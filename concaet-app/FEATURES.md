@@ -1,4 +1,4 @@
-# What concat-app does
+# What Concaet does
 
 Back to [the README](README.md).
 
@@ -54,14 +54,14 @@ Back to [the README](README.md).
   from a timeline's tab, and opened by two presses.
 - Stabilize: a film's shake is measured once, as it waits, and taken out from then on by how
   smooth it is to be, or as if on a tripod, with no more zoom than is allowed. What was measured
-  is kept, in `~/.cache/concat-aether/stabilize`, as the original writes it.
+  is kept, in `~/.cache/concaet/stabilize`, as the original writes it.
 - Adjust, a page for every clip with a picture: temperature and tint, light and its tones,
   sharpness, fade and vignette, three wheels and four curves, all with keys but the curves.
 - Effects, filters and transitions from folders, as the original keeps its own: a manifest and a
   WGSL shader, compiled here and run on the processor. [`EFFECTS.md`](EFFECTS.md) says how to make
   one; the app's own are kept and run the same way.
 - LUTs from `.cube` files, read as the original reads them, those for ACEScct in log. A copy is
-  kept for every project, in `~/.config/concat-aether/luts`; a project names the look it uses
+  kept for every project, in `~/.config/concaet/luts`; a project names the look it uses
   and says when that is not here.
 - All 29 of its transitions, checked the same way. One lies half either side of its cut, and
   both clips run on through it, or are held at a frame where a file has no more.

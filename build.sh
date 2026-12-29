@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Build the apps, optimised, into build/: ./build.sh [daw-app] [concat-app]
-# then run build/daw-app.sh or build/concat-app.sh, with a project if you like.
+# Build the apps, optimised, into build/: ./build.sh [daw-app] [concaet-app]
+# then run build/daw-app.sh or build/concaet-app.sh, with a project if you like.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 . "$ROOT/env.sh"
 mkdir -p "$ROOT/build"
-parts=("$@"); [ ${#parts[@]} -gt 0 ] || parts=(daw-app concat-app)
+parts=("$@"); [ ${#parts[@]} -gt 0 ] || parts=(daw-app concaet-app)
 
 app() {
     local part="$1"
