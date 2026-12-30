@@ -2,7 +2,7 @@
 
 | Directory | From | Commit | Licence |
 |---|---|---|---|
-| `aether/` | https://github.com/aether-lang-dev/aether | `da56e7f97277463a4295b3e124a15033787c8b16` (0.1040.0) | MIT, `aether/LICENSE` |
+| `aether/` | https://github.com/aether-lang-dev/aether | `233944e6e66e5be68089a3bd5fed12d3c1b1b8b2` (0.1047.0) | MIT, `aether/LICENSE` |
 | `aether-ui/` | https://github.com/aether-lang-dev/aether-ui | `89cc3e3d17842110b7c4d77a350eb87003e5f57e` | MIT, stated in `aether-ui/README.md` |
 | `ae2d/`, which aether-ui draws with | https://github.com/aether-lang-dev/ae2d | `cb746a26ed2c56e044cb80afdf6602c933702b2f`, the one aether-ui names | MIT, `ae2d/LICENSE` |
 
@@ -17,7 +17,7 @@ back to the last "unchanged" shows what differs from upstream and can be sent ba
 
 ## Changed here
 
-- **aether, `compiler/analysis/typechecker.c`**: W1009, for a push into a struct
+- **aether, `compiler/analysis/typechecker.c`**: W1010, for a push into a struct
   parameter's slice that nothing sees (`test_lost_push_warns.sh`).
 
 What else was changed here before, Aether has taken in: capture and `set_period` in `std.audio`,
@@ -25,5 +25,9 @@ the mutex of `std.sync`, `contrib.midi`, `seek` in `contrib.avcodec`, and six fi
 compiler.
 
 What was changed in aether-ui here before, it has taken in, and nothing is changed now.
+
+When aether-ui is next moved, to `324cbd29` or later: AeVG's drawing layer is in ae2d from there
+on, so `vg/` of ae2d is to be copied as well as `ae2d/`, and aether-ui's own `vg/` has only what
+needs a window. Names and calls are the same. The pictures are to be looked at again then.
 
 ae3d is not vendored: neither app draws in 3D.
