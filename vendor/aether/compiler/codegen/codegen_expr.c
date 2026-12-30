@@ -3997,7 +3997,8 @@ static int is_assigned_to(ASTNode* node, const char* name) {
     return 0;
 }
 
-// Built-in function names that should not be treated as captures
+/* The built-in functions. A name on this list is a capture only when the
+ * enclosing scope binds it: see builtin_is_not_captured. */
 static int is_builtin_name(const char* name) {
     static const char* builtins[] = {
         "print", "println", "make", "spawn", "exit", "sleep", "free",
@@ -4038,6 +4039,21 @@ static int closure_name_is_module_global(CodeGenerator* gen, const char* scope,
                                          const char* name, ASTNode* viewer) {
     if (!is_module_global_var(gen, name)) return 0;
     return enclosing_decl_line(gen->program, scope, name, viewer) != 0;
+}
+
+/* Does `name`, used by the closure `viewer` in scope `scope` (NULL when
+ * unknown), mean the built-in function of that name? A parameter or local
+ * the enclosing scope calls `sleep` or `map` hides the built-in, and the
+ * closure captures it as any other: skipped by its spelling alone, it was
+ * left undeclared in the closure's C body, or, where libc has a function of
+ * the name, read as that function's address. A name the closure only calls
+ * (`only_called`) is still the built-in when the local comes after the
+ * closure, since a local's scope starts at its declaration. */
+static int builtin_is_not_captured(CodeGenerator* gen, const char* scope, const char* name,
+                                   ASTNode* viewer, int only_called) {
+    if (!is_builtin_name(name)) return 0;
+    if (!scope) return 1;
+    return only_called && enclosing_decl_line(gen->program, scope, name, viewer) > viewer->line;
 }
 
 // Internal recursive worker that tracks the enclosing function name.
@@ -4132,7 +4148,7 @@ static void discover_closures_scoped(CodeGenerator* gen, ASTNode* node, const ch
 
         // Filter to captures. A name is a capture iff it:
         //   - is not a parameter of this closure,
-        //   - is not a built-in function,
+        //   - is not a built-in function the enclosing scope leaves unhidden,
         //   - is not declared at top-level of the closure's own body
         //     (implicit local — `x = expr` inside the closure shadows any
         //     same-named outer binding),
@@ -4145,7 +4161,7 @@ static void discover_closures_scoped(CodeGenerator* gen, ASTNode* node, const ch
             int is_cap = 0;
             if (!is_discard_name(all_ids[i]) &&
                 !is_closure_param(node, all_ids[i]) &&
-                !is_builtin_name(all_ids[i]) &&
+                !builtin_is_not_captured(gen, enclosing_func, all_ids[i], node, i >= first_callee) &&
                 !is_local_var(body, all_ids[i])) {
                 if (enclosing_func) {
                     is_cap = is_declared_in_function(gen->program, enclosing_func, all_ids[i]) &&
@@ -4196,9 +4212,10 @@ static void discover_closures_scoped(CodeGenerator* gen, ASTNode* node, const ch
                     if (strcmp(captures[k], writes[i]) == 0) { already = 1; break; }
                 }
                 if (already) { free(writes[i]); continue; }
-                // Skip the discard `_`, closure params and builtins.
-                if (is_discard_name(writes[i]) ||
-                    is_closure_param(node, writes[i]) || is_builtin_name(writes[i])) {
+                // Skip the discard `_` and closure params. A built-in's name
+                // needs no test of its own: a write is to a variable, and
+                // the position check below finds whose.
+                if (is_discard_name(writes[i]) || is_closure_param(node, writes[i])) {
                     free(writes[i]);
                     continue;
                 }
@@ -7393,6 +7410,26 @@ static void generate_read(CodeGenerator* gen, ASTNode* e) {
     gen->generating_lvalue = saved;
 }
 
+/* Does `e` name a local that is an integer to the checker and a floating
+ * value in C? A local first bound inside a branch or loop body is one C
+ * variable of the type all its bindings join to, so where another body
+ * binds it to a float it is a double here too, while this body's reads have
+ * the type of this body's binding. Every such read converts to that type:
+ * as the double it was, `b / 2` under `b = 7` was 3.5 where it was stored
+ * and 3 where it was printed (#4252), and an index, `%`, `&` or a `switch`
+ * did not compile (#4248). */
+int reads_float_held(CodeGenerator* gen, const ASTNode* e) {
+    if (!e || e->type != AST_IDENTIFIER || !e->value || !e->node_type) return 0;
+    switch (e->node_type->kind) {
+        case TYPE_INT: case TYPE_INT64: case TYPE_UINT64: case TYPE_UINT32:
+        case TYPE_UINT16: case TYPE_UINT8: case TYPE_BYTE: break;
+        default: return 0;
+    }
+    Type* t = declared_var_type(gen, e->value);
+    return t && (t->kind == TYPE_FLOAT || t->kind == TYPE_FLOAT32 ||
+                 t->kind == TYPE_LONGDOUBLE);
+}
+
 /* The operand of the unary `expr`. `++` and `--` store into it, so an
  * element of a slice there is a store target (#3025: aether_slice_at_w,
  * which refuses a read-only view), as `s[i] = v`'s is. */
@@ -7407,7 +7444,8 @@ static void generate_step_operand(CodeGenerator* gen, ASTNode* expr) {
     BoundsReport* report = gen->bounds_report;
     const ASTNode* previous = report ? report->step_target : NULL;
     if (report && step) report->step_target = t;
-    if (store) gen->generating_lvalue = 1;
+    int place = (step || (expr->value && !strcmp(expr->value, "&"))) && reads_float_held(gen, t);
+    if (store || place) gen->generating_lvalue = 1;
     generate_expression(gen, t);
     if (report) report->step_target = previous;
     gen->generating_lvalue = saved;
@@ -11347,6 +11385,14 @@ void generate_expression(CodeGenerator* gen, ASTNode* expr) {
 
         case AST_IDENTIFIER:
             if (!expr->value) { fprintf(gen->output, "/* NULL identifier */0"); break; }
+            if (!gen->generating_lvalue && reads_float_held(gen, expr)) {
+                fprintf(gen->output, "((%s)", get_c_type(expr->node_type));
+                gen->generating_lvalue = 1;   /* the variable itself */
+                generate_expression(gen, expr);
+                gen->generating_lvalue = 0;
+                fprintf(gen->output, ")");
+                break;
+            }
             /* #2799: in a file-scope constant's initializer, a constant it
              * names is written as that constant's own initializer. C's
              * `static const` initializer must be a constant expression, and
@@ -11439,7 +11485,7 @@ void generate_expression(CodeGenerator* gen, ASTNode* expr) {
                 if (fn && fn->value && (fn->type == AST_FUNCTION_DEFINITION ||
                                         fn->type == AST_BUILDER_FUNCTION ||
                                         fn->type == AST_MAIN_FUNCTION)) {
-                    fprintf(gen->output, "\"%s\"", fn->value);
+                    fprintf(gen->output, "\"%s\"", ast_written_name(fn));
                 } else {
                     fprintf(gen->output, "__func__");
                 }

@@ -25,6 +25,7 @@
 #include "parser/lexer.h"
 #include "ast.h"
 #include "parser/parser.h"
+#include "analysis/actor_protocol.h"
 #include "analysis/typechecker.h"
 #include "analysis/derive.h"
 #include "analysis/quote.h"
@@ -480,6 +481,60 @@ static void plain_unknown_struct_ptrs_in(const ASTNode* program, ASTNode* n) {
     for (int i = 0; i < n->child_count; i++) plain_unknown_struct_ptrs_in(program, n->children[i]);
 }
 
+/* The type `t` holds by value (itself, an element's, a tuple's, a function
+ * type's) that nothing in the program declares, or NULL. A qualified name is
+ * the module checks' to resolve, and `actor_ref[P]` names a protocol. */
+static const char* undeclared_value_type(const ASTNode* program, const Type* t) {
+    if (!t || t->kind == TYPE_PTR) return NULL;
+    if (t->kind == TYPE_STRUCT && t->struct_name && !strchr(t->struct_name, '.') &&
+        !aether_protocol_lookup(t->struct_name) && !program_declares_type(program, t->struct_name))
+        return t->struct_name;
+    const char* u = undeclared_value_type(program, t->element_type);
+    for (int i = 0; !u && t->tuple_types && i < t->tuple_count; i++)
+        u = undeclared_value_type(program, t->tuple_types[i]);
+    for (int i = 0; !u && t->param_types && i < t->param_count; i++)
+        u = undeclared_value_type(program, t->param_types[i]);
+    return u ? u : undeclared_value_type(program, t->return_type);
+}
+
+/* Take out of `ast` each stub declaration, of a function when `functions`
+ * and of a struct otherwise, that holds by value a type the program does not
+ * declare. Each is kept, off the tree, for the error a use of it gets
+ * (typecheck_note_unavailable). Returns how many went. */
+static int drop_undeclared_values(const ASTNode* program, ASTNode* ast, const char* module,
+                                  int functions) {
+    int kept = 0;
+    int n = ast->child_count;
+    for (int i = 0; i < n; i++) {
+        ASTNode* c = ast->children[i];
+        int fn = c && (c->type == AST_FUNCTION_DEFINITION || c->type == AST_EXTERN_FUNCTION ||
+                       c->type == AST_BUILDER_FUNCTION);
+        int st = c && c->type == AST_STRUCT_DEFINITION;
+        const char* u = NULL;
+        if ((functions ? fn : st) && (module || in_binimport_stub_dir(c->source_file))) {
+            u = fn ? undeclared_value_type(program, c->node_type) : NULL;
+            for (int k = 0; !u && k < c->child_count; k++) {
+                const ASTNode* p = c->children[k];
+                if (p && p->type != AST_BLOCK) u = undeclared_value_type(program, p->node_type);
+            }
+        }
+        if (u) typecheck_note_unavailable(c, module, u);
+        else ast->children[kept++] = c;
+    }
+    ast->child_count = kept;
+    return n - kept;
+}
+
+static int drop_undeclared_values_all(ASTNode* program, int functions) {
+    int gone = drop_undeclared_values(program, program, NULL, functions);
+    for (int i = 0; global_module_registry && i < global_module_registry->module_count; i++) {
+        AetherModule* m = global_module_registry->modules[i];
+        if (m && m->ast && in_binimport_stub_dir(m->file_path))
+            gone += drop_undeclared_values(program, m->ast, m->name, functions);
+    }
+    return gone;
+}
+
 /* #4196: a library's catalog leaves out a struct a C header defines, having no
  * layout to carry, and a signature still names it, `*VkMemoryRequirements`.
  * An importer that has the header's module keeps the typed pointer. In one
@@ -487,9 +542,17 @@ static void plain_unknown_struct_ptrs_in(const ASTNode* program, ASTNode* n) {
  * definition though the program never called the function: there it is `ptr`,
  * which is what the catalog's own signature says it is. Both copies of a
  * declaration are settled: the one merged into the program and the module's
- * own, whose externs codegen declares. */
-static void settle_stub_pointer_types(ASTNode* program) {
+ * own, whose externs codegen declares.
+ *
+ * #4112: held by value, such a struct has no stand-in, and one export that
+ * passes it stopped every program that imports the library. The export is
+ * left out instead, as is a library struct with a field of one, and a call
+ * says which type is missing. */
+static void settle_stub_types(ASTNode* program) {
     if (binimport_stub_dir_count == 0) return;
+    while (drop_undeclared_values_all(program, 0) > 0)
+        ;   /* a struct that goes may be a field of another */
+    drop_undeclared_values_all(program, 1);
     for (int i = 0; i < program->child_count; i++) {
         ASTNode* c = program->children[i];
         if (c && in_binimport_stub_dir(c->source_file)) plain_unknown_struct_ptrs_in(program, c);
@@ -792,7 +855,7 @@ static void emit_function_list(FILE* out, ASTNode* program) {
         if (fn->value[0] == '_') continue;
         if (fn->is_imported) continue;
 
-        fprintf(out, "%s|%s|", fn->value, aether_type_spelling(fn->node_type));
+        fprintf(out, "%s|%s|", ast_written_name(fn), aether_type_spelling(fn->node_type));
 
         int param_count = 0;
         for (int j = 0; j < fn->child_count; j++) {
@@ -1426,7 +1489,7 @@ static void emit_inspect_report(FILE* out, ASTNode* program, const char* path) {
         for (int i = 0; i < program->child_count; i++) {
             ASTNode* c = program->children[i];
             if (!inspect_is_local(c, path) || c->type != AST_FUNCTION_DEFINITION || !c->value) continue;
-            fprintf(out, "    %s", c->value);
+            fprintf(out, "    %s", ast_written_name(c));
             inspect_print_params(out, c);
             fputs(" -> ", out);
             inspect_print_return_type(out, c->node_type);
@@ -1438,7 +1501,7 @@ static void emit_inspect_report(FILE* out, ASTNode* program, const char* path) {
         for (int i = 0; i < program->child_count; i++) {
             ASTNode* c = program->children[i];
             if (!inspect_is_local(c, path) || c->type != AST_BUILDER_FUNCTION || !c->value) continue;
-            fprintf(out, "    %s", c->value);
+            fprintf(out, "    %s", ast_written_name(c));
             inspect_print_params(out, c);
             fputc('\n', out);
         }
@@ -1759,7 +1822,7 @@ int compile_source(const char* input_path, const char* output_path) {
      * .c/.o after success; a stray manifest with no artifact is harmless, but
      * keeping them paired is cleaner). */
     if (emit_deps_path) {
-        module_dep_record_read(input_path);
+        module_dep_record_text(input_path, source, bytes_read);
         /* Said whatever the verbosity (#2537): the build is still right, but
          * every cached build of this file walks the source tree until the
          * manifest can be written again. */
@@ -1853,6 +1916,9 @@ int compile_source(const char* input_path, const char* output_path) {
         return 0;
     }
 
+    // Step 2.69: the file's own functions named as a builtin (#4274).
+    module_name_own_builtins(program);
+
     // Step 2.7: --emit=lib capability-empty check.
     // In lib mode the output is consumed by another process (Java host,
     // Python script, etc.) that owns network/filesystem/process access.
@@ -1926,7 +1992,7 @@ int compile_source(const char* input_path, const char* output_path) {
     /* #2976: --emit=short-names lists the calls that name their module
      * twice, and --check warns on them (W1006). */
     if (emit_short_names_mode || check_only_mode) typecheck_report_short_names(input_path);
-    settle_stub_pointer_types(program);
+    settle_stub_types(program);
     if (!typecheck_program(program)) {
         report_compilation_failure(input_path);
         // Cleanup
@@ -2002,22 +2068,7 @@ int compile_source(const char* input_path, const char* output_path) {
         return 0;
     }
 
-    // The reports and @checkfree need the same lowering decisions as a build.
     int checkfree = codegen_has_checkfree(program);
-    if (check_only_mode && !bce_lines && !contract_lines && !checkfree) {
-        int warnings = aether_warning_count();
-        if (warnings > 0) {
-            fprintf(stderr, "OK: %d warning(s)\n", warnings);
-        } else {
-            fprintf(stderr, "OK: no errors\n");
-        }
-        module_registry_shutdown();
-        free_ast_node(program);
-        free_tokens(tokens, token_count);
-        free_parser(parser);
-        free(source);
-        return 1;  // success
-    }
 
     // Step 3.5: Optimization (AST-level passes: constant folding, dead code, tail calls)
     if (verbose_mode) printf("Step 3.5: Optimizing...\n");
@@ -2138,7 +2189,7 @@ int compile_source(const char* input_path, const char* output_path) {
                 ASTNode* fn = program->children[i];
                 if (fn && fn->type == AST_EXPORT_STATEMENT && fn->child_count > 0) fn = fn->children[0];
                 if (fn && fn->type == AST_FUNCTION_DEFINITION && !fn->is_imported && fn->value &&
-                    strcmp(fn->value, tok) == 0) found = 1;
+                    strcmp(ast_written_name(fn), tok) == 0) found = 1;
             }
             if (!found) {
                 fprintf(stderr, "Error: --export=%s names no top-level function of %s\n", tok, input_path);
@@ -2259,6 +2310,17 @@ int compile_source(const char* input_path, const char* output_path) {
         codegen_layout_report(codegen, program, input_path, &layout_target,
                               layout_target_name, layout_format, stdout);
         fflush(stdout);
+    }
+
+    /* A check runs the code generator too, into a file it drops: some of a
+     * build's errors are found there (#4251). */
+    if (check_only_mode && !bce_lines && !contract_lines) {
+        int warnings = aether_warning_count();
+        if (warnings > 0) {
+            fprintf(stderr, "OK: %d warning(s)\n", warnings);
+        } else {
+            fprintf(stderr, "OK: no errors\n");
+        }
     }
 
     if (verbose_mode) {
@@ -3183,7 +3245,7 @@ static int aetherc_main(int argc, char *argv[]) {
         return 0;
     }
 
-    // Reporting checks use a temporary stream for C generation.
+    // The C a check generates goes to a temporary stream.
     if (check_only_mode) {
 #ifdef _WIN32
         const char* null_out = "NUL";

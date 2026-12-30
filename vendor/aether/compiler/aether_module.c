@@ -1,4 +1,5 @@
 #include "aether_module.h"
+#include "aether_text_hash.h"
 #include "codegen/optimizer.h"   // resolve_when_statements (#2275)
 #include "aether_error.h"
 #include "aether_strmap.h"
@@ -106,7 +107,14 @@ static char* dots_to_slashes(const char* module_path) {
  * the resolver probed (found or absent) and every file it parsed. Deduped by
  * exact path. Kept deliberately simple — a build resolves a few dozen paths,
  * not thousands, so a linear-scan dedupe over a growable array is ample. */
-typedef struct { char* path; int found; int is_read; } DepEntry;
+typedef struct {
+    char* path;
+    int found;
+    int is_read;
+    int has_text;                   /* `text_hash` is what was compiled from it */
+    int text_changed;               /* read twice, with another text the second time */
+    unsigned long long text_hash;
+} DepEntry;
 static DepEntry* g_deps = NULL;
 static int g_dep_count = 0, g_dep_cap = 0;
 static int g_dep_recording = 0;
@@ -148,6 +156,9 @@ static void dep_record(const char* path, int found, int is_read) {
     g_deps[g_dep_count].path = copy;
     g_deps[g_dep_count].found = found;
     g_deps[g_dep_count].is_read = is_read;
+    g_deps[g_dep_count].has_text = 0;
+    g_deps[g_dep_count].text_changed = 0;
+    g_deps[g_dep_count].text_hash = 0;
     g_dep_count++;
 }
 
@@ -158,6 +169,17 @@ int module_probe(const char* path) {
 }
 
 void module_dep_record_read(const char* path) { dep_record(path, 1, 1); }
+
+void module_dep_record_text(const char* path, const char* text, size_t len) {
+    if (!g_dep_recording) return;
+    dep_record(path, 1, 1);
+    DepEntry* e = path ? dep_find(path) : NULL;
+    if (!e) return;
+    unsigned long long h = aether_text_hash(text, len);
+    if (e->has_text && e->text_hash != h) e->text_changed = 1;
+    e->has_text = 1;
+    e->text_hash = h;
+}
 
 /* On any failure (an incomplete recording, a file that cannot be opened or
  * written in full) there is no manifest at `out_path` afterwards, not even
@@ -174,10 +196,17 @@ int module_dep_write(const char* out_path) {
         remove(out_path);
         return 1;
     }
-    /* v1 header lets the reader reject a format it doesn't understand and fall
-     * back to the tree hash rather than trust a stale/foreign layout. */
-    fprintf(f, "# aether-deps v1\n");
+    /* The version in the header lets the reader reject a format it doesn't
+     * understand and fall back to the tree hash rather than trust a
+     * stale/foreign layout. v2 (#4269) has the `text` lines: the hash of the
+     * text a `read` file held when it was compiled, `changed` for one that
+     * held two. */
+    fprintf(f, "# aether-deps v2\n");
     for (int i = 0; i < g_dep_count; i++) {
+        if (g_deps[i].text_changed)
+            fprintf(f, "text changed %s\n", g_deps[i].path);
+        else if (g_deps[i].has_text)
+            fprintf(f, "text %016llx %s\n", g_deps[i].text_hash, g_deps[i].path);
         if (g_deps[i].is_read)      fprintf(f, "read %s\n", g_deps[i].path);
         else if (!g_deps[i].found)  fprintf(f, "absent %s\n", g_deps[i].path);
         /* a probed-and-found path that was never parsed (e.g. a directory
@@ -1545,7 +1574,7 @@ static ASTNode* module_load_artifact(const char* file_path, const char* source,
         size_t len = 0;
         char* data = module_read_file(artifact, "rb", &len);
         if (data) {
-            module_dep_record_read(artifact);
+            module_dep_record_text(artifact, data, len);
             AeaConsumer consumer = {
                 AETHER_VERSION, aea_frontend_id(), source_rel,
                 source, source_len, aether_define_is_set
@@ -1672,7 +1701,7 @@ ASTNode* module_parse_file(const char* file_path) {
     /* This file's CONTENTS drive codegen, so a `read` entry (content-hashed on
      * a warm run) is the correct dependency, upgrading whatever `probe` the
      * resolver already recorded for it. */
-    module_dep_record_read(file_path);
+    module_dep_record_text(file_path, source, size);
 
     ASTNode* ast = module_load_artifact(file_path, source, size);
     if (!ast) ast = module_parse_source(file_path, source);
@@ -3401,6 +3430,20 @@ static int bound_module_var(const char* prefix, const ModuleNames* consts, const
     return names_has(consts, name) && name_is_module_global_var(prefix, name);
 }
 
+/* The program whose own names module_name_own_builtins is renaming, NULL while
+ * a module's merged clone is renamed. */
+static const ASTNode* g_own_rename_program = NULL;
+
+/* Does the program import a module whose namespace is `ns`? */
+static int program_imports_namespace(const ASTNode* program, const char* ns) {
+    for (int i = 0; i < program->child_count; i++) {
+        const ASTNode* imp = program->children[i];
+        if (imp && imp->type == AST_IMPORT_STATEMENT && imp->value &&
+            strcmp(module_namespace_of(imp->value), ns) == 0) return 1;
+    }
+    return 0;
+}
+
 // Recursively rename intra-module function calls and constant references in a cloned AST.
 // local_names/local_count: names bound in the enclosing function (params + locals) that shadow constants.
 static void rename_intra_module_refs(ASTNode* node, const char* prefix,
@@ -3445,7 +3488,10 @@ static void rename_intra_module_refs(ASTNode* node, const char* prefix,
         !names_has(consts, node->children[0]->value) &&
         !bound_module_var(prefix, consts, node->children[0]->value) &&
         !names_has(locals, node->children[0]->value)) {
-        AetherModule* self = module_find_by_namespace(prefix);
+        if (g_own_rename_program) {
+            if (program_imports_namespace(g_own_rename_program, node->children[0]->value)) return;
+        }
+        AetherModule* self = g_own_rename_program ? NULL : module_find_by_namespace(prefix);
         if (self && self->name && module_sees_namespace(self->name, node->children[0]->value) &&
             strcmp(module_namespace_of(self->name), node->children[0]->value) != 0)
             return;
@@ -3737,27 +3783,6 @@ static ASTNode* program_find_def(ASTNode* program, ASTNodeType node_type, const 
     return def;
 }
 
-/* Structural equality of two definitions: node kind, name, annotation,
- * bit width, type and children, one for one — what the program's text
- * says, not where it says it. Struct-typed fields compare by name, as
- * the language does; a differing nested struct is reported when IT is
- * merged. */
-static int ast_defs_equal(ASTNode* a, ASTNode* b) {
-    if (!a || !b) return a == b;
-    if (a->type != b->type) return 0;
-    if ((a->value == NULL) != (b->value == NULL)) return 0;
-    if (a->value && strcmp(a->value, b->value) != 0) return 0;
-    if ((a->annotation == NULL) != (b->annotation == NULL)) return 0;
-    if (a->annotation && strcmp(a->annotation, b->annotation) != 0) return 0;
-    if (a->bit_width != b->bit_width) return 0;
-    if (!types_equal(a->node_type, b->node_type)) return 0;
-    if (a->child_count != b->child_count) return 0;
-    for (int i = 0; i < a->child_count; i++) {
-        if (!ast_defs_equal(a->children[i], b->children[i])) return 0;
-    }
-    return 1;
-}
-
 /* Render a definition's field list for a diagnostic: `{v: Vec3, s: float}`. */
 static void struct_fields_summary(ASTNode* def, char* out, size_t size) {
     size_t off = 0;
@@ -3991,166 +4016,6 @@ static void directive_admit_namespace(ASTNode* node, const char* from, const cha
     add_child(node, create_ast_node(AST_IDENTIFIER, to, node->line, node->column));
 }
 
-/* #2209: rewrite the qualified prefix a scope WROTE for an import to the
- * namespace the import's symbols actually carry after the merge.
- *
- *   import mine.vk                      vk.mine()      -> mine_vk.mine()
- *   import gfx.vk as vkapi              vkapi.ok()     -> gfx_vk.ok()
- *
- * The rewrite is what makes a module's imports resolve IN THAT MODULE, by
- * their full path or alias, instead of program-wide by last segment: once
- * a body reaches the program it names the module it meant, whatever the
- * entry program or a sibling library calls its own `vk`. It runs on the
- * program's own code (module_merge_into_program) and on every cloned
- * module body (apply_inherited_selective_imports), before the typechecker
- * sees either.
- *
- * `from` is skipped on AST_MEMBER_ACCESS when it binds a parameter or local
- * there AND the target module doesn't export a member of that name: `vk.field`
- * on a local struct is a field read, the same shadowing rule
- * rename_intra_module_refs and the typechecker apply. But a real struct field
- * and a module's export list are never the same query — `region.LIVE_RASTER`
- * with `region: ptr` a parameter can't be a field of an opaque pointer, and
- * IS how this codebase spells a qualified constant reference through a
- * same-named wrapper — so when `to`'s module exports the member name, that
- * reading wins over the shadow guard. AST_FUNCTION_CALL and AST_IDENTIFIER
- * are different: the parser only ever produces a dotted `from.suffix` value
- * for those two node types from literal qualified-call syntax
- * (`from.suffix(...)` or a bare reference to it as a value) — Aether has no
- * method-call sugar that would let a local value named `from` change what
- * that syntax means — so those two rewrite unconditionally. A local or
- * parameter named identically to a module is a real, common pattern here
- * (`region_set_animated(region: ptr, on: int) { region.region_set_animated(region, on) }`,
- * a same-named forwarding wrapper): skipping the whole node for it used to
- * be harmless because no rename was needed without a collision, but a
- * collision-driven rename now needs exactly this call rewritten, and used
- * to skip it, leaving `region.` unrewritten and misresolved. */
-static void rewrite_qualified_prefix(ASTNode* node, const char* from, const char* to,
-                                     int shadowed) {
-    if (!node) return;
-    size_t from_len = strlen(from);
-
-    if ((node->type == AST_FUNCTION_CALL || node->type == AST_IDENTIFIER) &&
-        node->value && strncmp(node->value, from, from_len) == 0 &&
-        node->value[from_len] == '.') {
-        size_t len = strlen(to) + strlen(node->value + from_len) + 1;
-        char* renamed = malloc(len);
-        if (renamed) {
-            snprintf(renamed, len, "%s%s", to, node->value + from_len);
-            free(node->value);
-            node->value = renamed;
-        }
-    }
-    if (node->type == AST_HIDE_DIRECTIVE || node->type == AST_SEAL_DIRECTIVE)
-        directive_admit_namespace(node, from, to);
-    if (node->type == AST_MEMBER_ACCESS && node->child_count > 0 && node->value) {
-        ASTNode* base = node->children[0];
-        int target_exports_it = shadowed &&
-            module_exports_symbol(module_find_by_namespace(to), node->value);
-        if (base && base->type == AST_IDENTIFIER && base->value &&
-            strcmp(base->value, from) == 0 && (!shadowed || target_exports_it)) {
-            free(base->value);
-            base->value = strdup(to);
-        }
-    }
-
-    if (node->type == AST_FUNCTION_DEFINITION || node->type == AST_BUILDER_FUNCTION ||
-        node->type == AST_CLOSURE || node->type == AST_QUOTE) {
-        /* #3545: whether the scope binds `from`, however many names it binds
-         * (its locals were read into 128 slots, and one past them was not
-         * seen to shadow the module). */
-        int here = shadowed || scope_binds_name(node, from);
-        for (int i = 0; i < node->child_count; i++) {
-            rewrite_qualified_prefix(node->children[i], from, to, here);
-        }
-        return;
-    }
-    for (int i = 0; i < node->child_count; i++) {
-        rewrite_qualified_prefix(node->children[i], from, to, shadowed);
-    }
-}
-
-/* Same job as rewrite_qualified_prefix, for the case where TWO OR MORE of a
- * scope's imports reduce to the SAME written prefix (two same-last-segment
- * modules, at least one imported unaliased, neither aliased to tell them
- * apart in the source text). rewrite_qualified_prefix alone would let
- * whichever import rewrite_import_prefixes processes first claim every
- * `written.name` in the body — including ones the OTHER import's qualified
- * calls meant — silently misrouting them to a module that never defined
- * them (E0303/E0301 naming the wrong module, or worse, a same-named export
- * on the wrong side going uncaught). Each occurrence is instead resolved by
- * which CANDIDATE actually exports that specific suffix name; first match
- * among `candidates` wins (declaration order), and an occurrence none of
- * them export is left as written, so it fails with the ORIGINAL prefix in
- * its diagnostic rather than one silently swapped in for it. */
-static void rewrite_qualified_prefix_ambiguous(ASTNode* node, const char* from,
-                                               AetherModule** candidates, int ncandidates,
-                                               int shadowed) {
-    if (!node) return;
-    size_t from_len = strlen(from);
-
-    /* Same reasoning as rewrite_qualified_prefix: a dotted AST_FUNCTION_CALL/
-     * AST_IDENTIFIER value is qualified-call syntax the parser committed to,
-     * unaffected by `from` also being a local/parameter here, so no shadow
-     * check gates this branch. */
-    if ((node->type == AST_FUNCTION_CALL || node->type == AST_IDENTIFIER) &&
-        node->value && strncmp(node->value, from, from_len) == 0 &&
-        node->value[from_len] == '.') {
-        const char* suffix = node->value + from_len + 1;
-        for (int i = 0; i < ncandidates; i++) {
-            if (!candidates[i] || !module_exports_symbol(candidates[i], suffix)) continue;
-            const char* to = module_namespace_of(candidates[i]->name);
-            size_t len = strlen(to) + strlen(node->value + from_len) + 1;
-            char* renamed = malloc(len);
-            if (renamed) {
-                snprintf(renamed, len, "%s%s", to, node->value + from_len);
-                free(node->value);
-                node->value = renamed;
-            }
-            break;
-        }
-    }
-    if (node->type == AST_HIDE_DIRECTIVE || node->type == AST_SEAL_DIRECTIVE) {
-        for (int i = 0; i < ncandidates; i++)
-            if (candidates[i])
-                directive_admit_namespace(node, from, module_namespace_of(candidates[i]->name));
-    }
-    if (node->type == AST_MEMBER_ACCESS && node->child_count > 0 && node->value) {
-        ASTNode* base = node->children[0];
-        if (base && base->type == AST_IDENTIFIER && base->value &&
-            strcmp(base->value, from) == 0) {
-            for (int i = 0; i < ncandidates; i++) {
-                if (!candidates[i]) continue;
-                if (shadowed && !module_exports_symbol(candidates[i], node->value)) continue;
-                free(base->value);
-                base->value = strdup(module_namespace_of(candidates[i]->name));
-                break;
-            }
-            /* A shadowed base none of the candidates export the member of is
-             * left as written — same policy as an unmatched suffix above and
-             * as rewrite_qualified_prefix's shadow guard: it's a real field
-             * read on the local, not a qualified reference. */
-        }
-    }
-
-    if (node->type == AST_FUNCTION_DEFINITION || node->type == AST_BUILDER_FUNCTION ||
-        node->type == AST_CLOSURE || node->type == AST_QUOTE) {
-        /* #3545: whether the scope binds `from`, however many names it binds
-         * (its locals were read into 128 slots, and one past them was not
-         * seen to shadow the module). */
-        int here = shadowed || scope_binds_name(node, from);
-        for (int i = 0; i < node->child_count; i++) {
-            rewrite_qualified_prefix_ambiguous(node->children[i], from, candidates, ncandidates,
-                                               here);
-        }
-        return;
-    }
-    for (int i = 0; i < node->child_count; i++) {
-        rewrite_qualified_prefix_ambiguous(node->children[i], from, candidates, ncandidates,
-                                           shadowed);
-    }
-}
-
 /* The prefix a scope writes for one of its imports: the `as` alias when
  * there is one, else the import path's last segment. */
 static const char* import_written_prefix(ASTNode* imp) {
@@ -4163,95 +4028,236 @@ static const char* import_written_prefix(ASTNode* imp) {
     return module_last_segment(imp->value);
 }
 
-/* #2209: for every import `scope_ast` declares, rewrite `body`'s uses of the
- * written prefix to the imported module's namespace (a no-op when the two
- * already agree, which is every unaliased import whose last segment no other
- * loaded module shares). `self_name` is the module `scope_ast` belongs to,
- * NULL for the entry program: an import written with the module's OWN last
- * segment (module `audio` importing `std.audio`, #1780) is left alone, so
- * `audio.x` there keeps resolving to the module itself, as documented.
+/* 1 when `imp` selects names (`import m (a, b)`, `import m (*)`), 0 when it
+ * imports the module whole. */
+static int import_selects_names(ASTNode* imp) {
+    for (int k = 0; k < imp->child_count; k++) {
+        ASTNode* c = imp->children[k];
+        if (c && !(c->annotation && strcmp(c->annotation, "module_alias") == 0)) return 1;
+    }
+    return 0;
+}
+
+/* #2209: what the prefixes a scope WROTE for its imports stand for. For
+ * every import the scope declares, the merge rewrites the written prefix to
+ * the namespace the module's symbols carry after it:
  *
- * Collected into one pass, rather than rewritten import-by-import, so a
- * SCOPE that writes two same-last-segment imports unaliased (`vg.geom.region`
- * and `vg.region`, both renamed off "region" by module_assign_namespaces)
- * doesn't have the first one's rewrite blindly consume every "region.name"
- * in the body before the second's ever runs — see
- * rewrite_qualified_prefix_ambiguous. The imports are collected once per
- * scope (#3499): collected again for each of a program's top-level nodes,
- * the merge grew with the square of the program. */
+ *   import mine.vk                      vk.mine()      -> mine_vk.mine()
+ *   import gfx.vk as vkapi              vkapi.ok()     -> gfx_vk.ok()
+ *
+ * The rewrite is what makes a module's imports resolve IN THAT MODULE, by
+ * their full path or alias, instead of program-wide by last segment: once
+ * a body reaches the program it names the module it meant, whatever the
+ * entry program or a sibling library calls its own `vk`. It runs on the
+ * program's own code (module_merge_into_program) and on every cloned
+ * module body (apply_inherited_selective_imports), before the typechecker
+ * sees either.
+ *
+ * Every written prefix is looked up once, in the text as written (#4259).
+ * Rewritten import by import, `sm.sqrt` under `import std.math as sm`
+ * became `math.sqrt`, which the next import, a `shapes.math` that writes
+ * `math` and whose namespace is `shapes_math`, then took for its own.
+ *
+ * Several imports may write one prefix (`vg.geom.region` and `vg.region`
+ * unaliased, or `std.math` beside `shapes.math (vec3)`). Then `prefix.name`
+ * is the first of them that exports `name`, imports of the whole module
+ * ahead of selective ones, which name what they bring in and keep the
+ * prefix only as a second way to reach the module (#878). A name none of
+ * them exports is left as written, so its error names what the source
+ * says.
+ *
+ * The imports are collected once per scope (#3499): collected again for
+ * each of a program's top-level nodes, the merge grew with the square of
+ * the program. */
 typedef struct {
-    /* One entry per import whose written prefix is not its namespace, as
-     * many as the scope has (#3545: they were capped at 64, and an import
-     * past the cap kept a prefix nothing binds). */
-    const char** writtens;
-    AetherModule** mods;
+    const char* written;
+    AetherModule* mod;
+    int selects;
+} ImportPrefix;
+
+typedef struct {
+    /* As many as the scope has (#3545: they were capped at 64, and an
+     * import past the cap kept a prefix nothing binds), those that write
+     * one prefix in the order they are tried. */
+    ImportPrefix* items;
     int n, cap;
 } ImportPrefixes;
 
 static void import_prefixes_free(ImportPrefixes* ip) {
-    free(ip->writtens);
-    free(ip->mods);
-    ip->writtens = NULL;
-    ip->mods = NULL;
+    free(ip->items);
+    ip->items = NULL;
     ip->n = ip->cap = 0;
 }
 
+static void import_prefixes_add(ImportPrefixes* ip, const char* written, AetherModule* mod,
+                                int selects) {
+    if (ip->n == ip->cap) {
+        ip->cap = ip->cap ? ip->cap * 2 : 16;
+        ip->items = aether_xrealloc(ip->items, (size_t)ip->cap * sizeof(*ip->items));
+    }
+    ip->items[ip->n++] = (ImportPrefix){ written, mod, selects };
+}
+
+/* `self_name` is the module `scope_ast` belongs to, NULL for the entry
+ * program: its own last segment is itself there (`audio.x` in a module
+ * `audio` that imports `std.audio`, #1780, as documented), by its full path
+ * when another loaded module ends the same way. */
 static void import_prefixes_collect(ImportPrefixes* ip, ASTNode* scope_ast,
                                     const char* self_name) {
-    ip->writtens = NULL;
-    ip->mods = NULL;
+    ip->items = NULL;
     ip->n = ip->cap = 0;
     /* #3546: a module's imports from its index (a module's top level does
      * not change while it merges); the program's, which the merge inserts
      * into, are read in program order. */
     DeclIndex* dix = self_name && scope_ast ? decl_index(scope_ast) : NULL;
     int n = dix ? dix->import_count : scope_ast ? scope_ast->child_count : 0;
+    int renames = 0;
+    AetherModule* self = module_find(self_name);
+    const char* self_leaf = self_name ? module_last_segment(self_name) : NULL;
+    if (self && strcmp(self_leaf, module_namespace_of(self->name)) != 0) {
+        import_prefixes_add(ip, self_leaf, self, 0);
+        renames = 1;
+    }
     for (int i = 0; i < n; i++) {
         ASTNode* imp = dix ? dix->imports[i] : scope_ast->children[i];
         if (!imp || imp->type != AST_IMPORT_STATEMENT || !imp->value) continue;
         if (imp->annotation && strcmp(imp->annotation, "synthetic") == 0) continue;
         const char* written = import_written_prefix(imp);
-        const char* ns = module_namespace_of(imp->value);
-        if (strcmp(written, ns) == 0) continue;
-        if (self_name && strcmp(written, module_last_segment(self_name)) == 0) continue;
-        if (ip->n == ip->cap) {
-            ip->cap = ip->cap ? ip->cap * 2 : 16;
-            ip->writtens = aether_xrealloc(ip->writtens, (size_t)ip->cap * sizeof(*ip->writtens));
-            ip->mods = aether_xrealloc(ip->mods, (size_t)ip->cap * sizeof(*ip->mods));
-        }
-        ip->writtens[ip->n] = written;
-        ip->mods[ip->n] = module_find(imp->value);
-        ip->n++;
+        if (self_leaf && strcmp(written, self_leaf) == 0) continue;
+        AetherModule* mod = module_find(imp->value);
+        if (!mod) continue;
+        import_prefixes_add(ip, written, mod, import_selects_names(imp));
+        if (strcmp(written, module_namespace_of(mod->name)) != 0) renames = 1;
     }
+    /* Every prefix is its module's namespace already, which is every
+     * unaliased import whose last segment no other loaded module shares. */
+    if (!renames) import_prefixes_free(ip);
+}
+
+/* The namespace `written.name` means in the scope, or NULL to leave it.
+ * `must_export`: only where the module exports the name, for a prefix that
+ * is a local too. */
+static const char* import_prefix_target(const ImportPrefixes* ip, const char* written,
+                                        size_t len, const char* name, int must_export) {
+    const ImportPrefix* first = NULL;
+    const ImportPrefix* hit = NULL;
+    int several = 0;
+    /* `vk.Kind.MEMBER` reaches the export `Kind`. */
+    char* symbol = NULL;
+    for (int selects = 0; selects < 2 && !hit; selects++) {
+        for (int i = 0; i < ip->n && !hit; i++) {
+            const ImportPrefix* it = &ip->items[i];
+            if (it->selects != selects || strncmp(it->written, written, len) != 0 ||
+                it->written[len] != '\0') continue;
+            if (!symbol) symbol = mod_strf("%.*s", (int)strcspn(name, "."), name);
+            if (module_exports_symbol(it->mod, symbol)) hit = it;
+            else if (!first) first = it;
+            else if (first->mod != it->mod) several = 1;
+        }
+    }
+    free(symbol);
+    if (!hit && !several && !must_export) hit = first;
+    return hit ? module_namespace_of(hit->mod->name) : NULL;
+}
+
+/* 1 when an import of the scope writes the prefix `name`. */
+static int import_prefixes_write(const ImportPrefixes* ip, const char* name) {
+    for (int i = 0; i < ip->n; i++)
+        if (strcmp(ip->items[i].written, name) == 0) return 1;
+    return 0;
+}
+
+/* The functions, closures and quotes around a node, innermost first. */
+typedef struct PrefixScope {
+    ASTNode* node;
+    const struct PrefixScope* outer;
+} PrefixScope;
+
+/* Is `name` bound under `n` to a value that shows it has fields: a struct
+ * literal, or a struct or `*T` written as its type? Closures are scopes of
+ * their own. */
+static int binds_with_fields(const ASTNode* n, const char* name) {
+    if (!n) return 0;
+    if ((ast_is_param_node(n) || n->type == AST_VARIABLE_DECLARATION) && n->value &&
+        strcmp(n->value, name) == 0) {
+        const Type* t = n->node_type;
+        if (t && (t->kind == TYPE_STRUCT || (t->kind == TYPE_PTR && t->element_type))) return 1;
+        if (n->type == AST_VARIABLE_DECLARATION && n->child_count > 0 && n->children[0] &&
+            n->children[0]->type == AST_STRUCT_LITERAL) return 1;
+    }
+    for (int i = 0; i < n->child_count; i++)
+        if (n->children[i] && n->children[i]->type != AST_CLOSURE &&
+            binds_with_fields(n->children[i], name)) return 1;
+    return 0;
+}
+
+/* #3545: whether a scope around binds `name`, however many names it binds
+ * (its locals were read into 128 slots, and one past them was not seen to
+ * shadow the module): 0 no, 1 to something, 2 to a value with fields. */
+static int prefix_is_shadowed(const PrefixScope* in, const char* name) {
+    for (; in; in = in->outer)
+        if (scope_binds_name(in->node, name)) return binds_with_fields(in->node, name) ? 2 : 1;
+    return 0;
+}
+
+/* A dotted AST_FUNCTION_CALL or AST_IDENTIFIER is qualified-name syntax
+ * (`from.name(...)`, or a bare reference to it as a value): Aether has no
+ * method-call sugar that would let a local named `from` change what it
+ * means, so it is rewritten whatever is in scope. A local or parameter
+ * named like a module is a common pattern (`region_set_animated(region:
+ * ptr, on: int) { region.region_set_animated(region, on) }`, a same-named
+ * forwarding wrapper).
+ *
+ * An AST_MEMBER_ACCESS on a name that is a parameter or local there is a
+ * field read, the same shadowing rule rename_intra_module_refs and the
+ * typechecker apply, unless the module exports a member of that name:
+ * `region.LIVE_RASTER` with `region: ptr` a parameter can't be a field of
+ * an opaque pointer, and is how a qualified constant is spelled through a
+ * same-named wrapper. A local seen to have fields is read as itself: `sm.sqrt`
+ * on `sm = Holder { sqrt: 9.0 }` became std.math's function under `import
+ * std.math as sm`, an undeclared name in the C. */
+static void import_prefixes_rewrite_in(const ImportPrefixes* ip, ASTNode* node,
+                                       const PrefixScope* in) {
+    if (!node) return;
+    if ((node->type == AST_FUNCTION_CALL || node->type == AST_IDENTIFIER) && node->value) {
+        const char* dot = strchr(node->value, '.');
+        const char* to = dot ? import_prefix_target(ip, node->value, (size_t)(dot - node->value),
+                                                    dot + 1, 0) : NULL;
+        if (to) {
+            char* renamed = mod_strf("%s%s", to, dot);
+            free(node->value);
+            node->value = renamed;
+        }
+    }
+    if (node->type == AST_HIDE_DIRECTIVE || node->type == AST_SEAL_DIRECTIVE) {
+        for (int i = 0; i < ip->n; i++)
+            directive_admit_namespace(node, ip->items[i].written,
+                                      module_namespace_of(ip->items[i].mod->name));
+    }
+    if (node->type == AST_MEMBER_ACCESS && node->child_count > 0 && node->value) {
+        ASTNode* base = node->children[0];
+        if (base && base->type == AST_IDENTIFIER && base->value &&
+            import_prefixes_write(ip, base->value)) {
+            int shadowed = prefix_is_shadowed(in, base->value);
+            const char* to = shadowed == 2 ? NULL
+                : import_prefix_target(ip, base->value, strlen(base->value), node->value, shadowed);
+            if (to) {
+                char* renamed = strdup(to);
+                free(base->value);
+                base->value = renamed;
+            }
+        }
+    }
+
+    PrefixScope here = { node, in };
+    if (node->type == AST_FUNCTION_DEFINITION || node->type == AST_BUILDER_FUNCTION ||
+        node->type == AST_CLOSURE || node->type == AST_QUOTE) in = &here;
+    for (int i = 0; i < node->child_count; i++)
+        import_prefixes_rewrite_in(ip, node->children[i], in);
 }
 
 static void import_prefixes_rewrite(const ImportPrefixes* ip, ASTNode* body) {
-    if (!body || ip->n == 0) return;
-    int* done = calloc((size_t)ip->n, sizeof(int));
-    AetherModule** candidates = malloc((size_t)ip->n * sizeof(*candidates));
-    if (!done || !candidates) {
-        fprintf(stderr, "Fatal: out of memory\n");
-        exit(1);
-    }
-    for (int i = 0; i < ip->n; i++) {
-        if (done[i]) continue;
-        int ncand = 0;
-        candidates[ncand++] = ip->mods[i];
-        done[i] = 1;
-        for (int j = i + 1; j < ip->n; j++) {
-            if (!done[j] && strcmp(ip->writtens[i], ip->writtens[j]) == 0) {
-                candidates[ncand++] = ip->mods[j];
-                done[j] = 1;
-            }
-        }
-        if (ncand == 1) {
-            if (ip->mods[i]) rewrite_qualified_prefix(body, ip->writtens[i], module_namespace_of(ip->mods[i]->name), 0);
-        } else {
-            rewrite_qualified_prefix_ambiguous(body, ip->writtens[i], candidates, ncand, 0);
-        }
-    }
-    free(done);
-    free(candidates);
+    if (body && ip->n > 0) import_prefixes_rewrite_in(ip, body, NULL);
 }
 
 static void rewrite_import_prefixes(ASTNode* body, ASTNode* scope_ast,
@@ -5039,8 +5045,18 @@ static int ss_fields_resolve_alike(const Type* ta, const Type* tb, AetherModule*
     return 1;
 }
 
+static int ss_names_something(const ASTNode* n) {
+    if (!n) return 0;
+    if (n->type == AST_IDENTIFIER || n->type == AST_MEMBER_ACCESS) return 1;
+    for (int i = 0; i < n->child_count; i++)
+        if (ss_names_something(n->children[i])) return 1;
+    return 0;
+}
+
 static int ss_same_definition(const ScopedStruct* a, const ScopedStruct* b) {
     if (!ast_defs_equal(a->decl, b->decl)) return 0;
+    /* `enum E { A = K }`: each module's own K. */
+    if (a->is_enum && ss_names_something(a->decl)) return 0;
     for (int i = 0; i < a->decl->child_count; i++) {
         ASTNode* fa = a->decl->children[i];
         ASTNode* fb = b->decl->children[i];
@@ -5068,6 +5084,16 @@ const char* module_struct_owner(const char* cname) {
     for (int i = 0; i < g_ss_count; i++)
         if (!g_ss[i].shared && !g_ss[i].is_enum && strcmp(g_ss[i].cname, cname) == 0)
             return g_ss[i].mod ? g_ss[i].mod->name : NULL;
+    return NULL;
+}
+
+/* The same for an enum (#4260), with the name it was written under. */
+const char* module_enum_owner(const char* cname, const char** source) {
+    for (int i = 0; cname && i < g_ss_count; i++) {
+        if (g_ss[i].shared || !g_ss[i].is_enum || strcmp(g_ss[i].cname, cname) != 0) continue;
+        *source = g_ss[i].name;
+        return g_ss[i].mod ? g_ss[i].mod->name : NULL;
+    }
     return NULL;
 }
 
@@ -5441,6 +5467,10 @@ static void merge_module_decls(ASTNode* program, AetherModule* mod, const char* 
             ASTNode* clone = clone_ast_node(decl);
             clone->is_imported = 1;
             stamp_origin(clone, mod);   /* hide / seal of the module holds for it */
+            /* A member's value may name the module's constants. */
+            rename_intra_module_refs(clone, module_namespace_of(mod->name), module_func_names(mod),
+                                     module_const_names(mod), NULL);
+            apply_inherited_selective_imports(clone, mod->ast);
             if (strcmp(ename, decl->value) != 0) {
                 free(clone->source_name);
                 clone->source_name = clone->value;
@@ -6076,6 +6106,76 @@ void module_merge_into_program(ASTNode* program) {
     }
     /* #3546: the program's index goes with the merge: what comes after it
      * rewrites the top level in place (the prune, the renames off C names). */
+    decl_index_drop(program);
+}
+
+/* Is `prefix` one the program's own `names` can be renamed under: a C
+ * identifier, and no renamed name one that is declared, bound to a C function
+ * or a builtin's already? */
+static int own_prefix_is_free(ASTNode* program, const char* prefix, const ModuleNames* names) {
+    if (!prefix[0] || isdigit((unsigned char)prefix[0])) return 0;
+    for (const char* p = prefix; *p; p++)
+        if (!isalnum((unsigned char)*p) && *p != '_') return 0;
+    for (int i = 0; i < names->count; i++) {
+        char* to = merged_function_name_ns(prefix, names->names[i]);
+        int taken = ast_decl_kinds(program, to) != 0 || is_builtin_function_name(to) ||
+                    c_symbol_bound_by_extern(program, to);
+        free(to);
+        if (taken) return 0;
+    }
+    return 1;
+}
+
+void module_name_own_builtins(ASTNode* program) {
+    if (!program || program->type != AST_PROGRAM) return;
+    int is_module = 0;
+    for (int i = 0; i < program->child_count && !is_module; i++)
+        is_module = program->children[i] && program->children[i]->type == AST_EXPORTS_LIST;
+
+    ModuleNames own = {0};
+    for (int i = 0; i < program->child_count; i++) {
+        ASTNode* d = program->children[i];
+        if (!d || !d->value || d->is_imported || d->origin_module) continue;
+        int function = d->type == AST_FUNCTION_DEFINITION || d->type == AST_BUILDER_FUNCTION;
+        if (!(function && is_module) && !is_c_symbol_extern(d)) continue;
+        if (definition_takes_builtin_name(d) && !names_has(&own, d->value)) {
+            /* Kept apart from the node, whose name is replaced below. */
+            names_add(&own, aether_intern(d->value));
+        }
+    }
+    if (own.count == 0) {
+        names_free(&own);
+        return;
+    }
+
+    /* The namespace an import would give the file, so a call of its own
+     * `box.release` and a message name what they do in a build. */
+    size_t cap = (program->source_file ? strlen(program->source_file) : 0) + 4096;
+    char* leaf = malloc(cap);
+    if (!leaf) {
+        fprintf(stderr, "Fatal: out of memory\n");
+        exit(1);
+    }
+    const char* prefix = module_leaf_of_file(program->source_file, leaf, cap);
+    if (!own_prefix_is_free(program, prefix, &own)) prefix = "ae_own";
+
+    g_own_rename_program = program;
+    for (int i = 0; i < program->child_count; i++) {
+        ASTNode* d = program->children[i];
+        if (!d || d->is_imported || d->origin_module || d->type == AST_IMPORT_STATEMENT ||
+            d->type == AST_EXPORTS_LIST) continue;
+        rename_intra_module_refs(d, prefix, &own, NULL, NULL);
+        if ((d->type == AST_FUNCTION_DEFINITION || d->type == AST_BUILDER_FUNCTION ||
+             is_c_symbol_extern(d)) && names_has(&own, d->value)) {
+            char* to = merged_function_name_ns(prefix, d->value);
+            free(d->source_name);
+            d->source_name = d->value;
+            d->value = to;
+        }
+    }
+    g_own_rename_program = NULL;
+    free(leaf);
+    names_free(&own);
     decl_index_drop(program);
 }
 

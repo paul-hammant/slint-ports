@@ -123,12 +123,21 @@ AetherModule* module_lib_package_module_of(const ASTNode* decl);
  * merge: in an `--emit=lib` build a struct its module exports keeps its
  * plain C name. */
 void module_set_emit_lib(int on);
+/* #4274: name the program's own functions and `@extern`s that share a builtin's
+ * name, and every reference to them, as an import of the file would: codegen
+ * and the checker know a builtin's call by its name, so `release(&h)` beside
+ * the file's own `release(h: *Held)` was the builtin's. The written name is
+ * kept (ast_written_name) for C, the library's interface and messages. A
+ * program's function of such a name is left for the checker, which refuses it
+ * (#2073). After the merge and the `when`s, before the checker. */
+void module_name_own_builtins(ASTNode* program);
 /* A package library's C name for `name` of module `path`:
  * `<path, dots as _>__<name>` (malloc'd). */
 char* module_qualified_cname(const char* path, const char* name);
 /* The module whose struct is emitted as `cname`; NULL for the program's
  * own, or none. */
 const char* module_struct_owner(const char* cname);
+const char* module_enum_owner(const char* cname, const char** source);   /* #4260 */
 /* Does module `m` define a function or builder named `name`? */
 int module_defines_function_named(AetherModule* m, const char* name);
 
@@ -261,6 +270,10 @@ char* module_build_artifact(const char* source_path, const char* source_rel,
 void module_dep_recording_enable(void);
 int  module_probe(const char* path);            // access(F_OK)==0, and record
 void module_dep_record_read(const char* path);  // a file whose CONTENTS matter
+/* The same for a file aetherc compiles from `text`, which the manifest names
+ * by its hash as well (aether_text_hash.h), so that ae can tell whether the
+ * file still holds what was compiled (#4269). */
+void module_dep_record_text(const char* path, const char* text, size_t len);
 // Write the manifest: two sections, "read <path>" (content-hashed on reuse) and
 // "absent <path>" (a newly-present file busts the cache). Returns 0 on success;
 // otherwise no manifest is left at out_path, so the next build keys on the

@@ -38,6 +38,9 @@ InferenceContext* create_inference_context(SymbolTable* table, const StrMap* mod
     ctx->dsl_depth = 0;
     strmap_init(&ctx->hoist_joins);
     ctx->module_vars = module_vars;
+    ctx->body_names = NULL;
+    ctx->body_count = ctx->body_capacity = 0;
+    ctx->body_id = ctx->next_body_id = 0;
     return ctx;
 }
 
@@ -47,6 +50,7 @@ void free_inference_context(InferenceContext* ctx) {
     for (int i = 0; i < strmap_count(&ctx->hoist_joins); i++)
         hoist_joins_free((HoistJoins*)strmap_value_at(&ctx->hoist_joins, i));
     strmap_free(&ctx->hoist_joins);
+    free(ctx->body_names);
 
     for (int i = 0; i < ctx->constraint_count; i++) {
         if (ctx->constraints[i].required_type) {
@@ -665,6 +669,81 @@ static HoistJoins* body_joins(InferenceContext* ctx, ASTNode* owner) {
     return j;
 }
 
+/* #4252: a name bound first in one branch or loop body and again in another
+ * is, inside each of them, what that body bound it to, as the checker's
+ * scopes have it, and the join of its bindings only after them. This
+ * table is flat, so a body's narrower type is put on the entry for as long
+ * as the block runs. Left at the join there, `b = 7` in a body after one
+ * that bound `b` to a float made `half = b / 2` a float, where the checker
+ * and the same two bodies written the other way round have an int.
+ *
+ * Only an integer beside a join that is a float: between integers a wider
+ * type holds the same value, and that is what it has always been. */
+typedef struct BodyName {
+    const char* name;
+    unsigned body;
+} BodyName;
+
+static int is_integer_kind(TypeKind k) {
+    return k == TYPE_INT || k == TYPE_INT64 || k == TYPE_UINT64 || k == TYPE_UINT32 ||
+           k == TYPE_UINT16 || k == TYPE_UINT8 || k == TYPE_BYTE;
+}
+
+static int is_floating_kind(TypeKind k) {
+    return k == TYPE_FLOAT || k == TYPE_FLOAT32 || k == TYPE_LONGDOUBLE;
+}
+
+/* `decl` binds the local `sym` in the block being walked; `joined` (taken)
+ * is the join of the name's bindings where it was bound before, or NULL.
+ * The type the entry has from here on, NULL for the declaration's own. */
+static Type* bind_in_body(InferenceContext* ctx, Symbol* sym, const ASTNode* decl, Type* joined) {
+    int narrows = joined && is_floating_kind(joined->kind) && is_integer_kind(decl->node_type->kind);
+    if (sym->open_in) {
+        /* Bound again in the body that bound it first, or in one inside
+         * it: the local keeps its first type. */
+        if (!narrows || !sym->type || !is_integer_kind(sym->type->kind)) return joined;
+        sym->open_narrowed = 1;
+        free_type(joined);
+        return clone_type(sym->type);
+    }
+    if (ctx->body_id == 0) return joined;
+    if (ctx->body_count == ctx->body_capacity) {
+        ctx->body_capacity = ctx->body_capacity ? ctx->body_capacity * 2 : 32;
+        ctx->body_names = (BodyName*)aether_xrealloc(
+            ctx->body_names, (size_t)ctx->body_capacity * sizeof(BodyName));
+    }
+    BodyName* b = &ctx->body_names[ctx->body_count++];
+    b->name = decl->value;
+    b->body = sym->open_in = ctx->body_id;
+    sym->open_narrowed = narrows;
+    if (!narrows) return joined;
+    free_type(joined);
+    return clone_type(decl->node_type);
+}
+
+static void collect_block_constraints(ASTNode* block, InferenceContext* ctx) {
+    unsigned outer = ctx->body_id;
+    int mark = ctx->body_count;
+    unsigned id = ctx->body_id = ++ctx->next_body_id;
+    for (int i = 0; i < block->child_count; i++) collect_constraints(block->children[i], ctx);
+    for (int i = mark; i < ctx->body_count; i++) {
+        BodyName* b = &ctx->body_names[i];
+        /* Gone already when the walk that added it has ended (a closure's,
+         * a DSL block's local). */
+        Symbol* sym = ctx->symbols ? lookup_symbol_local(ctx->symbols, b->name) : NULL;
+        if (!sym || sym->open_in != id) continue;
+        sym->open_in = 0;
+        if (!sym->open_narrowed) continue;
+        sym->open_narrowed = 0;
+        Type* joined = hoist_joins_get(body_joins(ctx, ctx->scope_owner), b->name);
+        if (!joined) continue;
+        if (sym->type) free_type(sym->type);
+        sym->type = joined;
+    }
+    ctx->body_count = mark;
+    ctx->body_id = outer;
+}
+
 // Collect constraints from expressions
 void collect_expression_constraints(ASTNode* node, InferenceContext* ctx) {
     if (!node) return;
@@ -894,6 +973,7 @@ void collect_expression_constraints(ASTNode* node, InferenceContext* ctx) {
                                                      node->value);
                         }
                     }
+                    joined = bind_in_body(ctx, existing, node, joined);
                     if (existing->type) free_type(existing->type);
                     existing->type = joined ? joined : clone_type(node->node_type);
                     existing->inferred_in = ctx->scope_owner;
@@ -901,7 +981,10 @@ void collect_expression_constraints(ASTNode* node, InferenceContext* ctx) {
                     // Add new symbol
                     add_walk_symbol(ctx, node->value, clone_type(node->node_type));
                     Symbol* fresh = lookup_symbol_local(ctx->symbols, node->value);
-                    if (fresh) fresh->inferred_in = ctx->scope_owner;
+                    if (fresh) {
+                        fresh->inferred_in = ctx->scope_owner;
+                        bind_in_body(ctx, fresh, node, NULL);
+                    }
                 }
                 /* #2745: a local of a function, main or closure remembers
                  * the closure literal it is bound to, as the checker's does
@@ -1665,6 +1748,14 @@ void collect_function_constraints(ASTNode* node, InferenceContext* ctx) {
 
     // Add parameters to symbol table so identifiers in function body can look them up
     int body_index = node->child_count - 1;
+    /* A default argument's literals are typed here, before the parameters are
+     * in scope (it cannot read them), for every call it is copied into: left
+     * untyped, `1.5 as *Q` passed the check of what `as *Q` takes. */
+    for (int i = 0; i < body_index; i++) {
+        ASTNode* p = node->children[i];
+        if (p && p->child_count > 0 && annotation_has_marker(p->annotation, "has_default"))
+            collect_constraints(p->children[0], ctx);
+    }
     for (int i = 0; i < body_index; i++) {
         ASTNode* param = node->children[i];
         if (param && param->value && param->node_type &&
@@ -1782,6 +1873,10 @@ void collect_constraints(ASTNode* node, InferenceContext* ctx) {
     if (!node) return;
     
     switch (node->type) {
+        case AST_BLOCK:
+            collect_block_constraints(node, ctx);
+            break;
+
         case AST_LITERAL:
             collect_literal_constraints(node, ctx);
             break;
@@ -2133,23 +2228,39 @@ static int call_index_build(CallIndex* ix, ASTNode* program) {
     return 1;
 }
 
-/* The parameter at position `pos` of `def`, among its first `n` children
- * (the parameters, with a guard or a `where` contract among them), or
- * NULL. A clause's pattern is a parameter too (#2898). */
-static ASTNode* def_param_at_position(ASTNode* def, int n, int pos) {
-    for (int i = 0, p = 0; i < n; i++) {
-        ASTNode* c = def->children[i];
-        if (!c) continue;
-        switch (c->type) {
-            case AST_VARIABLE_DECLARATION: case AST_PATTERN_VARIABLE: case AST_PATTERN_LITERAL:
-            case AST_PATTERN_STRUCT: case AST_PATTERN_LIST: case AST_PATTERN_CONS:
-                if (p++ == pos) return c;
-                break;
-            default:
-                break;
+/* Unify the type `at` of a value given to `param`, a parameter by name, into
+ * the parameter's: 1 when that changed it. */
+static int unify_param_type(ASTNode* param, Type* at) {
+    if ((!param->node_type || param->node_type->kind == TYPE_UNKNOWN) &&
+        at && at->kind != TYPE_UNKNOWN) {
+        if (param->node_type) free_type(param->node_type);
+        param->node_type = clone_type(at);
+        /* Record that THIS pass supplied the type. Only a type we
+         * inferred may be widened below; one the author wrote is
+         * authoritative, and widening it would change documented
+         * semantics: `expect(got: int, ...)` relies on `int` wrapping
+         * at 32 bits, and promoting it to int64 stops the wrap the
+         * test exists to check. */
+        param->type_inferred = 1;
+        return 1;
+    } else if (param->type_inferred && param->node_type && at) {
+        /* Already pinned by an earlier call site. Take the wider
+         * numeric kind rather than keeping whichever was seen first:
+         * the narrow one truncates this argument, and which call site
+         * the compiler happens to reach first is not something the
+         * author controls (#1972). Only widens, only among the ranked
+         * numeric kinds, and only over a type this pass inferred, so
+         * an annotated parameter and a genuinely incompatible pair are
+         * both left alone. */
+        int cur = param_widening_rank(param->node_type->kind);
+        int inc = param_widening_rank(at->kind);
+        if (cur > 0 && inc > cur) {
+            free_type(param->node_type);
+            param->node_type = clone_type(at);
+            return 1;
         }
     }
-    return NULL;
+    return 0;
 }
 
 /* Unify one call site's argument types into the definition's parameters. A
@@ -2163,7 +2274,7 @@ static int propagate_call_site(ASTNode* call, ASTNode* func_def, int param_count
     int arg_count = call->child_count;
     for (int i = 0; i < arg_count; i++) {
         ASTNode* arg = call->children[i];
-        ASTNode* param = def_param_at_position(func_def, param_count, i);
+        ASTNode* param = ast_param_at(func_def, i);
         if (arg && arg->type == AST_NAMED_ARG) {
             param = NULL;
             for (int p = 0; arg->value && p < param_count; p++) {
@@ -2195,35 +2306,7 @@ static int propagate_call_site(ASTNode* call, ASTNode* func_def, int param_count
         }
         if (param->type != AST_VARIABLE_DECLARATION && param->type != AST_PATTERN_VARIABLE) continue;
 
-        if ((!param->node_type || param->node_type->kind == TYPE_UNKNOWN) &&
-            arg->node_type && arg->node_type->kind != TYPE_UNKNOWN) {
-            if (param->node_type) free_type(param->node_type);
-            param->node_type = clone_type(arg->node_type);
-            /* Record that THIS pass supplied the type. Only a type we
-             * inferred may be widened below; one the author wrote is
-             * authoritative, and widening it would change documented
-             * semantics: `expect(got: int, ...)` relies on `int` wrapping
-             * at 32 bits, and promoting it to int64 stops the wrap the
-             * test exists to check. */
-            param->type_inferred = 1;
-            changed++;
-        } else if (param->type_inferred && param->node_type && arg->node_type) {
-            /* Already pinned by an earlier call site. Take the wider
-             * numeric kind rather than keeping whichever was seen first:
-             * the narrow one truncates this argument, and which call site
-             * the compiler happens to reach first is not something the
-             * author controls (#1972). Only widens, only among the ranked
-             * numeric kinds, and only over a type this pass inferred, so
-             * an annotated parameter and a genuinely incompatible pair are
-             * both left alone. */
-            int cur = param_widening_rank(param->node_type->kind);
-            int inc = param_widening_rank(arg->node_type->kind);
-            if (cur > 0 && inc > cur) {
-                free_type(param->node_type);
-                param->node_type = clone_type(arg->node_type);
-                changed++;
-            }
-        }
+        changed += unify_param_type(param, arg->node_type);
     }
     return changed;
 }
@@ -2677,6 +2760,59 @@ static void settle_clause_sets(ASTNode* program, SymbolTable* table, const StrMa
     free(nodes);
 }
 
+/* Does `t` say what a parameter given it holds: a known type, down to the
+ * element of a slice or an optional (`[]` and `none` have none of their
+ * own)? */
+static int type_is_settled(const Type* t) {
+    if (!t || t->kind == TYPE_UNKNOWN || t->kind == TYPE_WILDCARD || t->kind == TYPE_VOID) return 0;
+    if (t->kind == TYPE_ARRAY || t->kind == TYPE_OPTIONAL) return type_is_settled(t->element_type);
+    return 1;
+}
+
+/* A parameter with no written type is given its default by the calls that
+ * leave it out, so the default is one more call's argument to it: with no
+ * type it was an int, and `f(a, b = 2.5)` read 2 in `f(1)` and a string
+ * default did not compile. A clause set's parameter takes the default a call
+ * of the set does (#4262). With each pass over the calls it widens a type
+ * they gave, before a result is inferred from it; it gives a type of its own
+ * (`fill`) once they have settled what they give, so a call's comes first. */
+static int propagate_default_types(ASTNode* program, const StrMap* counts, int fill) {
+    int changed = 0;
+    for (int i = 0; i < program->child_count; i++) {
+        ASTNode* fn = program->children[i];
+        if (!fn || !fn->value ||
+            (fn->type != AST_FUNCTION_DEFINITION && fn->type != AST_BUILDER_FUNCTION)) continue;
+        int has = 0, n = fn->child_count - 1;
+        for (int c = 0; c < n && !has; c++)
+            has = clause_set_default_param(&fn, 1, c, NULL) != NULL;
+        if (!has) continue;
+        ASTNode** nodes = &fn;
+        int count = 1;
+        if (is_clause_set_name(counts, fn->value)) {
+            nodes = aether_xrealloc(NULL, (size_t)(intptr_t)strmap_get(counts, fn->value) * sizeof(ASTNode*));
+            count = 0;
+            for (int k = 0; k < program->child_count; k++) {
+                ASTNode* c = program->children[k];
+                if (c && c->value && !strcmp(c->value, fn->value) &&
+                    (c->type == AST_FUNCTION_DEFINITION || c->type == AST_BUILDER_FUNCTION))
+                    nodes[count++] = c;
+            }
+        }
+        for (int pos = 0; pos < n; pos++) {
+            ASTNode* from = clause_set_default_param(nodes, count, pos, NULL);
+            if (!from || !type_is_settled(from->children[0]->node_type)) continue;
+            for (int c = 0; c < count; c++) {
+                ASTNode* p = ast_param_at(nodes[c], pos);
+                if (p && (p->type == AST_VARIABLE_DECLARATION || p->type == AST_PATTERN_VARIABLE) &&
+                    (fill || (p->node_type && p->node_type->kind != TYPE_UNKNOWN)))
+                    changed += unify_param_type(p, from->children[0]->node_type);
+            }
+        }
+        if (nodes != &fn) free(nodes);
+    }
+    return changed;
+}
+
 /* The program's module-level `var`s (`var x = 0`, `export var x = 0`),
  * merged modules' included, as the checker's module_var_named finds them. */
 static void module_var_names(ASTNode* program, StrMap* out) {
@@ -2727,6 +2863,7 @@ int infer_all_types(ASTNode* program, SymbolTable* table) {
     // type from the resolved tuple slot.
     for (int pass = 0; pass < MAX_INFERENCE_ITERATIONS; pass++) {
         int changed = propagate_function_call_types(program, table);
+        changed += propagate_default_types(program, &clause_sets, 0);
 
         // Refresh function return types. Crucially, on iteration N this
         // produces a return type that uses iteration N-1's func_sym info
@@ -2782,7 +2919,7 @@ int infer_all_types(ASTNode* program, SymbolTable* table) {
         collect_constraints(program, ctx);
         success = solve_constraints(ctx);
 
-        if (changed == 0) break;
+        if (changed == 0 && propagate_default_types(program, &clause_sets, 1) == 0) break;
     }
 
     // Phase 6: Infer function return types (now that return expressions have types)

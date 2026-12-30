@@ -30,6 +30,11 @@ typedef struct Symbol {
     // hoisted-local join); one from another body replaces it, as it
     // always did — names are reused freely across functions.
     void* inferred_in;
+    /* #4252: for the same pass, the block being walked that bound this local
+     * first (InferenceContext.body_id), or 0 once it has ended, and
+     * whether `type` is that block's and not the join of its bindings. */
+    unsigned open_in;
+    int open_narrowed;
     // #2173: which type-inference walk added this symbol (0: none). A walk
     // may refine only the symbols it added itself; anything else it must
     // shadow, because the unwind at its end can remove what it added but not
@@ -156,6 +161,10 @@ Symbol* lookup_symbol_local(SymbolTable* table, const char* name);
 ASTNode* tc_program_const(const char* name);
 /* docs/quote.md: the program-level `var NAME` (a global variable), or NULL. */
 ASTNode* tc_program_global_var(const char* name);
+/* What `name` is at file scope, the table `file`, to code whose scope is
+ * `from`: NULL when `from` is a module's body and the name is the
+ * program's. */
+Symbol* tc_file_symbol(const SymbolTable* from, SymbolTable* file, const char* name);
 /* #3835: the program's top-level name index, while typecheck_program runs.
  * Each answers 1 with the first declaration of its kind (NULL for none) as
  * a walk of the program's children would, or 0 when the index does not
@@ -213,9 +222,17 @@ int dsl_name_is_programs(SymbolTable* table, const char* name);
 int is_builtin_function_name(const char* name);
 /* Is a call of `name` with `args` arguments lowered as that builtin? */
 int is_builtin_call_name(const char* name, int args);
+/* Would a call of the function, builder or extern `def` by its bare name, with
+ * a number of arguments it takes, be lowered as that builtin? */
+int definition_takes_builtin_name(ASTNode* def);
 
 // Type checking functions
 int typecheck_program(ASTNode* program);
+/* #4112: `decl`, of a compiled package's stub, is off the tree: it holds by
+ * value the type `missing`, which the program does not declare. `module` is
+ * the stub's module, or NULL for the copy merged into the program. Keeps the
+ * node, so a call of it says why it is not there. */
+void typecheck_note_unavailable(ASTNode* decl, const char* module, const char* missing);
 int typecheck_node(ASTNode* node, SymbolTable* table);
 int typecheck_actor_definition(ASTNode* actor, SymbolTable* table);
 int typecheck_function_definition(ASTNode* func, SymbolTable* table);

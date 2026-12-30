@@ -569,6 +569,9 @@ const char* aether_internf(const char* fmt, ...)
 #endif
     ;
 
+/* What ASTNode.default_arg says. */
+enum { DEFAULT_ARG_FILLED = 1, DEFAULT_ARG_CHECKED = 2, DEFAULT_ARG_REFUSED = 3 };
+
 typedef struct ASTNode {
     ASTNodeType type;
     char* value;                // For literals, identifiers, etc.
@@ -701,8 +704,9 @@ typedef struct ASTNode {
      * file), as that function's body resolves them, never in the caller's.
      * The caller's locals are not the function's, and the modules it
      * imports are not the caller's. Evaluated at the call site all the
-     * same. Check state, not parse state: the artifact codec never sees
-     * it. */
+     * same. On the default a parameter declares, whether it has been
+     * checked (DEFAULT_ARG_CHECKED) and refused (DEFAULT_ARG_REFUSED).
+     * Check state, not parse state: the artifact codec never sees it. */
     int default_arg;
 
     /* #3086: on a call the checker typed against an extern, that extern's
@@ -875,6 +879,11 @@ void ast_stamp_source_file(ASTNode* node, const char* path);
  * Diagnostics speak the source language, so they name a definition through
  * this, never through its merged C name. */
 const char* ast_source_name(const ASTNode* def, char* buf, size_t cap);
+/* #4274: the name the program's own function, builder or `@extern` `def` was
+ * written with, where the compiler has given it another in the tree
+ * (module_name_own_builtins, a rename off a C library name): what the program
+ * publishes it as. Any other definition's name is its `value`. */
+const char* ast_written_name(const ASTNode* def);
 /* #2799, #3892: is the file-scope constant `cd` one whose C is `static const T
  * name = (value)`, a scalar or a string (not an array, an optional, a
  * struct, a module `var`, a function or a C header's constant)? A file-scope
@@ -887,6 +896,22 @@ int ast_const_written_as_value(const ASTNode* cd);
  * checker refuses one where the callee takes an `fn`), so a `return` in it
  * returns from the function around it. */
 int ast_is_trailing_block(const ASTNode* n);
+
+/* A child of a function definition that declares one of its parameters: a
+ * name, or a clause's pattern (a literal, a struct, a list or a cons), in
+ * the order a call's arguments bind them. Guards and contracts sit among
+ * them and are not. */
+int ast_is_param_node(const ASTNode* n);
+
+/* Parameter position `pos` of the definition `fn`, or NULL. */
+ASTNode* ast_param_at(const ASTNode* fn, int pos);
+
+/* Structural equality of two definitions, or two expressions: node kind,
+ * name, annotation, bit width, type and children, one for one: what the
+ * program's text says, not where it says it. Struct-typed fields compare by
+ * name, as the language does; a differing nested struct is reported when IT
+ * is merged. */
+int ast_defs_equal(const ASTNode* a, const ASTNode* b);
 
 /* #2766: is `n` a function of its own, whose `return`s return from it and
  * not from the function it is written in? A closure is, a trailing block is
@@ -942,6 +967,14 @@ typedef struct {
 } ClauseJoin;
 
 void clause_set_join(ASTNode* const* nodes, int count, ClauseJoin* out);
+
+/* #4262: the parameter that gives position `pos` of a function its default
+ * argument, or NULL when none does, and in `owner` (when not NULL) the
+ * clause it is of. `nodes` are the function's clauses in program order, one
+ * for a single definition. A default is the function's, whichever clause is
+ * written with it, and of two the later clause's is taken. The checker fills
+ * calls by it and a library's catalog records it, so the two agree. */
+ASTNode* clause_set_default_param(ASTNode* const* nodes, int count, int pos, ASTNode** owner);
 /* Is clause `cl` one clause_set_join gives the set's result to: one that
  * gives a value, the `none` and `null` ones and one that only calls the set
  * included? */

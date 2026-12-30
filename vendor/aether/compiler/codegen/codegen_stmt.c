@@ -7471,8 +7471,12 @@ static void temps_close(CodeGenerator* gen, ValueTemps* vt, int destroy) {
             }
         }
         if (destroy) {
+            /* As the deferred destroy does, the journal lets go of it first: a
+             * panic caught further up would else destroy it again, out of a
+             * frame that other calls have since written over. */
             print_indent(gen);
-            fprintf(gen->output, "%s;\n",
+            fprintf(gen->output, "aether_unwind_forget((const void*)%s%s); %s;\n",
+                    vt->nodes[i]->node_type->kind == TYPE_ARRAY ? "" : "&", vt->names[i],
                     value_temp_drop(gen, vt->nodes[i]->node_type, vt->names[i]));
         }
     }
@@ -13523,6 +13527,14 @@ static void generate_statement_body(CodeGenerator* gen, ASTNode* stmt) {
                     target = cg_internf("self->%s", stmt->value);
                 else if (is_promoted_capture(gen, stmt->value))
                     target = cg_internf("(*%s)", stmt->value);
+                /* An integer C holds as a float (reads_float_held): `b op= x`
+                 * is `b = b op x` on the integer, as every read of `b` is. */
+                ASTNode held = { 0 };
+                held.type = AST_IDENTIFIER;
+                held.value = stmt->value;
+                held.node_type = stmt->node_type;
+                const char* read = !is_state_var && reads_float_held(gen, &held)
+                    ? cg_internf("((%s)%s)", get_c_type(stmt->node_type), target) : target;
                 /* #3524: `v /= w` and `v %= w` on integer lanes are `v = v op
                  * w` with the scalar rules lane by lane (codegen_expr.c). */
                 if ((op[0] == '/' || op[0] == '%') && op[1] == '=' && !op[2]) {
@@ -13582,7 +13594,7 @@ static void generate_statement_body(CodeGenerator* gen, ASTNode* stmt) {
                     if (bop[0] && int_edge_op_applies(gen, bop, stmt->node_type,
                                                       stmt->children[1], NULL)) {
                         fprintf(gen->output, "%s = ", target);
-                        emit_int_edge_op(gen, bop, NULL, target, stmt->node_type,
+                        emit_int_edge_op(gen, bop, NULL, read, stmt->node_type,
                                          stmt->children[1], NULL, stmt);
                         fprintf(gen->output, ";\n");
                         break;
@@ -13601,6 +13613,12 @@ static void generate_statement_body(CodeGenerator* gen, ASTNode* stmt) {
                         emit_float_op_to_int(gen, target, bop[0], stmt->children[1],
                                              stmt->node_type)) {
                         fprintf(gen->output, ";\n");
+                        break;
+                    }
+                    if (read != target && bop[0]) {
+                        fprintf(gen->output, "%s = %s %s (", target, read, bop);
+                        generate_expression(gen, stmt->children[1]);
+                        fprintf(gen->output, ");\n");
                         break;
                     }
                 }

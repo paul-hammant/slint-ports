@@ -1,3 +1,4 @@
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -434,6 +435,8 @@ void add_symbol(SymbolTable* table, const char* name, Type* type, int is_actor, 
     symbol->type_inferred = 0;
     symbol->width_explicit = 0;
     symbol->inferred_in = NULL;
+    symbol->open_in = 0;
+    symbol->open_narrowed = 0;
     symbol->walk_id = 0;
     symbol->branch_hoisted = 0;
     symbol->hoist_written = 0;
@@ -876,6 +879,10 @@ static Symbol* lookup_symbol_in(SymbolTable* table, const char* name, const char
     return NULL;
 }
 
+Symbol* tc_file_symbol(const SymbolTable* from, SymbolTable* file, const char* name) {
+    return lookup_symbol_in(file, name, from ? from->merged_from : NULL, 0, 0, NULL);
+}
+
 /* Issue #333 (typechecker.h): is `name` bound by the program itself where
  * `table` is, so that a DSL block's receiver does not resolve it? */
 int dsl_name_is_programs(SymbolTable* table, const char* name) {
@@ -928,6 +935,8 @@ void add_module_alias(SymbolTable* table, const char* alias, const char* module_
     symbol->type_inferred = 0;
     symbol->width_explicit = 0;
     symbol->inferred_in = NULL;
+    symbol->open_in = 0;
+    symbol->open_narrowed = 0;
     symbol->walk_id = 0;
     symbol->branch_hoisted = 0;
     symbol->hoist_written = 0;
@@ -943,10 +952,15 @@ void add_module_alias(SymbolTable* table, const char* alias, const char* module_
 
 Symbol* resolve_module_alias(SymbolTable* table, const char* name) {
     Symbol* symbol = lookup_symbol(table, name);
-    if (symbol && symbol->is_module_alias) {
-        return symbol;
-    }
-    return NULL;
+    if (!symbol || !symbol->is_module_alias) return NULL;
+    /* The merge has rewritten every prefix the source wrote to a module's
+     * namespace, so where another module's namespace is spelled like the
+     * alias (`import std.math as shapes_math` beside a `shapes.math` that
+     * had to take its full path), the name is that module (#4259). */
+    AetherModule* m = module_find_by_namespace(name);
+    if (m && m->ns && m->name && strcmp(m->ns, name) == 0 &&
+        !(symbol->alias_target && strcmp(m->name, symbol->alias_target) == 0)) return NULL;
+    return symbol;
 }
 
 // Track imported namespaces for qualified function calls.
@@ -1129,7 +1143,7 @@ static ASTNode* entry_own_definition(const char* name) {
                         d->type == AST_CONST_DECLARATION ||
                         (d->type == AST_EXTERN_FUNCTION && d->annotation &&
                          strncmp(d->annotation, "c_symbol:", 9) == 0);
-        if (reachable && strcmp(d->value, name) == 0) return d;
+        if (reachable && strcmp(ast_written_name(d), name) == 0) return d;
     }
     return NULL;
 }
@@ -1145,7 +1159,7 @@ static int program_defines_own(ASTNode* program, const char* name) {
         if (!d || !d->value || d->is_imported || d->origin_module) continue;
         if ((d->type == AST_FUNCTION_DEFINITION || d->type == AST_BUILDER_FUNCTION ||
              d->type == AST_CONST_DECLARATION || d->type == AST_EXTERN_FUNCTION) &&
-            strcmp(d->value, name) == 0) return 1;
+            strcmp(ast_written_name(d), name) == 0) return 1;
     }
     return 0;
 }
@@ -1186,7 +1200,8 @@ static int entry_export_blocked(const char* name) {
 static Symbol* entry_self_symbol(SymbolTable* table, const char* name) {
     SymbolTable* root = table;
     while (root && root->parent) root = root->parent;
-    return root ? lookup_symbol_local(root, name) : NULL;
+    ASTNode* own = entry_own_definition(name);
+    return root ? lookup_symbol_local(root, own ? own->value : name) : NULL;
 }
 
 // Gate for qualified-call resolution. A qualified call `mod.fn()` is
@@ -1562,6 +1577,16 @@ static int definition_param_count(ASTNode* def) {
             p->type != AST_REQUIRES_CLAUSE && p->type != AST_ENSURES_CLAUSE) count++;
     }
     return count;
+}
+
+int definition_takes_builtin_name(ASTNode* def) {
+    if (!def || !is_builtin_function_name(def->value)) return 0;
+    /* A trailing default may be left out of a call. */
+    for (int args = definition_param_count(def); args >= 0; args--) {
+        if (is_builtin_call_name(def->value, args)) return 1;
+        if (args == 0 || !clause_set_default_param(&def, 1, args - 1, NULL)) break;
+    }
+    return 0;
 }
 
 /* #698's narrowing message, for the two kinds of value that truncate when
@@ -1953,6 +1978,44 @@ static int report_missing_member(const char* ns, const char* name, SymbolTable* 
             is_call ? AETHER_ERR_UNDEFINED_FUNC : AETHER_ERR_UNDEFINED_VAR);
     }
     return 1;
+}
+
+/* #4112: a stub's declarations that were taken out (typechecker.h). */
+typedef struct { ASTNode* decl; const char* module; const char* missing; } UnavailableDecl;
+static UnavailableDecl* s_unavailable = NULL;
+static int s_unavailable_count = 0;
+
+void typecheck_note_unavailable(ASTNode* decl, const char* module, const char* missing) {
+    s_unavailable = (UnavailableDecl*)aether_xrealloc(
+        s_unavailable, sizeof(*s_unavailable) * (size_t)(s_unavailable_count + 1));
+    s_unavailable[s_unavailable_count++] = (UnavailableDecl){decl, module, missing};
+}
+
+/* Refuse the call `name(...)` of such a function, `module.f` or the merged
+ * `module_f` that a selective import's bare `f` is by now. Returns 0, having reported nothing, for any other. */
+static int report_unavailable_function(const char* name, int line, int column) {
+    const char* dot = name ? strrchr(name, '.') : NULL;
+    const char* base = dot ? dot + 1 : name;
+    for (int i = 0; name && i < s_unavailable_count; i++) {
+        const UnavailableDecl* u = &s_unavailable[i];
+        const char* f = u->decl->value;
+        if (!u->module || u->decl->type == AST_STRUCT_DEFINITION || !f) continue;
+        if (dot) {
+            AetherModule* m = module_find_by_namespace(aether_internf("%.*s", (int)(dot - name), name));
+            if (strcmp(f, base) != 0 || !m || !m->name || strcmp(m->name, u->module) != 0) continue;
+        } else if (strcmp(aether_internf("%s_%s", module_namespace_of(u->module), f), name) != 0) {
+            continue;
+        }
+        type_error_code_hint(
+            aether_internf("'%s' passes a '%s' by value, a type this program does not define",
+                           dot ? name : f, u->missing),
+            aether_internf("import the module that declares '%s': '%s' is a compiled package, and "
+                           "its catalog has no layout for a type a C header defines",
+                           u->missing, u->module),
+            line, column, AETHER_ERR_UNDEFINED_TYPE);
+        return 1;
+    }
+    return 0;
 }
 
 /* #3925: the hint for a call `prefix.name(...)` whose prefix is a std module
@@ -2723,14 +2786,7 @@ static void propagate_int_width_64(ASTNode* node, TypeKind wide) {
  * clause `f([h|t])` took no argument and `f([h|t], b)` one (#2898); codegen
  * counts the same nodes (fn_param_count). */
 static int is_param_node(const ASTNode* p) {
-    if (!p) return 0;
-    switch (p->type) {
-        case AST_VARIABLE_DECLARATION: case AST_PATTERN_VARIABLE: case AST_PATTERN_LITERAL:
-        case AST_PATTERN_STRUCT: case AST_PATTERN_LIST: case AST_PATTERN_CONS:
-            return 1;
-        default:
-            return 0;
-    }
+    return ast_is_param_node(p);
 }
 
 static int is_list_param_node(const ASTNode* p) {
@@ -2799,23 +2855,9 @@ static void rewrite_caller_site_intrinsics(ASTNode* node, const ASTNode* call) {
     }
 }
 
-// Counts required (non-defaulted) parameters. Defaults trail required
-// (Python rule: once a default appears, every subsequent parameter
-// must also have one). The rule is enforced separately at function-
-// declaration time; this helper just counts.
-static int count_required_params(ASTNode* func) {
-    if (!func || func->child_count == 0) return 0;
-    int count = 0;
-    for (int i = 0; i < func->child_count - 1; i++) {
-        ASTNode* child = func->children[i];
-        if (!is_param_node(child)) continue;
-        if (param_has_default(child)) {
-            return count;  // first defaulted param ends the required prefix
-        }
-        count++;
-    }
-    return count;
-}
+/* The number of parameters before the first one that has a default (a call
+ * by position may leave out that one and those after it). */
+static int count_required_params(ASTNode* func);
 
 // Returns 1 if the function's first parameter is _ctx: ptr. Such functions
 // can be called either with _ctx passed explicitly (got == expected) or with
@@ -5496,10 +5538,13 @@ static int struct_field_value_fits(SymbolTable* table, ASTNode* sdef, ASTNode* f
  * re-bound, so only its annotation counts. */
 static ASTNode* global_var_decl(ASTNode* child);
 
-/* The module-level `var` a bare `name = value` binding assigns: the
- * program's global of that name, when no local of it is in scope (#701).
- * NULL for any other binding. */
-static ASTNode* module_var_named(const char* name) {
+/* The module-level `var` that `name` reaches from the scope `table`, or
+ * NULL. A body merged from a module reaches its module's own `var`s, never
+ * the importing program's, as lookup_symbol_in and codegen's
+ * module_global_var_index have it: a program's `var own: K[]` refused an
+ * imported module's `own = n * 2`. */
+static ASTNode* module_var_named(const char* name, SymbolTable* table) {
+    if (table && table->merged_from && is_program_global_name(name)) return NULL;
     ASTNode* program = aether_typecheck_program_node();
     ASTNode* hit;
     if (tc_names_probe(program, TCN_GLOBAL_ANY, name, &hit)) return hit;   /* #3835 */
@@ -5510,12 +5555,14 @@ static ASTNode* module_var_named(const char* name) {
     return NULL;
 }
 
+/* The module-level `var` a bare `name = value` binding assigns, when no
+ * local of the name is in scope (#701). NULL for any other binding. */
 static ASTNode* rebound_global_var(ASTNode* stmt, SymbolTable* table) {
     if (stmt->type != AST_VARIABLE_DECLARATION || !stmt->type_inferred || !stmt->value)
         return NULL;
     for (SymbolTable* s = table; s && s->parent; s = s->parent)
         if (lookup_symbol_local(s, stmt->value)) return NULL;
-    return module_var_named(stmt->value);
+    return module_var_named(stmt->value, table);
 }
 
 /* #2734: does a C-style for loop's bare init (`i = 0`) name a variable bound
@@ -5527,7 +5574,7 @@ static int for_init_names_bound(const char* name, SymbolTable* table) {
         Symbol* s = lookup_symbol_local(t, name);
         if (s) return !s->hoist_pending;
     }
-    return module_var_named(name) != NULL;
+    return module_var_named(name, table) != NULL;
 }
 
 /* #3910: the typed C function pointer a slot of type `t` holds: `t`
@@ -7202,78 +7249,6 @@ children:
     return var_count;
 }
 
-/* `l.xs.push(v)` where `l` is a struct parameter grows the function's own
- * copy of `l`: the caller's `l.xs` does not see it. Nothing is wrong with
- * that while the function goes on to use `l` (`return l` hands the grown one
- * back), so only a push after which it does not is warned of: it does
- * nothing at all, where a slice parameter's is refused (E0901). */
-typedef struct {
-    const char* name;
-    int at;              /* the node being visited, in reading order */
-    int last_use;        /* the last that reads the parameter past a push */
-    ASTNode* push;       /* the last push into it, and where that ends */
-    int push_end;
-    int rebound;
-} LostPush;
-
-/* Is `call` a push into a slice that the by-value struct `name` holds,
- * through structs held by value all the way? */
-static int pushes_into_value(ASTNode* call, const char* name) {
-    if (call->type != AST_FUNCTION_CALL || !call->value ||
-        strcmp(call->value, "__slice_push") != 0 || call->child_count != 2) return 0;
-    ASTNode* p = call->children[0];
-    if (!p || p->type != AST_MEMBER_ACCESS) return 0;
-    while (p && p->type == AST_MEMBER_ACCESS) {
-        p = p->child_count > 0 ? p->children[0] : NULL;
-        if (!p || !p->node_type || p->node_type->kind != TYPE_STRUCT) return 0;
-    }
-    return p && p->type == AST_IDENTIFIER && p->value && strcmp(p->value, name) == 0;
-}
-
-static void lost_push_walk(ASTNode* n, LostPush* w) {
-    if (!n) return;
-    w->at++;
-    if (n->type == AST_IDENTIFIER && n->value && strcmp(n->value, w->name) == 0)
-        w->last_use = w->at;
-    if (n->type == AST_VARIABLE_DECLARATION && n->value && strcmp(n->value, w->name) == 0)
-        w->rebound = 1;
-    if (pushes_into_value(n, w->name)) {
-        lost_push_walk(n->children[1], w);
-        w->push = n;
-        w->push_end = ++w->at;
-        return;
-    }
-    int loops = n->type == AST_FOR_LOOP || n->type == AST_WHILE_LOOP;
-    int start = w->at;
-    ASTNode* before = w->push;
-    for (int i = 0; i < n->child_count; i++) lost_push_walk(n->children[i], w);
-    /* Round a loop, what is read before the push is read after it too; a
-     * closure or a deferred statement runs who knows when. */
-    int later = loops || n->type == AST_CLOSURE || n->type == AST_DEFER_STATEMENT;
-    if (later && w->push != before && w->last_use > start) w->last_use = ++w->at;
-}
-
-static void check_lost_pushes(ASTNode* fn, ASTNode* body) {
-    for (int i = 0; i + 1 < fn->child_count; i++) {
-        ASTNode* p = fn->children[i];
-        if (!p || !p->value || !p->node_type || p->node_type->kind != TYPE_STRUCT) continue;
-        LostPush w = { p->value, 0, 0, NULL, 0, 0 };
-        lost_push_walk(body, &w);
-        if (!w.push || w.rebound || w.last_use > w.push_end) continue;
-        char msg[320];
-        snprintf(msg, sizeof(msg), "this push is lost: '%s' is a parameter, and a copy of the "
-                 "caller's struct", p->value);
-        AetherError warn = {
-            .filename = w.push->source_file, .source_code = NULL,
-            .line = w.push->line, .column = w.push->column, .message = msg,
-            .suggestion = "take a pointer to the struct, or return the changed one",
-            .context = NULL, .code = AETHER_WARN_LOST_PUSH
-        };
-        aether_warning_report(&warn);
-        warning_count++;
-    }
-}
-
 static void check_unused_variables(ASTNode* body, const char** global_names,
                                    int global_count) {
     if (!body) return;
@@ -8079,22 +8054,21 @@ static int coerce_bare_enum_member(ASTNode* expr, Type* expected, SymbolTable* t
 // #1044 enum-indexed arrays: the C array slot count for `[E]T`, i.e. the max
 // member value + 1 (values follow the same implicit `previous + 1` / explicit
 // integer-literal rule as codegen's emit_enum_typedef). Returns 0 if the enum
-// is unknown. A non-literal explicit value (`A = 1 << 2`) is not evaluated here;
-// enum-indexed arrays require integer-literal member values, so those size to
-// their literal text via the same path C uses.
+// is unknown. An explicit value is any constant expression.
 static int enum_slot_count(const char* ename) {
     ASTNode* def = enum_def_lookup(ename);
     if (!def) return 0;
-    int cur = 0, maxv = -1;
+    int64_t cur = 0, maxv = -1;
     for (int i = 0; i < def->child_count; i++) {
         ASTNode* m = def->children[i];
         if (!m || m->type != AST_ENUM_MEMBER) continue;
-        if (m->child_count > 0 && m->children[0] && m->children[0]->value)
-            cur = atoi(m->children[0]->value);
+        /* An expression too (`2 * 4`, a constant's name), not its digits. */
+        if (m->child_count > 0 && m->children[0])
+            (void)contract_eval_int64(m->children[0], g_enum_program, &cur);
         if (cur > maxv) maxv = cur;
         cur++;
     }
-    return maxv + 1;
+    return maxv >= INT_MAX ? INT_MAX : (int)(maxv + 1);
 }
 
 static int is_c_struct_name(const char* name) {
@@ -9140,6 +9114,7 @@ static void typecheck_pending_calls(ASTNode* n, PendingResults* p, SymbolTable* 
                                     int postpone);
 static void clause_set_settle(ASTNode* fn, SymbolTable* table);
 static int clause_set_first(ASTNode* fn);
+static void warn_clause_defaults_differ(ASTNode* first);
 
 /* #3056 review: the first `return` of a value in `n`, in source order (not
  * one of a closure or a nested function), or NULL. */
@@ -10308,8 +10283,10 @@ static int typecheck_program_checked(ASTNode* program) {
     /* #3061: a clause set whose every clause's result is known by now is
      * one function of their join, before any body or call is checked. */
     for (int i = 0; i < program->child_count; i++)
-        if (clause_set_first(program->children[i]))
+        if (clause_set_first(program->children[i])) {
             clause_set_settle(program->children[i], global_table);
+            warn_clause_defaults_differ(program->children[i]);
+        }
     PendingResults pending = { 0 };
     pending_results_find(program, &pending);
     for (int i = 0; i < program->child_count; i++) {
@@ -10369,7 +10346,6 @@ static int typecheck_program_checked(ASTNode* program) {
         if ((child->type == AST_FUNCTION_DEFINITION || child->type == AST_BUILDER_FUNCTION) && child->child_count > 0) {
             ASTNode* body = child->children[child->child_count - 1];
             check_unused_variables(body, global_var_names, global_var_count);
-            check_lost_pushes(child, body);
             check_unreachable_code(body);
             scoped_check_bindings(body, body);  // #521
             iso_check_function(child, body);    // #479 Isolated[T] move check
@@ -10491,7 +10467,10 @@ int typecheck_node(ASTNode* node, SymbolTable* table) {
             // Extern functions have no body to check - just a declaration.
             // #2886: a C function returns no array either, nor does a
             // function type given to or returned by one.
-            Type* arr = result_array_type(node->node_type);
+            // #4258: `@aether` says an Aether library's export returns it,
+            // in the struct an Aether function does.
+            Type* arr = annotation_has_marker(node->annotation, "aether_return")
+                            ? NULL : result_array_type(node->node_type);
             if (arr) {
                 char who[256];
                 snprintf(who, sizeof(who), "extern '%s' returns", node->value ? node->value : "?");
@@ -15876,6 +15855,17 @@ static void resolve_enum_types(ASTNode* program) {
     }
     if (g_enum_name_count == 0) return;
     enum_rewrite_ast(program, g_enum_names, g_enum_name_count);        /* type annotations */
+    /* An imported module's externs are declared from its own tree, whose
+     * type names the merge settled: a `[E]T` parameter left without its
+     * size was declared a slice (#4260). */
+    for (int i = 0; global_module_registry && i < global_module_registry->module_count; i++) {
+        AetherModule* m = global_module_registry->modules[i];
+        for (int j = 0; m && m->ast && m->ast != program && j < m->ast->child_count; j++) {
+            ASTNode* d = m->ast->children[j];
+            if (d && d->type == AST_EXTERN_FUNCTION)
+                enum_rewrite_ast(d, g_enum_names, g_enum_name_count);
+        }
+    }
     enum_rewrite_member_access(program);                              /* EnumName.Member */
 }
 
@@ -16169,8 +16159,11 @@ static void typecheck_contract_clauses(ASTNode* func, SymbolTable* func_table) {
     }
 }
 
+static void check_param_defaults(ASTNode* func, SymbolTable* table);
+
 int typecheck_function_definition(ASTNode* func, SymbolTable* table) {
     if (!func || (func->type != AST_FUNCTION_DEFINITION && func->type != AST_BUILDER_FUNCTION)) return 0;
+    check_param_defaults(func, table);
 
     SymbolTable* func_table = create_symbol_table(table);
     func_table->binds_body = 1;
@@ -18801,7 +18794,7 @@ int typecheck_statement(ASTNode* stmt, SymbolTable* table) {
                     if (now) now->null_bound = null_first;
                 }
                 mark_const_symbol(table, stmt);   /* #2516 */
-                if (table->parent && tc_program_global_var(stmt->value)) {
+                if (table->parent && module_var_named(stmt->value, table)) {
                     Symbol* gw = lookup_symbol_local(table, stmt->value);
                     if (gw) gw->global_write = 1;
                 }
@@ -23857,6 +23850,54 @@ static const TcClauses* tc_clauses_of(ASTNode* fn) {
     return NULL;
 }
 
+/* #4262: the parameter whose default a call of `fn` takes for position
+ * `pos`, and the clause it is of, or NULL for one the call must give.
+ * `set` is tc_clauses_of(fn). A call read the last clause alone, the node
+ * of the set's symbol, so a default another clause gave was no default. */
+static ASTNode* call_default_param(ASTNode* fn, const TcClauses* set, int pos, ASTNode** owner) {
+    return set ? clause_set_default_param(set->nodes, set->count, pos, owner)
+               : clause_set_default_param(&fn, 1, pos, owner);
+}
+
+static int count_required_params(ASTNode* func) {
+    const TcClauses* set = tc_clauses_of(func);
+    int n = count_function_params(func), pos = 0;
+    while (pos < n && !call_default_param(func, set, pos, NULL)) pos++;
+    return pos;
+}
+
+/* #4262: warn (W1009) where a clause gives a parameter another default than
+ * the one the function's calls take. A warning and not an error: such a set
+ * compiled, and its calls keep the default they had. Read before anything is
+ * checked, while both are as written. */
+static void warn_clause_defaults_differ(ASTNode* first) {
+    const TcClauses* set = tc_clauses_of(first);
+    int n = set ? count_function_params(first) : 0;
+    for (int pos = 0; pos < n; pos++) {
+        ASTNode* used = call_default_param(first, set, pos, NULL);
+        for (int c = 0; used && c < set->count; c++) {
+            ASTNode* p = ast_param_at(set->nodes[c], pos);
+            if (p == used || !param_has_default(p) ||
+                ast_defs_equal(p->children[0], used->children[0])) continue;
+            char shown[160];
+            const char* msg = aether_internf(
+                "the clauses of '%s' give its parameter '%s' two defaults: a call that leaves "
+                "it out takes the one at line %d, whichever clause it runs",
+                ast_source_name(first, shown, sizeof(shown)), p->value ? p->value : "?",
+                used->children[0]->line);
+            AetherError w = {
+                .filename = p->source_file ? p->source_file : set->nodes[c]->source_file,
+                .source_code = NULL,
+                .line = p->children[0]->line, .column = p->children[0]->column, .message = msg,
+                .suggestion = "give the parameter one default: on one clause, or the same on each",
+                .context = NULL, .code = AETHER_WARN_CLAUSE_DEFAULTS
+            };
+            aether_warning_report(&w);
+            warning_count++;
+        }
+    }
+}
+
 /* Is `fn` the first clause of a clause set? */
 static int clause_set_first(ASTNode* fn) {
     const TcClauses* set = tc_clauses_of(fn);
@@ -24938,7 +24979,169 @@ static int reject_named_arguments(ASTNode* call, const char* what) {
  * named one and a parameter with no default left out are errors. select()
  * is keyed by platform names, which are no parameters. Returns 0 after
  * reporting. */
-static int bind_named_arguments(ASTNode* call, Symbol* symbol) {
+/* The parameter `p` of `fn`'s default, as `call` is given it. #4083: its
+ * names are the declaring function's, resolved in its file's scope wherever
+ * it is filled in (default_arg_scope), by a call that names its arguments
+ * too. One refused at its definition is given as a value of unknown type,
+ * so each call does not refuse it again. */
+static ASTNode* default_argument_copy(ASTNode* fn, ASTNode* p, const ASTNode* call) {
+    ASTNode* decl = p->children[0];
+    ASTNode* d;
+    /* `none` is an optional of no type of its own, so it gives a parameter
+     * with none written no type either, and no call gave it one. */
+    if (decl->type == AST_NONE_LITERAL && decl->default_arg != DEFAULT_ARG_REFUSED &&
+        (!p->node_type || p->node_type->kind == TYPE_UNKNOWN)) {
+        const char* name = p->value ? p->value : "?";
+        const char* saved_file = g_tc_file;
+        if (fn->source_file) g_tc_file = fn->source_file;
+        type_error_hint(aether_internf("the type of parameter '%s' is not known: its default `none` "
+                                       "is an optional of no type", name),
+                        aether_internf("write it, `%s: int? = none` for an optional int", name),
+                        decl->line, decl->column);
+        g_tc_file = saved_file;
+        /* Said once, by the pass that is heard. */
+        if (!aether_diagnostics_muted()) decl->default_arg = DEFAULT_ARG_REFUSED;
+    }
+    if (decl->default_arg == DEFAULT_ARG_REFUSED) {
+        d = create_ast_node(AST_LITERAL, "0", decl->line, decl->column);
+        if (d->node_type) free_type(d->node_type);
+        d->node_type = create_type(TYPE_UNKNOWN);
+    } else {
+        d = clone_ast_node(decl);
+        // Phase A2.2: rewrite source-location intrinsics in the clone so
+        // they capture the caller's location rather than the function
+        // definition's. Closes #265.
+        rewrite_caller_site_intrinsics(d, call);
+    }
+    d->default_arg = DEFAULT_ARG_FILLED;
+    free(d->origin_module);
+    d->origin_module = fn->origin_module ? strdup(fn->origin_module) : NULL;
+    return d;
+}
+
+/* The errors a call of `func` gives, made in the file scope with a value of
+ * each parameter's own type for every one without a default, and for those
+ * with one too when `all`. The call is not in the program, and is kept: what
+ * checked it may hold on to a node of it. */
+static int errors_calling_with_defaults(ASTNode* func, SymbolTable* root, int all) {
+    int before = error_count;
+    SymbolTable* scope = create_symbol_table(root);
+    scope->merged_from = func->origin_module;
+    ASTNode* call = create_ast_node(AST_FUNCTION_CALL, func->value, func->line, func->column);
+    if (func->source_file) call->source_file = strdup(func->source_file);
+    int n = 0;
+    for (int i = 0; i < func->child_count - 1; i++) {
+        ASTNode* p = func->children[i];
+        if (!is_param_node(p) || (param_has_default(p) && !all)) continue;
+        const char* name = aether_internf("__default_check_%d", n++);
+        add_symbol(scope, name, p->node_type ? clone_type(p->node_type) : create_type(TYPE_UNKNOWN), 0, 0, 0);
+        add_child(call, create_ast_node(AST_IDENTIFIER, name, p->line, p->column));
+    }
+    typecheck_expression(call, scope);
+    free_symbol_table(scope);
+    return error_count - before;
+}
+
+/* Whether what the default `d` means depends on its parameter's type (an
+ * enum's bare member, a literal that takes its type from it), so it cannot
+ * be checked without a call that gives it to one. */
+static int default_reads_its_parameter(const ASTNode* d) {
+    switch (d->type) {
+        case AST_LITERAL:
+        case AST_FUNCTION_CALL:
+        case AST_PTR_AS_FN_CAST:
+        case AST_PTR_AS_STRUCT_CAST:
+        case AST_PTR_AS_ARRAY_CAST:
+        case AST_VALUE_CAST:
+        case AST_BINARY_EXPRESSION:
+        case AST_MEMBER_ACCESS:
+            return 0;
+        default:
+            return 1;
+    }
+}
+
+/* The errors in the default `decl` of `func` by itself. */
+static int errors_in_default(ASTNode* func, ASTNode* decl, SymbolTable* root) {
+    int before = error_count;
+    ASTNode* d = clone_ast_node(decl);
+    d->default_arg = DEFAULT_ARG_FILLED;
+    free(d->origin_module);
+    d->origin_module = func->origin_module ? strdup(func->origin_module) : NULL;
+    typecheck_expression(d, root);
+    return error_count - before;
+}
+
+/* Check the defaults of `func`'s parameters where they are written, once: as
+ * a call that leaves them all out is checked. One was checked only in the
+ * calls that took it, so `f(n: int = nothing)` passed until a program left
+ * `n` out, and was then refused in each such call. Where a call cannot stand
+ * in for one (a clause set, a builder's context), each is checked alone. */
+static void check_param_defaults(ASTNode* func, SymbolTable* table) {
+    int plain = func->type == AST_FUNCTION_DEFINITION, any = 0;
+    for (int i = 0; i < func->child_count - 1; i++) {
+        ASTNode* p = func->children[i];
+        if (param_has_default(p)) {
+            if (p->children[0]->default_arg) return;   /* checked, or being checked */
+            any = 1;
+        } else if (is_param_node(p) && (p->type == AST_PATTERN_LITERAL || is_list_param_node(p) ||
+                                        p->type == AST_PATTERN_STRUCT)) {
+            plain = 0;
+        }
+    }
+    if (!any || aether_diagnostics_muted()) return;
+    for (int i = 0; i < func->child_count - 1; i++)
+        if (param_has_default(func->children[i]))
+            func->children[i]->children[0]->default_arg = DEFAULT_ARG_CHECKED;
+
+    SymbolTable* root = table;
+    while (root->parent) root = root->parent;
+    Symbol* own = func->value ? lookup_symbol(root, func->value) : NULL;
+    if (!own || own->node != func) plain = 0;
+
+    /* Out of whatever body is being checked now. */
+    Type* saved_ret = g_tc_return_type;
+    ASTNode* saved_body = g_tc_fn_body;
+    ASTNode* saved_owner = g_tc_return_owner;
+    ASTNode* saved_default = g_tc_default_in_scope;
+    int saved_trailing = g_tc_trailing_depth;
+    const char* saved_file = g_tc_file;
+    int saved_errors = error_count;
+    g_tc_return_type = NULL;
+    g_tc_fn_body = NULL;
+    g_tc_decl_names_body = NULL;
+    g_tc_return_owner = NULL;
+    g_tc_default_in_scope = NULL;
+    g_tc_trailing_depth = 0;
+    if (func->source_file) g_tc_file = func->source_file;
+
+    /* Unreported first: only an error is said, and only one the default
+     * makes, not one of a value standing in for another parameter's. */
+    aether_diagnostics_set_muted(1);
+    if (plain && errors_calling_with_defaults(func, root, 1) > 0) plain = 0;
+    int bad = plain && errors_calling_with_defaults(func, root, 0) > 0;
+    error_count = saved_errors;
+    aether_diagnostics_set_muted(0);
+    if (bad) errors_calling_with_defaults(func, root, 0);
+    for (int i = 0; i < func->child_count - 1; i++) {
+        ASTNode* p = func->children[i];
+        if (!param_has_default(p)) continue;
+        if (!plain && !default_reads_its_parameter(p->children[0]) && errors_in_default(func, p->children[0], root) > 0) bad = 1;
+    }
+    for (int i = 0; bad && i < func->child_count - 1; i++)
+        if (param_has_default(func->children[i]))
+            func->children[i]->children[0]->default_arg = DEFAULT_ARG_REFUSED;
+
+    g_tc_return_type = saved_ret;
+    g_tc_fn_body = saved_body;
+    g_tc_decl_names_body = NULL;
+    g_tc_return_owner = saved_owner;
+    g_tc_default_in_scope = saved_default;
+    g_tc_trailing_depth = saved_trailing;
+    g_tc_file = saved_file;
+}
+
+static int bind_named_arguments(ASTNode* call, Symbol* symbol, SymbolTable* table) {
     ASTNode* first_named = first_named_argument(call);
     if (!first_named) return 1;
     if (call->value && strcmp(call->value, "select") == 0) return 1;
@@ -25065,10 +25268,11 @@ static int bind_named_arguments(ASTNode* call, Symbol* symbol) {
             trailing = NULL;
             continue;
         }
-        if (is_def && param_has_default(params[j])) {
-            ASTNode* d = clone_ast_node(params[j]->children[0]);
-            rewrite_caller_site_intrinsics(d, call);
-            slot[j] = d;
+        ASTNode* owner = fn;
+        ASTNode* dp = is_def ? call_default_param(fn, tc_clauses_of(fn), j, &owner) : NULL;
+        if (dp) {
+            check_param_defaults(owner, table);
+            slot[j] = default_argument_copy(owner, dp, call);
             src[j] = argc + defaults++;
             continue;
         }
@@ -25827,6 +26031,7 @@ static int typecheck_function_call_inner(ASTNode* call, SymbolTable* table) {
 
     if (!symbol || !symbol->is_function) {
         const char* error_msg = "";
+        if (!symbol && report_unavailable_function(call->value, call->line, call->column)) return 0;
         /* #2683: a local bound earlier in the body hides the function of
          * its name from that binding on. "Undefined function", with its
          * spelling hint, pointed away from the function defined above. */
@@ -25931,7 +26136,7 @@ static int typecheck_function_call_inner(ASTNode* call, SymbolTable* table) {
         call->callee_extern = symbol->node;
 
     if (!check_quote_callee(call, symbol)) return 0;
-    if (!bind_named_arguments(call, symbol)) return 0;
+    if (!bind_named_arguments(call, symbol, table)) return 0;
 
     // Arity check: user-defined functions have their AST node stored
     if (symbol->node && (symbol->node->type == AST_FUNCTION_DEFINITION || symbol->node->type == AST_BUILDER_FUNCTION)) {
@@ -26073,6 +26278,7 @@ static int typecheck_function_call_inner(ASTNode* call, SymbolTable* table) {
                 }
                 int filled = user;
                 int param_idx = 0;
+                const TcClauses* set = tc_clauses_of(symbol->node);
                 for (int i = 0; i < symbol->node->child_count - 1 && filled < expected - 1; i++) {
                     ASTNode* p = symbol->node->children[i];
                     if (!is_param_node(p)) continue;
@@ -26081,7 +26287,9 @@ static int typecheck_function_call_inner(ASTNode* call, SymbolTable* table) {
                         param_idx++;
                         continue;
                     }
-                    if (!param_has_default(p)) {
+                    ASTNode* owner = symbol->node;
+                    p = call_default_param(owner, set, param_idx, &owner);
+                    if (!p) {
                         const char* err = "";
                         err = aether_internf(
                                  "Function '%s' parameter %d has no default, caller must supply it",
@@ -26089,14 +26297,8 @@ static int typecheck_function_call_inner(ASTNode* call, SymbolTable* table) {
                         type_error(err, call->line, call->column);
                         return 0;
                     }
-                    ASTNode* default_clone = clone_ast_node(p->children[0]);
-                    if (!default_clone) {
-                        type_error("internal: failed to clone default expression",
-                                   call->line, call->column);
-                        return 0;
-                    }
-                    rewrite_caller_site_intrinsics(default_clone, call);
-                    add_default_argument(call, default_clone);
+                    check_param_defaults(owner, table);
+                    add_default_argument(call, default_argument_copy(owner, p, call));
                     filled++;
                     param_idx++;
                 }
@@ -26172,6 +26374,7 @@ static int typecheck_function_call_inner(ASTNode* call, SymbolTable* table) {
         // Defaults trail required, so the missing slots are always
         // the trailing tail.
         if (!ctx_injected && got >= required && got < expected) {
+            const TcClauses* set = tc_clauses_of(symbol->node);
             int param_idx = 0;
             int full = call->child_count + expected - got;
             for (int i = 0; i < symbol->node->child_count - 1 &&
@@ -26183,7 +26386,9 @@ static int typecheck_function_call_inner(ASTNode* call, SymbolTable* table) {
                     param_idx++;
                     continue;
                 }
-                if (!param_has_default(p)) {
+                ASTNode* owner = symbol->node;
+                p = call_default_param(owner, set, param_idx, &owner);
+                if (!p) {
                     // Should be unreachable given the trailing-default
                     // rule, but defensively: error instead of silently
                     // filling with an undefined value.
@@ -26194,24 +26399,8 @@ static int typecheck_function_call_inner(ASTNode* call, SymbolTable* table) {
                     type_error(err, call->line, call->column);
                     return 0;
                 }
-                ASTNode* default_clone = clone_ast_node(p->children[0]);
-                if (!default_clone) {
-                    type_error("internal: failed to clone default expression",
-                               call->line, call->column);
-                    return 0;
-                }
-                // Phase A2.2: rewrite source-location intrinsics in
-                // the clone so they capture the caller's location
-                // rather than the function definition's. Closes #265.
-                rewrite_caller_site_intrinsics(default_clone, call);
-                /* #4083: the default's names are the declaring
-                 * function's, resolved in its file's scope wherever it
-                 * is filled in (default_arg_scope). */
-                default_clone->default_arg = 1;
-                free(default_clone->origin_module);
-                default_clone->origin_module = symbol->node->origin_module
-                    ? strdup(symbol->node->origin_module) : NULL;
-                add_default_argument(call, default_clone);
+                check_param_defaults(owner, table);
+                add_default_argument(call, default_argument_copy(owner, p, call));
                 param_idx++;
             }
         }
