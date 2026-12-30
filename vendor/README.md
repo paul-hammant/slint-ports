@@ -26,8 +26,9 @@ compiler.
 
 What was changed in aether-ui here before, it has taken in, and nothing is changed now.
 
-When aether-ui is next moved, to `324cbd29` or later: AeVG's drawing layer is in ae2d from there
-on, so `vg/` of ae2d is to be copied as well as `ae2d/`, and aether-ui's own `vg/` has only what
-needs a window. Names and calls are the same. The pictures are to be looked at again then.
+When aether-ui is next moved, it is to `fec168bc` or later, with the ae2d that it names. AeVG's
+drawing layer is in ae2d from there on, so `vg/` of ae2d is to be copied as well as `ae2d/`, its
+`host.c` too, and aether-ui's own `vg/` has only what needs a window. Names and calls are the same.
+The pictures are to be looked at again then.
 
 ae3d is not vendored: neither app draws in 3D.
