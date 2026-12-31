@@ -7322,78 +7322,6 @@ children:
     return var_count;
 }
 
-/* `l.xs.push(v)` where `l` is a struct parameter grows the function's own
- * copy of `l`: the caller's `l.xs` does not see it. Nothing is wrong with
- * that while the function goes on to use `l` (`return l` hands the grown one
- * back), so only a push after which it does not is warned of: it does
- * nothing at all, where a slice parameter's is refused (E0901). */
-typedef struct {
-    const char* name;
-    int at;              /* the node being visited, in reading order */
-    int last_use;        /* the last that reads the parameter past a push */
-    ASTNode* push;       /* the last push into it, and where that ends */
-    int push_end;
-    int rebound;
-} LostPush;
-
-/* Is `call` a push into a slice that the by-value struct `name` holds,
- * through structs held by value all the way? */
-static int pushes_into_value(ASTNode* call, const char* name) {
-    if (call->type != AST_FUNCTION_CALL || !call->value ||
-        strcmp(call->value, "__slice_push") != 0 || call->child_count != 2) return 0;
-    ASTNode* p = call->children[0];
-    if (!p || p->type != AST_MEMBER_ACCESS) return 0;
-    while (p && p->type == AST_MEMBER_ACCESS) {
-        p = p->child_count > 0 ? p->children[0] : NULL;
-        if (!p || !p->node_type || p->node_type->kind != TYPE_STRUCT) return 0;
-    }
-    return p && p->type == AST_IDENTIFIER && p->value && strcmp(p->value, name) == 0;
-}
-
-static void lost_push_walk(ASTNode* n, LostPush* w) {
-    if (!n) return;
-    w->at++;
-    if (n->type == AST_IDENTIFIER && n->value && strcmp(n->value, w->name) == 0)
-        w->last_use = w->at;
-    if (n->type == AST_VARIABLE_DECLARATION && n->value && strcmp(n->value, w->name) == 0)
-        w->rebound = 1;
-    if (pushes_into_value(n, w->name)) {
-        lost_push_walk(n->children[1], w);
-        w->push = n;
-        w->push_end = ++w->at;
-        return;
-    }
-    int loops = n->type == AST_FOR_LOOP || n->type == AST_WHILE_LOOP;
-    int start = w->at;
-    ASTNode* before = w->push;
-    for (int i = 0; i < n->child_count; i++) lost_push_walk(n->children[i], w);
-    /* Round a loop, what is read before the push is read after it too; a
-     * closure or a deferred statement runs who knows when. */
-    int later = loops || n->type == AST_CLOSURE || n->type == AST_DEFER_STATEMENT;
-    if (later && w->push != before && w->last_use > start) w->last_use = ++w->at;
-}
-
-static void check_lost_pushes(ASTNode* fn, ASTNode* body) {
-    for (int i = 0; i + 1 < fn->child_count; i++) {
-        ASTNode* p = fn->children[i];
-        if (!p || !p->value || !p->node_type || p->node_type->kind != TYPE_STRUCT) continue;
-        LostPush w = { p->value, 0, 0, NULL, 0, 0 };
-        lost_push_walk(body, &w);
-        if (!w.push || w.rebound || w.last_use > w.push_end) continue;
-        char msg[320];
-        snprintf(msg, sizeof(msg), "this push is lost: '%s' is a parameter, and a copy of the "
-                 "caller's struct", p->value);
-        AetherError warn = {
-            .filename = w.push->source_file, .source_code = NULL,
-            .line = w.push->line, .column = w.push->column, .message = msg,
-            .suggestion = "take a pointer to the struct, or return the changed one",
-            .context = NULL, .code = AETHER_WARN_LOST_PUSH
-        };
-        aether_warning_report(&warn);
-        warning_count++;
-    }
-}
-
 static void check_unused_variables(ASTNode* body, const char** global_names,
                                    int global_count) {
     if (!body) return;
@@ -10492,7 +10420,6 @@ static int typecheck_program_checked(ASTNode* program) {
         if ((child->type == AST_FUNCTION_DEFINITION || child->type == AST_BUILDER_FUNCTION) && child->child_count > 0) {
             ASTNode* body = child->children[child->child_count - 1];
             check_unused_variables(body, global_var_names, global_var_count);
-            check_lost_pushes(child, body);
             check_unreachable_code(body);
             scoped_check_bindings(body, body);  // #521
             iso_check_function(child, body);    // #479 Isolated[T] move check
@@ -23451,6 +23378,48 @@ int typecheck_binary_expression(ASTNode* expr, SymbolTable* table) {
         if (left_type) free_type(left_type);
         if (right_type) free_type(right_type);
         return 0;
+    }
+
+    /* A negative constant compared with a uint32 or uint64 (`u > -1`,
+     * `n == -1`): C reads the constant as the unsigned type's bit pattern,
+     * and the comparison of two values (emit_mixed_sign_compare) would make
+     * it always true or always false. Either reading is a bug in the
+     * program, so it is refused. A constant at or above zero, a wide hex
+     * literal among them, keeps C's meaning: it names a bit pattern. */
+    if (expr->value && left_type && right_type &&
+        (!strcmp(expr->value, "<") || !strcmp(expr->value, "<=") ||
+         !strcmp(expr->value, ">") || !strcmp(expr->value, ">=") ||
+         !strcmp(expr->value, "==") || !strcmp(expr->value, "!="))) {
+        ASTNode* konst = NULL;
+        const Type* ut = NULL;
+        if ((right_type->kind == TYPE_UINT32 || right_type->kind == TYPE_UINT64) &&
+            (left_type->kind == TYPE_INT || left_type->kind == TYPE_INT64)) {
+            konst = left; ut = right_type;
+        } else if ((left_type->kind == TYPE_UINT32 || left_type->kind == TYPE_UINT64) &&
+                   (right_type->kind == TYPE_INT || right_type->kind == TYPE_INT64)) {
+            konst = right; ut = left_type;
+        }
+        int64_t kv = 0;
+        if (konst && contract_eval_int64(konst, g_typecheck_program, &kv) && kv < 0) {
+            char msg[256];
+            /* What C's reading gives, the side the constant is on deciding. */
+            int s_left = konst == left;
+            const char* op = expr->value;
+            int always = !strcmp(op, "!=") ? 1 : !strcmp(op, "==") ? 0
+                       : s_left ? (op[0] == '<') : (op[0] == '>');
+            snprintf(msg, sizeof msg,
+                     "%lld compared with a %s is always %s: no %s value is negative",
+                     (long long)kv, ut->kind == TYPE_UINT64 ? "uint64" : "uint32",
+                     always ? "true" : "false",
+                     ut->kind == TYPE_UINT64 ? "uint64" : "uint32");
+            type_error_hint(msg,
+                            "compare with the bit pattern you mean (`0xFFFFFFFFFFFFFFFF` for "
+                            "all ones), or test a signed value before it is converted",
+                            expr->line, expr->column);
+            free_type(left_type);
+            free_type(right_type);
+            return 0;
+        }
     }
 
     /* #3045: a number less a pointer is no value: C refuses `n - p`
