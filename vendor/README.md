@@ -2,7 +2,7 @@
 
 | Directory | From | Commit | Licence |
 |---|---|---|---|
-| `aether/` | https://github.com/aether-lang-dev/aether | `233944e6e66e5be68089a3bd5fed12d3c1b1b8b2` (0.1047.0) | MIT, `aether/LICENSE` |
+| `aether/` | https://github.com/aether-lang-dev/aether | `b68a95f9a78b88f464d1b4bf531fbcebcda7554a` (0.1053.0) | MIT, `aether/LICENSE` |
 | `aether-ui/` | https://github.com/aether-lang-dev/aether-ui | `89cc3e3d17842110b7c4d77a350eb87003e5f57e` | MIT, stated in `aether-ui/README.md` |
 | `ae2d/`, which aether-ui draws with | https://github.com/aether-lang-dev/ae2d | `cb746a26ed2c56e044cb80afdf6602c933702b2f`, the one aether-ui names | MIT, `ae2d/LICENSE` |
 
@@ -17,7 +17,7 @@ back to the last "unchanged" shows what differs from upstream and can be sent ba
 
 ## Changed here
 
-- **aether, `compiler/analysis/typechecker.c`**: W1010, for a push into a struct
+- **aether, `compiler/analysis/typechecker.c`**: W1901, for a push into a struct
   parameter's slice that nothing sees (`test_lost_push_warns.sh`).
 
 What else was changed here before, Aether has taken in: capture and `set_period` in `std.audio`,
