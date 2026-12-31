@@ -40,16 +40,14 @@ unit() {   # unit part file
 # have covered, which has to see into what starts the threads; `address` for memory used when it
 # has been given back. Not where the compiler has none.
 watched() {  # watched kind part file
-    local kind="$1" name gl="" aether="$ROOT/vendor/aether"; name="$2-$(basename "$3" .ae)-$kind"
-    [ "$2" = concaet-app ] && gl="-lEGL -lGL"
+    local kind="$1" name; name="$2-$(basename "$3" .ae)-$kind"
     echo 'int main(void) { return 0; }' >"$OUT/$name.c"
     if ! { cc -fsanitize=$kind "$OUT/$name.c" -o "$OUT/$name" && "$OUT/$name"; } >/dev/null 2>&1; then
         echo "skip $name: no such sanitizer here"; return 0
     fi
-    if ! (cd "$ROOT/$2" && aetherc --lib . "${LIBS[@]}" "$3" "$OUT/$name.c" &&
-          cc -fsanitize=$kind -O1 -g -fwrapv -w -I"$aether/include" -idirafter "$aether/runtime" -idirafter "$aether/runtime/actors" \
-              -idirafter "$aether/std/collections" -I"$aether/std/math" -I"$aether/std/string" -I"$aether/std/fs" -I"$aether/std/os" "$OUT/$name.c" "$aether/contrib/midi/aether_midi.c" "$aether/std/worker/aether_worker.c" \
-              -L"$aether/build" -laether -o "$OUT/$name" -pthread -lm -ldl $gl) >"$OUT/$name.log" 2>&1; then
+    # Aether's own build with the sanitizer in all of it: the workers' own C as well, for theirs
+    # are the locks that it is to know of.
+    if ! (cd "$ROOT/$2" && AE_CC="cc -fsanitize=$kind -w" ae build "$3" --quick --lib . "${LIBS[@]}" --extra "$ROOT/vendor/aether/std/worker/aether_worker.c" -o "$OUT/$name") >"$OUT/$name.log" 2>&1; then
         echo "FAIL $name does not build"; grep -A4 -E 'error|undefined' "$OUT/$name.log" | head -20; return 1
     fi
     if (cd "$ROOT/$2" && CONCAET_GPU=off ASAN_OPTIONS=detect_leaks=0 timeout 120 "$OUT/$name") >"$OUT/$name.log" 2>&1; then
