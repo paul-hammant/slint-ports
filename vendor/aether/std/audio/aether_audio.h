@@ -62,6 +62,12 @@ int aether_audio_sample_rate(void* sound);
 int    aether_audio_set_pan(void* sound, double pan);
 double aether_audio_get_pan(void* sound);
 
+/* Glide the pan from where it is to `pan` over `ms`, starting at the next
+ * mixed frame, at equal power all along (#4288). A set_pan just before it
+ * says where it starts. 0 ms is set_pan; a negative `ms` or a NaN pan is
+ * refused. get_pan reads the pan it glides to. */
+int    aether_audio_pan_ms(void* sound, double pan, int64_t ms);
+
 /* Playback-rate ratio (> 0): 2.0 plays an octave up at double speed, 0.5 an
  * octave down at half. A ratio <= 0 is refused. */
 int    aether_audio_set_pitch(void* sound, double ratio);
@@ -133,11 +139,14 @@ int64_t aether_audio_capture_overruns(void* capture);
  * `out`. It runs on a worker the runtime owns (render's thread on a
  * headless engine), never on the mixer's; the frames cross on the stream's
  * ring. `fill` is the compiler's closure value, passed by value as std.worker
- * passes it; the generator holds its reference until it is unloaded. Returns
+ * passes it; the generator holds its reference until it is unloaded.
+ * `ring_frames` is the ring's length, 0 for the default (a tenth of a second,
+ * at least 4096 frames); one shorter than two passes of the device is made
+ * that long (stream_capacity reads what it is). Returns
  * NULL and sets last_error on a refusal. */
 typedef struct { void (*fn)(void); void* env; } AetherAudioFill;
 void*   aether_audio_generator_open(int sample_rate, int channels, AetherAudioFill fill,
-                                    void* state);
+                                    void* state, int ring_frames);
 int     aether_audio_is_generator(void* sound);
 
 /* Headless engine: no device, no mixer thread, nothing advances until
@@ -194,6 +203,11 @@ int aether_audio_filter(void* sound, int stage, int kind, double hz, double q,
 int aether_audio_tap(void* sound, int index, double delay_ms, double gain, double pan);
 int aether_audio_tap_filter(void* sound, int index, int kind, double hz, double q,
                             double gain_db);
+/* Spreads tap `index`'s copy in time (#4263): `amount` is 0, the exact copy
+ * and the default, to 1. The copy goes through four all-passes before the
+ * tap's filter, so its level by frequency stays; it starts at the tap's
+ * delay, and its middle comes about 7 ms * amount later. */
+int aether_audio_tap_diffusion(void* sound, int index, double amount);
 /* The same two stages on a group: everything routed through it (#3816). */
 int aether_audio_group_filter(void* group, int stage, int kind, double hz, double q,
                               double gain_db);

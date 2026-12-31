@@ -73,8 +73,38 @@ struct Local {
     int counted;        /* some binding may give it a view of a counted buffer */
     Local** bases;      /* the locals a binding gives it a copy or a view of */
     int nbases, bases_cap;
+    int depth;          /* how many scopes deep it is declared */
+    int turn;           /* declared ahead of a loop, whose every turn writes it again */
+    int reach;          /* the depth of the outermost place that may be given what
+                         * it holds, `depth` when none is further out (#4300) */
+    struct View* views; /* the storage of the frame it may view (#4300) */
+    int nviews, views_cap;
     Kind kind;
 };
+
+/* #4300: storage of the frame a slice may look into: a local's, a fixed
+ * array or one that holds one, or that of a literal a call is given. */
+typedef struct View {
+    Local* array;       /* or NULL */
+    ASTNode* literal;
+    int depth;          /* how many scopes deep it is written */
+} View;
+
+typedef struct {
+    View* at;
+    int count, cap;
+} Views;
+
+/* #4300: a store of `value` into a place that is part of `dest`, by `node`,
+ * written `depth` scopes deep. */
+typedef struct {
+    ASTNode* node;
+    ASTNode* value;
+    Local* dest;
+    ASTNode* place;     /* the place, or NULL when `dest` is bound whole */
+    int depth;
+} Store;
+
 /* A map from a node to a local. */
 typedef struct {
     const void** keys;
@@ -148,6 +178,10 @@ typedef struct {
                          * written in, by name (#3549) */
     const char* origin; /* the module the definition being walked was merged
                          * from, NULL for the program's own */
+    ASTNode* block;     /* the block the statement being rewritten stands in, when it
+                         * is a store or a call itself; NULL inside any other (#4294) */
+    int outlives;       /* the value being rewritten goes to a place that may outlive
+                         * that block (#4294) */
 } Ctx;
 
 /* Is `name`, bare, a module-level `var` where the walk stands? The
@@ -170,8 +204,14 @@ typedef struct Frame {
     int nlocals, cap;
     PtrMap uses;         /* identifier -> the local it names */
     PtrMap binds;        /* binding node -> the local it binds */
+    PtrMap near;         /* binding node -> the local, when both stand in one block (#4294) */
     const StrMap* outer; /* the names of the frames a closure is written in */
     StrMap promoted;     /* the names a closure written here assigns (#3549) */
+    Store* stores;       /* (#4300) */
+    int reached;         /* some local's `reach` went further out (frame_views) */
+    int nstores, stores_cap;
+    Store* exits;        /* the `match`es and `or`s, for what their arms' values leave (#4300) */
+    int nexits, exits_cap;
 } Frame;
 
 typedef struct Scope {
@@ -197,6 +237,7 @@ static Local* new_local(Frame* f, Scope* s, ASTNode* decl, ASTNode* block) {
     l->is_slice = type_is_slice(decl->node_type);
     l->idx = f->nlocals;
     l->pidx = -1;
+    l->depth = l->reach = s ? s->depth : 0;
     if (f->nlocals == f->cap) {
         f->cap = f->cap ? f->cap * 2 : 16;
         f->locals = (Local**)realloc(f->locals, (size_t)f->cap * sizeof(Local*));
@@ -222,6 +263,7 @@ static Local* new_hoisted(Frame* f, Scope* s, ASTNode* first, ASTNode* block, AS
     l->is_slice = type_is_slice(l->type);
     l->idx = f->nlocals;
     l->pidx = -1;
+    l->depth = l->reach = s ? s->depth : 0;
     if (f->nlocals == f->cap) {
         f->cap = f->cap ? f->cap * 2 : 16;
         f->locals = (Local**)realloc(f->locals, (size_t)f->cap * sizeof(Local*));
@@ -229,6 +271,28 @@ static Local* new_hoisted(Frame* f, Scope* s, ASTNode* first, ASTNode* block, AS
     f->locals[f->nlocals++] = l;
     strmap_put(&s->names, first->value, l);
     return l;
+}
+
+static void note_store(Frame* f, ASTNode* node, Local* dest, ASTNode* place, ASTNode* value,
+                       int depth) {
+    if (!value) return;
+    if (f->nstores == f->stores_cap) {
+        f->stores_cap = f->stores_cap ? f->stores_cap * 2 : 16;
+        f->stores = (Store*)realloc(f->stores, (size_t)f->stores_cap * sizeof(Store));
+    }
+    Store st = {node, value, dest, place, depth};
+    f->stores[f->nstores++] = st;
+}
+
+/* The value of an arm of `e`, a `match` or an `or`, written `depth` scopes
+ * deep, leaves the arm's block. */
+static void note_exit(Frame* f, ASTNode* e, int depth) {
+    if (f->nexits == f->exits_cap) {
+        f->exits_cap = f->exits_cap ? f->exits_cap * 2 : 16;
+        f->exits = (Store*)realloc(f->exits, (size_t)f->exits_cap * sizeof(Store));
+    }
+    Store st = {e, NULL, NULL, NULL, depth};
+    f->exits[f->nexits++] = st;
 }
 
 static void add_src(Local* l, Local* src) {
@@ -306,6 +370,7 @@ static int node_line(ASTNode* n) {
 }
 
 static ASTNode* frame_body(ASTNode* owner) {
+    if (owner->type == AST_STATE_DECLARATION) return owner->children[0];
     if (owner->type == AST_MAIN_FUNCTION)
         return owner->child_count > 0 && owner->children[0] &&
                        owner->children[0]->type == AST_BLOCK
@@ -325,6 +390,10 @@ static int is_frame(ASTNode* n) {
             return 1;
         case AST_CLOSURE:
             return ast_is_own_function(n);
+        case AST_STATE_DECLARATION:
+            /* The first value of an actor's field, computed where the actor
+             * is spawned and moved into the field, which owns it. */
+            return n->child_count > 0 && n->children[0];
         default:
             return 0;
     }
@@ -406,6 +475,8 @@ static int closure_declares(ASTNode* cl, const char* name) {
 /* A closure written in the frame: every slice local of the frame it
  * assigns is a cell the frame and the closure share (#3549), by name, as
  * codegen promotes it. */
+static int is_plain_number(const Type* t);
+
 static void note_closure(Frame* f, Scope* s, ASTNode* closure) {
     StrMap names;
     strmap_init(&names);
@@ -425,9 +496,34 @@ static void note_closure(Frame* f, Scope* s, ASTNode* closure) {
  * can, and so can a local that owns one. */
 static void note_counted(Frame* f, Local* l, ASTNode* e);
 
-static void note_source(Frame* f, Local* l, ASTNode* e) {
+/* #4294: the array literal the slice `e` looks at, or NULL. */
+static ASTNode* literal_of(ASTNode* e) {
+    ASTNode* a = e && e->type == AST_SLICE_FROM_ARRAY && e->child_count > 0 ? e->children[0] : NULL;
+    return a && a->type == AST_ARRAY_LITERAL && a->child_count > 0 ? a : NULL;
+}
+
+/* #4300: may a place outside the block `l` is declared in be given what `l`
+ * holds, which then outlives the block? */
+static int leaves_block(const Local* l) {
+    return l->reach < l->depth;
+}
+
+/* #4294: is the array literal `e`, bound to `l` by `n`, on the frame? The one
+ * `l` is declared with is, which the declaration keeps, and so is one of
+ * numbers bound again where `l` is declared, whose storage lasts as long as
+ * `l`. Any other is a buffer of its own, and so is each one of a local that
+ * a place outside its block is given (#4300). */
+static int literal_on_frame(Frame* f, Local* l, ASTNode* n, ASTNode* e) {
+    if (leaves_block(l)) return 0;
+    if (n == l->decl) return 1;
+    return pm_get(&f->near, n) == l && l->type && is_plain_number(l->type->element_type) &&
+           literal_of(e) != NULL;
+}
+
+static void note_source(Frame* f, Local* l, ASTNode* n, ASTNode* e) {
     if (!e) return;
     note_counted(f, l, e);
+    if (literal_of(e) && !literal_on_frame(f, l, n, e)) l->counted = 1;
     switch (e->type) {
         case AST_SLICE_EXPR: case AST_SLICE_FROM_ARRAY: case AST_MEMBER_ACCESS:
         case AST_ARRAY_ACCESS: case AST_PTR_AS_ARRAY_CAST: case AST_NULL_LITERAL:
@@ -452,6 +548,13 @@ static void note_source(Frame* f, Local* l, ASTNode* e) {
  * a local can when that local can (`bases`, settled in classify). Any other
  * value can: a call's result, a field, an element, a module-level `var`. */
 static void note_counted(Frame* f, Local* l, ASTNode* e) {
+    /* #4294: a view of an array literal, which may be a buffer the
+     * statement holds. */
+    if (e && e->type == AST_SLICE_EXPR) {
+        ASTNode* b = e;
+        while (b && b->type == AST_SLICE_EXPR && b->child_count > 0) b = b->children[0];
+        if (literal_of(b) || (b && b->type == AST_ARRAY_LITERAL && b->child_count > 0)) l->counted = 1;
+    }
     while (e && e->type == AST_SLICE_EXPR && e->child_count > 0 && e->children[0]) {
         Type* bt = e->children[0]->node_type;
         if (bt && (type_is_sized_array(bt) || bt->kind == TYPE_PTR)) return;
@@ -527,7 +630,8 @@ static void bind(R* r, Scope* s, ASTNode* n, ASTNode* block) {
     } else {
         l = new_local(f, s, n, block);
     }
-    if (l->is_slice) note_source(f, l, init);
+    if (block && l->block == block) pm_put(&f->near, n, l);
+    note_store(f, n, l, NULL, init, s ? s->depth : 0);
 }
 
 typedef struct {
@@ -540,7 +644,8 @@ typedef struct {
 static void hoist_one(Hoist* h, ASTNode* first) {
     if (!first || !first->value) return;
     if (scope_lookup(h->s, first->value) || store_elsewhere(h->r, first->value)) return;
-    new_hoisted(h->r->f, h->s, first, h->block, h->anchor);
+    Local* l = new_hoisted(h->r->f, h->s, first, h->block, h->anchor);
+    l->turn = h->anchor && h->anchor->type == AST_WHILE_LOOP;
 }
 
 static void hoist_visit(ASTNode* decl, void* user) {
@@ -562,6 +667,17 @@ static void hoist_before(R* r, Scope* s, ASTNode* n, ASTNode* block) {
         return;
     const HoistNames* hn = hoist_common_hoists(n);
     for (int i = 0; hn && i < hn->count; i++) hoist_one(&h, hoist_names_decl(hn, i));
+}
+
+/* #4300: the store of `value` into `place`, part of a local. What it is part
+ * of by value, or an element of a slice the local holds, may be read as long
+ * as the local; what lies behind a pointer the local holds, longer. */
+static void note_place_store(R* r, Scope* s, ASTNode* n, ASTNode* place, ASTNode* value) {
+    ASTNode* b = place;
+    while (b && (b->type == AST_MEMBER_ACCESS || b->type == AST_ARRAY_ACCESS) && b->child_count > 0)
+        b = b->children[0];
+    Local* l = b && b->type == AST_IDENTIFIER && b->value ? scope_lookup(s, b->value) : NULL;
+    if (l) note_store(r->f, n, l, place, value, s ? s->depth : 0);
 }
 
 static void resolve(R* r, Scope* s, ASTNode* n, ASTNode* block) {
@@ -587,6 +703,13 @@ static void resolve(R* r, Scope* s, ASTNode* n, ASTNode* block) {
                 return;
             }
             break;
+        case AST_BINARY_EXPRESSION:
+            if (n->value && strcmp(n->value, "=") == 0 && n->child_count == 2)
+                note_place_store(r, s, n, n->children[0], n->children[1]);
+            break;
+        case AST_ASSIGNMENT:
+            if (n->child_count == 2) note_place_store(r, s, n, n->children[0], n->children[1]);
+            break;
         case AST_TUPLE_DESTRUCTURE: {
             if (n->child_count > 0) resolve(r, s, n->children[n->child_count - 1], NULL);
             for (int i = 0; i + 1 < n->child_count; i++) {
@@ -594,6 +717,7 @@ static void resolve(R* r, Scope* s, ASTNode* n, ASTNode* block) {
                 if (!v || !v->value) continue;
                 Local* l = scope_lookup(s, v->value);
                 if (l) {
+                    note_store(r->f, n, l, NULL, n->children[n->child_count - 1], s ? s->depth : 0);
                     pm_put(&r->f->binds, v, l);
                     /* Bound again by a part of a tuple, which may be a view
                      * of a counted buffer. */
@@ -608,6 +732,7 @@ static void resolve(R* r, Scope* s, ASTNode* n, ASTNode* block) {
                     l = new_local(r->f, s, v, block);
                     if (l->is_slice && strcmp(v->value, "_") != 0) l->destructured = 1;
                     else l->pattern = 1;
+                    note_store(r->f, n, l, NULL, n->children[n->child_count - 1], l->depth);
                 }
             }
             return;
@@ -617,6 +742,8 @@ static void resolve(R* r, Scope* s, ASTNode* n, ASTNode* block) {
                 Local* l = new_local(r->f, s, n, NULL);
                 l->pattern = 1;
                 l->arm = r->arm;
+                /* It is a part of what is matched. */
+                note_store(r->f, n, l, NULL, r->subject, l->depth);
             }
             resolve_children(r, s, n);
             return;
@@ -636,6 +763,7 @@ static void resolve(R* r, Scope* s, ASTNode* n, ASTNode* block) {
         case AST_MATCH_STATEMENT: {
             ASTNode* saved_subject = r->subject;
             r->subject = n->child_count > 0 ? n->children[0] : NULL;
+            note_exit(r->f, n, s ? s->depth : 0);
             resolve_children(r, s, n);
             r->subject = saved_subject;
             return;
@@ -709,6 +837,9 @@ static void resolve(R* r, Scope* s, ASTNode* n, ASTNode* block) {
         case AST_FOR_LOOP: case AST_CASE_STATEMENT:
             resolve_scoped(r, s, n);
             return;
+        case AST_OR_ELSE:
+            note_exit(r->f, n, s ? s->depth : 0);
+            break;
         case AST_IDENTIFIER: {
             Local* l = n->value ? scope_lookup(s, n->value) : NULL;
             if (l) pm_put(&r->f->uses, n, l);
@@ -721,6 +852,8 @@ static void resolve(R* r, Scope* s, ASTNode* n, ASTNode* block) {
             return;
         }
         case AST_FUNCTION_CALL:
+            if ((is_push(n) || is_append(r->c, n)) && n->child_count > 1)
+                note_place_store(r, s, n, n->children[0], n->children[1]);
             /* What `free`, `append` and `push` take a buffer from owns it. */
             if ((is_free(n) || is_append(r->c, n) || is_push(n)) && n->children[0] &&
                 n->children[0]->type == AST_IDENTIFIER && n->children[0]->value) {
@@ -734,6 +867,242 @@ static void resolve(R* r, Scope* s, ASTNode* n, ASTNode* block) {
     }
     resolve_children(r, s, n);
 }
+/* ---- #4300: what a place outside a block is given of it ---- */
+
+/* Does a value of type `t` hold a slice in itself? A sum's variants are
+ * structs, which this pass does not see: it may. */
+static int type_holds_slice(Ctx* c, const Type* t, int nest) {
+    if (!t || nest > 32) return 0;
+    if (type_is_slice(t)) return 1;
+    switch (t->kind) {
+        case TYPE_ARRAY: case TYPE_OPTIONAL:
+            return type_holds_slice(c, t->element_type, nest + 1);
+        case TYPE_TUPLE:
+            for (int i = 0; t->tuple_types && i < t->tuple_count; i++)
+                if (type_holds_slice(c, t->tuple_types[i], nest + 1)) return 1;
+            return 0;
+        case TYPE_STRUCT: {
+            ASTNode* d = t->struct_name ? (ASTNode*)strmap_get(&c->structs, t->struct_name) : NULL;
+            for (int i = 0; d && i < d->child_count; i++)
+                if (d->children[i] && d->children[i]->type == AST_STRUCT_FIELD &&
+                    type_holds_slice(c, d->children[i]->node_type, nest + 1)) return 1;
+            return 0;
+        }
+        case TYPE_SUM:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+/* The local `place` is part of by value: a field or an element of a fixed
+ * array, not of a slice nor behind a pointer. NULL for any other. */
+static Local* local_by_value(Frame* f, ASTNode* place) {
+    while (place && (place->type == AST_MEMBER_ACCESS || place->type == AST_ARRAY_ACCESS) &&
+           place->child_count > 0) {
+        place = place->children[0];
+        Type* t = place ? place->node_type : NULL;
+        if (!t || type_is_slice(t) || t->kind == TYPE_PTR || t->kind == TYPE_ACTOR_REF) return NULL;
+    }
+    return place && place->type == AST_IDENTIFIER ? pm_get(&f->uses, place) : NULL;
+}
+
+/* Adds `v` to `*to`, once; 1 when it was not there. */
+static int add_view(Views* to, View v) {
+    for (int i = 0; i < to->count; i++)
+        if (to->at[i].array == v.array && to->at[i].literal == v.literal) return 0;
+    if (to->count == to->cap) {
+        to->cap = to->cap ? to->cap * 2 : 8;
+        to->at = (View*)realloc(to->at, (size_t)to->cap * sizeof(View));
+    }
+    to->at[to->count++] = v;
+    return 1;
+}
+
+/* Is the storage `v` gone, or written again, while a place `depth` scopes
+ * deep lives? */
+static int view_leaves(const View* v, int depth) {
+    return v->depth + (v->array ? v->array->turn : 0) > depth;
+}
+
+/* The storage of the frame the value `e`, written `depth` scopes deep, may
+ * look into, added to `*out`: a fixed array it is a view of, what a local it
+ * is made of views, and a literal given to a call that may give it back
+ * (`arg`; one a place is given is made for the place, give_literal). With
+ * `reach` >= 0, every local whose slices `e` may hold reaches that deep. */
+static void frame_views(Ctx* c, Frame* f, ASTNode* e, int depth, int arg, int reach, Views* out) {
+    if (!e || is_frame(e) || is_opaque(e)) return;
+    switch (e->type) {
+        case AST_IDENTIFIER: {
+            Local* l = pm_get(&f->uses, e);
+            if (!l || !type_holds_slice(c, l->type ? l->type : e->node_type, 0)) return;
+            if (reach >= 0 && reach < l->reach) {
+                l->reach = reach;
+                f->reached = 1;
+            }
+            for (int i = 0; i < l->nviews; i++) add_view(out, l->views[i]);
+            return;
+        }
+        case AST_SLICE_EXPR: case AST_SLICE_FROM_ARRAY: {
+            ASTNode* b = e->child_count > 0 ? e->children[0] : NULL;
+            if (b && type_is_sized_array(b->node_type)) {
+                View v = {NULL, NULL, depth};
+                if (b->type == AST_ARRAY_LITERAL) {
+                    if (arg || e->type == AST_SLICE_EXPR) v.literal = b;
+                } else {
+                    v.array = local_by_value(f, b);
+                    if (v.array) v.depth = v.array->depth;
+                }
+                if (v.array || v.literal) add_view(out, v);
+            }
+            frame_views(c, f, b, depth, arg, reach, out);
+            return;
+        }
+        case AST_BLOCK: case AST_MATCH_ARM:
+            depth++;
+            break;
+        case AST_ARRAY_LITERAL: case AST_EXPRESSION_STATEMENT:
+            break;
+        case AST_FUNCTION_CALL:
+            arg = 1;
+            /* fall through */
+        default:
+            if (e->node_type && !type_holds_slice(c, e->node_type, 0)) return;
+            break;
+    }
+    for (int i = 0; i < e->child_count; i++) {
+        ASTNode* ch = e->children[i];
+        if (e->type == AST_IF_EXPRESSION && i == 0) continue;
+        /* A field's `name = v` in a literal carries no type of its own. */
+        if (ch && (ch->type == AST_ASSIGNMENT || ch->type == AST_FIELD_INIT) && ch->child_count > 0)
+            ch = ch->children[ch->child_count - 1];
+        frame_views(c, f, ch, depth, arg, reach, out);
+    }
+}
+
+/* Names at `at` the storage among `in` that a value written `from` scopes
+ * deep leaves on its way to a place `to` deep, as `frame_of:row,#3`: locals,
+ * and literals by a number of their own (`frame_lit`). What is written
+ * deeper than the value, in an arm of its own, was copied there (mark_exit).
+ * 0 when there is none. */
+static int name_leaving(ASTNode* at, const Views* in, int from, int to) {
+    static int literals = 0;
+    char* names = NULL;
+    size_t len = 0;
+    for (int i = 0; i < in->count; i++) {
+        const View* v = &in->at[i];
+        if (v->depth > from || !view_leaves(v, to)) continue;
+        char num[32];
+        const char* name = v->array ? v->array->name : num;
+        if (v->literal) {
+            const char* had = v->literal->annotation ? strstr(v->literal->annotation, "frame_lit:") : NULL;
+            int id = had ? atoi(had + strlen("frame_lit:")) : literals++;
+            if (!had) {
+                snprintf(num, sizeof(num), "frame_lit:%d", id);
+                v->literal->annotation = annotation_add_marker(v->literal->annotation, num);
+            }
+            snprintf(num, sizeof(num), "#%d", id);
+        }
+        size_t n = strlen(name);
+        names = (char*)realloc(names, len + n + 16);
+        len += (size_t)sprintf(names + len, "%s%s", len ? "," : "frame_of:", name);
+    }
+    if (!names) return 0;
+    if (!at->annotation || !strstr(at->annotation, "frame_of:"))
+        at->annotation = annotation_add_marker(at->annotation, names);
+    free(names);
+    return 1;
+}
+
+/* The value the block of the `or` `e` gives, or NULL. */
+static ASTNode** or_block_value(ASTNode* e) {
+    ASTNode* b = e->type == AST_OR_ELSE && e->child_count > 1 ? e->children[1] : NULL;
+    ASTNode* last = b && b->type == AST_BLOCK && b->child_count > 0
+                        ? b->children[b->child_count - 1] : NULL;
+    return last && last->type == AST_EXPRESSION_STATEMENT && last->child_count > 0
+               ? &last->children[0] : NULL;
+}
+
+/* The value of each arm of `e` that leaves the arm with a view of an array of
+ * the arm's block is named (`arm_leaves`), to be copied in the arm (keep_arm):
+ * a nested `match` gives its value to the outer one's place. */
+static void mark_exit(Ctx* c, Frame* f, ASTNode* e, int depth, int to) {
+    for (int i = 1; i < e->child_count; i++) {
+        ASTNode* nested = NULL;
+        ASTNode** slot = e->type == AST_MATCH_STATEMENT && e->children[i]
+                             ? match_arm_value_slot(e->children[i], &nested) : NULL;
+        int in = depth + 1;
+        ASTNode* body = e->children[i];
+        if (e->type == AST_MATCH_STATEMENT) {
+            body = body && body->child_count > 1 ? body->children[1] : NULL;
+            if (body && body->type == AST_BLOCK) in++;
+        } else {
+            slot = or_block_value(e);
+        }
+        if (nested) {
+            mark_exit(c, f, nested, in, to);
+            continue;
+        }
+        if (!slot || !*slot || annotation_has_marker((*slot)->annotation, "arm_leaves")) continue;
+        Views v = {0};
+        frame_views(c, f, *slot, in, 0, -1, &v);
+        if (name_leaving(*slot, &v, in, to))
+            (*slot)->annotation = annotation_add_marker((*slot)->annotation, "arm_leaves");
+        free(v.at);
+    }
+}
+
+/* Settles how far out what each local holds may go (`reach`), and which
+ * arrays it may view (`views`), then marks the stores that take a view of an
+ * array out of the array's block: what looks into it is copied there
+ * (`frame_keep`), and what looks into an array that lives on is not. A
+ * literal of a local that reaches further out is a counted buffer from the
+ * start (literal_on_frame), so every name of it goes on seeing one storage. */
+static void settle_reach(Ctx* c, Frame* f) {
+    int n = 0;
+    for (int i = 0; i < f->nstores; i++) {
+        Local* d = f->stores[i].dest;
+        if (type_holds_slice(c, d->type, 0) ||
+            (f->stores[i].place && type_holds_slice(c, f->stores[i].place->node_type, 0)))
+            f->stores[n++] = f->stores[i];
+    }
+    f->nstores = n;
+    Views v = {0};
+    for (int changed = 1; changed;) {
+        changed = 0;
+        for (int i = 0; i < n; i++) {
+            Store* st = &f->stores[i];
+            Local* d = st->dest;
+            f->reached = 0;
+            v.count = 0;
+            frame_views(c, f, st->value, st->depth, 0, d->reach, &v);
+            if (f->reached) changed = 1;
+            Views has = {d->views, d->nviews, d->views_cap};
+            for (int k = 0; k < v.count; k++)
+                if (!view_leaves(&v.at[k], d->depth) && add_view(&has, v.at[k])) changed = 1;
+            d->views = has.at;
+            d->nviews = has.count;
+            d->views_cap = has.cap;
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        Store* st = &f->stores[i];
+        ASTNode* at = st->place && st->node->type != AST_FUNCTION_CALL ? st->place : st->node;
+        v.count = 0;
+        frame_views(c, f, st->value, st->depth, 0, -1, &v);
+        if (!name_leaving(at, &v, st->depth, st->dest->depth)) continue;
+        at->annotation = annotation_add_marker(at->annotation, "frame_keep");
+        if (!st->place) st->dest->counted = 1;
+    }
+    free(v.at);
+    for (int i = 0; i < f->nexits; i++)
+        mark_exit(c, f, f->exits[i].node, f->exits[i].depth, f->exits[i].depth);
+    for (int i = 0; i < n; i++)
+        if (!f->stores[i].place && f->stores[i].dest->is_slice &&
+            f->stores[i].node->type == AST_VARIABLE_DECLARATION)
+            note_source(f, f->stores[i].dest, f->stores[i].node, f->stores[i].value);
+}
+
 /* ---- what each local is ---- */
 
 static int is_plain_number(const Type* t) {
@@ -1058,6 +1427,11 @@ static Use child_use(ASTNode* p, int i) {
             return p->value && strcmp(p->value, "=") == 0 && i == 1 ? C_MOVE : C_BORROW;
         case AST_IF_EXPRESSION:
             return i == 0 ? C_BORROW : C_MOVE;
+        case AST_OR_ELSE: case AST_NULL_COALESCE:
+            /* The value given instead (`f() or d`, `o ?? d`) is the
+             * expression's, as an `if`'s branch is; what is tried first is
+             * a tuple or an optional, no slice. */
+            return i == 1 ? C_MOVE : C_LEND;
         case AST_MEMBER_ACCESS: case AST_ARRAY_ACCESS: case AST_SLICE_EXPR:
         case AST_UNARY_EXPRESSION: case AST_PRINT_STATEMENT: case AST_STRING_INTERP:
         case AST_IF_STATEMENT: case AST_WHILE_LOOP: case AST_FOR_LOOP: case AST_MATCH_STATEMENT:
@@ -1546,6 +1920,34 @@ static ASTNode* mk_store(const char* name, Type* t, ASTNode* place, ASTNode* v) 
 
 static void rewrite(Ctx* c, Frame* f, ASTNode** slot);
 
+/* #4294: the slice `e`, if it looks at an array literal, goes to a place that
+ * holds what it is given: codegen makes the literal a buffer the place then
+ * holds when its elements own something, and always (`slice_counted`) when the
+ * place may outlive the block the literal is written in, where its storage on
+ * the frame ends. */
+static void give_literal(Ctx* c, ASTNode* e) {
+    if (!literal_of(e)) return;
+    e->annotation = annotation_add_marker(e->annotation, "slice_given");
+    if (c->outlives) e->annotation = annotation_add_marker(e->annotation, "slice_counted");
+}
+
+/* #4294: is `place` part of a local declared in the block its store stands in,
+ * by value? What is stored there is gone with the block. */
+static int place_near(Ctx* c, Frame* f, ASTNode* place) {
+    while (place && (place->type == AST_MEMBER_ACCESS || place->type == AST_ARRAY_ACCESS) &&
+           place->child_count > 0) {
+        place = place->children[0];
+        Type* t = place ? place->node_type : NULL;
+        if (!t || type_is_slice(t) || t->kind == TYPE_PTR || t->kind == TYPE_ACTOR_REF) return 0;
+    }
+    Local* l = place && place->type == AST_IDENTIFIER ? pm_get(&f->uses, place) : NULL;
+    return l && !l->param && c->block && l->block == c->block && l->kind != K_CELL &&
+           !leaves_block(l) &&
+           !strmap_has(&f->promoted, l->name);
+}
+
+static void rewrite_choice(Ctx* c, Frame* f, ASTNode* n);
+
 /* A pattern binds names and holds no value to own: a struct pattern's
  * `field: name` is no store. */
 static int is_pattern(const ASTNode* n) {
@@ -1574,7 +1976,17 @@ static int unwrap_of_fresh(ASTNode* e) {
     if (!e || e->type != AST_TUPLE_UNWRAP || e->child_count < 1 || !type_is_slice(e->node_type))
         return 0;
     ASTNode* c = e->children[0];
+    if (c && c->type == AST_SEND_ASK) return 1;
     return c && c->type == AST_FUNCTION_CALL && c->value && strncmp(c->value, "__slice_", 8) != 0;
+}
+
+/* Is `e` an `or` or a `??` giving a slice? Both ways give one of the
+ * expression's own (rewrite_choice), so a place takes it without a copy, and
+ * read in place it is the statement's to release. It was copied into the
+ * place that took it, and what the call had handed over leaked. */
+static int slice_choice(const ASTNode* e) {
+    return e && (e->type == AST_OR_ELSE || e->type == AST_NULL_COALESCE) && e->child_count > 1 &&
+           type_is_slice(e->node_type);
 }
 
 /* The arms' values of the `match` values being rewritten (rewrite_match_value):
@@ -1589,6 +2001,43 @@ static int is_arm_value(const ASTNode* e) {
     return 0;
 }
 
+static void push_arm_value(ASTNode* v) {
+    if (g_arm_values_n == g_arm_values_cap) {
+        g_arm_values_cap = g_arm_values_cap ? g_arm_values_cap * 2 : 16;
+        g_arm_values = (ASTNode**)realloc(g_arm_values,
+                                          (size_t)g_arm_values_cap * sizeof(ASTNode*));
+    }
+    g_arm_values[g_arm_values_n++] = v;
+}
+
+/* Back to the `mark` values there were. */
+static void pop_arm_values(int mark) {
+    g_arm_values_n = mark;
+    if (mark > 0) return;
+    free(g_arm_values);
+    g_arm_values = NULL;
+    g_arm_values_cap = 0;
+}
+
+/* #4300: the arm's value in `slot` goes to a place that holds it, and is
+ * copied out of the arm's block first (mark_exit), its references taken. */
+static void keep_arm(ASTNode** slot) {
+    ASTNode* e = *slot;
+    ASTNode* v = is_call(e, "__slice_copy") && e->child_count > 0 ? e->children[0] : e;
+    if (!v || !annotation_has_marker(v->annotation, "arm_leaves")) return;
+    if (v != e) e->annotation = annotation_add_marker(e->annotation, strstr(v->annotation, "frame_of:"));
+    e->annotation = annotation_add_marker(e->annotation, "arm_keep");
+}
+
+static void keep_arms(ASTNode* m) {
+    for (int i = 1; i < m->child_count; i++) {
+        ASTNode* nested = NULL;
+        ASTNode** slot = m->children[i] ? match_arm_value_slot(m->children[i], &nested) : NULL;
+        if (nested) keep_arms(nested);
+        else if (slot && *slot) keep_arm(slot);
+    }
+}
+
 static void push_arm_values(ASTNode* m) {
     for (int i = 1; i < m->child_count; i++) {
         ASTNode* nested = NULL;
@@ -1598,30 +2047,29 @@ static void push_arm_values(ASTNode* m) {
             continue;
         }
         if (!slot || !*slot) continue;
-        if (g_arm_values_n == g_arm_values_cap) {
-            g_arm_values_cap = g_arm_values_cap ? g_arm_values_cap * 2 : 16;
-            g_arm_values = (ASTNode**)realloc(g_arm_values,
-                                              (size_t)g_arm_values_cap * sizeof(ASTNode*));
-        }
-        g_arm_values[g_arm_values_n++] = *slot;
+        push_arm_value(*slot);
     }
 }
 
 /* What a `match` arm's value, its parts rewritten, gives the place the
  * `match` moves into: a local, a place or a view of one is copied, a call's
  * result is the reference it hands over, as is a view of one. */
-static void move_rewritten(ASTNode** slot);
+static void move_rewritten(Ctx* c, ASTNode** slot);
 
-static void move_arm_values(ASTNode* m) {
+static void move_arm_values(Ctx* c, ASTNode* m) {
+    /* An arm's value is written in the arm's own block (#4294). */
+    int outlives = c->outlives;
+    c->outlives = 1;
     for (int i = 1; i < m->child_count; i++) {
         ASTNode* nested = NULL;
         ASTNode** slot = m->children[i] ? match_arm_value_slot(m->children[i], &nested) : NULL;
-        if (nested) move_arm_values(nested);
-        else if (slot && *slot) move_rewritten(slot);
+        if (nested) move_arm_values(c, nested);
+        else if (slot && *slot) move_rewritten(c, slot);
     }
+    c->outlives = outlives;
 }
 
-static void move_rewritten(ASTNode** slot) {
+static void move_rewritten(Ctx* c, ASTNode** slot) {
     ASTNode* e = *slot;
     if (!e || !type_is_slice(e->node_type)) return;
     switch (e->type) {
@@ -1635,13 +2083,22 @@ static void move_rewritten(ASTNode** slot) {
             if (!view_of_fresh(e)) wrap(slot, "__slice_copy");
             return;
         case AST_IF_EXPRESSION:
-            for (int i = 1; i < e->child_count; i++) move_rewritten(&e->children[i]);
+            for (int i = 1; i < e->child_count; i++) move_rewritten(c, &e->children[i]);
             return;
         case AST_MATCH_STATEMENT:
-            move_arm_values(e);
+            move_arm_values(c, e);
+            return;
+        case AST_SLICE_FROM_ARRAY:
+            give_literal(c, e);
             return;
         case AST_FUNCTION_CALL: case AST_SEND_ASK: case AST_NULL_LITERAL: case AST_ARRAY_LITERAL:
-        case AST_SLICE_FROM_ARRAY: case AST_PTR_AS_ARRAY_CAST:
+        case AST_PTR_AS_ARRAY_CAST:
+            return;
+        case AST_OR_ELSE: case AST_NULL_COALESCE:
+            if (!slice_choice(e)) wrap(slot, "__slice_copy");
+            return;
+        case AST_TUPLE_UNWRAP:
+            if (!unwrap_of_fresh(e)) wrap(slot, "__slice_copy");
             return;
         default:
             wrap(slot, "__slice_copy");
@@ -1660,13 +2117,9 @@ static void rewrite_match_value(Ctx* c, Frame* f, ASTNode* m) {
     push_arm_values(m);
     ASTNode* slot = m;
     rewrite(c, f, &slot);
-    g_arm_values_n = mark;
-    if (mark == 0) {
-        free(g_arm_values);
-        g_arm_values = NULL;
-        g_arm_values_cap = 0;
-    }
-    move_arm_values(m);
+    pop_arm_values(mark);
+    move_arm_values(c, m);
+    keep_arms(m);
 }
 
 /* A slice moved into a place gives the place one reference (#3568): taken
@@ -1678,7 +2131,21 @@ static void rewrite_value(Ctx* c, Frame* f, ASTNode** slot, Use use) {
     ASTNode* e = *slot;
     if (!e || is_pattern(e)) return;
     if (use == C_BORROW || !type_is_slice(e->node_type)) {
-        rewrite(c, f, slot);
+        /* What is only read where it stands goes to no place (#4294). */
+        int outlives = c->outlives;
+        if (use == C_BORROW) c->outlives = 0;
+        if (use == C_MOVE && e->type == AST_MATCH_STATEMENT) {
+            /* A struct, an optional or a tuple each arm gives: what it holds
+             * goes where the `match` goes, out of the arm's own block. */
+            int mark = g_arm_values_n;
+            push_arm_values(e);
+            rewrite(c, f, slot);
+            pop_arm_values(mark);
+            keep_arms(e);
+        } else {
+            rewrite(c, f, slot);
+        }
+        c->outlives = outlives;
         return;
     }
     /* C_LEND: a place this pass does not know, which is given a view, as
@@ -1712,11 +2179,19 @@ static void rewrite_value(Ctx* c, Frame* f, ASTNode** slot, Use use) {
             }
             rewrite(c, f, slot);
             return;
+        case AST_SLICE_FROM_ARRAY:
+            rewrite(c, f, slot);
+            if (use == C_MOVE) give_literal(c, e);
+            return;
         case AST_FUNCTION_CALL: case AST_SEND_ASK: case AST_NULL_LITERAL: case AST_ARRAY_LITERAL:
-        case AST_SLICE_FROM_ARRAY: case AST_PTR_AS_ARRAY_CAST:
+        case AST_PTR_AS_ARRAY_CAST:
             /* A call's result is the reference it hands over; the rest are
              * no counted buffer. */
             rewrite(c, f, slot);
+            return;
+        case AST_OR_ELSE: case AST_NULL_COALESCE:
+            rewrite(c, f, slot);
+            if (use == C_MOVE && !slice_choice(e)) wrap(slot, "__slice_copy");
             return;
         case AST_TUPLE_UNWRAP:
             /* `f()!`: the reference the call handed over, as `f()` is. */
@@ -1787,7 +2262,8 @@ static int slice_temp_arg(Ctx* c, ASTNode* call, int i) {
     int branches = a && type_is_slice(a->node_type) &&
                    (a->type == AST_IF_EXPRESSION ||
                     (a->type == AST_MATCH_STATEMENT && match_gives_fresh(a)) ||
-                    view_of_fresh(a) || unwrap_of_fresh(a));
+                    view_of_fresh(a) || unwrap_of_fresh(a) || slice_choice(a) ||
+                    a->type == AST_SEND_ASK);
     if (!a || (!branches && (a->type != AST_FUNCTION_CALL || !type_is_slice(a->node_type) ||
                              !a->value || strncmp(a->value, "__slice_", 8) == 0)))
         return 0;
@@ -1846,6 +2322,8 @@ static int holds_reference(Ctx* c, Frame* f, ASTNode* e) {
             return !param_struct_field(f, e);
         case AST_SLICE_EXPR:
             return view_of_fresh(e);
+        case AST_OR_ELSE: case AST_NULL_COALESCE:
+            return slice_choice(e);
         case AST_FUNCTION_CALL:
             return e->value && strcmp(e->value, "__slice_lend") != 0;
         default:
@@ -1853,10 +2331,24 @@ static int holds_reference(Ctx* c, Frame* f, ASTNode* e) {
     }
 }
 
+static void rewrite_call_args(Ctx* c, Frame* f, ASTNode* n);
+
+/* #4294: a call's arguments go to places of its own, whatever its result is
+ * for; what is pushed, or kept by a parameter (`@keep`), goes to one that may
+ * outlive the block. */
 static void rewrite_call(Ctx* c, Frame* f, ASTNode* n) {
     if (is_intrinsic(n)) return;
+    int outlives = c->outlives;
+    c->outlives = 0;
+    rewrite_call_args(c, f, n);
+    c->outlives = outlives;
+}
+
+static void rewrite_call_args(Ctx* c, Frame* f, ASTNode* n) {
     if (is_append(c, n) || is_push(n) || is_free(n)) {
+        c->outlives = 1;
         if (n->child_count > 1) rewrite_value(c, f, &n->children[1], C_MOVE);
+        c->outlives = 0;
         ASTNode** xs = &n->children[0];
         rewrite(c, f, xs);
         if (is_push(n)) {
@@ -1919,7 +2411,9 @@ static void rewrite_call(Ctx* c, Frame* f, ASTNode* n) {
         /* Given to a `@keep` parameter: the parameter holds a reference,
          * moved out of a local that owns, or a copy of its own. */
         if (keeps_arg(c, n, i)) {
+            c->outlives = 1;
             rewrite_value(c, f, slot, C_MOVE);
+            c->outlives = 0;
             continue;
         }
         /* #3568: given to a parameter that wraps it (an optional, a tuple),
@@ -1935,7 +2429,7 @@ static void rewrite_call(Ctx* c, Frame* f, ASTNode* n) {
             av->type != AST_IDENTIFIER && av->type != AST_MEMBER_ACCESS &&
             av->type != AST_ARRAY_ACCESS && av->type != AST_TUPLE_UNWRAP) {
             rewrite(c, f, slot);
-            move_rewritten(slot);
+            move_rewritten(c, slot);
             continue;
         }
         if (slice_temp_arg(c, n, i)) {
@@ -1944,7 +2438,7 @@ static void rewrite_call(Ctx* c, Frame* f, ASTNode* n) {
              * parameter borrows, as the move checks read it, so a local
              * that owns is copied, never moved (it read empty after). */
             rewrite(c, f, slot);
-            if ((*slot)->type == AST_IF_EXPRESSION) move_rewritten(slot);
+            if ((*slot)->type == AST_IF_EXPRESSION) move_rewritten(c, slot);
             (*slot)->annotation = annotation_add_marker((*slot)->annotation, "slice_temp");
         } else {
             rewrite(c, f, slot);
@@ -2022,8 +2516,20 @@ static void rewrite_binding(Ctx* c, Frame* f, ASTNode* n) {
     Local* l = pm_get(&f->binds, n);
     /* A pattern's local holds what it was bound from, as before: bound
      * again, it is given a view. */
-    if (n->child_count > 0)
-        rewrite_value(c, f, &n->children[0], l && l->kind == K_OTHER ? C_LEND : C_MOVE);
+    if (n->child_count > 0) {
+        ASTNode* v0 = n->children[0];
+        int kept = !l || l->kind == K_CELL || strmap_has(&f->promoted, l->name) ||
+                   pm_get(&f->near, n) != l || leaves_block(l);
+        int outlives = c->outlives;
+        c->outlives = kept;
+        /* #4294: a literal the frame holds is no buffer to give (the
+         * local declared with one, whose declaration keeps its elements). */
+        if (l && l->is_slice && !kept && literal_of(v0) && literal_on_frame(f, l, n, v0))
+            rewrite(c, f, &n->children[0]);
+        else
+            rewrite_value(c, f, &n->children[0], l && l->kind == K_OTHER ? C_LEND : C_MOVE);
+        c->outlives = outlives;
+    }
     if (n->child_count == 0 || !n->value) return;
     /* A store into a local, a cell, a module-level `var` or an actor's state
      * field gives back what it held; a declaration holds nothing yet. */
@@ -2044,6 +2550,10 @@ static void rewrite_binding(Ctx* c, Frame* f, ASTNode* n) {
     place->node_type = clone_type(n->node_type ? n->node_type : (l ? l->type : NULL));
     if (n->source_file) place->source_file = strdup(n->source_file);
     if (l) pm_put(&f->uses, place, l);
+    if (annotation_has_marker(n->annotation, "frame_keep")) {
+        place->annotation = annotation_add_marker(place->annotation, "frame_keep");
+        place->annotation = annotation_add_marker(place->annotation, strstr(n->annotation, "frame_of:"));
+    }
     int shared = !l && (is_global(c, n->value) || strmap_has(&c->state, n->value));
     n->children[0] = mk_store(shared ? "__slice_set_shared" : "__slice_set", place->node_type,
                               place, v);
@@ -2061,12 +2571,45 @@ static void mark_in_place(ASTNode* e) {
      * value is the match's (rewrite_match_value). */
     if (e && is_arm_value(e)) return;
     while (e && e->type == AST_SLICE_EXPR && e->child_count > 0) e = e->children[0];
-    if (!e || e->type != AST_FUNCTION_CALL || !type_is_slice(e->node_type) || !e->value ||
-        strncmp(e->value, "__slice_", 8) == 0 ||
+    /* So is an ask's, an `or`'s, a `??`'s, and one unwrapped from a call's result (an
+     * optional's payload is its optional's, a temporary codegen drops). */
+    int gives = slice_choice(e) || (e && e->type == AST_SEND_ASK && type_is_slice(e->node_type)) ||
+                (unwrap_of_fresh(e) && e->children[0]->node_type &&
+                 e->children[0]->node_type->kind == TYPE_TUPLE);
+    if (!e || (!gives && (e->type != AST_FUNCTION_CALL || !type_is_slice(e->node_type) ||
+                          !e->value || strncmp(e->value, "__slice_", 8) == 0)) ||
         annotation_has_marker(e->annotation, "slice_temp") ||
         annotation_has_marker(e->annotation, "slice_stmt_temp"))
         return;
     e->annotation = annotation_add_marker(e->annotation, "slice_stmt_temp");
+}
+
+/* `f() or d`, `f() or { ... d }` and `o ?? d` give a slice of the
+ * expression's own whichever way they go: what the call or the optional it
+ * made handed over is moved out (codegen), what a place's tuple or optional
+ * holds is given a reference there (`slice_choice`), and `d` is moved in or
+ * copied as any place takes it. */
+static void rewrite_choice(Ctx* c, Frame* f, ASTNode* n) {
+    n->annotation = annotation_add_marker(n->annotation, "slice_choice");
+    rewrite(c, f, &n->children[0]);
+    ASTNode* d = n->children[1];
+    if (!d || d->type != AST_BLOCK) {
+        rewrite_value(c, f, &n->children[1], C_MOVE);
+        return;
+    }
+    ASTNode* last = d->child_count > 0 ? d->children[d->child_count - 1] : NULL;
+    if (!last || last->type != AST_EXPRESSION_STATEMENT || last->child_count == 0 ||
+        !last->children[0] || !type_is_slice(last->children[0]->node_type)) {
+        rewrite(c, f, &n->children[1]);
+        return;
+    }
+    /* The block's value is the expression's, not a statement's to release. */
+    int mark = g_arm_values_n;
+    push_arm_value(last->children[0]);
+    rewrite(c, f, &n->children[1]);
+    pop_arm_values(mark);
+    move_rewritten(c, &last->children[0]);
+    keep_arm(&last->children[0]);
 }
 
 /* At the start of `body`, the binding `l` takes a reference of its own
@@ -2081,7 +2624,17 @@ static void insert_hold(Local* l, ASTNode* body) {
     insert_child(body, 0, es);
 }
 
+static void rewrite_node(Ctx* c, Frame* f, ASTNode** slot);
+
 static void rewrite(Ctx* c, Frame* f, ASTNode** slot) {
+    int outlives = c->outlives;
+    /* An arm's value is written in the arm's own block (#4294). */
+    if (*slot && is_arm_value(*slot)) c->outlives = 1;
+    rewrite_node(c, f, slot);
+    c->outlives = outlives;
+}
+
+static void rewrite_node(Ctx* c, Frame* f, ASTNode** slot) {
     ASTNode* n = *slot;
     if (!n || is_frame(n) || is_opaque(n) || is_pattern(n)) return;
     switch (n->type) {
@@ -2105,7 +2658,14 @@ static void rewrite(Ctx* c, Frame* f, ASTNode** slot) {
                         i += 2;
                     }
                 }
+                ASTNode* block = c->block;
+                int outlives = c->outlives;
+                c->block = ch && (ch->type == AST_BINARY_EXPRESSION ||
+                                  ch->type == AST_EXPRESSION_STATEMENT) ? n : NULL;
+                c->outlives = 0;
                 rewrite(c, f, &n->children[i]);
+                c->block = block;
+                c->outlives = outlives;
                 Local* l = ch ? pm_get(&f->binds, ch) : NULL;
                 if (l && holds(l) && !l->param && l->decl == ch && l->block == n) {
                     insert_child(n, i + 1, mk_drop_defer(l, ch));
@@ -2138,7 +2698,12 @@ static void rewrite(Ctx* c, Frame* f, ASTNode** slot) {
             return;
         case AST_IF_EXPRESSION:
             /* Read where it stands (rewrite_value takes a moved one). */
-            for (int i = 0; i < n->child_count; i++) rewrite(c, f, &n->children[i]);
+            for (int i = 0; i < n->child_count; i++) {
+                if (i > 0 && n->children[i] && !type_is_slice(n->children[i]->node_type))
+                    rewrite_value(c, f, &n->children[i], C_MOVE);
+                else
+                    rewrite(c, f, &n->children[i]);
+            }
             return;
         case AST_MATCH_ARM: {
             for (int i = 0; i < n->child_count; i++)
@@ -2154,7 +2719,10 @@ static void rewrite(Ctx* c, Frame* f, ASTNode** slot) {
             }
             return;
         }
-        case AST_STRUCT_LITERAL: case AST_TUPLE_LITERAL: case AST_MESSAGE_CONSTRUCTOR:
+        case AST_STRUCT_LITERAL: case AST_TUPLE_LITERAL: case AST_MESSAGE_CONSTRUCTOR: {
+            /* #4294: a message is read once the block that sends it is gone. */
+            int outlives = c->outlives;
+            if (n->type == AST_MESSAGE_CONSTRUCTOR) c->outlives = 1;
             for (int i = 0; i < n->child_count; i++) {
                 ASTNode** slot2 = &n->children[i];
                 if (!*slot2) continue;
@@ -2163,11 +2731,21 @@ static void rewrite(Ctx* c, Frame* f, ASTNode** slot) {
                     slot2 = &(*slot2)->children[(*slot2)->child_count - 1];
                 rewrite_value(c, f, slot2, C_MOVE);
             }
+            c->outlives = outlives;
+            return;
+        }
+        case AST_OR_ELSE: case AST_NULL_COALESCE:
+            if (!slice_choice(n)) break;
+            rewrite_choice(c, f, n);
             return;
         case AST_BINARY_EXPRESSION:
             if (n->value && strcmp(n->value, "=") == 0 && n->child_count == 2) {
+                int outlives = c->outlives;
+                c->outlives = 0;
                 rewrite(c, f, &n->children[0]);
+                c->outlives = !place_near(c, f, n->children[0]);
                 rewrite_value(c, f, &n->children[1], C_MOVE);
+                c->outlives = outlives;
                 /* A store into a field, an element, a module-level `var` or
                  * a state field gives back what the place held. */
                 ASTNode* lhs = n->children[0];
@@ -2197,12 +2775,20 @@ static void rewrite(Ctx* c, Frame* f, ASTNode** slot) {
         default:
             break;
     }
+    /* #4294: a reply is read once the handler is gone, and a destructure's
+     * places may be of any block. */
+    int outlives = c->outlives;
+    if (n->type == AST_REPLY_STATEMENT || n->type == AST_TUPLE_DESTRUCTURE) c->outlives = 1;
     for (int i = 0; i < n->child_count; i++) {
         if (!n->children[i]) continue;
         Use u = child_use(n, i);
         if (u == C_BORROW && n->type != AST_SLICE_EXPR) mark_in_place(n->children[i]);
         rewrite_value(c, f, &n->children[i], u);
     }
+    /* A struct, an optional or a tuple an `or` block gives. */
+    ASTNode** value = or_block_value(n);
+    if (value) keep_arm(value);
+    c->outlives = outlives;
 }
 
 /* ---- one frame ---- */
@@ -2257,6 +2843,7 @@ static void check_frame(Ctx* c, ASTNode* owner, const StrMap* outer) {
         for (int i = 0; hn && i < hn->count; i++) hoist_one(&h, hoist_names_decl(hn, i));
     }
     resolve(&r, &top, body, NULL);
+    settle_reach(c, &f);
     classify(&f);
     views_of(c, &f, body, NULL, 0);
 
@@ -2265,12 +2852,17 @@ static void check_frame(Ctx* c, ASTNode* owner, const StrMap* outer) {
         Flow w = {c, &f, f.nlocals, NULL, NULL};
         State s;
         st_init(&w, &s);
-        flow(&w, body, &s, C_BORROW);
+        flow(&w, body, &s, owner->type == AST_STATE_DECLARATION ? C_MOVE : C_BORROW);
         st_free(&s);
         flow_memo_free(w.memo);
         if (c->errors == before) {
             ASTNode* b = body;
-            rewrite(c, &f, &b);
+            c->block = NULL;
+            c->outlives = owner->type == AST_STATE_DECLARATION;
+            if (owner->type == AST_STATE_DECLARATION)
+                rewrite_value(c, &f, &owner->children[0], C_MOVE);
+            else
+                rewrite(c, &f, &b);
             /* A `@keep` parameter gives back its reference as a local that
              * owns does. */
             for (int i = f.nlocals - 1; i >= 0; i--)
@@ -2304,19 +2896,24 @@ static void check_frame(Ctx* c, ASTNode* owner, const StrMap* outer) {
     }
     for (int i = 0; i < f.nlocals; i++)
         if (f.locals[i]->kind == K_CELL) strmap_put(&c->cells, f.locals[i]->name, (void*)1);
-    for (int i = 0; i < body->child_count; i++) frame_nested(c, body->children[i], &names);
+    if (owner->type == AST_STATE_DECLARATION) frame_nested(c, owner->children[0], &names);
+    else for (int i = 0; i < body->child_count; i++) frame_nested(c, body->children[i], &names);
     strmap_free(&c->cells);
     c->cells = saved_cells;
     strmap_free(&names);
 
     for (int i = 0; i < f.nlocals; i++) {
         free(f.locals[i]->srcs);
+        free(f.locals[i]->views);
         free(f.locals[i]->bases);
         free(f.locals[i]);
     }
     free(f.locals);
+    free(f.stores);
+    free(f.exits);
     pm_free(&f.uses);
     pm_free(&f.binds);
+    pm_free(&f.near);
     strmap_free(&f.promoted);
     strmap_free(&top.names);
 }

@@ -360,10 +360,13 @@ static bool g_shared_runtime = false;
 static bool g_binimport_actors = false;
 static bool g_bce_lines = false;
 static bool g_contract_lines = false;   /* --contract-lines (#4192) */
-/* The report flags aetherc is run with. */
+static bool g_stack_check = false;      /* --stack-check */
+/* The report flags aetherc is run with, and --stack-check. */
 static const char* report_flags(void) {
-    if (g_bce_lines && g_contract_lines) return " --bce-lines --contract-lines";
-    return g_bce_lines ? " --bce-lines" : g_contract_lines ? " --contract-lines" : "";
+    static char flags[64];
+    snprintf(flags, sizeof(flags), "%s%s%s", g_bce_lines ? " --bce-lines" : "",
+             g_contract_lines ? " --contract-lines" : "", g_stack_check ? " --stack-check" : "");
+    return flags;
 }
 static bool g_emit_csrc = false;  // #996 --emit=csrc: emit .c + catalog .h, no gcc
 /* --emit=staticlib: one .a holding the program's objects AND the runtime +
@@ -802,6 +805,9 @@ static char g_lib_package_flag[300] = "";
  * flag that tells aetherc. */
 static int g_units = 1;
 static char g_units_flag[32] = "";
+/* #4302: --jobs: the most C compiler processes that run at once, 0 for one a
+ * processor. */
+static int g_jobs = 0;
 
 /* #2931: a namespace library's name, as the aetherc flag that passes it,
  * since its source is a generated file: it names the release a string one
@@ -5919,6 +5925,14 @@ static const char* win_avx_stack_flags(const char* cc, const char* user_cflags) 
 // Returns empty string if not found or no aether.toml
 bool ae_build_size_mode(void) { return g_size; }
 
+/* --stack-check's own C flag. The C compiler makes a loop of a recursion
+ * whose call comes last (`return f(n + 1)`, `return 1 + f(n + 1)`, two
+ * functions that call each other), and one without end then never uses up
+ * the stack the check reads. */
+const char* ae_stack_check_cflags(void) {
+    return g_stack_check ? " -fno-optimize-sibling-calls" : "";
+}
+
 /* `flags` (owned, may be NULL) with the environment variable `env_name`'s
  * value appended after a space when it is set and not empty: the manifest's
  * flags first, the environment's after, so a one-off build can add to a
@@ -6874,6 +6888,11 @@ static int ae_cpu_count(void) {
     return (int)n;
 }
 
+/* How many C compilers to run at once (#4302): --jobs, or one a processor. */
+static int compile_jobs(void) {
+    return g_jobs > 0 ? g_jobs : ae_cpu_count();
+}
+
 /* --units=auto: a unit a processor, up to 8; each one reads the whole file,
  * so more gain little and take memory each. */
 static int auto_units(void) {
@@ -7096,7 +7115,7 @@ static int ae_make_rt_obj_dir(void) {
  * or NULL to leave the sources on the link command as before. */
 static char* ae_precompile_runtime_srcs(const char* cc, const char* cflags, const char* srcs) {
     if (!srcs || !srcs[0]) return NULL;
-    int jobs = ae_cpu_count();
+    int jobs = compile_jobs();
     if (jobs < 2) return NULL;
 #ifdef _WIN32
     char** ccv = ae_split_command(cc, NULL);
@@ -7207,8 +7226,7 @@ static char* generated_c_link_arg(const char* cc, const char* flags, const char*
     }
     if (!ok) fprintf(stderr, "Error: out of memory compiling the program's units.\n");
     if (ok) {
-        int jobs = ae_cpu_count();
-        int failed = ae_run_parallel(cmds, logs, n, jobs < 1 ? 1 : jobs);
+        int failed = ae_run_parallel(cmds, logs, n, compile_jobs());
         if (failed >= 0) {
             fprintf(stderr, "Error: compiling unit %d of %d of the generated C failed:\n", failed, n);
             print_compile_log(logs[failed]);
@@ -7270,9 +7288,7 @@ char* compile_module_sources_apart(const char* cc, const char* base,
     }
     if (!ok) fprintf(stderr, "Error: out of memory compiling the modules' @source files.\n");
     if (ok) {
-        int jobs = ae_cpu_count();
-        if (jobs < 1) jobs = 1;
-        int failed = ae_run_parallel(cmds, logs, n, jobs);
+        int failed = ae_run_parallel(cmds, logs, n, compile_jobs());
         if (failed >= 0) {
             fprintf(stderr, "Error: compiling %s failed:\n", src[failed]);
             print_compile_log(logs[failed]);
@@ -7970,7 +7986,8 @@ static char* generated_c_compile_flags(const char* cc, bool optimize, const char
 #else
     const char* avx = "";
 #endif
-    return ae_strdup_printf("%s%s%s%s%s%s%s%s", base_opt, gcc_inline_budget_flags(cc, optimize),
+    return ae_strdup_printf("%s%s%s%s%s%s%s%s%s", base_opt, ae_stack_check_cflags(),
+                            gcc_inline_budget_flags(cc, optimize),
                             harden_cflags(optimize), user_cflags[0] ? " " : "", user_cflags,
                             avx, g_trace ? " -DAETHER_TRACE" : "", bracket_depth_flags(cc));
 }
@@ -9494,6 +9511,31 @@ static const char* ae_signature_string_struct(const _AeLibInfoMeta* m, int minor
     return aether_lib_signature_string_type(sig, ae_lib_field_type, &s, out, cap);
 }
 
+/* A package library imported by its own name, when none of its modules has
+ * that name, is one module of all their functions. Two modules with a
+ * function of one name leave that module with two of it, which was refused
+ * as clauses of a function the program never wrote. Says which to import.
+ * Asked where the stub gives each function a body (schema >= 1.10): an older
+ * library's are bare externs, which may be declared twice. */
+static int ae_refuse_package_as_module(const _AeLibInfoMeta* m, const char* so_path) {
+    if (!m->function_modules || !m->functions) return 0;
+    for (int i = 0; i < m->function_count; i++) {
+        const char* a = m->functions[i].aether_name;
+        const char* am = m->function_modules[i];
+        if (!a || !am || !am[0]) continue;
+        for (int k = 0; k < i; k++) {
+            const char* b = m->functions[k].aether_name;
+            const char* bm = m->function_modules[k];
+            if (!b || !bm || !bm[0] || strcmp(a, b) != 0 || strcmp(am, bm) == 0) continue;
+            fprintf(stderr, "Error: %s is a package of several modules, and `%s` is in both `%s` "
+                            "and `%s`: import the modules the program uses, as in `import %s`\n",
+                    so_path, a, bm, am, bm);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* #2931, #2861: two copies of the runtime cannot free each other's counted
  * values. A string crosses as a copy; a struct or tuple holding strings (by
  * value or through a typed pointer, where the program's stores release the
@@ -9780,6 +9822,12 @@ static int ae_generate_binimport_stub(const char* so_path, const char* module, F
 
     /* #2931: a string an export returns is handed over (schema >= 1.9). */
     int shared_rt = minor >= 5 && m->runtime && strcmp(m->runtime, "shared") == 0;
+    if (!module && minor >= 10 && m->outcome && m->outcome[0] &&
+        ae_refuse_package_as_module(m, so_path)) {
+        free(params); free(args); free(ret);
+        ae_lib_close(h);
+        return 2;
+    }
     if (!shared_rt && ae_refuse_split_ownership(m, minor, module, so_path)) {
         free(params); free(args); free(ret);
         ae_lib_close(h);
@@ -11215,6 +11263,7 @@ static void build_usage(FILE* out) {
     fprintf(out, "  --contract-lines   Report which contracts are proven and which are checked at run time\n");
     fprintf(out, "  --quick            Compile with -O0 -g for faster iteration (default: -O2)\n");
     fprintf(out, "  --profile          Compile with -O2 -g -fno-omit-frame-pointer (for perf/gdb)\n");
+    fprintf(out, "  --stack-check      Panic, which try catches, when the stack is nearly used up\n");
     fprintf(out, "  --size             Compile with -Oz -g0 and strip at link, for a shipped\n");
     fprintf(out, "                     artifact (biggest win on --target, where zig emits DWARF\n");
     fprintf(out, "                     by default: a wasm --emit=lib drops ~38x)\n");
@@ -11227,6 +11276,7 @@ static void build_usage(FILE* out) {
     fprintf(out, "  --package <name>   Build every module of a package into one library\n");
     fprintf(out, "  --units=<n>        Compile the generated C as n units in parallel, for a large\n");
     fprintf(out, "                     program or library (auto: from this machine's processors)\n");
+    fprintf(out, "  --jobs=<n>         Run at most n C compilers at once (default: one a processor)\n");
     fprintf(out, "  --namespace <dir>  Build a namespace and its per-language SDKs\n");
     fprintf(out, "  --shared-runtime   Link against the shared runtime\n");
     fprintf(out, "  --extra <file.c>   Compile and link a C file too (repeatable)\n");
@@ -13855,6 +13905,8 @@ static int cmd_build(int argc, char** argv) {
             g_contract_lines = true;
         } else if (strcmp(argv[i], "--quick") == 0) {
             quick = true;
+        } else if (strcmp(argv[i], "--stack-check") == 0) {
+            g_stack_check = true;
         } else if (strcmp(argv[i], "--profile") == 0) {
             /* -O2 -g -fno-omit-frame-pointer: the code that ships, with
              * enough left in the binary for `perf record -g` to attribute
@@ -14091,6 +14143,18 @@ static int cmd_build(int argc, char** argv) {
                 return 1;
             }
             g_units = (int)n;
+        } else if (strncmp(argv[i], "--jobs=", 7) == 0) {
+            // #4302: each C compiler has memory of its own, so how many run
+            // at once is a matter of memory as well as of processors.
+            const char* val = argv[i] + 7;
+            char* end = NULL;
+            long n = strtol(val, &end, 10);
+            if (!isdigit((unsigned char)*val) || *end || n < 1 || n > C_UNITS_MAX) {
+                fprintf(stderr, "Error: --jobs takes a number from 1 to %d (got '%s')\n",
+                        C_UNITS_MAX, val);
+                return 1;
+            }
+            g_jobs = (int)n;
         } else if (strcmp(argv[i], "--package") == 0 && i + 1 < argc) {
             // #2297: build every module of a package into one library.
             // Whole or refused (#2862): cut, it named another package.
@@ -14725,6 +14789,7 @@ static int cmd_build(int argc, char** argv) {
         if (g_coverage) strncat(build_mode, "+coverage", sizeof(build_mode) - strlen(build_mode) - 1);
         if (g_profile)  strncat(build_mode, "+profile",  sizeof(build_mode) - strlen(build_mode) - 1);
         if (g_size)     strncat(build_mode, "+size",     sizeof(build_mode) - strlen(build_mode) - 1);
+        if (g_stack_check) strncat(build_mode, "+stack", sizeof(build_mode) - strlen(build_mode) - 1);
         char* libs_salt = ae_binimport_salt();
         char* build_mode_full = libs_salt ? ae_strdup_printf("%s%s", build_mode, libs_salt) : NULL;
         free(libs_salt);

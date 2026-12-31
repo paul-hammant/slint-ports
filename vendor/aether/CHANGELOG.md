@@ -14,6 +14,243 @@ cut while your branch is open cannot fold your entry into the released section.
 
 ## [current]
 
+## [0.1053.0]
+
+### Added
+
+- **`ae build --stack-check`**: running out of stack is a panic a `try`
+  catches, with defers run and memory released. Opt-in; one comparison at the
+  entry of each function that calls another.
+- **`AETHER_CATCH_SIGNALS=1` covers a `try` outside an actor** for a read or
+  write through a null pointer and an integer division fault. It acted only
+  inside an actor's step, and a program without actors never installed it.
+
+### Fixed
+
+- **Deep recursion inside a `try` no longer slows with the square of its
+  depth.** Each new owned value searched the whole list of what a panic
+  would release. 16,000 levels of a string-building recursion took 388 ms
+  inside a `try` and 2 ms outside; they now take 3 ms. Past 64 entries the
+  list is looked up through an index.
+- **A `try` nested more than 32 deep is a panic, not an abort.** The process
+  stopped with "try/catch nesting exceeded 32", which no outer `try` saw. The
+  innermost of the 32 now catches it.
+- **A deadline ends a function that calls itself for ever.** The C compiler
+  makes a loop of `return f(x)`, `return 1 + f(x)` or a last statement
+  `f(x)`, and with no loop in the source it had no safe point: a library
+  call's deadline or cancel never ended it, and `aetherc --preempt` never
+  yielded in it. Such a function now has a loop head's check at its entry.
+- **A native fault in a `try` inside an actor's step no longer leaves dead
+  entries behind** (`AETHER_CATCH_SIGNALS=1`). What the `try` had held stayed
+  listed for the step, and a later panic there wrote to stack slots of
+  functions that had gone.
+
+## [0.1052.0]
+
+### Added
+
+- **`std.audio`: a generator's ring can be short.** `generator_open(rate,
+  channels, fill, state, ring_frames)` says how many frames may stand made
+  ahead. The default stays a tenth of a second, heard about 78 ms late on
+  average; 2048 frames at 44,100 Hz are 35 ms and 1024 are 23, with no silent
+  frame in 6 seconds on Windows. A length under two passes of the device is
+  raised to that. (#4301)
+
+- **`ae build --jobs=<n>`** runs at most `n` C compilers at once. With
+  `--units=<n>` it bounds a large build's memory: `--units=4 --jobs=1`
+  compiles one unit after the other, each in a part of what the whole program
+  takes (0.7 to 1.2 GB instead of 2.0 GB for 44 MB of C). (#4302)
+
+### Fixed
+
+- **The value an `or` gives is checked, and more of them fit.** In
+  `f() or v`, `v` was not checked: a number given for a string compiled and
+  read memory at that address, and other mismatches failed in the C compiler.
+  Both forms, and `??`, now fit as a returned value does. A list, `[]` or
+  `null` for a slice, a plain value for an optional and `null` for a string or
+  a closure work in each, and a call that returns nothing is refused.
+- **`return o ?? arr` no longer hands out a finished function's array.** A
+  slice of the function's own array given by `??` or `or` was not seen to
+  leave it, and the caller read what had run since. It is refused (E0900), as
+  `return arr` is.
+- **A statement in an actor's body is warned about** (W1012). Nothing runs
+  there, so `println("ready")` was dropped without a word, and a handler that
+  read a name bound there failed in the C compiler. That is now "Undefined
+  variable".
+- **A struct literal inside brackets in a condition parses.**
+  `for p in [Pt { x: 1 }] {`, `if (Pt { x: 1 }).x == 1 {` and
+  `if a[Pt { x: 1 }.x] == 2 {` were syntax errors.
+- **`none as T?` compiles.** It gave C a cast to a struct.
+- **A list in one arm and `none` in the other fits an optional slice.** `let o:
+  int[]? = if c { [1, 2] } else { none }`, or a `match`, failed in the C
+  compiler.
+
+- **A slice made in an inner block keeps its elements outside it.** In a loop,
+  `let row: int[] = [i, 5]` followed by `rows.push(row)`, `last = row`, or the
+  same through a struct, an optional, a tuple or a call, left a view of storage
+  the next turn wrote over: every row read as the last one, and a row of
+  strings was gone. A slice of a fixed array declared in the block (`last =
+  x[..]`) did the same. The literal is now a buffer all its names share, and
+  the slice of an array is copied when it leaves the array's block, or the
+  `match` arm or `or` block that gives it. A slice that stays in its block
+  costs what it did. (#4300)
+- **Two `or { }` blocks beside each other may declare the same name.** The
+  second one's `let q` was left out, and the C did not compile.
+
+## [0.1051.0]
+
+### Added
+
+- **`audio.tap_diffusion(src, index, amount)`** spreads the copy a tap
+  plays, from 0 (the exact copy, as before) to 1. An exact copy a few
+  milliseconds behind its source makes a comb with it, heard as a flanger; a
+  real wall scatters part of what it sends back. The copy is as strong at
+  every frequency at any amount. (#4263)
+
+### Fixed
+
+- **A name a tuple destructure binds in a branch can be read after it.** `if c
+  { v, err = read() } else { v, err = cached() }` followed by `err` was
+  "Undefined variable", where the same names bound plainly were not. So were a
+  `switch`, a `match` and a `while`. A name bound as two types that share one
+  variable is now the language's error at the binding, not a C error. (#4267)
+- **A slice or a function value bound in one branch, and something else in the
+  other.** After `v = make([]int, 2)` beside `v = make([]float, 2)`, `v[0]`
+  read the floats as ints; it is refused. `null` beside a function value and
+  an array literal beside a slice, which reached the C compiler as errors, now
+  work as they do in one block, and `null` or a pointer beside a slice, or a
+  pointer beside a function value, is the language's error.
+
+- **`std.audio` plays the pitch it is given.** A pitch was taken to the
+  thousandth below: at 0.1 a slow glide moved in steps of 1 %, a pitch under
+  0.001 was not applied at all, and a 44.1 kHz source in a 48 kHz mix played
+  0.08 % flat once its pitch had been set, to 1 included. It is now the
+  nearest millionth, under both resamplers and with Doppler. (#4266)
+
+- **A compiled package imported by its own name says which modules to
+  import** when two of them have a function of one name. It was refused as
+  "this clause of 'big_get' can never run", at a line the program has not
+  got, used or not. While each name is in one module, `import big` is all of
+  them, as before.
+
+- **A value from `x or d`, `x!`, `o ?? d` or an ask is owned once, whatever
+  its type.** Only strings were. A struct with a string, a slice, a closure, a
+  tuple, a sum or an array leaked once per `or` or `!`, and `a = f() or d` with
+  a string local `d` freed it twice.
+- **Fixed-size arrays and slices go through `or`, `!`, `??` and an ask.** Many
+  of these forms were errors from the C compiler. So were an array-returning
+  call given to a function that returns an array, a tuple in a tuple holding an
+  array, and a sum's variant assigned in one branch beside the sum in another.
+
+- **An actor's state field takes the first value a variable of its type
+  takes.** `state v: int[] = []`, `state cb: fn(int) -> int = double` with a
+  call of `cb(3)`, and a sum given one of its variants were refused or failed
+  in the C compiler. The type-first forms `state *Box b`, `state Box? b`,
+  `state geo.Box b` and `state Box[][] rows` are read as a local's are.
+- **A narrowed state field is read from its actor.** `if last != none {
+  last.n }` and a `match` on a sum in state did not compile in a handler.
+
+- **An ask reads what the actor it asks replies (#4295).** It took its type
+  from the first actor of the program that answers a message of that name, so
+  with two actors answering one request with an int and with a string, the
+  string was read as an int. A handler that replied with two types crashed.
+  The reply now says what it carries: a number is converted to the one the ask
+  reads, `null`, `none` and `[]` are the zero value of any type, and a reply of
+  another type gives the zero value, with `the reply is of another type` as the
+  reason in `v, err = actor ? Msg {}`. W1010 warns where that can happen. Where
+  the first reply is `null`, the ask has the type of the one with a value: it
+  was a `ptr`, and a string replied there leaked.
+- **`reply []` compiles.** It has no element type of its own, and failed in the
+  C compiler.
+
+- **A slice an actor keeps or replies with no longer views a finished
+  handler.** `xs = [1, 2, 3]` into a `T[]` state, or an array of the handler's
+  own stored in one or replied, left a view of the stack: the next message read
+  whatever had run since. A state, a reply and a module-level `var` written
+  from a handler now get a copy of the elements, also in a struct, a tuple, an
+  optional or a slice of slices. A literal in a message is the message's own,
+  and a list of elements works as a state's first value (it was refused). An
+  array sent by name with `!` stays a shared view, with a new warning (W1011)
+  where the sender's frame can end before the actor reads it. (#4294)
+- **Each message holds a list of its own.** Every send of `Put { data: [1, 2,
+  3] }` shared one static array, so what a receiver wrote to it showed in the
+  next message, and `[i, 2]` there did not compile. A send of a list of
+  constants now allocates.
+- **An array literal lasts as long as the slice it is given to.**
+  `rows.push([i])` in a loop gave every row the last one's elements, and a
+  slice bound to a literal in an inner block could read storage reused since.
+  Such a literal is now a buffer the place holds. One in a `match` arm, or in
+  the store of an optional or a struct, no longer ends before the place that
+  took it. The strings a literal makes
+  (`f([name(i)])`, `H { names: [name(i)] }`) are released: each was leaked.
+- **Slices fit more places as written.** An array or a literal goes into an
+  optional slice (`o = [3, 4]` on an `int[]?`), and an array named in a message
+  field arrives with its length, not 0. `w = u` after `u = [2, 5]` on a slice
+  `u` is a slice; it was typed `ptr`.
+
+### Performance
+
+- **Floats are written 3 to 8 times faster** in `${x}`, `print`,
+  `string.from_float` and JSON, with the same text. On Windows a JSON number
+  such as `7.65` took 550 ns and takes 66, an interpolated one 341 and 77,
+  and a million `println(x)` to a file 0.6 s and 0.2.
+  The digits are computed exactly in 128-bit integers, and a value too close
+  to halfway between two texts still goes to the C library. (#3844)
+
+## [0.1050.0]
+
+### Added
+
+- **`audio.pan_ms(src, p, ms)` glides a source's pan.** `pan` sets it in one
+  sample, so a source that changed side while it sounded stepped down in one
+  ear and up in the other, and ticked. `pan_ms` turns the angle a sample at a
+  time over `ms`, at equal power all along, for mono and stereo sources, with
+  or without filters and taps. `pan` just before it says where it starts. A
+  source whose pan does not move mixes to the bit as before. `pan` now
+  refuses a value that is not a number. (#4288)
+
+### Fixed
+
+- **A module file run or checked directly takes its own structs and enums for
+  its own.** Under the module's own prefix (`twin.Point`, `twin.Color.RED`),
+  and beside an import with the same last name, they were the import's: the
+  enum gave the import's value with no error, and the struct was refused. The
+  enum was refused without such an import too. Both now give what they give
+  when the module is imported. (#4284)
+
+- **A compiled package's structs may hold one another by value again.** An
+  importer of a package library was refused (`module 'aebi_pk_core' has no type
+  'Model'`) when a struct of the package held another by value, or a function
+  passed one, and a second module of the package named it. Since 0.1043.0. A
+  type that only a C header defines is still left out, and a call that needs it
+  still says which. (#4290)
+
+## [0.1049.0]
+
+### Fixed
+
+- **A re-export comes from the import that names it.** A module with
+  `import ui`, `import jobs (undo)` and `exports (undo)` passed on `ui`'s
+  `undo` when `ui` exported one too, because the first import that exported
+  the name was taken. The consumer silently ran the wrong function, or was
+  refused when the arguments differed. The import that picks the name now
+  wins, then a glob import, whatever the order; constants follow the same
+  rule. With neither, it is still the first import that exports the name.
+
+## [0.1048.0]
+
+### Fixed
+
+- **A module run or checked as the entry file calls its own definitions ahead of
+  an import sharing its last name.** When a module file with an `exports(...)`
+  list imported another module with the same leaf (such as `lib/twin/module.ae`
+  importing `sub.twin as low` or `std.math`), `module_assign_namespaces` did not
+  count the entry file's own namespace and `entry_self_reference` only ran after
+  imported lookups, so `twin.grow(...)` silently called the imported module's
+  function. Namespace assignment now counts the entry module's leaf, and its own
+  definitions win for its own prefix while names it does not define still reach
+  the import. (#4275)
+
 ## [0.1047.0]
 
 ### Added

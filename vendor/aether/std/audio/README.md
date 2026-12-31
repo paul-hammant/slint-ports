@@ -84,6 +84,13 @@ of 0 or more: 1 plays a source as it is, and
 over 1 amplifies, so a quiet source can be brought up (#4077). What keeps a
 loud mix under full scale is the limiter (`set_limiter`), not the volumes.
 
+`pan` sets the pan in one sample. A source that is sounding then ticks: one
+ear steps down as the other steps up. `pan_ms(src, p, ms)` glides from where
+the pan is to `p`, a sample at a time and at equal power all along (#4288).
+A program that places its sources once a frame gives it the frame's length.
+To start from somewhere else, call `pan` first. A source whose pan is not
+moving mixes to the bit as it did.
+
 ```aether,fragment
 import std.audio
 
@@ -98,7 +105,7 @@ main() {
     _ = audio.play(engine)
 
     // Each tick, from the listener's frame:
-    _ = audio.pan(engine, -0.3)      // a little to the left
+    _ = audio.pan_ms(engine, -0.3, 16)  // a little to the left, over the tick
     _ = audio.pitch(engine, 1.2)     // revving
 
     audio.unload(engine)
@@ -142,6 +149,25 @@ engine, _ = audio.generator_open(48000, 1, |st: ptr, out: ptr, frames: int| {
 }, phase)
 _ = audio.play(engine)
 ```
+
+What `fill` made is heard after it has crossed the ring, so a control is heard
+late by what stands there. `generator_open` takes the ring's length as its last
+argument, `ring_frames` (#4301); 0, the default, is a tenth of a second and at
+least 4096 frames. Measured on Windows at 44,100 Hz with the device's usual
+10 ms period, nothing else heard, 6 seconds each:
+
+| `ring_frames` | frames standing | mean | silent frames |
+| --- | --- | --- | --- |
+| 0 (4410) | 2490 to 4410 | 78 ms | 0 |
+| 2048 | 1088 to 2048 | 35 ms | 0 |
+| 1024 | 544 to 1024 | 23 ms | 0 |
+
+The device's own buffer comes on top. The least is two passes of the device:
+1024 frames at 10 ms, more where its period is longer. A shorter ring asked for
+is made that long, and `stream_capacity` reads the length given. The shorter it
+is, the sooner it runs dry when the machine holds the worker up
+(`stream_underruns` counts it), and a pitch above 1.0 plays it sooner still:
+2048 is a good first choice for a game.
 
 ## One source heard twice: twins
 
@@ -270,6 +296,10 @@ _ = audio.open()
 - **A source at the engine's rate and a pitch of 1** passes unchanged
   either way. The sinc plays it on time; the linear resampler one frame
   late.
+- **A pitch is played to the nearest millionth**, times the source's rate
+  over the engine's, by both. Before #4266 it was the thousandth below: at
+  a pitch of 0.1 a glide moved in steps of 1 %, and a 44.1 kHz source in a
+  48 kHz mix played 0.08 % flat once its pitch had been set.
 - **Cost.** The sinc reads 32 source frames for each frame it makes at a
   pitch of 1 or below, and more as the pitch rises (64 at 2, up to 256 at
   8; above 8 it keeps the cutoff of 8). A source at the engine's rate and a
@@ -335,6 +365,35 @@ _ = audio.group_filter(world, 0, audio.FILTER_LOW_PASS, 600.0, 0.7071, 0.0)
 _ = audio.group_filter(world, 0, audio.FILTER_OFF, 0.0, 0.0, 0.0)
 ```
 
+`tap_diffusion(src, index, amount)` spreads a tap's copy in time, from 0
+(the exact copy, the default) to 1 (#4263). A tap is its source again, so
+one that is about as strong and a few milliseconds late makes a comb with
+it, even hollows that sweep as either moves, heard as a flanger. A real
+wall scatters part of what it sends back.
+
+```aether,fragment
+_ = audio.tap(src, 0, 1.5, 0.97, -0.3)   // the road, half a metre below
+_ = audio.tap_diffusion(src, 0, 0.5)
+```
+
+The copy goes through four short all-passes (Schroeder's, 0.7 to 3.1 ms at
+an amount of 1) before the tap's filter, so it stays as strong at every
+frequency: within 0.001 dB, by test. It starts at the tap's delay, and its
+middle comes about 7 ms times `amount` later. The comb of a source and its
+tap at 0.97 of it, as the ripple of the level from 1 to 8 kHz over 250 Hz
+bands, in dB rms:
+
+| the tap's delay | exact | 0.5 | 1 |
+| --- | --- | --- | --- |
+| 0.5 ms | 5.0 | 1.1 | 0.6 |
+| 1.5 ms | 3.0 | 0.5 | 0.5 |
+| 2.5 ms | 1.5 | 0.5 | 0.4 |
+
+Each tap of each source spreads in a way of its own, so reflections do not
+comb each other; a twin's taps spread as those of the source it was made
+from. Move the amount a little at a time while it is heard: from 0 to 1 in
+one call bends the copy for 50 ms, and a steady tone swells by up to 6 dB.
+
 - **Every setting glides** to its new value over 50 ms on the mixer's
   side, so a source moved every frame changes smoothly. A tap's delay moved
   each frame moves at a steady speed, which is the Doppler shift of a
@@ -360,7 +419,7 @@ _ = audio.group_filter(world, 0, audio.FILTER_OFF, 0.0, 0.0, 0.0)
   turned off again: it runs the same code.
 - **Memory.** The first tap gives the source a 2 s delay line at the
   engine's rate, 384 KB at 48 kHz, freed by `unload`. Filters alone take
-  3.4 KB.
+  4.6 KB. The first amount of diffusion above 0 adds 9 KB.
 - **Threads.** A setting reaches the mixer through a triple buffer: the
   call never waits on the mix, and the mix never waits on a call.
 
@@ -371,12 +430,15 @@ three):
 | Source | ns per frame |
 | --- | --- |
 | plain | 4.1 |
+| plain, its pan gliding | 6.0 |
 | two filter stages | 9.0 |
 | two filter stages and four filtered taps | 39 |
+| each tap that diffuses, beside that | 6 |
 
 `std/audio/test_audio_fx.ae` holds all of this to numbers: the RBJ
 magnitudes at four frequencies, a group's, the exact and fractional delays,
-the glides, the tail and off being exact.
+the glides, the tail and off being exact. `std/audio/test_audio_diffusion.ae`
+does the same for the diffusion.
 
 ## Recording, and lining it up with what played
 
@@ -405,14 +467,14 @@ loopback part (playing and recording the same thing) runs with
 
 `open`, `open_headless`, `close`, `is_null_backend`, `is_headless`,
 `load_wav`, `load_pcm`, `unload`, `play`, `pause`, `stop`, `is_playing`,
-`volume`, `get_volume`, `pan`, `get_pan`, `pitch`, `get_pitch`, `looping`,
+`volume`, `get_volume`, `pan`, `pan_ms`, `get_pan`, `pitch`, `get_pitch`, `looping`,
 `is_looping`, `fade_ms`, `played_frames`, `seek_ms`, `position_ms`,
 `duration_ms`, `channels`, `sample_rate`, `group_new`, `group_free`,
 `group_volume`, `group_get_volume`, `group_filter`, `set_group`, `twin`, `stream_open`,
 `stream_push`, `stream_queued`, `stream_capacity`, `stream_underruns`,
 `generator_open`, `is_generator`, `render`, `rendered_peak`,
 `rendered_sample`, `set_limiter`, `limiter_off`, `limiter_latency_frames`,
-`set_resampler`, `resampler`, `filter`, `tap`, `tap_filter`, `is_sounding`,
+`set_resampler`, `resampler`, `filter`, `tap`, `tap_filter`, `tap_diffusion`, `is_sounding`,
 `stream_heard_at`, `capture_devices`, `capture_open`, `capture_close`,
 `capture_channels`, `capture_available`, `capture_read`, `capture_taken_at`,
 `capture_overruns`, `set_period`, `period`, `last_error`, and the `FORMAT_*`, `RESAMPLER_*` and `FILTER_*` constants.

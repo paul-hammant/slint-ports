@@ -35,7 +35,7 @@ exports(
     FORMAT_U8, FORMAT_S16, FORMAT_S24, FORMAT_S32, FORMAT_F32,
     play, pause, stop, is_playing,
     volume, get_volume,
-    pan, get_pan, pitch, get_pitch, looping, is_looping, fade_ms,
+    pan, pan_ms, get_pan, pitch, get_pitch, looping, is_looping, fade_ms,
     seek_ms, position_ms, duration_ms,
     channels, sample_rate, played_frames,
     group_new, group_free, group_volume, group_get_volume, set_group,
@@ -49,7 +49,7 @@ exports(
     RESAMPLER_LINEAR, RESAMPLER_SINC, set_resampler, resampler, set_period, period,
     FILTER_OFF, FILTER_LOW_PASS, FILTER_HIGH_SHELF, FILTER_HIGH_PASS,
     group_filter, twin,
-    filter, tap, tap_filter, is_sounding,
+    filter, tap, tap_filter, tap_diffusion, is_sounding,
     unload
 )
 
@@ -73,6 +73,7 @@ extern aether_audio_seek_ns(sound: ptr, ns: long) -> int
 extern aether_audio_channels(sound: ptr) -> int
 extern aether_audio_sample_rate(sound: ptr) -> int
 extern aether_audio_set_pan(sound: ptr, pan: float) -> int
+extern aether_audio_pan_ms(sound: ptr, pan: float, ms: long) -> int
 extern aether_audio_get_pan(sound: ptr) -> float
 extern aether_audio_set_pitch(sound: ptr, ratio: float) -> int
 extern aether_audio_get_pitch(sound: ptr) -> float
@@ -101,7 +102,7 @@ extern aether_audio_capture_taken_at(capture: ptr, ns: long) -> long
 extern aether_audio_capture_overruns(capture: ptr) -> long
 // `fill` lowers to the compiler's closure value ({fn, env}); the generator
 // holds its reference until it is unloaded, as std.worker's jobs hold theirs.
-extern aether_audio_generator_open(sample_rate: int, channels: int, fill: @retain fn, `state`: ptr) -> ptr
+extern aether_audio_generator_open(sample_rate: int, channels: int, fill: @retain fn, `state`: ptr, ring_frames: int) -> ptr
 extern aether_audio_is_generator(sound: ptr) -> int
 extern aether_audio_open_headless(sample_rate: int, channels: int) -> int
 extern aether_audio_is_headless() -> int
@@ -118,6 +119,7 @@ extern aether_audio_period() -> int
 extern aether_audio_filter(sound: ptr, stage: int, kind: int, hz: float, q: float, gain_db: float) -> int
 extern aether_audio_tap(sound: ptr, index: int, delay_ms: float, gain: float, pan: float) -> int
 extern aether_audio_tap_filter(sound: ptr, index: int, kind: int, hz: float, q: float, gain_db: float) -> int
+extern aether_audio_tap_diffusion(sound: ptr, index: int, amount: float) -> int
 extern aether_audio_is_sounding(sound: ptr) -> int
 extern aether_audio_group_filter(group: ptr, stage: int, kind: int, hz: float, q: float, gain_db: float) -> int
 extern aether_audio_twin(sound: ptr) -> ptr
@@ -419,9 +421,8 @@ capture_overruns(c: ptr) -> long { return aether_audio_capture_overruns(c) }
 //
 // `fill` never runs on the mixer's thread, which must not wait or allocate
 // (docs/cross-references/audio.md §6). On a device engine it runs on a
-// worker the runtime owns, woken by the mix when the generator's ring (a
-// tenth of a second, at least 4096 frames) is half empty; the frames cross
-// on that ring. On a headless engine `render` calls it on its own thread
+// worker the runtime owns, woken by the mix when the generator's ring is half
+// empty; the frames cross on that ring. On a headless engine `render` calls it on its own thread
 // before each part of the mix, so a test holds it to numbers. So `fill` must
 // not touch the program's state without its own guard: hand it parameters
 // (revs, load) through atomics or a ring of your own.
@@ -431,9 +432,22 @@ capture_overruns(c: ptr) -> long { return aether_audio_capture_overruns(c) }
 // `stream_underruns` read its ring, and an empty ring plays silence and
 // counts underruns. `fill` may call std.audio; it must not unload its own
 // generator or call `render`, which wait for it. After `close` it is never
-// called again. Returns (src, "") on success, (null, reason) on failure.
-generator_open(sample_rate: int, channels: int, fill: @keep fn, `state`: ptr) -> ptr! {
-    s = aether_audio_generator_open(sample_rate, channels, fill, `state`)
+// called again.
+//
+// `ring_frames` (#4301) is the ring's length: 0, the default, gives a tenth of
+// a second, at least 4096 frames. What `fill` made stands in the ring before
+// it is heard, about half of it to all of it, so a sound that answers a control (a
+// throttle, a key) wants a short one: 2048 frames at 44,100 Hz are heard 23 to
+// 46 ms after they are made, where the default's 4410 are heard after 50 to
+// 100. A short ring gives the worker less time: it goes silent, and counts
+// underruns, when the machine holds the worker up for longer than is left in
+// it. The least is two passes of the device, each a period (`set_period`,
+// usually 10 ms) in whole blocks of 512 frames, 1024 frames at 10 ms; a
+// shorter one asked for is made that long, and `stream_capacity` reads the
+// length given. A ring under four such passes is refilled sooner than
+// at half. A pitch above 1.0 plays the ring that much sooner. Returns (src, "") on success, (null, reason) on failure.
+generator_open(sample_rate: int, channels: int, fill: @keep fn, `state`: ptr, ring_frames: int = 0) -> ptr! {
+    s = aether_audio_generator_open(sample_rate, channels, fill, `state`, ring_frames)
     if s == null {
         e = aether_audio_last_error()
         if e == null { return null, "audio: generator_open failed" }
@@ -527,16 +541,39 @@ get_volume(src: ptr) -> float {
 // source passes through unchanged at 0 and folds its far channel into the
 // near one as it moves. The engine computes `p` from the listener's frame
 // each tick and calls this. Returns true on success.
+//
+// It is set in one sample, at the next mixed block. A source that sounds
+// while it moves is heard to step: give the move a length with `pan_ms`.
 pan(src: ptr, p: float) -> bool {
     return aether_audio_set_pan(src, p) == 1
 }
 
-// The pan last applied, in [-1.0, 1.0].
+// Glide the pan from where it is to `p` (clamped, as `pan`) over `ms`
+// milliseconds, starting at the next mixed block (#4288). Each sample turns
+// the angle a little, so the source keeps its loudness all along and does
+// not tick, on either side of the middle and across it. A program that says
+// where a source is once a frame gives the frame's length.
+//
+// A glide asked during another starts from where that one is. To say where
+// it starts, call `pan` first, whether or not the source has sounded yet:
+//
+//   _ = audio.pan(src, -1.0)          // from the left
+//   _ = audio.pan_ms(src, 1.0, 200)   // to the right in 200 ms
+//
+// 0 ms is `pan`. A negative `ms`, or a `p` that is not a number, is refused
+// (false, see `last_error`).
+pan_ms(src: ptr, p: float, ms: long) -> bool {
+    return aether_audio_pan_ms(src, p, ms) == 1
+}
+
+// The pan last set, in [-1.0, 1.0]: during a glide, the one it goes to.
 get_pan(src: ptr) -> float { return aether_audio_get_pan(src) }
 
 // Set the playback-rate ratio: 2.0 plays an octave up in half the time,
 // 0.5 an octave down in twice. Doppler, an engine note, variation between
-// repeats of a clip. A ratio <= 0 is refused (false, see `last_error`).
+// repeats of a clip. It is played to the nearest millionth, so a slow
+// glide has no steps in it. A ratio <= 0 is refused (false, see
+// `last_error`).
 pitch(src: ptr, ratio: float) -> bool {
     return aether_audio_set_pitch(src, ratio) == 1
 }
@@ -621,6 +658,18 @@ tap(src: ptr, index: int, delay_ms: float, gain: float, pan: float) -> bool {
 // absorption of the face a reflection comes off).
 tap_filter(src: ptr, index: int, kind: int, hz: float, q: float, gain_db: float) -> bool {
     return aether_audio_tap_filter(src, index, kind, hz, q, gain_db) == 1
+}
+
+// Spread the copy tap 0 to 3 plays, from 0 (the exact copy, the default) to
+// 1. An exact copy a few milliseconds behind its source, and about as
+// strong, makes a comb with it that sweeps as either moves, heard as a
+// flanger; a real wall scatters part of what it sends back. The copy goes
+// through four short all-passes before the tap's filter, so it stays as
+// strong at every frequency. It still starts at the tap's delay, and its
+// middle comes about 7 ms times `amount` later. Each tap spreads in a way
+// of its own; a twin's taps, as those of the source it was made from.
+tap_diffusion(src: ptr, index: int, amount: float) -> bool {
+    return aether_audio_tap_diffusion(src, index, amount) == 1
 }
 
 // True while the source plays, or after it stops while its taps drain.
