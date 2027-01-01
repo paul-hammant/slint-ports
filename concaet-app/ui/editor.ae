@@ -81,6 +81,8 @@ import std.path
 import std.math
 import std.string
 
+// An effect, the folder it is in, and whether it is the project's that is open and nobody's here.
+struct Home { id: string  dir: string  lent: bool }
 struct Found { media: Media  error: string }
 
 struct Host {
@@ -98,6 +100,8 @@ struct Host {
     luts: fn             // || -> string[], the files of the looks brought in
     keep_lut: fn         // |path| -> string, where it is kept, or "" when it cannot be
     packs: fn            // || -> string[], the folders of the effects brought in
+    carried: fn          // |project| -> string[], the folders of effects and the LUTs that are kept with it
+    carry: fn            // |project, ids: string[], from: string[]| { }, those and no others kept with it; from "" for one that is nowhere else
     keep_pack: fn        // |file, id| -> string, the folder that one is kept in, "" when it cannot be
     shake: fn            // |path| -> string, what was measured of a file's, "" for nothing
     keep_shake: fn       // |path, text| { }
@@ -215,6 +219,9 @@ struct Editor {
     meters: bool         // shown
     levels_at: long      // milliseconds, when they were last looked at
     treater: *Treater    // the clips that have effects on their sound
+    lent_for: string     // the project whose own effects are here
+    unread: string[]     // and those of them that this could not read, which are kept for who can
+    homes: Home[]        // of the effects that are not the app's own
     ear: *Ear            // and of the beats of those that they are asked for
     steadier: *Steadier  // what is known of the shake of the files that are held steady
     following: *Following    // a mask that is being made to go with something
@@ -244,6 +251,7 @@ new_editor(p: @keep *Project, host: @keep Host, fonts: @keep Fonts, out: @keep O
     ed.meters = put_away != "hidden"
     ed.minder = |_v: Verb| { return false }
     ed.path = ""
+    ed.lent_for = ""
     ed.notice = ""
     ed.export_path = ""
     ed.export_said = ""
@@ -924,27 +932,83 @@ _effect_at(ed: *Editor, file: string) -> (*Pack, string) {
     if text == "" { return null, "it cannot be read" }
     from = path.dirname(file)
     p, why = packs.read(text, |name: string| { string s = call(load, "${from}/${name}")  return s })
-    if why != "" { return p, why }
-    if string.starts_with(p.id, packs.MAKERS_OWN) == 1 { return p, "its id, ${p.id}, may not start with `${packs.MAKERS_OWN}`" }
-    return p, ""
+    return p, why
 }
+// And one of a person's own, which may not be called as the app's are.
+_own_effect_at(ed: *Editor, file: string) -> (*Pack, string) {
+    p, why = _effect_at(ed, file)
+    if why == "" && string.starts_with(p.id, packs.MAKERS_OWN) == 1 { return p, "its id, ${p.id}, may not start with `${packs.MAKERS_OWN}`" }
+    return p, why
+}
+
+_join(ed: *Editor, p: *Pack, dir: string, lent: bool) {
+    looks.add_pack(ed.looks, p)
+    effects.join(p.id, p.name, p.sort, p.shelf, p.note, p.settings)
+    ed.homes.push(Home { id: p.id, dir: dir, lent: lent })
+}
+
+// What the project that is open has brought with it, and is not here: one that cannot be read is
+// as one that is missing.
+_borrow(ed: *Editor) {
+    looks.take_back(ed.looks)
+    string[] none_ = []
+    ed.unread = none_
+    ed.lent_for = ed.path
+    if ed.path == "" { return }
+    f = ed.host.carried
+    string[] files = call(f, ed.path)
+    for file in files {
+        if string.ends_with(file, ".cube") == 1 { looks.lend(ed.looks, file)  continue }
+        p, why = _effect_at(ed, "${file}/effect.toml")
+        if why != "" { ed.unread.push(path.basename(file))  continue }
+        if effects.find(p.id) >= 0 && !effects.is_lut(p.id) { continue }
+        if looks.pack_of(ed.looks, p.id) != null { continue }
+        _join(ed, p, file, true)
+    }
+}
+
+// Whatever it uses that does not come with the app is kept beside a project that is saved, so that
+// it opens with all of it anywhere.
+_carry(ed: *Editor) {
+    string[] ids = []
+    string[] from = []
+    add = |id: string| {
+        if string.starts_with(id, packs.MAKERS_OWN) == 1 && _home_of(ed, id) == "" && effects.find(id) >= 0 { return }
+        if id == "" { return }
+        for k in ids { if k == id { return } }
+        at = _home_of(ed, id)
+        if at == "" { at = looks.file_of(ed.looks, id) }
+        ids.push(id)
+        from.push(at)
+    }
+    for tl in ed.doc.project.timelines { for l in tl.lanes { for c in l.clips {
+        for e in c.effects { call(add, e.package) }
+        if c.cut_len > 0 { call(add, c.cut.package) }
+    } } }
+    for id in ed.unread { call(add, id) }
+    f = ed.host.carry
+    call(f, ed.path, ids, from)
+}
+_home_of(ed: *Editor, id: string) -> string { for h in ed.homes { if h.id == id { return h.dir } } return "" }
 
 // All those kept, again: whoever is making one changes its files and looks at it.
 read_effects(ed: *Editor, aloud: bool) {
     if is_exporting(ed) { return }
     looks.drop_packs(ed.looks)
     effects.forget()
+    Home[] none_ = []
+    ed.homes = none_
     f = ed.host.packs
     string[] folders = call(f)
     first = ""
     wrong = 0
     for dir in folders {
-        p, why = _effect_at(ed, "${dir}/effect.toml")
+        p, why = _own_effect_at(ed, "${dir}/effect.toml")
         if why == "" && effects.find(p.id) >= 0 && !effects.is_lut(p.id) { why = "there is a ${p.id} already" }
         if why != "" { if first == "" { first = "${path.basename(dir)}: ${why}" }  wrong = wrong + 1  continue }
-        looks.add_pack(ed.looks, p)
-        effects.join(p.id, p.name, p.sort, p.shelf, p.note, p.settings)
+        _join(ed, p, dir, false)
     }
+    _borrow(ed)
     ed.shown_mark = -1
     if wrong == 1 { say(ed, "An effect of yours did not load. ${first}")  return }
     if wrong > 1 { say(ed, "${wrong} effects of yours did not load. The first, ${first}")  return }
@@ -955,7 +1019,7 @@ import_effect(ed: *Editor) {
     choose = ed.host.choose_file
     string file = call(choose, "Import an effect: its effect.toml")
     if file == "" { return }
-    p, why = _effect_at(ed, file)
+    p, why = _own_effect_at(ed, file)
     if why != "" { say(ed, "${path.basename(file)}: ${why}")  return }
     keep = ed.host.keep_pack
     string kept = call(keep, file, p.id)
@@ -1220,6 +1284,7 @@ adopt(ed: *Editor, p: @keep *Project, file: string) {
     minded(ed, Verb.Leave)
     ed.doc = document.new_document(p)
     ed.path = file
+    if ed.lent_for != file { read_effects(ed, false) }
     ed.notice = ""
     ed.started = true
     ed.shown_mark = -1
@@ -1260,8 +1325,12 @@ open_named(ed: *Editor, file: string) {
     f = ed.host.load
     string text = call(f, file)
     if text == "" { say(ed, "${path.basename(file)} could not be read")  return }
+    // Its own effects first: one that nobody here knows would be left out of it.
+    was = ed.path
+    ed.path = file
+    read_effects(ed, false)
     p, why = project_file.from_text(text)
-    if why != "" { say(ed, "${path.basename(file)}: ${why}")  return }
+    if why != "" { ed.path = was  read_effects(ed, false)  say(ed, "${path.basename(file)}: ${why}")  return }
     adopt(ed, p, file)
     _remember(ed, file)
     lost = project_file.left_out(text)
@@ -1289,6 +1358,7 @@ _save_to(ed: *Editor, file: string) {
     if why != "" { say(ed, "It was not saved: ${why}")  return }
     ed.path = file
     document.mark_saved(ed.doc)
+    _carry(ed)
     _remember(ed, file)
     changed(ed)
 }

@@ -68,6 +68,11 @@ Back to [the README](README.md).
   turns it off, as `CONCAET_GPU=off` does. Titles and shapes are drawn, films read and the
   window itself painted by the processor. Only Linux, and nobody has tried a real card yet:
   `./card-speed.sh` says what yours does.
+- A project that is saved has a copy of every effect and LUT it uses that does not come with the
+  app, in a folder beside it, `Film effects` for `Film.concat`, so that it opens with them on
+  another computer. They are there while it is open, and stand in for none that is here already:
+  the original also takes a later version from a project, and this does not. What it keeps in
+  `effects` in a project's own folder is read, and left alone.
 - LUTs from `.cube` files, read as the original reads them, those for ACEScct in log. A copy is
   kept for every project, in `~/.config/concaet/luts`; a project names the look it uses
   and says when that is not here.
@@ -86,7 +91,7 @@ Back to [the README](README.md).
 
 ## Not ported
 
-Cutting people out by a model; effects a project carries with it, and those from the original's Hub; captions, speech, voices, transcripts and every
+Cutting people out by a model; effects from the original's Hub; captions, speech, voices, transcripts and every
 AI feature; stickers and templates; pauses found in what is said;
 HDR; movable panels, themes, languages and accounts.
 

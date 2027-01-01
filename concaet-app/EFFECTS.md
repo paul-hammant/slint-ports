@@ -29,4 +29,5 @@ own, by `[[wgsl.pass]]`: [`concat.halation`](assets/effects/concat.halation) doe
   the processor, in a preview half the size of the film on four cores, nearly all take 5 to 50 ms a
   frame, and a long blur up to 250, which plays with frames dropped. It exports as it should.
 - A title's reveal and `[[replaces]]` are not read, and a choice's values are 0, 1, 2 and on.
-- A project names the effects it uses and does not carry them: import them wherever it is opened.
+- A project that is saved keeps a copy of the effects it uses in a folder beside it, and has them from
+  there on a computer that has not got them. Send the two together.

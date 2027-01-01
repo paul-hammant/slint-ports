@@ -5,7 +5,7 @@
 // host.ae: the world outside the window: files, FFmpeg's decoders, the
 // platform's dialogs and its clock. The only place this app touches any of them.
 
-exports ( desktop, assets, brought_over )
+exports ( desktop, assets, brought_over, carried, carry )
 
 import core.cube
 import core.model (Media, Project)
@@ -74,6 +74,8 @@ desktop() -> Host {
         keep_lut: |file: string| { return _keep_lut(kept, file) },
         packs: || { return _packs(own) },
         keep_pack: |file: string, id: string| { return _keep_pack(own, file, id) },
+        carried: |project: string| { return carried(project) },
+        carry: |project: string, ids: string[], from: string[]| { carry(project, ids, from) },
         shake: |file: string| { t, _e = fs.read("${_shake_at(file)}/motion")  return t },
         keep_shake: |file: string, text: string| { _keep_shake(file, text) },
         beats: |file: string, s: Sound, done: @keep fn| { _beats(ears, file, s, done) },
@@ -234,12 +236,45 @@ _keep_pack(dir: string, file: string, id: string) -> string {
     if from == to { return to }
     if fs.mkdir_p(to) != "" { return "" }
     for name in _inside(from) {
-        if name != "effect.toml" && string.ends_with(name, ".wgsl") == 0 && string.ends_with(name, ".cube") == 0 { continue }
+        if !_is_part(name) { continue }
         text, err = fs.read("${from}/${name}")
         if err != "" || fs.write_atomic("${to}/${name}", string.bytes(text)) != "" { return "" }
     }
     return to
 }
+
+// A project's copies of the effects and the LUTs that it uses, which are in a folder beside it that
+// is named for it, as its voiceovers are. The original has a folder to a project, and in that
+// `effects`: what is there is read as well, and left as it is.
+_carried_at(project: string) -> string { return "${string.substring(project, 0, string.length(project) - 7)} effects" }
+carried(project: string) -> string[] {
+    string[] out = []
+    for dir in [_carried_at(project), "${fs.path_dirname(project)}/effects"] {
+        for p in _packs(dir) { out.push(p) }
+        for l in _luts(dir) { out.push(l) }
+    }
+    return out
+}
+// A copy of each, and of no others: one that is from nowhere, "", is somebody else's, and the only
+// one there is.
+carry(project: string, ids: string[], from: string[]) {
+    dir = _carried_at(project)
+    for (i = 0; i < ids.len; i++) {
+        if from[i] == "" { continue }
+        if string.ends_with(from[i], ".cube") == 1 { if fs.path_dirname(from[i]) != dir { _lut = _keep_lut(dir, from[i]) }  continue }
+        _kept = _keep_pack(dir, "${from[i]}/effect.toml", ids[i])
+    }
+    uses = |id: string| { for k in ids { if k == id { return true } } return false }
+    for l in _luts(dir) { if !(call(uses, cube.id_of(l)) as bool) { fs.delete(l) } }
+    for p in _packs(dir) {
+        if call(uses, fs.path_basename(p)) as bool { continue }
+        // Only what would have been copied there.
+        for name in _inside(p) { if _is_part(name) { fs.delete("${p}/${name}") } }
+        fs.delete_dir(p)
+    }
+    fs.delete_dir(dir)               // which it is not, unless it is empty
+}
+_is_part(name: string) -> bool { return name == "effect.toml" || string.ends_with(name, ".wgsl") == 1 || string.ends_with(name, ".cube") == 1 }
 
 // A copy in that folder, instead of any that a project would call the same.
 _keep_lut(dir: string, file: string) -> string {

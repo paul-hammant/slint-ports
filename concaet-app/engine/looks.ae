@@ -7,7 +7,7 @@
 // first are kept as the original wrote them, in assets/effects, and each is read when it is
 // first wanted, as a table is: a large one is megabytes of text.
 
-exports ( Library, new_library, add, count, package_at, name_at, times_at, find, name_of, add_pack, drop_packs, pack_of, any_pack, round_of, change, asked, cross )
+exports ( Library, new_library, add, count, package_at, name_at, times_at, find, name_of, add_pack, drop_packs, pack_of, any_pack, round_of, lend, take_back, any_lent, file_of, change, asked, cross )
 
 import core.cube
 import core.cube (Table)
@@ -23,7 +23,7 @@ import std.math
 import std.string
 
 // `times` is how often one of that name has been brought in, for what was drawn of the last.
-struct Lut { package: string  name: string  file: string  table: *Table  tried: bool  times: int }
+struct Lut { package: string  name: string  file: string  table: *Table  tried: bool  times: int  lent: bool }
 // `p` is null for one that could not be read.
 struct Kept { package: string  p: *Pack }
 // `packs` are the effects a person brought in, in folders, and `round` how often they were
@@ -44,9 +44,25 @@ add(l: *Library, file: string, table: @keep *Table) {
     times = 1
     Lut[] out = []
     for k in l.luts { if k.package == package { times = k.times + 1  if k.table != null { heap.free(k.table) } } else { out.push(k) } }
-    out.push(Lut { package: package, name: cube.name_of(file), file: file, table: table, tried: table != null, times: times })
+    out.push(Lut { package: package, name: cube.name_of(file), file: file, table: table, tried: table != null, times: times, lent: false })
     l.luts = out
 }
+// One that a project has brought with it, for as long as that is open: a person's own of that name
+// is never stood in for.
+lend(l: *Library, file: string) {
+    if find(l, cube.id_of(file)) >= 0 { return }
+    add(l, file, null)
+    l.luts[l.luts.len - 1].lent = true
+}
+take_back(l: *Library) {
+    Lut[] out = []
+    for k in l.luts { if k.lent { if k.table != null { heap.free(k.table) } } else { out.push(k) } }
+    l.luts = out
+    l.round = l.round + 1
+}
+any_lent(l: *Library) -> bool { for k in l.luts { if k.lent { return true } } return false }
+// Where it is kept; "" for one that is not here.
+file_of(l: *Library, package: string) -> string { i = find(l, package)  if i < 0 { return "" } return l.luts[i].file }
 
 add_pack(l: *Library, p: @keep *Pack) { l.packs.push(Kept { package: p.id, p: p }) }
 drop_packs(l: *Library) {

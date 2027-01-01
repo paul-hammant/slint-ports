@@ -54,7 +54,7 @@ import ui.title_bar (title_bar)
 const S: long = 705600000
 
 // What the mock was asked for, a word each; and what it is to answer.
-struct World { asked: string  file: string  save_to: string  text: string  refuse: string  bad: string  recent: string[]  clock: long  played: int  held: int  frames: int  pack: string  shaken: string  tell: fn     // The microphone and its tapes
+struct World { asked: string  file: string  save_to: string  text: string  refuse: string  bad: string  recent: string[]  clock: long  played: int  held: int  frames: int  pack: string  shaken: string  lent: string[]  tell: fn     // The microphone and its tapes
     mic_waiting: int
     mic_given: long
     mic_open: int
@@ -125,6 +125,12 @@ mock(w: @keep *World) -> Host {
         luts: || { string[] files = []  files.push("/kept/Old Film.cube")  return files },
         keep_lut: |file: string| { w.asked = "${w.asked}keep:${file} "  if w.refuse != "" { return "" } return "/kept/${file}" },
         packs: || { string[] out = []  if w.pack != "" { out.push(w.pack) }  return out },
+        carried: |project: string| { w.asked = "${w.asked}carried:${project} "  return w.lent },
+        carry: |project: string, ids: string[], from: string[]| {
+            w.asked = "${w.asked}carry:${project}"
+            for (i = 0; i < ids.len; i++) { w.asked = "${w.asked}|${ids[i]}<${from[i]}" }
+            w.asked = "${w.asked} "
+        },
         keep_pack: |file: string, id: string| { w.asked = "${w.asked}keep:${file} as ${id} "  if w.refuse != "" { return "" } w.pack = "examples/sweep"  return w.pack },
         apart: |work: @keep fn, done: @keep fn| { ptr v = call(work)  call(done, v)  return true },
         treat: |chain: string, s: Sound| {
@@ -1457,13 +1463,13 @@ main() {
             bar = bar_of(ed)
             spec.assert_true(shows(bar, "Untitled project"), "no name yet")
             editor.save_project(ed)
-            spec.assert_contains(w.asked, "save-as:Untitled project.concat save:/films/Dawn.concat remember:/films/Dawn.concat", "asked, saved, remembered")
+            spec.assert_contains(w.asked, "save-as:Untitled project.concat save:/films/Dawn.concat carry:/films/Dawn.concat remember:/films/Dawn.concat", "asked, saved, remembered")
             spec.assert_true(shows(bar, "Dawn") && shows(bar, "saved"), "its name")
             editor.add_shape(ed, ShapeKind.Star)
             spec.assert_true(shows(bar, "edited"), "edited")
             w.asked = ""
             editor.save_project(ed)
-            spec.assert_str_eq(w.asked, "save:/films/Dawn.concat remember:/films/Dawn.concat ", "not asked again")
+            spec.assert_str_eq(w.asked, "save:/films/Dawn.concat carry:/films/Dawn.concat remember:/films/Dawn.concat ", "not asked again")
             spec.assert_false(editor.is_dirty(ed), "clean")
         }
         spec.it("says so when it was not saved, and stays unsaved") callback {
@@ -1667,6 +1673,53 @@ main() {
             spec.assert_eq(edits.treated_by(editor.project(ed), ed.selected, "concat.denoise"), 0, "neither")
             editor.undo(ed)
             spec.assert_eq(edits.treated_by(editor.project(ed), ed.selected, "concat.denoise"), 2, "in one step")
+        }
+    }
+    spec.describe(fw, "a project with effects of its own") {
+        spec.it("has them while it is open, and keeps a copy of all that it uses") callback {
+            w = world()
+            ed = with_clip(w)
+            id = clips(ed, 0)[0].id
+            w.save_to = "/a/Film.concat"
+            editor.add_effect(ed, id, "concat.exposure")
+            editor.save_project(ed)
+            spec.assert_contains(w.asked, "carry:/a/Film.concat ", "nothing of what comes with the app")
+            p = model.copy_project(editor.project(ed))
+            edits.add_effect(p, id, "concat.exposure")
+            Param[] bare = []
+            for (i = 0; i < 2; i++) { p.timelines[0].lanes[0].clips[0].effects[i].params = bare[..] }
+            p.timelines[0].lanes[0].clips[0].effects[0].package = "example.sweep"
+            p.timelines[0].lanes[0].clips[0].effects[1].package = "user.old-look"
+            w.text = project_file.to_text(p)
+            w.lent.push("examples/sweep")
+            w.lent.push("/b/Film effects/Old Look.cube")
+            w.asked = ""
+            editor.open_named(ed, "/b/Film.concat")
+            spec.assert_contains(w.asked, "carried:/b/Film.concat ", "")
+            spec.assert_str_eq(ed.notice, "", "nothing is missing")
+            spec.assert_str_eq(editor.effect_name(ed, "example.sweep"), "Sweep", "the effect")
+            w.asked = ""
+            editor.save_project(ed)
+            spec.assert_contains(w.asked, "carry:/b/Film.concat|example.sweep<examples/sweep|user.old-look<", "and both are kept")
+            w.text = project_file.to_text(model.new_project(64, 36, 30, 1))
+            string[] none_ = []
+            w.lent = none_
+            editor.open_named(ed, "/c/Other.concat")
+            spec.assert_str_eq(editor.effect_name(ed, "example.sweep"), "example.sweep", "not in another")
+        }
+        spec.it("does not stand in for one that is here, and keeps the only one there is of one that is not") callback {
+            w = world()
+            w.pack = "examples/sweep"
+            ed = with_clip(w)
+            id = clips(ed, 0)[0].id
+            editor.add_effect(ed, id, "example.sweep")
+            w.lent.push("/b/Film effects/example.sweep")
+            w.lent.push("/b/Film effects/some.body")
+            w.text = project_file.to_text(editor.project(ed))
+            editor.open_named(ed, "/b/Film.concat")
+            w.asked = ""
+            editor.save_project(ed)
+            spec.assert_contains(w.asked, "|example.sweep<examples/sweep|some.body< ", "")
         }
     }
     spec.describe(fw, "a film with several sounds") {

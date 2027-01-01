@@ -16,6 +16,7 @@ import soundkit.wav
 import soundkit.wav (Sound)
 import std.fs
 import std.math
+import std.list
 import std.os
 import std.spec
 import ui.host
@@ -47,6 +48,8 @@ heard(p: *Project, from: long) -> float {
 
 change(p: *Project, id: int, f: fn) { int[] ids = []  ids.push(id)  edits.change_clips(p, ids, f) }
 fonts() -> Fonts { return Fonts { regular: null, bold: null, italic: null } }
+
+_words(ws: string[]) -> ptr { l = list.new()  for w in ws { list.add(l, w) }  return l }
 
 main() {
     fw = spec.init()
@@ -164,6 +167,43 @@ main() {
                 media.close_all(lib)
                 fs.delete(file)
             }
+        }
+    }
+    spec.describe(fw, "the effects kept with a project") {
+        spec.it("are copies of those it uses, and no others, and never of what is not an effect's") callback {
+            dir = "${os.temp_dir()}/concaet-carry-${os.now_monotonic_ns()}"
+            fs.mkdir_p("${dir}/mine")
+            cube_ = "TITLE \"Flat\"\nLUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n"
+            fs.write("${dir}/mine/Flat Look.cube", cube_)
+            project = "${dir}/Film.concat"
+            spec.assert_eq(host.carried(project).len, 0, "none yet")
+            host.carry(project, ["example.sweep", "user.flat-look"][..], ["examples/sweep", "${dir}/mine/Flat Look.cube"][..])
+            kept = host.carried(project)
+            spec.assert_true(kept.len == 2 && fs.file_exists("${dir}/Film effects/example.sweep/effect.wgsl") == 1, "both, with the shader")
+            // Somebody else's, which is nowhere else; one that is used no more; and a stranger.
+            fs.mkdir_p("${dir}/Film effects/some.body")
+            fs.write("${dir}/Film effects/some.body/effect.toml", "x")
+            fs.write("${dir}/Film effects/example.sweep/notes.txt", "mine")
+            host.carry(project, ["some.body"][..], [""][..])
+            spec.assert_true(fs.file_exists("${dir}/Film effects/some.body/effect.toml") == 1, "the only one there is")
+            spec.assert_true(fs.file_exists("${dir}/Film effects/example.sweep/effect.toml") == 0 && fs.file_exists("${dir}/Film effects/example.sweep/notes.txt") == 1, "gone, but for what was not put there")
+            spec.assert_true(fs.file_exists("${dir}/Film effects/Flat Look.cube") == 0 && fs.file_exists("${dir}/mine/Flat Look.cube") == 1, "the copy, not what it is of")
+            // From that folder to itself, and to another project's.
+            fs.delete("${dir}/Film effects/example.sweep/notes.txt")
+            host.carry(project, ["example.sweep"][..], ["examples/sweep"][..])
+            host.carry(project, ["example.sweep"][..], ["${dir}/Film effects/example.sweep"][..])
+            host.carry("${dir}/Other.concat", ["example.sweep"][..], ["${dir}/Film effects/example.sweep"][..])
+            spec.assert_true(host.carried(project).len == 1 && host.carried("${dir}/Other.concat").len == 1, "one to each")
+            none_ = make([]string, 0)
+            host.carry(project, none_, none_)
+            spec.assert_eq(fs.dir_exists("${dir}/Film effects"), 0, "and no folder for none")
+            // As the original has them: read, and left alone.
+            fs.mkdir_p("${dir}/effects")
+            fs.rename("${dir}/Other effects/example.sweep", "${dir}/effects/example.sweep")
+            spec.assert_eq(host.carried(project).len, 1, "the original's")
+            host.carry(project, none_, none_)
+            spec.assert_true(fs.file_exists("${dir}/effects/example.sweep/effect.toml") == 1, "still there")
+            _out, _c, _e3 = os.run_capture("rm", _words(["-r", dir][..]), null)
         }
     }
     spec.describe(fw, "what was kept under the name before this one") {
