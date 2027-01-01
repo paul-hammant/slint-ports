@@ -28,6 +28,7 @@ import ui.icons
 import ui.keying
 import ui.level_meters (level_meters, METERS_W)
 import ui.tokens
+import ui.pausing
 import ui.voiceover
 import ui.widgets (icon, icon_button, diamond)
 
@@ -113,6 +114,7 @@ _tray(_ctx: ptr, ed: *Editor, w: float) {
     does = "Record voiceover"
     if ed.voice.phase != Phase.Ready { mic = icons.STOP  does = "Stop recording" }
     icon_button(_ctx, 408.0, 7.0, 26.0, 26.0, mic, 15.0, ed.voice.open, true, does) callback { voiceover.toggle(ed) }
+    icon_button(_ctx, 438.0, 7.0, 26.0, 26.0, icons.PAUSE, 13.0, pausing.is_shown(ed), true, "Remove pauses") callback { pausing.show(ed) }
     shows_ = "Show the level meters"
     if ed.meters { shows_ = "Hide the level meters" }
     icon_button(_ctx, w - 130.0, 7.0, 26.0, 26.0, icons.METERS, 15.0, ed.meters, true, shows_) callback { editor.show_meters(ed, !ed.meters) }
@@ -202,6 +204,8 @@ _lanes(_ctx: ptr, ed: *Editor, tl: Timeline) {
         for (i = tl.lanes.len - 1; i >= 0; i--) { tint(area, 0.0, editor.lane_top(ed, i) - ed.scroll_y + editor.lane_height(ed, i) - 1.0, w, 1.0, tokens.WHITE, tokens.LINE) }
         for (s = first * step; (s - ed.scroll) * ed.px < w; s = s + step) { tint(area, (s - ed.scroll) * ed.px, 0.0, 1.0, h - ruler, tokens.WHITE, tokens.GRID * 0.6) }
         for (i = 0; i < tl.lanes.len; i++) { _lane(area, ed, tl.lanes[i], i, w, h - ruler) }
+        // What would be cut out, over all that it is cut out of.
+        if pausing.is_shown(ed) { for g in pausing.plan(ed).gone { x = editor.x_of(ed, g.from)  long_ = model.seconds(g.to - g.from) * ed.px  if x < w && x + long_ > 0.0 { tint(area, x, 0.0, long_, h - ruler, tokens.DANGER, 0.28) } } }
         if ed.dropping > 0 { _drop_mark(area, ed, h - ruler) }
         if ed.snapped >= 0 { tint(area, editor.x_of(ed, ed.snapped), 0.0, 1.0, h - ruler, tokens.ACCENT, 0.9) }
     }

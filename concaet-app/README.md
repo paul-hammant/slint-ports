@@ -52,6 +52,9 @@ made to follow what it is on, which the original has not got.*
 ![Effects on a clip's sound](screenshots/sound.png)
 *A clip with effects on its sound, and a layer that puts all that is heard in a hall.*
 
+![The pauses in a talk, marked to go](screenshots/pauses.png)
+*Where nobody speaks in a talk, in red: what is said stays, and so does the burst of noise before its last words.*
+
 ![A song's beats, and clips laid to them](screenshots/beats.png)
 *A song's beats marked along it, its bars taller, and a film in pieces that change on them.*
 

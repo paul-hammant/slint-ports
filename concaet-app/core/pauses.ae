@@ -7,7 +7,7 @@
 // quiet, and applause is no speech. What is quiet is so beside the voice that there is: the same
 // settings cut a whisper and a shout.
 
-exports ( Talk, Span, Stretch, Plan, Known, LEVELS, SILENT, find, plan, saved, sounding, joined, closed )
+exports ( Talk, Span, Stretch, Plan, Known, LEVELS, SILENT, find, plan, saved, sounding, joined, closed, State, Pausing, new_pausing, state_of, known_of, asked, came, speaks )
 
 import core.model
 import core.model (Project, Timeline, Clip, Content)
@@ -214,3 +214,33 @@ plan(p: *Project, tl: Timeline, shortest: float, known: fn) -> Plan {
     }
     return Plan { clips: clips, gone: out }
 }
+
+// ── What is known of a project's files ─────────────────────────────────────
+
+enum State { Listening, Heard, Failed }
+struct File { key: string  state: State  t: Talk }
+// `plan` is of the project `mark`, at `by` and with as many files known as `round`.
+struct Pausing { files: File[]  shortest: float  round: int  mark: int  by: float  of: int  plan: Plan }
+
+const SHORTEST: float = 0.6
+new_pausing() -> *Pausing { k = heap.new(Pausing)  k.shortest = SHORTEST  k.mark = -1  return k }
+
+_place(k: *Pausing, key: string) -> int { for (i = 0; i < k.files.len; i++) { if k.files[i].key == key { return i } } return -1 }
+_nothing() -> Talk { int[] no_levels = []  Span[] none_ = []  return Talk { seconds: 0.0, levels: no_levels, speech: none_ } }
+// False for a file that nobody has asked about.
+state_of(k: *Pausing, key: string) -> (State, bool) { i = _place(k, key)  if i < 0 { return State.Listening, false } return k.files[i].state, true }
+known_of(k: *Pausing, key: string) -> Known {
+    i = _place(k, key)
+    if i < 0 { return Known { ok: false, t: _nothing() } }
+    return Known { ok: k.files[i].state == State.Heard, t: k.files[i].t }
+}
+asked(k: *Pausing, key: string) { k.files.push(File { key: key, state: State.Listening, t: _nothing() }) }
+came(k: *Pausing, key: string, t: Talk, ok: bool) {
+    i = _place(k, key)
+    if i < 0 { return }
+    k.files[i].t = t
+    k.files[i].state = State.Failed
+    if ok { k.files[i].state = State.Heard }
+    k.round = k.round + 1
+}
+speaks(t: Talk) -> bool { return t.speech.len > 0 }

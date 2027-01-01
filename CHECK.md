@@ -30,6 +30,7 @@ different sizes, and has to give the same to the last bit or near it.
 - macOS and Windows.
 - A real graphics card: only Mesa's OpenGL, which is a program. `./card-speed.sh` compares the two
   ways on whatever there is.
+- Pauses in real talk: what was listened to is a voice that FFmpeg makes, and a burst of noise.
 - Beats in real music: the network says what the original's does of a drum kit made here, and nobody
   has given it a song.
 - The DAW's assistant with the real Anthropic API: see below.

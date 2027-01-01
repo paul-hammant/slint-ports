@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// pausing.ae: the pauses of the timeline that shows: listening for them when that is asked for,
+// what there is to say of it, and cutting them out.
+
+exports ( SHORT, LONG, show, is_shown, is_to_hear, is_listening, find, plan, set_shortest, note, cut )
+
+import core.edits
+import core.model
+import core.model (Project, Clip)
+import core.pauses
+import core.pauses (Talk, Plan, State, Known)
+import soundkit.wav (Sound)
+import std.math
+import ui.editor
+import ui.editor (Editor, Page)
+
+const SHORT: float = 0.2             // what a pause may be told to be at the least, in seconds
+const LONG: float = 2.0
+
+is_shown(ed: *Editor) -> bool { return ed.page == Page.Pauses && !ed.voice.open && !ed.keys_open }
+show(ed: *Editor) {
+    if is_shown(ed) { ed.page = Page.Media } else { ed.page = Page.Pauses  ed.keys_open = false }
+    ed.bin_y = 0.0
+    editor.changed(ed)
+}
+
+_key(ed: *Editor, c: Clip) -> string { return "${editor.path_of(ed, c)}#${model.stream_of(editor.project(ed), c)}" }
+_clips(ed: *Editor) -> Clip[] { return pauses.sounding(editor.project(ed), editor.timeline(ed)) }
+
+// Whether there is sound there that nobody has listened to, and whether some is being.
+is_to_hear(ed: *Editor) -> bool { for c in _clips(ed) { _s, any = pauses.state_of(ed.pausing, _key(ed, c))  if !any { return true } } return false }
+is_listening(ed: *Editor) -> bool { for c in _clips(ed) { s, any = pauses.state_of(ed.pausing, _key(ed, c))  if any && s == State.Listening { return true } } return false }
+
+find(ed: *Editor) {
+    for c in _clips(ed) {
+        string key = _key(ed, c)
+        _s, any = pauses.state_of(ed.pausing, key)
+        if any { continue }
+        pauses.asked(ed.pausing, key)
+        which = model.stream_of(editor.project(ed), c)
+        s = ed.host.sound
+        Sound heard = call(s, editor.path_of(ed, c), which)
+        f = ed.host.talk
+        call(f, editor.path_of(ed, c), which, heard, |t: Talk, ok: bool| { pauses.came(ed.pausing, key, t, ok)  editor.changed(ed) })
+    }
+    editor.changed(ed)
+}
+
+// What would go, worked out again only when something of it has changed.
+plan(ed: *Editor) -> Plan {
+    k = ed.pausing
+    if k.mark == ed.doc.mark && k.by == k.shortest && k.of == k.round { return k.plan }
+    k.plan = pauses.plan(editor.project(ed), editor.timeline(ed), k.shortest, |c: Clip| { return pauses.known_of(k, _key(ed, c)) })
+    k.mark = ed.doc.mark
+    k.by = k.shortest
+    k.of = k.round
+    return k.plan
+}
+set_shortest(ed: *Editor, v: float) {
+    ed.pausing.shortest = math.round(math.max_float(SHORT, math.min_float(v, LONG)) * 10.0) / 10.0
+    editor.changed(ed)
+}
+
+// "" when there is something to cut.
+note(ed: *Editor) -> string {
+    if _clips(ed).len == 0 { return "Nothing on this timeline has any sound." }
+    if is_listening(ed) { return "Finding the pauses…" }
+    if is_to_hear(ed) { return "" }
+    if plan(ed).gone.len > 0 { return "" }
+    for c in _clips(ed) { k = pauses.known_of(ed.pausing, _key(ed, c))  if k.ok && pauses.speaks(k.t) { return "No pause is as long." } }
+    return "Nobody speaks on this timeline."
+}
+
+cut(ed: *Editor) {
+    pl = plan(ed)
+    if pl.gone.len == 0 { return }
+    editor.run(ed, "Remove pauses", |p: *Project| { return edits.cut_out(p, pl.clips, pl.gone) })
+}

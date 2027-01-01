@@ -80,6 +80,11 @@ Back to [the README](README.md).
   both clips run on through it, or are held at a frame where a file has no more.
 - Which of a film's sounds a clip plays, when it has several: a language, a commentary, a
   microphone each. What there are is asked of `ffprobe`, which comes with FFmpeg.
+- The pauses in a talk, found and cut out with the timeline closed up over them, by the button with
+  two bars or the Edit menu. Silero's small neural network says where somebody speaks, as it does
+  for the original, and how loud it is beside the voice what else is heard: applause stays, a fan
+  does not. One person's pause that is another's line stays, as does a title put in one. They are
+  marked on the timeline, which the original does in its transcript.
 - A song's beats, and which begin a bar, heard by the neural network that the original hears them
   by, Beat This!, which is written out here in Aether and says the same to a thousandth. They are
   marked along its clips, edges catch on them, clips over the song are cut on them or laid one
@@ -92,7 +97,7 @@ Back to [the README](README.md).
 ## Not ported
 
 Cutting people out by a model; effects from the original's Hub; captions, speech, voices, transcripts and every
-AI feature; stickers and templates; pauses found in what is said;
+AI feature; stickers and templates;
 HDR; movable panels, themes, languages and accounts.
 
 Films are decoded on the window's thread, and without a graphics card that will do pictures are

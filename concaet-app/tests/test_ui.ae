@@ -41,7 +41,9 @@ import ui.keyframes_pane (keyframes_pane)
 import ui.keying
 import core.beat
 import core.beat (Beat, Beats)
+import core.pauses (Talk, Span)
 import ui.beating
+import ui.pausing
 import ui.steadying
 import ui.media_pane (media_pane)
 import ui.preview_pane (preview_pane)
@@ -141,6 +143,10 @@ mock(w: @keep *World) -> Host {
         },
         shake: |file: string| { w.asked = "${w.asked}shake:${file} "  return w.shaken },
         keep_shake: |file: string, text: string| { w.asked = "${w.asked}keep-shake:${file} "  w.shaken = text },
+        talk: |file: string, index: int, s: Sound, done: @keep fn| {
+            w.asked = "${w.asked}talk:${file}#${index}@${s.frames} "
+            keep_tell(w, done)
+        },
         beats: |file: string, s: Sound, done: @keep fn| {
             w.asked = "${w.asked}beats:${file}@${s.frames} "
             keep_tell(w, done)
@@ -1720,6 +1726,61 @@ main() {
             w.asked = ""
             editor.save_project(ed)
             spec.assert_contains(w.asked, "|example.sweep<examples/sweep|some.body< ", "")
+        }
+    }
+    spec.describe(fw, "the pauses in a talk") {
+        // Ten seconds, with somebody speaking to 2 seconds and from 6.
+        talk = || {
+            levels = make([]int, 1000)
+            for (i = 0; i < 1000; i++) { levels[i] = -60  if i < 200 || i >= 600 { levels[i] = -20 } }
+            Span[] said = []
+            said.push(Span { from: 0.0, to: 2.0 })
+            said.push(Span { from: 6.0, to: 10.0 })
+            return Talk { seconds: 10.0, levels: levels, speech: said }
+        }
+        spec.it("are found when that is asked for, and cut out in one step") callback {
+            w = world()
+            ed = with_clip(w)
+            t = timeline_of(ed)
+            press(t, "Remove pauses")
+            s = bin_of(ed)
+            spec.assert_contains(texts(s), "Longer than", "its page")
+            press(s, "Find pauses")
+            spec.assert_str_eq(w.asked, "talk:film.mp4#-1@48000 ", "once")
+            spec.assert_contains(texts(s), "Finding the pauses", "")
+            Talk k = call(talk)
+            call(w.tell, k, true)
+            spec.assert_contains(texts(s), "1 pause, 3.7 s shorter", "")
+            steps = ed.doc.past.len
+            press(s, "Cut out")
+            spec.assert_true(ed.doc.past.len == steps + 1 && count(ed, 0) == 2, "in two, by one step")
+            near(at(ed, 0, 1), 64.0 / 30.0, 0.001, "one after the other")
+            spec.assert_contains(texts(s), "No pause is as long.", "none is left")
+            editor.undo(ed)
+            spec.assert_contains(texts(s), "1 pause", "and is again")
+            pausing.set_shortest(ed, 5.0)
+            near(ed.pausing.shortest, 2.0, 0.001, "no longer than that")
+            press(t, "Remove pauses")
+            spec.assert_true(ed.page == Page.Media, "put away")
+        }
+        spec.it("are none where nobody speaks, or nothing is heard") callback {
+            w = world()
+            ed = with_clip(w)
+            m = menu_of(ed)
+            press(bar_of(ed), "Edit")
+            press(m, "Menu Remove pauses…")
+            s = bin_of(ed)
+            press(s, "Find pauses")
+            Talk k = call(talk)
+            Span[] none_ = []
+            k.speech = none_
+            call(w.tell, k, true)
+            spec.assert_contains(texts(s), "Nobody speaks on this timeline.", "")
+            pausing.cut(ed)
+            spec.assert_eq(count(ed, 0), 1, "nothing to cut")
+            editor.select_only(ed, clips(ed, 0)[0].id)
+            editor.delete_selected(ed)
+            spec.assert_contains(texts(s), "Nothing on this timeline has any sound.", "")
         }
     }
     spec.describe(fw, "a film with several sounds") {

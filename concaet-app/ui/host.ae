@@ -11,6 +11,9 @@ import core.cube
 import core.model (Media, Project)
 import core.project_file
 import core.beat (Beats)
+import core.pauses (Talk)
+import engine.speech
+import engine.speech (Detector)
 import engine.beats
 import engine.hearing
 import engine.hearing (Hearing)
@@ -78,6 +81,7 @@ desktop() -> Host {
         carry: |project: string, ids: string[], from: string[]| { carry(project, ids, from) },
         shake: |file: string| { t, _e = fs.read("${_shake_at(file)}/motion")  return t },
         keep_shake: |file: string, text: string| { _keep_shake(file, text) },
+        talk: |file: string, index: int, s: Sound, done: @keep fn| { _talk(ears, file, index, s, done) },
         beats: |file: string, s: Sound, done: @keep fn| { _beats(ears, file, s, done) },
         apart: |work: @keep fn, done: @keep fn| { return worker.run(work, done) },
         treat: |chain: string, s: Sound| { return treating.by_ffmpeg(chain, s) },
@@ -151,7 +155,7 @@ _config(whose: string) -> string {
 }
 
 // $XDG_CACHE_HOME/concaet/stabilize has a folder to a file, by a sum of its path, as the
-// original has in its project's, and `beats` a file to each: it can all be thrown away, and is
+// original has in its project's, and `beats` and `speech` a file to each: it can all be thrown away, and is
 // worked out again.
 _cached(what: string, file: string) -> string {
     dir = os_getenv("XDG_CACHE_HOME")
@@ -170,19 +174,26 @@ _cached(what: string, file: string) -> string {
 }
 _shake_at(file: string) -> string { at = _cached("stabilize", file)  if at == "" { return "" } return "${at}-v1" }
 
-// The network is read when something is first to be heard. One whose file has changed since is
-// heard again.
-struct Ears { h: *Hearing }
-_beats(ears: *Ears, file: string, s: Sound, done: @keep fn) {
-    at = _cached("beats", file)
+// The networks, each read when something is first to be heard by it.
+struct Ears { h: *Hearing  d: *Detector }
+// The network, and where what comes of a file is kept: one that has changed since is another.
+_kept_as(what: string, file: string, index: int) -> string {
+    at = _cached(what, file)
+    if at == "" { return "" }
     size, _bad = fs.size(file)
-    if at != "" { at = "${at}-${size}-${fs.file_mtime(file)}-v1" }
+    return "${at}-${size}-${fs.file_mtime(file)}-${index}-v1"
+}
+_keep(at: string, text: string) { if at != "" { fs.mkdir_p(fs.path_dirname(at))  fs.write_atomic(at, string.bytes(text)) } }
+_network(name: string) -> (string, int) { data, n, _e = fs.read_binary("${assets()}/${name}")  return data, n as int }
+
+_beats(ears: *Ears, file: string, s: Sound, done: @keep fn) {
+    at = _kept_as("beats", file, -1)
     text, _e = fs.read(at)
     b, ok = beats.of_text(text)
     if ok { call(done, b, true)  return }
     if ears.h == null {
-        data, n, _e2 = fs.read_binary("${assets()}/beat-this/small0.onnx")
-        h, why = hearing.hearing(string.bytes(data), n as int)
+        data, n = _network("beat-this/small0.onnx")
+        h, why = hearing.hearing(string.bytes(data), n)
         if why != "" { call(done, b, false)  return }
         ears.h = h
     }
@@ -193,12 +204,35 @@ _beats(ears: *Ears, file: string, s: Sound, done: @keep fn) {
         return k as ptr
     }, |v: ptr| {
         k = v as *Came
-        if at != "" { fs.mkdir_p(fs.path_dirname(at))  fs.write_atomic(at, string.bytes(beats.to_text(k.b))) }
+        _keep(at, beats.to_text(k.b))
         call(done, k.b, true)
         heap.free(k)
     })
 }
-struct Came { b: Beats }
+_talk(ears: *Ears, file: string, index: int, s: Sound, done: @keep fn) {
+    at = _kept_as("speech", file, index)
+    text, _e = fs.read(at)
+    t, ok = speech.of_text(text)
+    if ok { call(done, t, true)  return }
+    if ears.d == null {
+        data, n = _network("silero/ggml-silero-v6.2.0.bin")
+        d, why = speech.detector(string.bytes(data), n)
+        if why != "" { call(done, t, false)  return }
+        ears.d = d
+    }
+    d2 = ears.d
+    worker.run(|| {
+        k = heap.new(Came)
+        k.t = speech.heard(d2, s)
+        return k as ptr
+    }, |v: ptr| {
+        k = v as *Came
+        _keep(at, speech.to_text(k.t))
+        call(done, k.t, true)
+        heap.free(k)
+    })
+}
+struct Came { b: Beats  t: Talk }
 _keep_shake(file: string, text: string) {
     to = _shake_at(file)
     if to == "" || fs.mkdir_p(to) != "" { return }

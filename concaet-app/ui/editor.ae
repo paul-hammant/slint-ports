@@ -29,6 +29,8 @@ exports (
 
 import core.beat
 import core.beat (Ear)
+import core.pauses
+import core.pauses (Pausing)
 import core.animate
 import core.cube
 import core.document
@@ -105,6 +107,7 @@ struct Host {
     keep_pack: fn        // |file, id| -> string, the folder that one is kept in, "" when it cannot be
     shake: fn            // |path| -> string, what was measured of a file's, "" for nothing
     keep_shake: fn       // |path, text| { }
+    talk: fn             // |path, index, Sound, |Talk, bool| { }| { }, how loud it is and where somebody speaks, now or later
     beats: fn            // |path, Sound, |Beats, bool| { }| { }, its beats, now or later, and whether it could be heard
     apart: fn(@keep fn, @keep fn) -> bool    // |work: || -> ptr, done: |ptr| { }|, on a thread of its own
     treat: fn            // |chain: string, s: Sound| -> Done, by FFmpeg's filters
@@ -127,7 +130,7 @@ struct Drawer { name: string  why: string  on: bool }
 // that a project has been opened.
 enum Verb { Play, Seek, Stop, Leave, Pane, Opened }
 
-enum Page { Media, Text, Shapes, Effects, Filters, Layers, Transitions, Sounds }
+enum Page { Media, Text, Shapes, Effects, Filters, Layers, Transitions, Sounds, Pauses }
 
 const RATE: int = 48000
 const FRAME: long = 14700            // ticks to a frame of sound
@@ -222,6 +225,7 @@ struct Editor {
     lent_for: string     // the project whose own effects are here
     unread: string[]     // and those of them that this could not read, which are kept for who can
     homes: Home[]        // of the effects that are not the app's own
+    pausing: *Pausing    // where somebody speaks in them, and the pauses that leaves
     ear: *Ear            // and of the beats of those that they are asked for
     steadier: *Steadier  // what is known of the shake of the files that are held steady
     following: *Following    // a mask that is being made to go with something
@@ -236,6 +240,7 @@ new_editor(p: @keep *Project, host: @keep Host, fonts: @keep Fonts, out: @keep O
     ed.looks = looks.new_library(host.load, host.assets)
     ed.treater = treated.new_treater(host.apart, host.treat)
     ed.ear = beat.new_ear()
+    ed.pausing = pauses.new_pausing()
     ed.steadier = steadied.new_steadier(host.shake, host.keep_shake)
     kept = host.luts
     string[] files = call(kept)
