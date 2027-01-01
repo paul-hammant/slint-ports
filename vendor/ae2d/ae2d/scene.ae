@@ -32,6 +32,11 @@
 //              names one: there is no clip state for a consumer to track.
 //   resources  the only pointers: pictures and font faces of the caller's.
 //
+// Beside these, and no part of any record, a table of names: a group (a
+// transform and what is in it) can be given one, and be found by it, moved
+// and hidden (scene_name, scene_named, scene_xf_hide). A consumer that draws
+// has no need of it.
+//
 // Everything refers to everything else by index, so a scene can be copied,
 // kept, compared, sent to another thread or put in a GPU buffer as it is.
 //
@@ -85,6 +90,9 @@ exports (
     scene_new, scene_free, scene_clear, scene_width, scene_height, scene_scale, scene_set_scale, scene_bytes,
     scene_id, scene_use_xf, scene_use_clip, scene_current_clip,
     scene_xf, scene_xf_set, scene_xf_move, scene_xf_count, scene_xf_parent, scene_xf_local, scene_world,
+    scene_place, scene_place_scene, scene_place_xf,
+    scene_name, scene_named, scene_name_count, scene_name_at, scene_name_xf, scene_name_id, scene_name_place, scene_xf_name,
+    scene_xf_hide, scene_xf_hidden, scene_item_hidden,
     scene_paint_solid, scene_color, scene_paint_linear, scene_paint_radial, scene_paint_stop, scene_paint_set_solid,
     scene_paint_count, scene_paint_at,
     scene_path_begin, scene_path_move, scene_path_line, scene_path_close, scene_path_end, scene_path_points,
@@ -108,10 +116,12 @@ import std.mem
 import std.math
 import std.floatarr
 import std.intmap
+import std.string
 import ae2d.damage
 
 extern malloc(size: int) -> ptr
 extern free(p: ptr)
+extern string_release(s: string)
 
 // ─── kinds ───────────────────────────────────────────────────────
 
@@ -135,6 +145,10 @@ const F_PIXELATED: int = 4      // an IMAGE scaled by its nearest pixel
 const F_RASTER: int = 8         // an IMAGE put down pixel for pixel
 const F_DIRTY: int = 16         // (changed since the scene was last settled)
 const F_NEW: int = 32           // (not there when it was last settled)
+// (Why an item is F_HIDDEN: itself, by scene_hide, or a group it is in, by
+// scene_xf_hide. Kept apart so that showing one does not undo the other.)
+const F_HID_ITEM: int = 64
+const F_HID_GROUP: int = 128
 const CAP_SHIFT: int = 8        // flags >> CAP_SHIFT & 3: butt, round, square
 const JOIN_SHIFT: int = 10      // flags >> JOIN_SHIFT & 3: miter, round, bevel
 
@@ -172,12 +186,24 @@ const CL: int = 48
 // A resource: pointer, w, h, bytes, owned, used, kind, hash.
 const RS: int = 40
 
+// A place: the scene, the transform. A block of them starts with the next block.
+const PLACE: int = 16
+const PLACES: int = 255
+
 const MOST_DAMAGE: int = 8
 const CELL_SHIFT: int = 5
 // A cell of the order grid: the order below which nothing in it need be
 // asked, how many items it remembers, and those items.
 const CELL_KEEPS: int = 6
 const CELL: int = 32
+
+// A group's name.
+struct Name {
+    name: string
+    slot: int        // the group's transform
+    id: long         // its items' id, where they are given none
+    place: ptr       // that transform as a place (scene_name_place); null until asked for
+}
 
 struct Scene {
     w: int
@@ -202,7 +228,18 @@ struct Scene {
     rs_n: int
     rs_cap: int
     colours: ptr     // intmap: a colour's bits to its paint (scene_color)
+    places: ptr      // the block of places being filled (scene_place)
+    pl_first: ptr    //   the first, which an emptied scene starts again from
+    pl_n: int        //   places given in that block
+    names: ptr       // *Name each, in the order given; null until there is one
+    nm_n: int
+    nm_cap: int
+    nm_slot: ptr     // intmap: a transform to its name
+    nm_ids: ptr      // intmap: the ids in use by names
+    hid: ptr         // intmap: the transforms hidden; null until one is
+    hid_n: int
     cur_id: long
+    cur_gid: long    // the id of the named group cur_xf is in
     cur_xf: int
     cur_clip: int
     // a path being given
@@ -269,6 +306,16 @@ scene_new(w: int, h: int, scale: float) -> ptr {
     s.rss = malloc(s.rs_cap * RS)
     s.rs_n = 0
     s.colours = intmap.new(0)
+    s.places = null
+    s.pl_first = null
+    s.pl_n = 0
+    s.names = null
+    s.nm_n = 0
+    s.nm_cap = 0
+    s.nm_slot = null
+    s.nm_ids = null
+    s.hid = null
+    s.hid_n = 0
     s.pb = -1
     s.pb_pts, _e3 = floatarr.new(512)
     s.pb_subs, _e4 = floatarr.new(48)
@@ -315,7 +362,11 @@ _empty(s: *Scene) {
     s.cl_n = 1
     _z = mem.set(s.cls, 0, CL)
     intmap.clear(s.colours)
+    s.places = s.pl_first
+    s.pl_n = 0
+    _names_empty(s)
     s.cur_id = 0
+    s.cur_gid = 0
     s.cur_xf = 0
     s.cur_clip = 0
     s.pb = -1
@@ -350,6 +401,19 @@ scene_free(p: ptr) {
     free(s.cls)
     free(s.rss)
     intmap.free(s.colours)
+    _names_empty(s)
+    if s.names != null {
+        free(s.names)
+        intmap.free(s.nm_slot)
+        intmap.free(s.nm_ids)
+    }
+    if s.hid != null { intmap.free(s.hid) }
+    at = s.pl_first
+    while at != null {
+        next = mem.get_ptr(at, 0)
+        free(at)
+        at = next
+    }
     floatarr.floatarr_free(s.pb_pts)
     floatarr.floatarr_free(s.pb_subs)
     free(s.lay)
@@ -382,6 +446,7 @@ scene_set_scale(p: ptr, scale: float) {
 scene_bytes(p: ptr) -> int {
     s = p as *Scene
     b = s.n * ITEM + s.pool_n * 8 + s.xf_n * XF * 8 + s.pn_n * PN + s.cl_n * CL + s.rs_n * RS
+    b = b + s.nm_n * (sizeof(Name) + 8)
     if s.had_prev == 1 || s.rebuilding == 1 { b = b + s.n * 16 + s.prev_n * (ITEM + 16) }
     for (i = 0; i < s.rs_n; i++) {
         if mem.get_int_unchecked(s.rss, i * RS + 20) == 1 { b = b + mem.get_int_unchecked(s.rss, i * RS + 16) }
@@ -436,7 +501,8 @@ _flag(s: *Scene, i: int, f: int) { _si(s, i, I_FLAGS, _ii(s, i, I_FLAGS) | f) }
 
 // scene_id(s, id) — the items that follow are this id's: what the caller
 // knows them by (an element, a widget), any number of items to an id. 0 for
-// none. Ids are how a rebuilt scene finds an item in the frame before.
+// none: an item in a named group (scene_name) then has the group's. Ids are
+// how a rebuilt scene finds an item in the frame before.
 scene_id(p: ptr, id: long) { s = p as *Scene; s.cur_id = id }
 
 // The transform and the clip the items that follow are given.
@@ -444,6 +510,7 @@ scene_use_xf(p: ptr, slot: int) {
     s = p as *Scene
     if slot < 0 || slot >= s.xf_n { slot = 0 }
     s.cur_xf = slot
+    if s.nm_n > 0 { s.cur_gid = _group_id(s, slot) }
 }
 scene_use_clip(p: ptr, slot: int) {
     s = p as *Scene
@@ -502,6 +569,32 @@ scene_xf_move(p: ptr, slot: int, e: float, f: float) {
     s.xf_dirty = 1
     s.settled = 0
 }
+
+// A scene and one of its transforms as one pointer, for a caller whose own
+// functions have room for only that (ae2d.picture's blocks). The scene's: it
+// lasts until the scene is cleared, rebuilt or freed.
+scene_place(p: ptr, slot: int) -> ptr {
+    s = p as *Scene
+    if s.places == null || s.pl_n == PLACES {
+        // the block after this one, kept from before the scene was emptied, or a new one
+        block = null
+        if s.places != null { block = mem.get_ptr(s.places, 0) }
+        if block == null {
+            block = malloc(PLACE * (PLACES + 1))
+            _n = mem.set_ptr(block, 0, null)
+            if s.places == null { s.pl_first = block } else { _l = mem.set_ptr(s.places, 0, block) }
+        }
+        s.places = block
+        s.pl_n = 0
+    }
+    s.pl_n = s.pl_n + 1
+    at = s.places + s.pl_n * PLACE
+    _a = mem.set_ptr(at, 0, p)
+    _b = mem.set_int(at, 8, slot)
+    return at
+}
+scene_place_scene(place: ptr) -> ptr { return mem.get_ptr(place, 0) }
+scene_place_xf(place: ptr) -> int { return mem.get_int(place, 8) }
 
 scene_xf_count(p: ptr) -> int { s = p as *Scene; return s.xf_n }
 
@@ -564,6 +657,184 @@ _xf_changed(s: *Scene, slot: int) -> int {
     if slot <= 0 { return 0 }
     if floatarr.get_unchecked(s.xfs, slot * XF + 1) != 0.0 { return 1 }
     return 0
+}
+
+// ─── names ───────────────────────────────────────────────────────
+
+// scene_name(s, slot, name) — the transform and everything in it is the group
+// of this name: scene_named finds it, scene_xf_set moves it, scene_xf_hide
+// hides it. A transform has one name; another given takes its place. Several
+// groups may have the same.
+//
+// The items given from here on in the group, with no id of their own
+// (scene_id), have the group's, which is what this gives back: `id`, or where
+// that is 0 one made of the name and of the groups it is in, below 0 and no
+// other group's. It is the same again when the scene is built the same way
+// again. Of groups in groups an item is the innermost one's. 0 for a
+// transform that is not there, or 0, which is the scene.
+//
+// Names go when the scene is cleared or rebuilt, as its transforms do.
+scene_name(p: ptr, slot: int, name: string, id: long = 0) -> long {
+    s = p as *Scene
+    if slot <= 0 || slot >= s.xf_n { return 0 }
+    if s.names == null {
+        s.nm_cap = 8
+        s.names = malloc(s.nm_cap * 8)
+        s.nm_slot = intmap.new(0)
+        s.nm_ids = intmap.new(0)
+    }
+    k = intmap.get(s.nm_slot, slot as long, -1) as int
+    n = null as *Name
+    if k >= 0 {
+        n = _name(s, k)
+        _r = intmap.remove(s.nm_ids, n.id)
+        string_release(n.name)
+    } else {
+        if s.nm_n == s.nm_cap {
+            s.names = _grown(s.names, s.nm_n * 8, s.nm_cap * 16)
+            s.nm_cap = s.nm_cap * 2
+        }
+        n = malloc(sizeof(Name)) as *Name
+        n.slot = slot
+        n.place = null
+        _s = mem.set_ptr(s.names, s.nm_n * 8, n as ptr)
+        _k = intmap.put(s.nm_slot, slot as long, s.nm_n as long)
+        s.nm_n = s.nm_n + 1
+    }
+    n.name = string.copy(name)
+    if id == 0 {
+        long h = damage.hash_start(83)
+        h = damage.hash_long(h, _group_id(s, scene_xf_parent(p, slot)))
+        h = damage.hash_string(h, name)
+        if h >= 0 { h = -1 - h }
+        while intmap.has(s.nm_ids, h) {
+            h = damage.hash_long(h, 1)
+            if h >= 0 { h = -1 - h }
+        }
+        id = h
+    }
+    n.id = id
+    _i = intmap.put(s.nm_ids, id, 1)
+    s.cur_gid = _group_id(s, s.cur_xf)
+    return id
+}
+
+_name(s: *Scene, k: int) -> *Name { return mem.get_ptr(s.names, k * 8) as *Name }
+
+// The transform of the first group given of that name, looking only in
+// `inside` (a transform: itself or anything in it; 0: everywhere), or -1.
+// Reads every name: keep what it gives.
+scene_named(p: ptr, name: string, inside: int = 0) -> int {
+    s = p as *Scene
+    for (k = 0; k < s.nm_n; k++) {
+        n = _name(s, k)
+        if n.name != name { continue }
+        up = n.slot
+        while up > inside { up = scene_xf_parent(p, up) }
+        if up == inside { return n.slot }
+    }
+    return -1
+}
+
+// The names, in the order given, from 0: the name, its transform, its id.
+scene_name_count(p: ptr) -> int { s = p as *Scene; return s.nm_n }
+scene_name_at(p: ptr, k: int) -> string { n = _name(p as *Scene, k); return string.copy(n.name) }
+scene_name_xf(p: ptr, k: int) -> int { n = _name(p as *Scene, k); return n.slot }
+scene_name_id(p: ptr, k: int) -> long { n = _name(p as *Scene, k); return n.id }
+// Its transform as a place (scene_place): the same one however often asked for.
+scene_name_place(p: ptr, k: int) -> ptr {
+    n = _name(p as *Scene, k)
+    if n.place == null { n.place = scene_place(p, n.slot) }
+    return n.place
+}
+
+// The number of the name of the innermost named group a transform is in,
+// its own if it has one, or -1: scene_xf_name(s, scene_item_xf(s, i)) is the
+// group of item i.
+scene_xf_name(p: ptr, slot: int) -> int {
+    s = p as *Scene
+    if s.nm_n == 0 { return -1 }
+    while slot > 0 {
+        k = intmap.get(s.nm_slot, slot as long, -1) as int
+        if k >= 0 { return k }
+        slot = scene_xf_parent(p, slot)
+    }
+    return -1
+}
+
+_group_id(s: *Scene, slot: int) -> long {
+    k = scene_xf_name(s as ptr, slot)
+    if k < 0 { return 0 }
+    n = _name(s, k)
+    return n.id
+}
+
+_names_empty(s: *Scene) {
+    for (k = 0; k < s.nm_n; k++) {
+        n = _name(s, k)
+        string_release(n.name)
+        free(n as ptr)
+    }
+    if s.nm_n > 0 {
+        intmap.clear(s.nm_slot)
+        intmap.clear(s.nm_ids)
+    }
+    s.nm_n = 0
+    if s.hid_n > 0 { intmap.clear(s.hid) }
+    s.hid_n = 0
+}
+
+// Everything in a transform is not drawn (1), or is again (0), named or not:
+// what is there now and what is given later. What is hidden by itself
+// (scene_hide), or in a group inside this one that is hidden, stays so.
+scene_xf_hide(p: ptr, slot: int, hidden: int) {
+    s = p as *Scene
+    if slot <= 0 || slot >= s.xf_n { return }
+    if s.hid == null { s.hid = intmap.new(0) }
+    was = 0
+    if intmap.has(s.hid, slot as long) { was = 1 }
+    if was == hidden { return }
+    if hidden == 1 { _p = intmap.put(s.hid, slot as long, 1) } else { _r = intmap.remove(s.hid, slot as long) }
+    s.hid_n = intmap.size(s.hid)
+    // Which transforms are now in a hidden one: a parent is before its children.
+    in_one = malloc(s.xf_n)
+    _0 = mem.set_byte(in_one, 0, 0)
+    for (i = 1; i < s.xf_n; i++) {
+        h = mem.get_byte_unchecked(in_one, scene_xf_parent(p, i))
+        if h == 0 && intmap.has(s.hid, i as long) { h = 1 }
+        _1 = mem.set_byte_unchecked(in_one, i, h)
+    }
+    for (i = 0; i < s.n; i++) {
+        k = _ii(s, i, I_KIND)
+        if k == GONE || k == LAYER_END { continue }
+        _hidden_by(s, i, F_HID_GROUP, mem.get_byte_unchecked(in_one, _ii(s, i, I_XF)))
+    }
+    free(in_one)
+}
+
+// Is a transform hidden, by itself or with one it is in?
+scene_xf_hidden(p: ptr, slot: int) -> bool {
+    s = p as *Scene
+    if s.hid_n == 0 { return false }
+    while slot > 0 {
+        if intmap.has(s.hid, slot as long) { return true }
+        slot = scene_xf_parent(p, slot)
+    }
+    return false
+}
+
+// An item is hidden by `why`, or no longer by that. It is drawn when neither
+// is left.
+_hidden_by(s: *Scene, i: int, why: int, hidden: int) {
+    f = _ii(s, i, I_FLAGS)
+    was = f & F_HIDDEN
+    if hidden == 1 { f = f | why } else { f = f & ~why }
+    if (f & (F_HID_ITEM | F_HID_GROUP)) != 0 { f = f | F_HIDDEN } else { f = f & ~F_HIDDEN }
+    if (f & F_HIDDEN) != was {
+        f = f | F_DIRTY
+        s.settled = 0
+    }
+    _si(s, i, I_FLAGS, f)
 }
 
 // ─── paints ──────────────────────────────────────────────────────
@@ -985,10 +1256,13 @@ _item(s: *Scene, kind: int, flags: int, paint: int, geom: int, aux: int, res: in
     i = s.n
     s.n = i + 1
     o = i * ITEM
+    long id = s.cur_id
+    if id == 0 { id = s.cur_gid }
+    if s.hid_n > 0 && kind != LAYER_END && scene_xf_hidden(s as ptr, s.cur_xf) { flags = flags | F_HIDDEN | F_HID_GROUP }
     t = s.items
     _0 = mem.set_int_unchecked(t, o + I_KIND, kind)
     _1 = mem.set_int_unchecked(t, o + I_FLAGS, flags | F_DIRTY | F_NEW)
-    _2 = mem.set_long_unchecked(t, o + I_ID, s.cur_id)
+    _2 = mem.set_long_unchecked(t, o + I_ID, id)
     _3 = mem.set_int_unchecked(t, o + I_XF, s.cur_xf)
     _4 = mem.set_int_unchecked(t, o + I_CLIP, s.cur_clip)
     _5 = mem.set_int_unchecked(t, o + I_PAINT, paint)
@@ -1227,17 +1501,12 @@ scene_host(p: ptr, kind: int, x: float, y: float, x2: float, y2: float, more: in
 
 // ─── changing what is there ──────────────────────────────────────
 
-// An item is not drawn (1), or is again (0). Its place in the order is kept.
+// An item is not drawn (1), or is again (0), unless a group it is in is
+// hidden (scene_xf_hide). Its place in the order is kept.
 scene_hide(p: ptr, i: int, hidden: int) {
     s = p as *Scene
     if i < 0 || i >= s.n { return }
-    f = _ii(s, i, I_FLAGS)
-    was = 0
-    if (f & F_HIDDEN) != 0 { was = 1 }
-    if was == hidden { return }
-    if hidden == 1 { f = f | F_HIDDEN } else { f = f & ~F_HIDDEN }
-    _si(s, i, I_FLAGS, f | F_DIRTY)
-    s.settled = 0
+    _hidden_by(s, i, F_HID_ITEM, hidden)
 }
 
 // An item is gone. The items after it keep their numbers. A layer is
@@ -1814,7 +2083,7 @@ _item_hash(s: *Scene, i: int) -> long {
     t = s.items
     kind = mem.get_int_unchecked(t, o + I_KIND)
     long h = damage.hash_start(kind)
-    h = damage.hash_long(h, (mem.get_int_unchecked(t, o + I_FLAGS) & ~(F_DIRTY | F_NEW)) as long)
+    h = damage.hash_long(h, (mem.get_int_unchecked(t, o + I_FLAGS) & ~(F_DIRTY | F_NEW | F_HID_ITEM | F_HID_GROUP)) as long)
     g = mem.get_int_unchecked(t, o + I_GEOM)
     aux = mem.get_int_unchecked(t, o + I_AUX)
     if kind == LAYER {
@@ -1860,7 +2129,7 @@ scene_shape_hash(p: ptr, i: int) -> long {
     t = s.items
     kind = mem.get_int_unchecked(t, o + I_KIND)
     long h = damage.hash_start(kind)
-    h = damage.hash_long(h, (mem.get_int_unchecked(t, o + I_FLAGS) & ~(F_DIRTY | F_NEW | F_HIDDEN)) as long)
+    h = damage.hash_long(h, (mem.get_int_unchecked(t, o + I_FLAGS) & ~(F_DIRTY | F_NEW | F_HIDDEN | F_HID_ITEM | F_HID_GROUP)) as long)
     g = mem.get_int_unchecked(t, o + I_GEOM)
     aux = mem.get_int_unchecked(t, o + I_AUX)
     res = mem.get_int_unchecked(t, o + I_RES)
@@ -2206,6 +2475,8 @@ scene_id_box(p: ptr, id: long) -> (int, int, int, int) {
 scene_count(p: ptr) -> int { s = p as *Scene; return s.n }
 scene_kind(p: ptr, i: int) -> int { s = p as *Scene; return _ii(s, i, I_KIND) }
 scene_flags(p: ptr, i: int) -> int { s = p as *Scene; return _ii(s, i, I_FLAGS) }
+// Hidden by itself (scene_hide), whatever the groups it is in are.
+scene_item_hidden(p: ptr, i: int) -> bool { s = p as *Scene; return (_ii(s, i, I_FLAGS) & F_HID_ITEM) != 0 }
 scene_item_id(p: ptr, i: int) -> long { s = p as *Scene; return mem.get_long_unchecked(s.items, i * ITEM + I_ID) }
 scene_item_xf(p: ptr, i: int) -> int { s = p as *Scene; return _ii(s, i, I_XF) }
 scene_item_clip(p: ptr, i: int) -> int { s = p as *Scene; return _ii(s, i, I_CLIP) }

@@ -1,0 +1,178 @@
+// vg/svg/writer.ae — SVG as text, a piece at a time: what vg.scene_svg puts a
+// scene's SVG together from, and a parsed tree's own.
+
+exports ( esc, node_svg, tint_svg, image_uri )
+
+import std.string
+import std.map
+import std.strbuilder
+import std.encoding
+import std.mem
+import vg.svg.parser
+
+extern malloc(size: int) -> ptr
+extern free(p: ptr)
+extern string_char_at(s: string, i: int) -> int
+
+// Words, as an attribute or between tags has to have them.
+esc(s: string) -> string {
+    if string.contains(s, "&") == 0 && string.contains(s, "<") == 0 && string.contains(s, "\"") == 0 && string.contains(s, ">") == 0 { return s }
+    r = string.replace_all(s, "&", "&amp;")
+    r = string.replace_all(r, "<", "&lt;")
+    r = string.replace_all(r, ">", "&gt;")
+    return string.replace_all(r, "\"", "&quot;")
+}
+
+_say(sb: ptr, s: string) { _ = strbuilder.append(sb, s) }
+
+// node_svg(sb, node, indent) — a parsed node as it was written, near enough:
+// attributes in the order of their names, a line to each element but those
+// inside a text, where a line end is a blank.
+node_svg(sb: ptr, node: ptr, indent: int) { _node(sb, node, indent, 0, "") }
+
+// The same, with every fill and stroke there is in `colour`.
+tint_svg(sb: ptr, node: ptr, indent: int, colour: string) { _node(sb, node, indent, 0, colour) }
+
+_node(sb: ptr, node: ptr, indent: int, in_text: int, colour: string) {
+    tag = parser.node_tag(node)
+    if string.equals(tag, "#text") == 1 { _say(sb, esc(parser.node_text(node))); return }
+    if string.length(tag) == 0 { return }
+    if in_text == 0 { for (i = 0; i < indent; i++) { _say(sb, "  ") } }
+    _say(sb, "<${tag}")
+    _attrs(sb, parser.node_attrs(node), colour)
+    words = in_text
+    if string.equals(tag, "text") == 1 { words = 1 }
+    n = parser.node_child_count(node)
+    txt = ""
+    // (a text's words are among its children too, in their places)
+    if words == 0 { txt = parser.node_text(node) }
+    if n == 0 && string.length(txt) == 0 { _say(sb, "/>") } else {
+        _say(sb, ">")
+        if string.equals(tag, "style") == 1 && string.contains(txt, "]]>") == 0 && string.equals(esc(txt), txt) == 0 {
+            _say(sb, "<![CDATA[${txt}]]>")
+        } else {
+            _say(sb, esc(txt))
+        }
+        if n > 0 && words == 0 { _say(sb, "\n") }
+        for (i = 0; i < n; i++) { _node(sb, parser.node_child_at(node, i), indent + 1, words, colour) }
+        if n > 0 && words == 0 { for (i = 0; i < indent; i++) { _say(sb, "  ") } }
+        _say(sb, "</${tag}>")
+    }
+    if in_text == 0 { _say(sb, "\n") }
+}
+
+_attrs(sb: ptr, attrs: ptr, colour: string) {
+    ks, _e = map.keys(attrs)
+    n = map.keys_size(ks)
+    last = ""
+    for (done = 0; done < n; done++) {
+        best = ""
+        for (i = 0; i < n; i++) {
+            k = map.keys_get(ks, i)
+            if done > 0 { if string.compare(k, last) <= 0 { continue } }
+            if string.length(best) == 0 { best = k } else if string.compare(k, best) < 0 { best = k }
+        }
+        v, _v = map.get_string(attrs, best)
+        last = string.copy(best)
+        if v == null { continue }
+        if string.length(colour) > 0 && string.equals(v, "none") == 0 {
+            if string.equals(last, "fill") == 1 || string.equals(last, "stroke") == 1 { v = colour }
+        }
+        _say(sb, " ${last}=\"${esc(v)}\"")
+    }
+    map.keys_free(ks)
+}
+
+// ─── a picture in the text ───────────────────────────────────────
+//
+// A PNG whose pixels are not packed: nothing to link against, for a file a
+// little larger than the pixels are.
+
+var g_crc: ptr = null
+
+_crc_table() {
+    if g_crc != null { return }
+    g_crc = malloc(256 * 8)
+    for (i = 0; i < 256; i++) {
+        long c = i
+        for (k = 0; k < 8; k++) {
+            if (c & 1) == 1 { c = 0xEDB88320 ^ (c >> 1) } else { c = c >> 1 }
+        }
+        _ = mem.set_long(g_crc, i * 8, c)
+    }
+}
+
+_be32(out: ptr, at: int, v: long) {
+    mem.set_byte_unchecked(out, at, ((v >> 24) & 255) as int)
+    mem.set_byte_unchecked(out, at + 1, ((v >> 16) & 255) as int)
+    mem.set_byte_unchecked(out, at + 2, ((v >> 8) & 255) as int)
+    mem.set_byte_unchecked(out, at + 3, (v & 255) as int)
+}
+
+// Finish the chunk of `n` bytes whose length begins at `at`; where it ends.
+_chunk(out: ptr, at: int, kind: string, n: int) -> int {
+    _be32(out, at, n)
+    for (i = 0; i < 4; i++) { mem.set_byte_unchecked(out, at + 4 + i, string_char_at(kind, i)) }
+    long c = 0xFFFFFFFF
+    for (i = 0; i < n + 4; i++) {
+        b = mem.get_byte_unchecked(out, at + 4 + i)
+        c = mem.get_long(g_crc, (((c ^ b) & 255) as int) * 8) ^ (c >> 8)
+    }
+    _be32(out, at + 8 + n, c ^ 0xFFFFFFFF)
+    return at + 12 + n
+}
+
+// image_uri(rgba, w, h) — straight RGBA8 pixels as a data: URI.
+image_uri(px: ptr, w: int, h: int) -> string {
+    _crc_table()
+    row = w * 4 + 1
+    raw = row * h
+    blocks = (raw + 65534) / 65535
+    packed = raw + blocks * 5 + 6
+    total = 8 + 25 + 12 + packed + 12
+    out = malloc(total)
+    sig = [137, 80, 78, 71, 13, 10, 26, 10]
+    for (i = 0; i < 8; i++) { mem.set_byte_unchecked(out, i, sig[i]) }
+    _be32(out, 16, w)
+    _be32(out, 20, h)
+    mem.set_byte_unchecked(out, 24, 8)
+    mem.set_byte_unchecked(out, 25, 6)
+    for (i = 26; i < 29; i++) { mem.set_byte_unchecked(out, i, 0) }
+    at = _chunk(out, 8, "IHDR", 13)
+    o = at + 8
+    mem.set_byte_unchecked(out, o, 0x78)
+    mem.set_byte_unchecked(out, o + 1, 1)
+    o = o + 2
+    left = 0            // in the block at hand
+    a = 1               // Adler-32, its two halves
+    b = 0
+    for (i = 0; i < raw; i++) {
+        if left == 0 {
+            left = raw - i
+            if left > 65535 { left = 65535 }
+            mem.set_byte_unchecked(out, o, i + left == raw)
+            mem.set_byte_unchecked(out, o + 1, left & 255)
+            mem.set_byte_unchecked(out, o + 2, left >> 8)
+            mem.set_byte_unchecked(out, o + 3, 255 - (left & 255))
+            mem.set_byte_unchecked(out, o + 4, 255 - (left >> 8))
+            o = o + 5
+        }
+        v = 0
+        x = i % row
+        if x > 0 { v = mem.get_byte_unchecked(px, (i / row) * w * 4 + x - 1) }
+        mem.set_byte_unchecked(out, o, v)
+        o = o + 1
+        left = left - 1
+        a = (a + v) % 65521
+        b = (b + a) % 65521
+    }
+    mem.set_byte_unchecked(out, o, b >> 8)
+    mem.set_byte_unchecked(out, o + 1, b & 255)
+    mem.set_byte_unchecked(out, o + 2, a >> 8)
+    mem.set_byte_unchecked(out, o + 3, a & 255)
+    at = _chunk(out, at, "IDAT", packed)
+    at = _chunk(out, at, "IEND", 0)
+    uri = "data:image/png;base64,${encoding.base64_encode_padded((out as byte[])[0..at])}"
+    free(out)
+    return uri
+}

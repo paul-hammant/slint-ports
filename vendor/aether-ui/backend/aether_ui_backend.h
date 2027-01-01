@@ -508,6 +508,38 @@ int aether_ui_os_reduced_motion_check(void);
 int aether_ui_reduced_motion_impl(void);
 void aether_ui_reduced_motion_override_set(int v);   // -1 follows the rest
 
+// The person's other settings, and what of the window a phone covers. One
+// question per backend, os_setting_check(which); 0 wherever the platform has
+// no such thing (a text scale is then 100).
+enum {
+    AEUI_SET_HIGH_CONTRAST = 0,        // 1: asked for more contrast
+    AEUI_SET_REDUCED_TRANSPARENCY = 1, // 1: asked for less see-through
+    AEUI_SET_TEXT_SCALE = 2,           // the size of type, in percent
+    AEUI_SET_INSET_TOP = 3,            // how far the bars and the camera's
+    AEUI_SET_INSET_RIGHT = 4,          //   cutout reach into the window, in
+    AEUI_SET_INSET_BOTTOM = 5,         //   the units of width() and height().
+    AEUI_SET_INSET_LEFT = 6,           //   The body is laid out inside them.
+    AEUI_SET_INSET_KEYBOARD = 7,       // how much of the body's foot the
+    AEUI_SET_COUNT = 8                 //   software keyboard covers
+};
+int aether_ui_os_setting_check(int which);
+// What the app is told (system_extras): the driver's steer (POST /settings)
+// when set, else, for the first three, AETHER_UI_HIGH_CONTRAST,
+// AETHER_UI_REDUCED_TRANSPARENCY and AETHER_UI_TEXT_SCALE, else the OS.
+int aether_ui_setting_impl(int which);
+void aether_ui_setting_override_set(int which, int v);   // -1 follows the rest
+// Told (closure || {}) after a change; kept for the life of the app. group 0
+// is the person's settings (reduced motion with them), 1 the insets.
+void aether_ui_on_setting_change_impl(int group, void* boxed_closure);
+void aether_ui_watch_settings_impl(void);     // per backend: idempotent hookup
+void aether_ui_settings_maybe_changed(void);  // UI thread: tells of what did
+
+// The app's main window as a PNG (malloc'd bytes, the caller frees them), as
+// the driver's GET /screenshot gives it: 0, or non-zero where there is no
+// window laid out yet. Per backend, on the UI thread.
+int aether_ui_window_png_impl(unsigned char** out_data, size_t* out_len);
+char* aether_ui_window_png_base64_impl(void);   // malloc'd; "" for none
+
 // Undo/redo (Swing UndoManager shape; stack lives in system_extras.c).
 // _step is the DIRECT call (UI thread — app-side undo()/redo());
 // fire_undo/redo are the driver's marshalled twins (HTTP thread safe).
@@ -678,6 +710,17 @@ char* aether_ui_clipboard_read_files_impl(void);
 int   aether_ui_clipboard_cut_files(const char* joined);
 int   aether_ui_clipboard_files_cut(void);
 int   aether_ui_clipboard_files_cut_impl(void);
+/* A picture on the clipboard, as a screenshot or a browser's Copy Image puts
+   one there. The read gives the bytes of a PNG whatever format the system
+   holds it in, malloc'd, *out_len of them; NULL and 0 for none. The write
+   takes a PNG's bytes: 1 when the clipboard has the picture, 0 when it could
+   not be written or is no PNG. Shared, as the files are: under a test they go
+   to the driver's buffer, else to the backend's _impl, which is only ever
+   given a PNG. Phones have none. */
+int            aether_ui_clipboard_write_png(const unsigned char* png, int len);
+unsigned char* aether_ui_clipboard_read_png(int* out_len);
+int            aether_ui_clipboard_write_png_impl(const unsigned char* png, int len);
+unsigned char* aether_ui_clipboard_read_png_impl(int* out_len);
 /* Show a file, selected, in the system's file manager: 1 when that was asked
    for, 0 for no such file or no file manager (phones). Headless it is
    recorded ("reveal:PATH" in GET /opened_urls). */
@@ -904,7 +947,8 @@ int  aether_ui_window_mapped_impl(int win_handle);
 #define AEUI_WINDOW_WANT_MIN_SIZE 1
 #define AEUI_WINDOW_WANT_STATE    2
 #define AEUI_WINDOW_WANT_ON_TOP   4
-#define AEUI_WINDOW_WANT_ALL      7
+#define AEUI_WINDOW_WANT_TITLEBAR 8
+#define AEUI_WINDOW_WANT_ALL      15
 /* each backend */
 int  aether_ui_window_ref_impl(int win);
 void aether_ui_window_apply_impl(int win_handle, int what);
@@ -929,10 +973,55 @@ int  aether_ui_window_on_top_impl(int win_handle);
  * app when it differs from the last; and that a window has closed, once. */
 void aether_ui_window_resized(int win_handle, int w, int h);
 void aether_ui_window_closed(int win_handle);
-/* What was asked for (what: 0 min width, 1 min height, 2 state, 3 on top) and
- * the size last told (4 width, 5 height; 0 before the first). */
+/* What was asked for (what: 0 min width, 1 min height, 2 state, 3 on top,
+ * 6 the height of a title bar of the app's own, 7 whether it is without the
+ * system's buttons) and the size last told
+ * (4 width, 5 height; 0 before the first). */
 int  aether_ui_window_wants(int win_handle, int what);
+/* A title bar the app draws: the window's content goes up to its top edge,
+ * `height` points of it standing for the title bar, under the system's own
+ * close, minimise and zoom buttons (Win32 has no buttons that outlive its title
+ * bar: the backend draws them). 1 if it is so or will be when the window is
+ * made; 0 where it cannot be (phones, GTK once the window is up), and then
+ * nothing has changed. */
+int  aether_ui_window_own_titlebar_impl(int win_handle, int height);
+/* How much of the title bar those buttons take, in points from the window's
+ * left (side 0) or right (1) edge. 0 in full screen and with no such title
+ * bar. GTK4 before its window is up: about what it will be. */
+double aether_ui_window_titlebar_room_impl(int win_handle, int side);
+/* Whether those buttons are there, 1 unless told otherwise: with 0 the app
+ * draws its own, and they take no room. For such a title bar only; before the
+ * window is made or after. */
+void aether_ui_window_titlebar_buttons_impl(int win_handle, int shown);
+/* A press on the widget, or on anything in it that takes no press itself, moves
+ * the window, and a double click does what the system's title bar does for one.
+ * Nothing on a phone. */
+void aether_ui_widget_drag_area_impl(int handle);
 int  aether_ui_widget_window_impl(int widget_handle);   /* widget's window, 0=none */
+
+/* --- The app put aside and taken up again, and opened by a link ---------
+ * Shared (aether_ui_system_extras.c), all on the UI thread. */
+void aether_ui_app_on_pause(void* boxed_closure);    /* the latest wins */
+void aether_ui_app_on_resume(void* boxed_closure);
+int  aether_ui_app_paused(void);
+/* What a backend calls: whether any of the app can be seen now. 0 is told to
+ * the app as put aside, once something has been seen, and 1 as taken up. A
+ * desktop's app is seen while a window of it is neither minimised nor hidden,
+ * and is not called with 0 when its last window has closed: that is an end. */
+void aether_ui_app_seen(int seen);
+/* Links of the app's own scheme ("folio" for folio://note/2). on_link keeps
+ * the closure for one; link is a link that came, from the program's arguments
+ * or the system, kept until there is a closure for it and links_ready has been
+ * called (the app's widgets are made). It answers 1 when it was told at once. */
+void aether_ui_app_on_link(const char* scheme, void* boxed_closure);
+int  aether_ui_app_link(const char* link);
+void aether_ui_app_links_ready(void);
+/* Each backend. Linux and Windows start the program again for a link: `link`
+ * goes to the copy of this app already running, which comes to the front, and
+ * the answer is 1; with no such copy, or `link` "", this one becomes the copy
+ * that hears them. macOS, iOS and Android give a link to the running app
+ * themselves, so there it is 0. */
+int  aether_ui_link_handoff_impl(const char* scheme, const char* link);
 void aether_ui_close_window_by_handle_impl(int win_handle);
 
 /* In-window overlay layer (roadmap item 1). */
@@ -993,6 +1082,31 @@ void aether_ui_widget_add_css_class_impl(int handle, const char* cls);
 void aether_ui_widget_remove_css_class_impl(int handle, const char* cls);
 void aether_ui_canvas_group_begin_impl(int canvas_id);
 void aether_ui_canvas_group_end_impl(int canvas_id, double alpha);
+/* The same end, the group mixed with what the canvas has under it by `mode`:
+ * the separable blend modes of the W3C's Compositing and Blending, by its
+ * formula. What is under it is what this canvas has drawn before (or the group
+ * around it), never the window behind the canvas; where that is nothing the
+ * group shows as it is. NORMAL is group_end. On macOS and iOS SOFT_LIGHT, and
+ * COLOR_DODGE and COLOR_BURN at part opacity, are Core Graphics' own, which are
+ * a little different (Safari's are the same). The plain GDI renderer
+ * (AETHER_UI_WIN32_RENDERER=legacy) has no groups, so no blending. */
+#define AEUI_BLEND_NORMAL      0
+#define AEUI_BLEND_MULTIPLY    1
+#define AEUI_BLEND_SCREEN      2
+#define AEUI_BLEND_OVERLAY     3
+#define AEUI_BLEND_DARKEN      4
+#define AEUI_BLEND_LIGHTEN     5
+#define AEUI_BLEND_COLOR_DODGE 6
+#define AEUI_BLEND_COLOR_BURN  7
+#define AEUI_BLEND_HARD_LIGHT  8
+#define AEUI_BLEND_SOFT_LIGHT  9
+#define AEUI_BLEND_DIFFERENCE  10
+#define AEUI_BLEND_EXCLUSION   11
+void aether_ui_canvas_group_end_blend_impl(int canvas_id, double alpha, int mode);
+/* The mode CSS's mix-blend-mode calls `name` ("multiply", "color-dodge"...).
+ * A name that is none of them is said on stderr and is NORMAL. Shared
+ * (aether_ui_system_extras.c). */
+int  aether_ui_blend_mode(const char* name);
 /* Native collection backing for vlist. A backend that answers 1 to
    native_list_available builds rows by calling the row builder closure as
    (env, index, container_handle); the container is an ordinary registered
@@ -1097,6 +1211,39 @@ void  aether_ui_native_view_on_resize_impl(int surface_id, void* boxed_closure);
  * (aether_ui_test_server.c); _frame calls it. */
 void  aether_ui_native_view_on_pixels_impl(int view_id, void* boxed_closure);
 const unsigned char* aether_ui_native_view_frame(int view_id, int w, int h);
+/* A frame view: a panel an engine hands finished frames to, where the toolkit
+ * has no window of its own to give one (GTK4). A frame is an image in the
+ * GPU's memory, shared as a Linux dmabuf and drawn with no copy, or, where the
+ * two cannot share one, plain pixels.
+ *
+ * Ask _available_impl first: 0 where the engine presents into a native view
+ * instead. IDs are their own space, as native_view's are. */
+int   aether_ui_frame_view_available_impl(void);
+int   aether_ui_frame_view_create_impl(int width, int height);
+int   aether_ui_frame_view_get_widget(int view_id);
+/* Fired once, on the UI thread, when the panel has a size, and then at every
+ * change of it: closures take (w: int, h: int) in PIXELS. */
+void  aether_ui_frame_view_on_realize_impl(int view_id, void* boxed_closure);
+void  aether_ui_frame_view_on_resize_impl(int view_id, void* boxed_closure);
+/* The memory layouts (DRM format modifiers) in which the toolkit takes an
+ * image of `fourcc` (a DRM format code), at most `room` written to `out`: how
+ * many there are, 0 where it takes no shared image. */
+int   aether_ui_frame_view_layouts_impl(int fourcc, void* out, int room);
+/* Shows a shared image. `planes` is fd, stride and offset for each of `count`
+ * planes. 1 where it is shown: `frame`, a pointer of the app's that is never
+ * read, is given back through _on_done_impl once the toolkit has finished with
+ * the image, and until then the fds stay open and the image is not drawn into.
+ * 0 where it was refused, which _error_impl explains: the frame is still the
+ * app's, _on_done_impl is not called for it and the view shows what it did.
+ * The GPU may still be drawing the image if the dmabuf carries its fence. */
+int   aether_ui_frame_view_show_impl(int view_id, void* frame, int w, int h, int fourcc,
+                                     long long layout, const int* planes, int count);
+void  aether_ui_frame_view_on_done_impl(int view_id, void* boxed_closure);
+/* Shows w by h pixels, RGBA, the top row first, drawn opaque. Copied. */
+int   aether_ui_frame_view_pixels_impl(int view_id, const void* rgba, int w, int h);
+/* Whether what it shows is a shared image, and why a frame was refused. */
+int   aether_ui_frame_view_shared_impl(int view_id);
+const char* aether_ui_frame_view_error_impl(int view_id);
 int aether_ui_vg_tooltip_show_impl(int canvas_id, const char* text,
                                    double cx, double cy);
 void aether_ui_vg_tooltip_hide_impl(void);

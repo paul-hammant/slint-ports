@@ -37,3 +37,9 @@ the GNU General Public License as its source is
 (https://commons.wikimedia.org/wiki/File:Ghostscript_Tiger.svg). It is test
 data: nothing under `ae2d/` imports it and the package does not export it.
 `tests/gpl/NOTICE.md` has the details and how to leave it out.
+
+## DejaVu Sans Bold
+
+`fonts/DejaVuSans-Bold.ttf`, the face `vg`'s outline text is in when a program
+names none, and the one its tests draw. Its licence (Bitstream Vera's, with
+DejaVu's changes in the public domain) is beside it in `fonts/LICENSE`.

@@ -24,6 +24,12 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <math.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/un.h>
+#include <glib-unix.h>
 #include <dlfcn.h>        /* a real key for the driver: XTEST, loaded when asked for */
 #include <pango/pangocairo.h>   /* a textarea's line numbers */
 #include <epoxy/gl.h>   /* gpuview (#92): GTK4 already links epoxy for its own GL */
@@ -120,6 +126,13 @@ static void ensure_gtk_init(void) {
 static int aeui_is_headless(void) {
     const char* v = getenv("AETHER_UI_HEADLESS");
     return v && v[0] && v[0] != '0';
+}
+// AETHER_UI_HEADLESS=window: headless in all of that, with the windows put up
+// all the same. GTK has nothing under the pointer in a window that is not, and
+// gives it no key, so a test that drops a file or presses a real key needs one
+// up, on a virtual screen (xvfb-run), and its dialogs still only recorded.
+static int aeui_windows_hidden(void) {
+    return aeui_is_headless() && strcmp(getenv("AETHER_UI_HEADLESS"), "window") != 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -627,9 +640,7 @@ static void on_activate(GtkApplication* gtk_app, gpointer user_data) {
     // is realized, the event loop still pumps, and the test server still
     // responds — but the window is never presented. Matches the Win32
     // backend's SW_HIDE semantics.
-    const char* headless = getenv("AETHER_UI_HEADLESS");
-    int is_headless = headless && headless[0] && headless[0] != '0';
-    if (is_headless) {
+    if (aeui_windows_hidden()) {
         gtk_widget_realize(window);
     } else {
         gtk_window_present(GTK_WINDOW(window));
@@ -1082,7 +1093,26 @@ static void aeui_canvas_area_measure(GtkWidget* w, GtkOrientation o, int for_siz
                                                              min, nat, min_b, nat_b);
     if (!aeui_in_scroller(w)) *min = 0;
 }
+// A GtkDrawingArea hands GTK a cairo node, which its GPU renderers draw on the
+// CPU and send up again on every frame that touches it, also where the canvas
+// has only moved or something over it has. The canvas keeps its picture, so it
+// is handed over as a texture, the same one until the canvas is painted again.
+// Not to GTK's cairo renderer (no GPU): it copies a whole texture on every
+// frame, which costs several times what the cairo node does. And not before
+// 4.14, whose GPU renderers kept a cairo node's picture themselves.
+static GdkTexture* canvas_texture(GtkWidget* w, int width, int height);
+static void aeui_canvas_area_snapshot(GtkWidget* w, GtkSnapshot* snap) {
+    int width = gtk_widget_get_width(w), height = gtk_widget_get_height(w);
+    GtkNative* native = gtk_widget_get_native(w);
+    GskRenderer* by = native ? gtk_native_get_renderer(native) : NULL;
+    static int newer = -1;
+    if (newer < 0) newer = gtk_check_version(4, 14, 0) == NULL;
+    GdkTexture* t = newer && by && !GSK_IS_CAIRO_RENDERER(by) ? canvas_texture(w, width, height) : NULL;
+    if (t) gtk_snapshot_append_texture(snap, t, &GRAPHENE_RECT_INIT(0, 0, width, height));
+    else GTK_WIDGET_CLASS(aeui_canvas_area_parent_class)->snapshot(w, snap);
+}
 static void aeui_canvas_area_class_init(AeuiCanvasAreaClass* k) {
+    GTK_WIDGET_CLASS(k)->snapshot = aeui_canvas_area_snapshot;
     GTK_WIDGET_CLASS(k)->measure = aeui_canvas_area_measure;
 }
 static void aeui_canvas_area_init(AeuiCanvasArea* a) { (void)a; }
@@ -1119,6 +1149,12 @@ static void aeui_gpu_area_class_init(AeuiGpuAreaClass* k) {
 }
 static void aeui_gpu_area_init(AeuiGpuArea* a) { a->nat_w = a->nat_h = 1; }
 
+// A frame view (its state and drawing are further down, with the GPU view's).
+typedef struct { GtkWidget parent_instance; int nat_w, nat_h, view_id; } AeuiFrameView;
+typedef struct { GtkWidgetClass parent_class; } AeuiFrameViewClass;
+G_DEFINE_TYPE(AeuiFrameView, aeui_frame_view, GTK_TYPE_WIDGET)
+#define AEUI_IS_FRAME_VIEW(w) G_TYPE_CHECK_INSTANCE_TYPE((w), aeui_frame_view_get_type())
+
 // A canvas given a width() or height() is that size, smaller than it was made
 // too. A size request only raises a minimum, so a canvas made 200 x 200 and
 // then pinned to 120 still wanted 200 (GTK 4.6; vg.resize on a scene
@@ -1135,6 +1171,11 @@ static void aeui_drawing_area_pin_size(GtkWidget* w) {
         AeuiGpuArea* a = (AeuiGpuArea*)w;
         if (rw > 0) a->nat_w = rw;
         if (rh > 0) a->nat_h = rh;
+        gtk_widget_queue_resize(w);
+    } else if (AEUI_IS_FRAME_VIEW(w)) {
+        AeuiFrameView* v = (AeuiFrameView*)w;
+        if (rw > 0) v->nat_w = rw;
+        if (rh > 0) v->nat_h = rh;
         gtk_widget_queue_resize(w);
     }
 }
@@ -2047,10 +2088,16 @@ static void aeui_flex_layout_allocate(GtkLayoutManager* lm, GtkWidget* widget,
     AeClosure* oc = (AeClosure*)g_object_get_data(G_OBJECT(widget),
                                                   "aeui-onlayout-closure");
     if (oc) {
-        // The frame, insets included (see aeui_frame_insets).
+        // The frame, insets and border included, as widget_rect has it (see
+        // aeui_frame_insets, which knows no border).
         int it, ir, ib, il;
         aeui_frame_insets(widget, &it, &ir, &ib, &il);
         int fw = width + il + ir, fh = height + it + ib;
+        graphene_rect_t own;
+        if (gtk_widget_compute_bounds(widget, widget, &own)) {
+            fw = (int)(own.size.width + 0.5f);
+            fh = (int)(own.size.height + 0.5f);
+        }
         int lw = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(widget), "aeui-onlayout-w"));
         int lh = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(widget), "aeui-onlayout-h"));
         if (lw != fw || lh != fh) {
@@ -3982,6 +4029,17 @@ void aether_ui_zstack_place(int handle, int x, int y) {
     if (!w || !p || !GTK_IS_OVERLAY(p)) return;
     int* pl = (int*)g_object_get_data(G_OBJECT(w), "aeui-place");
     if (!pl) {
+        if (gtk_overlay_get_child(GTK_OVERLAY(p)) == w) {
+            // The first child added is the overlay's own one, which fills it
+            // and is never asked where it goes. An empty one takes its place.
+            GtkWidget* none = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+            gtk_widget_set_can_target(none, FALSE);
+            g_object_ref(w);
+            gtk_overlay_set_child(GTK_OVERLAY(p), none);
+            gtk_overlay_add_overlay(GTK_OVERLAY(p), w);
+            gtk_widget_insert_after(w, p, none);   // still under those added since
+            g_object_unref(w);
+        }
         pl = g_new0(int, 2);
         g_object_set_data_full(G_OBJECT(w), "aeui-place", pl, g_free);
         if (!g_object_get_data(G_OBJECT(p), "aeui-place-hooked")) {
@@ -5446,34 +5504,24 @@ void aether_ui_set_distribution(int handle, int distribution) {
     }
 }
 
+// Across a stack: AppKit's layout attributes, which the three backends take.
+static void aeui_align_child(GtkWidget* box, GtkWidget* c) {
+    int a = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(box), "aeui-align"));
+    if (!a) return;
+    if (aeui_box_orientation(box) == GTK_ORIENTATION_VERTICAL)
+        gtk_widget_set_halign(c, a == 5 ? GTK_ALIGN_START : a == 9 ? GTK_ALIGN_CENTER
+                                 : a == 6 ? GTK_ALIGN_END : GTK_ALIGN_FILL);
+    else if (!aeui_is_spacer(c))
+        gtk_widget_set_valign(c, a == 3 ? GTK_ALIGN_START : a == 10 || a == 12 ? GTK_ALIGN_CENTER
+                                 : a == 4 ? GTK_ALIGN_END : GTK_ALIGN_FILL);
+}
 void aether_ui_set_alignment(int handle, int alignment) {
     GtkWidget* w = aether_ui_get_widget(handle);
     if (!w || !GTK_IS_BOX(w)) return;
-    int is_vertical = (aeui_box_orientation(w) == GTK_ORIENTATION_VERTICAL);
-    GtkAlign align;
-    if (is_vertical) {
-        switch (alignment) {
-            case 5: align = GTK_ALIGN_START; break;   // Leading
-            case 9: align = GTK_ALIGN_CENTER; break;  // CenterX
-            case 7: align = GTK_ALIGN_FILL; break;    // Fill
-            default: align = GTK_ALIGN_FILL; break;
-        }
-        for (GtkWidget* c = gtk_widget_get_first_child(w); c;
-             c = gtk_widget_get_next_sibling(c)) {
-            gtk_widget_set_halign(c, align);
-        }
-    } else {
-        switch (alignment) {
-            case 3: align = GTK_ALIGN_START; break;   // Top
-            case 12: align = GTK_ALIGN_CENTER; break; // CenterY
-            case 4: align = GTK_ALIGN_END; break;     // Bottom
-            default: align = GTK_ALIGN_FILL; break;
-        }
-        for (GtkWidget* c = gtk_widget_get_first_child(w); c;
-             c = gtk_widget_get_next_sibling(c)) {
-            gtk_widget_set_valign(c, align);
-        }
-    }
+    // Kept, for the children still to come: a block's word runs before them.
+    g_object_set_data(G_OBJECT(w), "aeui-align", GINT_TO_POINTER(alignment));
+    for (GtkWidget* c = gtk_widget_get_first_child(w); c; c = gtk_widget_get_next_sibling(c))
+        aeui_align_child(w, c);
 }
 
 void aether_ui_match_parent_width(int handle) {
@@ -5859,6 +5907,99 @@ int aether_ui_clipboard_files_cut_impl(void) {
     int cut = c->finished && c->cut;
     if (c->finished) g_free(c); else c->abandoned = TRUE;   // the callback frees it
     return cut;
+}
+
+// A picture on it: the PNG as it is where there is one, else whichever other
+// format is there, decoded and made one. The whole of it is read without
+// blocking the loop, since the owner may be this program, and given up after
+// three seconds: a picture is large, and many programs make it only now.
+typedef struct {
+    GMainLoop* loop;
+    GOutputStream* into;
+    GBytes* got;
+    gboolean finished, abandoned;
+} AeuiPicRead;
+
+static void aeui_pic_read_end(AeuiPicRead* c) {
+    if (c->abandoned) {      // the caller gave up: ours to free
+        if (c->got) g_bytes_unref(c->got);
+        g_object_unref(c->into);
+        g_free(c);
+        return;
+    }
+    c->finished = TRUE;
+    g_main_loop_quit(c->loop);
+}
+static void aeui_pic_read_all(GObject* src, GAsyncResult* res, gpointer data) {
+    AeuiPicRead* c = (AeuiPicRead*)data;
+    if (g_output_stream_splice_finish(G_OUTPUT_STREAM(src), res, NULL) > 0)
+        c->got = g_memory_output_stream_steal_as_bytes(G_MEMORY_OUTPUT_STREAM(src));
+    aeui_pic_read_end(c);
+}
+static void aeui_pic_read_open(GObject* src, GAsyncResult* res, gpointer data) {
+    AeuiPicRead* c = (AeuiPicRead*)data;
+    GInputStream* in = gdk_clipboard_read_finish(GDK_CLIPBOARD(src), res, NULL, NULL);
+    if (!in) { aeui_pic_read_end(c); return; }
+    g_output_stream_splice_async(c->into, in,
+        G_OUTPUT_STREAM_SPLICE_CLOSE_SOURCE | G_OUTPUT_STREAM_SPLICE_CLOSE_TARGET,
+        G_PRIORITY_DEFAULT, NULL, aeui_pic_read_all, c);
+    g_object_unref(in);      // the splice holds it
+}
+static gboolean aeui_pic_read_timeout(gpointer data) {
+    g_main_loop_quit(((AeuiPicRead*)data)->loop);
+    return G_SOURCE_CONTINUE;   // removed by the caller
+}
+
+unsigned char* aether_ui_clipboard_read_png_impl(int* out_len) {
+    ensure_gtk_init();
+    GdkDisplay* display = gdk_display_get_default();
+    if (!display) return NULL;
+    GdkClipboard* clip = gdk_display_get_clipboard(display);
+    static const char* kinds[] = { "image/png", "image/tiff", "image/bmp", "image/x-bmp",
+                                   "image/webp", "image/jpeg", "image/gif", NULL };
+    GdkContentFormats* on = gdk_clipboard_get_formats(clip);
+    int any = 0;
+    for (int i = 0; kinds[i] && !any; i++) any = gdk_content_formats_contain_mime_type(on, kinds[i]);
+    if (!any) return NULL;
+    AeuiPicRead* c = g_new0(AeuiPicRead, 1);
+    GMainLoop* loop = c->loop = g_main_loop_new(NULL, FALSE);
+    c->into = g_memory_output_stream_new_resizable();
+    guint timeout = g_timeout_add(3000, aeui_pic_read_timeout, c);
+    gdk_clipboard_read_async(clip, kinds, G_PRIORITY_DEFAULT, NULL, aeui_pic_read_open, c);
+    g_main_loop_run(loop);
+    g_source_remove(timeout);
+    g_main_loop_unref(loop);
+    if (!c->finished) { c->abandoned = TRUE; return NULL; }   // the callback frees it
+    GBytes* b = c->got;
+    g_object_unref(c->into);
+    g_free(c);
+    if (!b) return NULL;
+    gsize n = 0;
+    const unsigned char* p = g_bytes_get_data(b, &n);
+    if (n < 8 || memcmp(p, "\x89PNG\r\n\x1a\n", 8) != 0) {
+        GdkTexture* t = gdk_texture_new_from_bytes(b, NULL);
+        g_bytes_unref(b);
+        if (!t) return NULL;
+        b = gdk_texture_save_to_png_bytes(t);
+        g_object_unref(t);
+        p = b ? g_bytes_get_data(b, &n) : NULL;
+    }
+    unsigned char* out = p && n && n <= G_MAXINT ? (unsigned char*)malloc(n) : NULL;
+    if (out) { memcpy(out, p, n); *out_len = (int)n; }
+    if (b) g_bytes_unref(b);
+    return out;
+}
+
+int aether_ui_clipboard_write_png_impl(const unsigned char* png, int len) {
+    ensure_gtk_init();
+    GdkDisplay* display = gdk_display_get_default();
+    if (!display) return 0;
+    GBytes* b = g_bytes_new(png, (gsize)len);
+    GdkContentProvider* p = gdk_content_provider_new_for_bytes("image/png", b);
+    int ok = gdk_clipboard_set_content(gdk_display_get_clipboard(display), p);
+    g_object_unref(p);
+    g_bytes_unref(b);
+    return ok;
 }
 
 // The desktop's file manager, asked over D-Bus to show the file; without one
@@ -6329,6 +6470,7 @@ static void aeui_overlay_css_once(void) {
         // backdrop-filter): a lighter, frostier-looking scrim. Honestly a
         // tint, not a blur.
         ".aui-overlay-scrim-tint { background-color: rgba(245,245,250,0.35); }"
+        ".aui-overlay-scrim-clear { background-color: transparent; }"
         ".aui-toast {"
         "  background-color: rgba(30,30,30,0.92); color: white;"
         "  padding: 10px 18px; border-radius: 8px; margin: 24px;"
@@ -6551,7 +6693,10 @@ int aether_ui_overlay_geom_impl(int win_handle, int handle, int what) {
     if (!w) return 0;
     if (what == 6 || what == 7) {
         // The natural size, less margins a previous placement left on it
-        // (overlay_open sets them again from the placement).
+        // (overlay_open sets them again from the placement). What the app has
+        // just styled it with is a rule still waiting for its idle: without it
+        // the padding and the edge are missing from the size.
+        if (css_dirty) global_css_flush();
         int mn = 0, nat = 0;
         if (what == 6) {
             gtk_widget_measure(w, GTK_ORIENTATION_HORIZONTAL, -1, &mn, &nat, NULL, NULL);
@@ -6694,6 +6839,7 @@ void aether_ui_overlay_set_material_impl(int overlay_handle, const char* kind) {
     const char* eff = "dim";
     if (kind && (strcmp(kind, "blur") == 0 || strcmp(kind, "tint") == 0))
         eff = "tint";   // no in-window blur on GTK4 — honest degrade
+    if (kind && strcmp(kind, "clear") == 0) eff = "clear";   // there, and not seen
     g_free(e->material);
     e->material = g_strdup(eff);
     if (e->scrim) {
@@ -6701,6 +6847,10 @@ void aether_ui_overlay_set_material_impl(int overlay_handle, const char* kind) {
             gtk_widget_add_css_class(e->scrim, "aui-overlay-scrim-tint");
         else
             gtk_widget_remove_css_class(e->scrim, "aui-overlay-scrim-tint");
+        if (strcmp(eff, "clear") == 0)
+            gtk_widget_add_css_class(e->scrim, "aui-overlay-scrim-clear");
+        else
+            gtk_widget_remove_css_class(e->scrim, "aui-overlay-scrim-clear");
     }
 }
 
@@ -7601,20 +7751,211 @@ static void on_window_fullscreened(GtkWindow* w, GParamSpec* spec, gpointer data
         g_idle_add_full(GDK_PRIORITY_REDRAW, aeui_window_after_fullscreen,
                         g_object_ref(w), g_object_unref);
 }
+// Whether any of the app can be seen. Wayland says of a window that it is
+// "suspended" (nobody can see it: minimised, on another workspace, the screen
+// locked) from GTK 4.12 on; X11 that it is minimised.
+static void aeui_app_look(void) {
+    if (aeui_windows_hidden()) return;
+    int open = 0, seen = 0;
+    for (int id = 1; id <= aether_ui_window_count_impl(); id++) {
+        GtkWindow* w = aeui_window_by_id(id);
+        GdkSurface* s = w && gtk_widget_get_mapped(GTK_WIDGET(w)) ? gtk_native_get_surface(GTK_NATIVE(w)) : NULL;
+        if (!s || !GDK_IS_TOPLEVEL(s)) continue;
+        GdkToplevelState st = gdk_toplevel_get_state(GDK_TOPLEVEL(s));
+        int aside = (st & GDK_TOPLEVEL_STATE_MINIMIZED) != 0;
+#if GTK_CHECK_VERSION(4, 12, 0)
+        aside = aside || (st & GDK_TOPLEVEL_STATE_SUSPENDED) != 0;
+#endif
+        open = 1;
+        if (!aside) seen = 1;
+    }
+    if (open) aether_ui_app_seen(seen);
+}
+static gboolean aeui_app_look_idle(gpointer data) { (void)data; aeui_app_look(); return G_SOURCE_REMOVE; }
+static void aeui_app_look_soon(void) { g_idle_add(aeui_app_look_idle, NULL); }
+
+// --- A title bar the app draws (aether_ui_backend.h) ------------------------
+// The window's own title bar is replaced by one that shows nothing, which
+// keeps the frame GTK draws round the window (its shadow, the edges it is
+// resized by), and the system's buttons are laid over the content's corners.
+static void aeui_titlebar_take(GtkWindow* w) {
+    GtkWidget* none = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_set_visible(none, FALSE);
+    gtk_window_set_titlebar(w, none);
+}
+static void aeui_titlebar_buttons(GtkWindow* w, int height) {
+    if (height < 1 || g_object_get_data(G_OBJECT(w), "aeui-controls-0")) return;
+    GtkOverlay* over = aeui_window_overlay(w);
+    for (int end = 0; end < 2; end++) {
+        GtkWidget* c = gtk_window_controls_new(end ? GTK_PACK_END : GTK_PACK_START);
+        gtk_widget_set_halign(c, end ? GTK_ALIGN_END : GTK_ALIGN_START);
+        gtk_widget_set_valign(c, GTK_ALIGN_START);
+        gtk_widget_set_size_request(c, -1, height);
+        gtk_widget_set_margin_start(c, 6);
+        gtk_widget_set_margin_end(c, 6);
+        g_object_bind_property(w, "fullscreened", c, "visible",
+                               G_BINDING_SYNC_CREATE | G_BINDING_INVERT_BOOLEAN);
+        // With no buttons at this end its margins would still take presses.
+        g_object_bind_property(c, "empty", c, "can-target",
+                               G_BINDING_SYNC_CREATE | G_BINDING_INVERT_BOOLEAN);
+        if (aether_ui_window_wants(aeui_window_id(w), 7))
+            gtk_window_controls_set_decoration_layout(GTK_WINDOW_CONTROLS(c), "");
+        gtk_overlay_add_overlay(over, c);
+        g_object_set_data(G_OBJECT(w), end ? "aeui-controls-1" : "aeui-controls-0", c);
+    }
+}
+
+int aether_ui_window_own_titlebar_impl(int id, int height) {
+    GtkWindow* w = aeui_window_by_id(id);
+    if (id < 1 || height < 1 || (w && gtk_widget_get_realized(GTK_WIDGET(w)))) return 0;
+    int had = aether_ui_window_wants(id, 6);
+    aeui_window_titlebar_note(id, height);
+    if (w && !had) aeui_titlebar_take(w);
+    return 1;
+}
+
+// None is a layout without any; NULL is the person's own again.
+void aether_ui_window_titlebar_buttons_impl(int id, int shown) {
+    aeui_window_no_buttons_note(id, !shown);
+    GtkWindow* w = aeui_window_by_id(id);
+    for (int end = 0; w && end < 2; end++) {
+        GtkWidget* c = g_object_get_data(G_OBJECT(w), end ? "aeui-controls-1" : "aeui-controls-0");
+        if (c) gtk_window_controls_set_decoration_layout(GTK_WINDOW_CONTROLS(c), shown ? NULL : "");
+    }
+}
+
+double aether_ui_window_titlebar_room_impl(int id, int side) {
+    if (!aether_ui_window_wants(id, 6) || aether_ui_window_wants(id, 7)) return 0;
+    if (gtk_widget_get_default_direction() == GTK_TEXT_DIR_RTL) side = !side;
+    GtkWindow* w = aeui_window_by_id(id);
+    GtkWidget* c = w ? g_object_get_data(G_OBJECT(w), side ? "aeui-controls-1" : "aeui-controls-0") : NULL;
+    if (c) {
+        if (gtk_window_is_fullscreen(w) || gtk_window_controls_get_empty(GTK_WINDOW_CONTROLS(c))) return 0;
+        int wide = 0;
+        gtk_widget_measure(c, GTK_ORIENTATION_HORIZONTAL, -1, NULL, &wide, NULL, NULL);
+        return wide + 6;   // the measure has the margins in it; as much again past them
+    }
+    // No window yet: a button is about 36 wide, and the setting says which
+    // there are: "icon:minimize,close", what is at the start before the colon.
+    gchar* layout = NULL;
+    GtkSettings* s = gtk_settings_get_default();
+    if (s) g_object_get(s, "gtk-decoration-layout", &layout, NULL);
+    const char* colon = layout ? strchr(layout, ':') : NULL;
+    int n = 0;
+    static const char* const names[] = { "minimize", "maximize", "close" };
+    for (int i = 0; layout && i < 3; i++) {
+        const char* at = strstr(layout, names[i]);
+        if (at && (colon && at > colon) == (side != 0)) n++;
+    }
+    g_free(layout);
+    return n ? n * 36 + 12 : 0;
+}
+
+// What a press in `top` at (x, y) moves the window by: the nearest drag area
+// round what is there, unless something nearer takes presses itself.
+// (GTK picks only in a window that is up; a headless one is searched by hand.)
+static GtkWidget* aeui_pick_at(GtkWidget* top, GtkWidget* in, double x, double y) {
+    if (gtk_widget_get_mapped(top)) return gtk_widget_pick(top, x, y, GTK_PICK_DEFAULT);
+    graphene_rect_t box;
+    if (!gtk_widget_get_visible(in) || !gtk_widget_get_can_target(in) || !gtk_widget_compute_bounds(in, top, &box)
+        || !graphene_rect_contains_point(&box, &GRAPHENE_POINT_INIT((float)x, (float)y))) return NULL;
+    for (GtkWidget* c = gtk_widget_get_last_child(in); c; c = gtk_widget_get_prev_sibling(c)) {
+        GtkWidget* v = aeui_pick_at(top, c, x, y);
+        if (v) return v;
+    }
+    return in;
+}
+static int aeui_drag_area_at(GtkWidget* top, double x, double y) {
+    GtkWidget* v = top ? aeui_pick_at(top, top, x, y) : NULL;
+    for (; v; v = gtk_widget_get_parent(v)) {
+        if (g_object_get_data(G_OBJECT(v), "aeui-drag-area")) return 1;
+        if (!GTK_IS_BOX(v) && !GTK_IS_IMAGE(v) && !GTK_IS_PICTURE(v) && !GTK_IS_OVERLAY(v)
+            && !GTK_IS_SEPARATOR(v) && !(GTK_IS_LABEL(v) && !gtk_label_get_selectable(GTK_LABEL(v)))) return 0;
+        if (g_object_get_data(G_OBJECT(v), "aeui-click-closure") || g_object_get_data(G_OBJECT(v), "aeui-wdrag")
+            || g_object_get_data(G_OBJECT(v), "aeui-dblclick")) return 0;
+    }
+    return 0;
+}
+static int hook_titlebar_hit(int id, int x, int y) {
+    GtkWindow* w = aeui_window_by_id(id);
+    GtkWidget* child = w ? gtk_window_get_child(w) : NULL;
+    if (!child) return 0;
+    for (GtkWidget* v = aeui_pick_at(child, child, x, y); v; v = gtk_widget_get_parent(v))
+        if (GTK_IS_WINDOW_CONTROLS(v)) return 2;
+    return aeui_drag_area_at(child, x, y);
+}
+
+static void on_drag_area_update(GtkGestureDrag* g, double dx, double dy, gpointer data) {
+    (void)data;
+    GtkWidget* w = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(g));
+    double x, y;
+    if (!gtk_gesture_drag_get_start_point(g, &x, &y) || !gtk_drag_check_threshold(w, 0, 0, (int)dx, (int)dy)) return;
+    GtkNative* native = gtk_widget_get_native(w);
+    GdkSurface* s = native ? gtk_native_get_surface(native) : NULL;
+    if (!s || !GDK_IS_TOPLEVEL(s) || !aeui_drag_area_at(w, x, y)) {
+        gtk_gesture_set_state(GTK_GESTURE(g), GTK_EVENT_SEQUENCE_DENIED);
+        return;
+    }
+    gtk_gesture_set_state(GTK_GESTURE(g), GTK_EVENT_SEQUENCE_CLAIMED);
+    graphene_point_t at, from = GRAPHENE_POINT_INIT((float)x, (float)y);
+    if (!gtk_widget_compute_point(w, GTK_WIDGET(native), &from, &at)) return;
+    double ox, oy;
+    gtk_native_get_surface_transform(native, &ox, &oy);
+    gdk_toplevel_begin_move(GDK_TOPLEVEL(s), gtk_gesture_get_device(GTK_GESTURE(g)),
+                            (int)gtk_gesture_single_get_current_button(GTK_GESTURE_SINGLE(g)),
+                            at.x + ox, at.y + oy,
+                            gtk_event_controller_get_current_event_time(GTK_EVENT_CONTROLLER(g)));
+    // The window manager has the pointer from here, and its release.
+    gtk_event_controller_reset(GTK_EVENT_CONTROLLER(g));
+}
+static void on_drag_area_pressed(GtkGestureClick* g, int n, double x, double y, gpointer data) {
+    (void)data;
+    GtkWidget* w = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(g));
+    GtkRoot* root = gtk_widget_get_root(w);
+    if (n != 2 || !GTK_IS_WINDOW(root) || !aeui_drag_area_at(w, x, y)) return;
+    gtk_gesture_set_state(GTK_GESTURE(g), GTK_EVENT_SEQUENCE_CLAIMED);
+    gchar* does = NULL;
+    g_object_get(gtk_widget_get_settings(w), "gtk-titlebar-double-click", &does, NULL);
+    GtkWindow* win = GTK_WINDOW(root);
+    if (g_strcmp0(does, "minimize") == 0) gtk_window_minimize(win);
+    else if (!does || g_str_has_prefix(does, "toggle-maximize")) {
+        if (gtk_window_is_maximized(win)) gtk_window_unmaximize(win);
+        else gtk_window_maximize(win);
+    }
+    g_free(does);
+}
+void aether_ui_widget_drag_area_impl(int handle) {
+    GtkWidget* w = aether_ui_get_widget(handle);
+    if (!w || g_object_get_data(G_OBJECT(w), "aeui-drag-area")) return;
+    g_object_set_data(G_OBJECT(w), "aeui-drag-area", GINT_TO_POINTER(1));
+    GtkGesture* drag = gtk_gesture_drag_new();
+    g_signal_connect(drag, "drag-update", G_CALLBACK(on_drag_area_update), NULL);
+    gtk_widget_add_controller(w, GTK_EVENT_CONTROLLER(drag));
+    GtkGesture* twice = gtk_gesture_click_new();
+    g_signal_connect(twice, "pressed", G_CALLBACK(on_drag_area_pressed), NULL);
+    gtk_widget_add_controller(w, GTK_EVENT_CONTROLLER(twice));
+}
+
 static void on_window_realized(GtkWidget* w, gpointer data) {
     (void)data;
+    aeui_titlebar_buttons(GTK_WINDOW(w), aether_ui_window_wants(aeui_window_id(GTK_WINDOW(w)), 6));
+    // Soon, not now: in either signal GTK is still taking the change in.
+    g_signal_connect(w, "map", G_CALLBACK(aeui_app_look_soon), NULL);
     g_signal_connect(w, "notify::fullscreened", G_CALLBACK(on_window_fullscreened), NULL);
     aeui_keep_on_apply();
     GdkSurface* s = gtk_native_get_surface(GTK_NATIVE(w));
     if (s) g_signal_connect_object(s, "layout", G_CALLBACK(on_window_surface_layout), w, 0);
+    if (s && GDK_IS_TOPLEVEL(s)) g_signal_connect(s, "notify::state", G_CALLBACK(aeui_app_look_soon), NULL);
 }
 
 void aether_ui_window_apply_impl(int id, int what) {
     GtkWindow* w = aeui_window_by_id(id);
     if (!w) return;
     if (what & AEUI_WINDOW_WANT_MIN_SIZE) aeui_window_apply_min(w, id);
+    if ((what & AEUI_WINDOW_WANT_TITLEBAR) && aether_ui_window_wants(id, 6)
+        && !gtk_widget_get_realized(GTK_WIDGET(w))) aeui_titlebar_take(w);
     // Kept on top: GTK 4 has no such request, so window_on_top says 0.
-    if (!(what & AEUI_WINDOW_WANT_STATE) || aeui_is_headless()) return;
+    if (!(what & AEUI_WINDOW_WANT_STATE) || aeui_windows_hidden()) return;
     int want = aether_ui_window_wants(id, 2);
     int now = aether_ui_window_state_now_impl(id);
     if (want == AEUI_WINDOW_NORMAL && now < 0) return;
@@ -7628,7 +7969,7 @@ void aether_ui_window_apply_impl(int id, int what) {
 
 int aether_ui_window_state_now_impl(int id) {
     GtkWindow* w = aeui_window_by_id(id);
-    GdkSurface* s = w && gtk_widget_get_mapped(GTK_WIDGET(w)) && !aeui_is_headless()
+    GdkSurface* s = w && gtk_widget_get_mapped(GTK_WIDGET(w)) && !aeui_windows_hidden()
         ? gtk_native_get_surface(GTK_NATIVE(w)) : NULL;
     if (!s || !GDK_IS_TOPLEVEL(s)) return -1;
     GdkToplevelState st = gdk_toplevel_get_state(GDK_TOPLEVEL(s));
@@ -7638,6 +7979,70 @@ int aether_ui_window_state_now_impl(int id) {
     return AEUI_WINDOW_NORMAL;
 }
 int aether_ui_window_on_top_now_impl(int id) { (void)id; return 0; }
+
+// --- A link while the app runs (aether_ui_backend.h) ------------------------
+// The desktop starts the program again for each link. That second copy writes
+// it to a socket the first one listens on, in the user's own runtime
+// directory, and waits for the byte that says it was taken.
+static int aeui_link_address(const char* scheme, struct sockaddr_un* at) {
+    memset(at, 0, sizeof *at);
+    at->sun_family = AF_UNIX;
+    char* name = g_strdup_printf("aeui-link-%s", scheme);
+    g_strdelimit(name, "/", '_');
+    char* path = g_build_filename(g_get_user_runtime_dir(), name, NULL);
+    int fits = strlen(path) < sizeof at->sun_path;
+    if (fits) strcpy(at->sun_path, path);
+    g_free(path);
+    g_free(name);
+    return fits;
+}
+static void aeui_link_patience(int fd) {
+    struct timeval two = { 2, 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &two, sizeof two);
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &two, sizeof two);
+}
+static gboolean aeui_link_comes(gint listener, GIOCondition cond, gpointer data) {
+    (void)cond; (void)data;
+    int fd = accept(listener, NULL, NULL);
+    if (fd < 0) return G_SOURCE_CONTINUE;
+    aeui_link_patience(fd);
+    GString* link = g_string_new(NULL);
+    char part[1024];
+    ssize_t n;
+    while (link->len < 65536 && (n = read(fd, part, sizeof part)) > 0) g_string_append_len(link, part, n);
+    if (link->len > 0) {
+        if (send(fd, "1", 1, MSG_NOSIGNAL) < 0) { /* it gave up waiting: the link is here all the same */ }
+        if (primary_window && !aeui_windows_hidden()) gtk_window_present(primary_window);
+        aether_ui_app_link(link->str);
+    }
+    close(fd);
+    g_string_free(link, TRUE);
+    return G_SOURCE_CONTINUE;
+}
+int aether_ui_link_handoff_impl(const char* scheme, const char* link) {
+    struct sockaddr_un at;
+    if (!scheme || !scheme[0] || !aeui_link_address(scheme, &at)) return 0;
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return 0;
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    if (connect(fd, (struct sockaddr*)&at, sizeof at) == 0) {   // a copy is running
+        char took = 0;
+        size_t len = link ? strlen(link) : 0;
+        if (len) {
+            aeui_link_patience(fd);
+            if (send(fd, link, len, MSG_NOSIGNAL) == (ssize_t)len && shutdown(fd, SHUT_WR) == 0
+                && read(fd, &took, 1) != 1) took = 0;
+        }
+        close(fd);
+        return took == '1';
+    }
+    if (link && link[0]) { close(fd); return 0; }
+    unlink(at.sun_path);   // left by a copy that has ended
+    if (bind(fd, (struct sockaddr*)&at, sizeof at) != 0 || listen(fd, 8) != 0) { close(fd); return 0; }
+    fcntl(fd, F_SETFL, O_NONBLOCK);
+    g_unix_fd_add(fd, G_IO_IN, aeui_link_comes, NULL);
+    return 0;
+}
 
 static void aeui_register_primary_window(GtkWindow* w, const char* title) {
     primary_title = strdup(title ? title : "");
@@ -7698,8 +8103,7 @@ void aether_ui_window_set_body_impl(int win_handle, int root_handle) {
 
 void aether_ui_window_show_impl(int win_handle) {
     if (win_handle < 1 || win_handle > extra_window_count || !extra_windows[win_handle - 1].live) return;
-    const char* headless = getenv("AETHER_UI_HEADLESS");
-    if (headless && headless[0] && headless[0] != '0') {
+    if (aeui_windows_hidden()) {
         gtk_widget_realize(GTK_WIDGET(extra_windows[win_handle - 1].window));
     } else {
         aeui_window_is_front(extra_windows[win_handle - 1].window);
@@ -7828,8 +8232,7 @@ void aether_ui_sheet_present_impl(int handle) {
        against a contract tests/test_widgets.c states in its own header and
        names sheet_present in. Realize without mapping, so the widgets inside
        are laid out and reachable but nothing appears. */
-    const char* headless = getenv("AETHER_UI_HEADLESS");
-    if (headless && headless[0] && headless[0] != '0') {
+    if (aeui_windows_hidden()) {
         gtk_widget_realize(win);
         g_set_weak_pointer(&aeui_sheet_headless, GTK_WINDOW(win));
         return;
@@ -8385,7 +8788,10 @@ typedef struct {
     cairo_surface_t* paint_surface;
     int paint_surface_w;
     int paint_surface_h;
+    int paint_surface_scale;     // its pixels to a unit of the widget's
     int paint_surface_dirty;
+    GdkTexture* paint_texture;   // paint_surface as GTK is given it
+    int gone;                // its widget is: nothing here is any use
 } CanvasState;
 
 static CanvasState* canvas_states = NULL;
@@ -8396,12 +8802,25 @@ extern double floatarr_get_raw(void* arr, int i);
 
 static CanvasState* get_canvas_state(int canvas_id) {
     if (canvas_id < 1 || canvas_id > canvas_state_count) return NULL;
+    // An app may hold on to the id of a canvas it took away.
+    if (canvas_states[canvas_id - 1].gone) return NULL;
     return &canvas_states[canvas_id - 1];
+}
+
+// What one command owns: its text and font stack, its image buffer (unless it
+// is borrowed: #102, that one is the caller's) and its gradient stops.
+static void canvas_cmd_free(CanvasCmd* c) {
+    free(c->text);        c->text = NULL;
+    free(c->font_family); c->font_family = NULL;
+    if (!c->pixels_borrowed) free(c->pixels);
+    c->pixels = NULL;
+    free(c->stop_off);    c->stop_off = NULL;
+    free(c->stop_rgba);   c->stop_rgba = NULL;
 }
 
 static void canvas_add_cmd(int canvas_id, CanvasCmd cmd) {
     CanvasState* cs = get_canvas_state(canvas_id);
-    if (!cs) return;
+    if (!cs) { canvas_cmd_free(&cmd); return; }
     if (cs->count >= cs->capacity) {
         cs->capacity = cs->capacity == 0 ? 64 : cs->capacity * 2;
         cs->cmds = realloc(cs->cmds, sizeof(CanvasCmd) * cs->capacity);
@@ -8434,29 +8853,59 @@ static int canvas_has_paint_clip(CanvasState* cs) {
     return cs && cs->paint_clip_count > 0;
 }
 
-static cairo_surface_t* canvas_ensure_paint_surface(CanvasState* cs,
-                                                     int width, int height) {
-    if (!cs || width <= 0 || height <= 0) return NULL;
-    if (cs->paint_surface && cs->paint_surface_w == width &&
-        cs->paint_surface_h == height) {
-        return cs->paint_surface;
-    }
-    if (cs->paint_surface) {
-        cairo_surface_destroy(cs->paint_surface);
-        cs->paint_surface = NULL;
-    }
-    cs->paint_surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32,
-                                                   width, height);
-    if (cairo_surface_status(cs->paint_surface) != CAIRO_STATUS_SUCCESS) {
-        cairo_surface_destroy(cs->paint_surface);
-        cs->paint_surface = NULL;
-        cs->paint_surface_w = 0;
-        cs->paint_surface_h = 0;
+static void canvas_drop_paint_surface(CanvasState* cs) {
+    g_clear_object(&cs->paint_texture);
+    if (cs->paint_surface) cairo_surface_destroy(cs->paint_surface);
+    cs->paint_surface = NULL;
+    cs->paint_surface_w = cs->paint_surface_h = cs->paint_surface_scale = 0;
+}
+
+static cairo_surface_t* canvas_new_paint_surface(int width, int height, int scale) {
+    cairo_surface_t* s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width * scale, height * scale);
+    if (cairo_surface_status(s) != CAIRO_STATUS_SUCCESS) {
+        cairo_surface_destroy(s);
         return NULL;
     }
+    cairo_surface_set_device_scale(s, scale, scale);   // painted in the widget's units
+    return s;
+}
+
+static cairo_surface_t* canvas_ensure_paint_surface(CanvasState* cs,
+                                                     int width, int height, int scale) {
+    if (!cs || width <= 0 || height <= 0) return NULL;
+    if (cs->paint_surface && cs->paint_surface_w == width &&
+        cs->paint_surface_h == height && cs->paint_surface_scale == scale) {
+        return cs->paint_surface;
+    }
+    canvas_drop_paint_surface(cs);
+    cs->paint_surface = canvas_new_paint_surface(width, height, scale);
+    if (!cs->paint_surface) return NULL;
     cs->paint_surface_w = width;
     cs->paint_surface_h = height;
+    cs->paint_surface_scale = scale;
     return cs->paint_surface;
+}
+
+// The surface to paint anew. A texture made of the last one shares its memory,
+// and GTK takes a texture not to change: while it holds one (the last frame's
+// node does), the painting is into another surface, with the old picture in it
+// first where only a part is painted.
+static cairo_surface_t* canvas_surface_to_paint(CanvasState* cs, int keep) {
+    g_clear_object(&cs->paint_texture);
+    cairo_surface_t* old = cs->paint_surface;
+    if (cairo_surface_get_reference_count(old) == 1) return old;
+    cairo_surface_t* s = canvas_new_paint_surface(cs->paint_surface_w, cs->paint_surface_h,
+                                                  cs->paint_surface_scale);
+    if (!s) return old;
+    if (keep) {
+        cairo_surface_flush(s);
+        memcpy(cairo_image_surface_get_data(s), cairo_image_surface_get_data(old),
+               (size_t)cairo_image_surface_get_stride(old) * cairo_image_surface_get_height(old));
+        cairo_surface_mark_dirty(s);
+    }
+    cairo_surface_destroy(old);
+    cs->paint_surface = s;
+    return s;
 }
 
 static void canvas_clear_current_clip(cairo_t* cr) {
@@ -8483,7 +8932,7 @@ static void canvas_clear_current_clip(cairo_t* cr) {
    Before this the family was DISCARDED upstream -- shapes.ae reduced
    font-family to a single is_monospace() bit -- so every backend invented
    its own face: cairo's generic "sans-serif" here, hardcoded "Segoe UI" on
-   win32, systemFontOfSize on macOS. See vg/test/test_font_family.ae. */
+   win32, systemFontOfSize on macOS. See deps/ae2d/vg/test/test_font_family.ae. */
 static void canvas_select_font_family(cairo_t* cr, int flags, const char* fam) {
     const char* family = (fam && fam[0]) ? fam
                        : ((flags & 1) ? "monospace" : "sans-serif");
@@ -8494,12 +8943,65 @@ static void canvas_select_font_family(cairo_t* cr, int flags, const char* fam) {
     cairo_select_font_face(cr, family, slant, weight);
 }
 
+// Cairo's own text takes every glyph from the one font, one after another: a
+// character the font has not got is a box, and Arabic or Devanagari comes out
+// in its separate letters. A run with either goes to Pango, which finds a font
+// for each character and shapes them. The rest stays as it was, pixel for
+// pixel. NULL when cairo (its face and size set) can draw the run itself.
+static PangoLayout* canvas_pango_run(cairo_t* cr, const char* text, int flags, const char* fam, double size) {
+    int shaped = 0, far = 0;
+    if (!text || !g_utf8_validate(text, -1, NULL)) return NULL;
+    for (const char* p = text; *p && !shaped; p = g_utf8_next_char(p)) {
+        gunichar c = g_utf8_get_char(p);
+        if (c >= 0x300) far = 1;
+        shaped = (c >= 0x590 && c < 0x1200) || (c >= 0x1700 && c < 0x1D00) || c == 0x200D || c == 0xFE0F
+              || (c >= 0xA800 && c < 0xAC00) || (c >= 0xFB1D && c < 0xFE00) || (c >= 0xFE70 && c < 0xFEFF)
+              || (c >= 0x10800 && c < 0x12000) || (c >= 0x1E800 && c < 0x1F000);
+    }
+    if (!far && !shaped) return NULL;
+    if (!shaped) {
+        cairo_glyph_t* glyphs = NULL;
+        int n = 0, missing = 0;
+        if (cairo_scaled_font_text_to_glyphs(cairo_get_scaled_font(cr), 0, 0, text, -1, &glyphs, &n,
+                                             NULL, NULL, NULL) != CAIRO_STATUS_SUCCESS) return NULL;
+        for (int i = 0; i < n && !missing; i++) missing = glyphs[i].index == 0;
+        cairo_glyph_free(glyphs);
+        if (!missing) return NULL;
+    }
+    PangoLayout* lay = pango_cairo_create_layout(cr);
+    pango_context_set_round_glyph_positions(pango_layout_get_context(lay), FALSE);
+    PangoFontDescription* d = pango_font_description_new();
+    gchar* names = g_strdup(fam && fam[0] ? fam : (flags & 1) ? "monospace" : "sans-serif");
+    g_strdelimit(names, "\"'", ' ');
+    pango_font_description_set_family(d, names);
+    pango_font_description_set_absolute_size(d, size * PANGO_SCALE);
+    pango_font_description_set_weight(d, (flags & 2) ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_NORMAL);
+    pango_font_description_set_style(d, (flags & 4) ? PANGO_STYLE_ITALIC : PANGO_STYLE_NORMAL);
+    pango_layout_set_font_description(lay, d);
+    pango_font_description_free(d);
+    g_free(names);
+    // From the left whatever the script, as cairo's is: x is where the run begins.
+    pango_layout_set_auto_dir(lay, FALSE);
+    pango_layout_set_single_paragraph_mode(lay, TRUE);
+    pango_layout_set_text(lay, text, -1);
+    return lay;
+}
+
 // Replay a RANGE [start, end) of the command buffer. Stage 3 (per-frame
 // surfaces) needs this: frames emit their commands sequentially into the
 // shared buffer, so one frame's drawing is a contiguous slice, and rendering
 // that slice alone into an offscreen surface is what lets an unchanged frame
 // be blitted instead of re-drawn. The whole-buffer canvas_replay below is
 // this with the full range, so every existing caller is unaffected.
+/* Whether [start, end) blends a group with what is under it. The range is then
+   drawn apart and laid down whole, so "under it" is what the canvas has drawn,
+   on screen as in a pixel read, and never what the view stands on. */
+static int canvas_range_blends(CanvasState* cs, int start, int end) {
+    for (int i = start; i < end; i++)
+        if (cs->cmds[i].type == CANVAS_GROUP_END && cs->cmds[i].iw != AEUI_BLEND_NORMAL) return 1;
+    return 0;
+}
+
 static void canvas_replay_range(cairo_t* cr, CanvasState* cs,
                                 int start, int end) {
     if (!cs) return;
@@ -8515,6 +9017,8 @@ static void canvas_replay_range(cairo_t* cr, CanvasState* cs,
         if (cs->cmds[j].type == CANVAS_IMAGE_SMOOTHING) { smooth = cs->cmds[j].x != 0.0; break; }
     }
     int open = 0;   /* groups the range has begun and not ended */
+    int apart = canvas_range_blends(cs, start, end);
+    if (apart) cairo_push_group(cr);
     cairo_save(cr);
     for (int i = start; i < end; i++) {
         CanvasCmd* c = &cs->cmds[i];
@@ -8590,7 +9094,7 @@ static void canvas_replay_range(cairo_t* cr, CanvasState* cs,
                 cairo_fill(cr);
                 cairo_set_fill_rule(cr, CAIRO_FILL_RULE_WINDING);
                 break;
-            case CANVAS_FILL_TEXT:
+            case CANVAS_FILL_TEXT: {
                 canvas_select_font_family(cr, c->iw, c->font_family);
                 cairo_set_source_rgba(cr, c->r, c->g, c->b, c->a);
                 cairo_set_font_size(cr, c->w);
@@ -8598,10 +9102,15 @@ static void canvas_replay_range(cairo_t* cr, CanvasState* cs,
                 cairo_translate(cr, c->x, c->y);
                 if (c->a0 != 0.0) cairo_rotate(cr, c->a0 * G_PI / 180.0);
                 cairo_move_to(cr, 0, 0);
-                if (c->text) cairo_show_text(cr, c->text);
+                PangoLayout* run = canvas_pango_run(cr, c->text, c->iw, c->font_family, c->w);
+                if (run) {
+                    pango_cairo_show_layout_line(cr, pango_layout_get_line_readonly(run, 0));
+                    g_object_unref(run);
+                } else if (c->text) cairo_show_text(cr, c->text);
                 cairo_restore(cr);
                 cairo_new_path(cr); // show_text leaves a path; clear it
                 break;
+            }
             case CANVAS_STROKE_TEXT: {
                 // Outline the glyphs: convert to a path, then stroke. Emitted
                 // AFTER the fill for the same run, so the outline sits on top.
@@ -8621,7 +9130,11 @@ static void canvas_replay_range(cairo_t* cr, CanvasState* cs,
                 cairo_translate(cr, c->x, c->y);
                 if (c->a0 != 0.0) cairo_rotate(cr, c->a0 * G_PI / 180.0);
                 cairo_move_to(cr, 0, 0);
-                if (c->text) cairo_text_path(cr, c->text);
+                PangoLayout* run = canvas_pango_run(cr, c->text, c->iw, c->font_family, c->w);
+                if (run) {
+                    pango_cairo_layout_line_path(cr, pango_layout_get_line_readonly(run, 0));
+                    g_object_unref(run);
+                } else if (c->text) cairo_text_path(cr, c->text);
                 cairo_stroke(cr);   // consumes the path
                 cairo_restore(cr);
                 cairo_set_line_join(cr, pj);
@@ -8789,7 +9302,10 @@ static void canvas_replay_range(cairo_t* cr, CanvasState* cs,
                 open--;
                 cairo_restore(cr);
                 cairo_pop_group_to_source(cr);
+                if (c->iw != AEUI_BLEND_NORMAL)   /* cairo has them in the W3C's order */
+                    cairo_set_operator(cr, (cairo_operator_t)(CAIRO_OPERATOR_MULTIPLY + c->iw - 1));
                 cairo_paint_with_alpha(cr, c->x);
+                cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
                 break;
         }
     }
@@ -8801,6 +9317,10 @@ static void canvas_replay_range(cairo_t* cr, CanvasState* cs,
         cairo_paint(cr);
     }
     cairo_restore(cr);
+    if (apart) {
+        cairo_pop_group_to_source(cr);
+        cairo_paint(cr);
+    }
 }
 
 static void canvas_replay(cairo_t* cr, CanvasState* cs) {
@@ -8940,10 +9460,9 @@ static void canvas_area_resized(GtkDrawingArea* area, int width, int height,
     aeui_soon(canvas_resize_idle, (gpointer)(intptr_t)canvas_id);
 }
 
-static void canvas_draw_func(GtkDrawingArea* area, cairo_t* cr,
-                              int width, int height, gpointer data) {
-    (void)area;
-    int canvas_id = (int)(intptr_t)data;
+// The canvas's picture, painted if it has changed; NULL when there is no
+// memory for one.
+static cairo_surface_t* canvas_paint(int canvas_id, int width, int height, int scale) {
     CanvasState* cs = get_canvas_state(canvas_id);
     // AEUI_CANVAS_DEBUG=1 traces the canvas frame lifecycle to stderr:
     // draw / clear / redraw with the command-buffer count at each. This
@@ -8951,10 +9470,13 @@ static void canvas_draw_func(GtkDrawingArea* area, cairo_t* cr,
     // alternating 8414 commands / 2 commands on ONE physical click) —
     // keep it: paint bugs that only appear under a real pointer cannot
     // be seen any other way, and the gate costs nothing when unset.
+    // Onto a screen of another scale: there is no old picture to paint a part of.
+    if (cs && cs->paint_surface && cs->paint_surface_scale != scale) cs->paint_clip_count = 0;
     int clipped = canvas_has_paint_clip(cs);
     int must_repaint_surface = cs &&
         (cs->paint_surface_dirty || !cs->paint_surface ||
-         cs->paint_surface_w != width || cs->paint_surface_h != height);
+         cs->paint_surface_w != width || cs->paint_surface_h != height ||
+         cs->paint_surface_scale != scale);
     if (cs) {
         cs->last_paint_w = width;
         cs->last_paint_h = height;
@@ -8979,44 +9501,58 @@ static void canvas_draw_func(GtkDrawingArea* area, cairo_t* cr,
     // receives (w, h) and must rebuild the command buffer (clear + re-dispatch);
     // it must NOT queue another draw (we're already drawing).
     canvas_fire_resize(cs, width, height);
-    if (cs) {
-        cairo_surface_t* surf = canvas_ensure_paint_surface(cs, width, height);
-        if (!surf) {
-            if (must_repaint_surface && clipped) {
-                cairo_save(cr);
-                canvas_apply_paint_clip(cr, cs);
-                canvas_replay(cr, cs);
-                cairo_restore(cr);
-                cs->paint_clip_count = 0;
-            } else {
-                canvas_replay(cr, cs);
-            }
-            return;
-        }
-        if (must_repaint_surface) {
-            cairo_t* bcr = cairo_create(surf);
-            if (clipped) {
-                cairo_save(bcr);
-                canvas_apply_paint_clip(bcr, cs);
-                canvas_clear_current_clip(bcr);
-                canvas_replay(bcr, cs);
-                cairo_restore(bcr);
-                cs->paint_clip_count = 0;
-            } else {
-                cairo_save(bcr);
-                cairo_set_operator(bcr, CAIRO_OPERATOR_CLEAR);
-                cairo_paint(bcr);
-                cairo_restore(bcr);
-                canvas_replay(bcr, cs);
-            }
-            cairo_destroy(bcr);
-            cairo_surface_flush(surf);
-            cs->paint_surface_dirty = 0;
-        }
+    cs = get_canvas_state(canvas_id);   // the hook may have made a canvas, or taken this one away
+    cairo_surface_t* surf = canvas_ensure_paint_surface(cs, width, height, scale);
+    if (!surf || !must_repaint_surface) return surf;
+    surf = canvas_surface_to_paint(cs, clipped);
+    cairo_t* bcr = cairo_create(surf);
+    if (clipped) {
+        cairo_save(bcr);
+        canvas_apply_paint_clip(bcr, cs);
+        canvas_clear_current_clip(bcr);
+        canvas_replay(bcr, cs);
+        cairo_restore(bcr);
+        cs->paint_clip_count = 0;
+    } else {
+        cairo_save(bcr);
+        cairo_set_operator(bcr, CAIRO_OPERATOR_CLEAR);
+        cairo_paint(bcr);
+        cairo_restore(bcr);
+        canvas_replay(bcr, cs);
+    }
+    cairo_destroy(bcr);
+    cairo_surface_flush(surf);
+    cs->paint_surface_dirty = 0;
+    return surf;
+}
+
+static GdkTexture* canvas_texture(GtkWidget* w, int width, int height) {
+    int canvas_id = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(w), "aeui-canvas-id"));
+    cairo_surface_t* surf = canvas_paint(canvas_id, width, height, gtk_widget_get_scale_factor(w));
+    CanvasState* cs = get_canvas_state(canvas_id);
+    if (!surf || !cs) return NULL;
+    if (!cs->paint_texture) {
+        int stride = cairo_image_surface_get_stride(surf), h = cairo_image_surface_get_height(surf);
+        GBytes* held = g_bytes_new_with_free_func(cairo_image_surface_get_data(surf), (gsize)stride * h,
+            (GDestroyNotify)cairo_surface_destroy, cairo_surface_reference(surf));
+        cs->paint_texture = gdk_memory_texture_new(cairo_image_surface_get_width(surf), h,
+                                                   GDK_MEMORY_DEFAULT, held, stride);
+        g_bytes_unref(held);
+    }
+    return cs->paint_texture;
+}
+
+static void canvas_draw_func(GtkDrawingArea* area, cairo_t* cr,
+                              int width, int height, gpointer data) {
+    int canvas_id = (int)(intptr_t)data;
+    cairo_surface_t* surf = canvas_paint(canvas_id, width, height,
+                                         gtk_widget_get_scale_factor(GTK_WIDGET(area)));
+    CanvasState* cs = get_canvas_state(canvas_id);
+    if (surf) {
         cairo_set_source_surface(cr, surf, 0, 0);
         cairo_paint(cr);
-    } else {
-        canvas_replay(cr, cs);
+    } else if (cs) {
+        canvas_replay(cr, cs);   // no memory for a picture
     }
 }
 
@@ -9057,6 +9593,11 @@ void aether_ui_canvas_group_begin_impl(int canvas_id) {
 void aether_ui_canvas_group_end_impl(int canvas_id, double alpha) {
     CanvasCmd cmd = { .type = CANVAS_GROUP_END, .x = alpha };
     canvas_add_cmd(canvas_id, cmd);
+}
+
+void aether_ui_canvas_group_end_blend_impl(int canvas_id, double alpha, int mode) {
+    if (mode < AEUI_BLEND_NORMAL || mode > AEUI_BLEND_EXCLUSION) mode = AEUI_BLEND_NORMAL;
+    canvas_add_cmd(canvas_id, (CanvasCmd){ .type = CANVAS_GROUP_END, .x = alpha, .iw = mode });
 }
 
 // Read one pixel of the canvas's CURRENT command buffer, rendered offscreen
@@ -9415,6 +9956,31 @@ int aether_ui_canvas_last_paint_h_impl(int canvas_id) {
     return cs ? cs->last_paint_h : -1;
 }
 
+static void canvas_free_cmds(CanvasState* cs) {
+    for (int i = 0; i < cs->count; i++) canvas_cmd_free(&cs->cmds[i]);
+    cs->count = 0;
+}
+
+// The canvas's widget is finalized: what was kept to paint it goes too. An app
+// that opens and closes windows would else keep a surface the size of each
+// canvas it ever showed.
+static void canvas_widget_gone(gpointer data, GObject* where) {
+    (void)where;
+    CanvasState* cs = get_canvas_state((int)(intptr_t)data);
+    if (!cs) return;
+    canvas_free_cmds(cs);
+    free(cs->cmds);
+    free(cs->paint_clip_rects);
+    canvas_drop_paint_surface(cs);
+    if (cs->replay_cache) cairo_surface_destroy(cs->replay_cache);
+    if (cs->im) {
+        gtk_im_context_set_client_widget(cs->im, NULL);
+        g_object_unref(cs->im);
+    }
+    memset(cs, 0, sizeof *cs);
+    cs->gone = 1;
+}
+
 int aether_ui_canvas_create_impl(int width, int height) {
     ensure_gtk_init();
     GtkWidget* da = g_object_new(aeui_canvas_area_get_type(), NULL);
@@ -9480,6 +10046,7 @@ int aether_ui_canvas_create_impl(int width, int height) {
     int canvas_id = canvas_state_count; // 1-based
 
     cs->widget_handle = aether_ui_register_widget(da);
+    g_object_set_data(G_OBJECT(da), "aeui-canvas-id", GINT_TO_POINTER(canvas_id));
 
     gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(da), canvas_draw_func,
                                     (gpointer)(intptr_t)canvas_id, NULL);
@@ -9489,6 +10056,7 @@ int aether_ui_canvas_create_impl(int width, int height) {
     // own check stays as the fallback.
     g_signal_connect(da, "resize", G_CALLBACK(canvas_area_resized),
                      (gpointer)(intptr_t)canvas_id);
+    g_object_weak_ref(G_OBJECT(da), canvas_widget_gone, (gpointer)(intptr_t)canvas_id);
     return canvas_id;
 }
 
@@ -9582,7 +10150,8 @@ static gboolean gpu_on_render_cb(GtkGLArea* area, GdkGLContext* ctx, gpointer us
  * present into, and neither exists here yet.
  * The contract is to say so (available = 0) rather than fail to link, so an
  * app asks first and keeps its software path. #193 has the shape a real one
- * takes on this backend.
+ * takes on this backend. An engine hands its frames to a frame view meanwhile
+ * (below).
  */
 int   aether_ui_native_view_available_impl(void) { return 0; }
 int   aether_ui_native_view_kind_impl(void) { return 0; }
@@ -9597,6 +10166,319 @@ void  aether_ui_native_view_on_realize_impl(int view_id, void* boxed_closure) {
 }
 void  aether_ui_native_view_on_resize_impl(int view_id, void* boxed_closure) {
     (void)view_id; (void)boxed_closure;
+}
+
+/* --- Frame view ----------------------------------------------------------
+ * What GTK has in place of a native view: a GtkWidget has no window an engine
+ * could present into, but a GdkTexture can be an image in the GPU's memory (a
+ * dmabuf, GTK 4.14), so the engine draws into images of its own and hands them
+ * over. GTK draws the image where the widget is, or gives it to the compositor.
+ *
+ * The app may not draw into an image GTK still reads. GTK says when it is
+ * done, by the texture's destroy notify, and that is passed on as on_done.
+ * ------------------------------------------------------------------------- */
+typedef struct {
+    GtkWidget* view;             /* NULL once it is finalized */
+    int widget_handle;
+    AeClosure* on_realize;
+    AeClosure* on_resize;
+    AeClosure* on_done;
+    GdkTexture* shown;
+    int shared;                  /* shown is a dmabuf */
+    int last_w, last_h;          /* in pixels */
+    char error[240];
+} FrameState;
+
+static FrameState* frame_states = NULL;
+static int frame_state_count = 0;
+static int frame_state_capacity = 0;
+
+static FrameState* frame_state_at(int view_id) {
+    if (view_id < 1 || view_id > frame_state_count) return NULL;
+    return &frame_states[view_id - 1];
+}
+
+/* The panel's size in pixels, told when it is new. GTK 4.12 has the scale the
+ * window is really drawn at, which may be a fraction. */
+static void frame_view_sized(int id) {
+    FrameState* st = frame_state_at(id);
+    if (!st || !st->view) return;
+    double scale = gtk_widget_get_scale_factor(st->view);
+#if GTK_CHECK_VERSION(4, 12, 0)
+    GtkNative* native = gtk_widget_get_native(st->view);
+    GdkSurface* surface = native ? gtk_native_get_surface(native) : NULL;
+    if (surface) scale = gdk_surface_get_scale(surface);
+#endif
+    int w = (int)ceil(gtk_widget_get_width(st->view) * scale - 0.001);
+    int h = (int)ceil(gtk_widget_get_height(st->view) * scale - 0.001);
+    if (w <= 0 || h <= 0 || (w == st->last_w && h == st->last_h)) return;
+    AeClosure* told = st->last_w == 0 ? st->on_realize : st->on_resize;
+    st->last_w = w;
+    st->last_h = h;
+    if (told && told->fn)
+        ((void(*)(void*, intptr_t, intptr_t))told->fn)(told->env, (intptr_t)w, (intptr_t)h);
+}
+
+static void frame_view_rescaled(GObject* from, GParamSpec* what, gpointer user) {
+    (void)from; (void)what;
+    frame_view_sized(((AeuiFrameView*)user)->view_id);
+}
+
+static void aeui_frame_view_measure(GtkWidget* w, GtkOrientation o, int for_size,
+                                    int* min, int* nat, int* min_b, int* nat_b) {
+    (void)for_size;
+    AeuiFrameView* v = (AeuiFrameView*)w;
+    int n = o == GTK_ORIENTATION_HORIZONTAL ? v->nat_w : v->nat_h;
+    *nat = n;
+    *min = aeui_in_scroller(w) ? n : 0;
+    if (min_b) *min_b = -1;
+    if (nat_b) *nat_b = -1;
+}
+static void aeui_frame_view_size_allocate(GtkWidget* w, int width, int height, int baseline) {
+    (void)width; (void)height; (void)baseline;
+    frame_view_sized(((AeuiFrameView*)w)->view_id);
+}
+static void aeui_frame_view_snapshot(GtkWidget* w, GtkSnapshot* s) {
+    FrameState* st = frame_state_at(((AeuiFrameView*)w)->view_id);
+    int width = gtk_widget_get_width(w), height = gtk_widget_get_height(w);
+    if (!st || !st->shown || width <= 0 || height <= 0) return;
+    gtk_snapshot_append_texture(s, st->shown, &GRAPHENE_RECT_INIT(0, 0, width, height));
+}
+static void aeui_frame_view_realize(GtkWidget* w) {
+    GTK_WIDGET_CLASS(aeui_frame_view_parent_class)->realize(w);
+#if GTK_CHECK_VERSION(4, 12, 0)
+    GdkSurface* surface = gtk_native_get_surface(gtk_widget_get_native(w));
+    if (surface)
+        g_signal_connect_object(surface, "notify::scale", G_CALLBACK(frame_view_rescaled), w, 0);
+#endif
+}
+static void aeui_frame_view_unrealize(GtkWidget* w) {
+#if GTK_CHECK_VERSION(4, 12, 0)
+    GdkSurface* surface = gtk_native_get_surface(gtk_widget_get_native(w));
+    if (surface) g_signal_handlers_disconnect_by_func(surface, (gpointer)frame_view_rescaled, w);
+#endif
+    GTK_WIDGET_CLASS(aeui_frame_view_parent_class)->unrealize(w);
+}
+static void aeui_frame_view_dispose(GObject* o) {
+    FrameState* st = frame_state_at(((AeuiFrameView*)o)->view_id);
+    if (st) {
+        GdkTexture* last = st->shown;
+        st->shown = NULL;
+        st->shared = 0;
+        st->view = NULL;
+        if (last) g_object_unref(last);
+    }
+    G_OBJECT_CLASS(aeui_frame_view_parent_class)->dispose(o);
+}
+static void aeui_frame_view_class_init(AeuiFrameViewClass* k) {
+    G_OBJECT_CLASS(k)->dispose = aeui_frame_view_dispose;
+    GTK_WIDGET_CLASS(k)->measure = aeui_frame_view_measure;
+    GTK_WIDGET_CLASS(k)->size_allocate = aeui_frame_view_size_allocate;
+    GTK_WIDGET_CLASS(k)->snapshot = aeui_frame_view_snapshot;
+    GTK_WIDGET_CLASS(k)->realize = aeui_frame_view_realize;
+    GTK_WIDGET_CLASS(k)->unrealize = aeui_frame_view_unrealize;
+}
+static void aeui_frame_view_init(AeuiFrameView* v) { v->nat_w = v->nat_h = 1; }
+
+int aether_ui_frame_view_available_impl(void) { return 1; }
+
+int aether_ui_frame_view_create_impl(int width, int height) {
+    if (frame_state_count >= frame_state_capacity) {
+        int room = frame_state_capacity == 0 ? 4 : frame_state_capacity * 2;
+        FrameState* more = realloc(frame_states, sizeof(FrameState) * room);
+        if (!more) return 0;
+        frame_states = more;
+        frame_state_capacity = room;
+    }
+    AeuiFrameView* v = g_object_new(aeui_frame_view_get_type(), NULL);
+    if (!v) return 0;
+    v->nat_w = width > 0 ? width : 1;
+    v->nat_h = height > 0 ? height : 1;
+    gtk_widget_set_hexpand(GTK_WIDGET(v), TRUE);
+    gtk_widget_set_vexpand(GTK_WIDGET(v), TRUE);
+    FrameState* st = &frame_states[frame_state_count++];
+    memset(st, 0, sizeof(*st));
+    st->view = GTK_WIDGET(v);
+    v->view_id = frame_state_count;
+    g_signal_connect(v, "notify::scale-factor", G_CALLBACK(frame_view_rescaled), v);
+    st->widget_handle = aether_ui_register_widget(v);
+    return v->view_id;
+}
+
+int aether_ui_frame_view_get_widget(int view_id) {
+    FrameState* st = frame_state_at(view_id);
+    return st ? st->widget_handle : 0;
+}
+void aether_ui_frame_view_on_realize_impl(int view_id, void* boxed_closure) {
+    FrameState* st = frame_state_at(view_id);
+    if (st) st->on_realize = (AeClosure*)boxed_closure;
+}
+void aether_ui_frame_view_on_resize_impl(int view_id, void* boxed_closure) {
+    FrameState* st = frame_state_at(view_id);
+    if (st) st->on_resize = (AeClosure*)boxed_closure;
+}
+void aether_ui_frame_view_on_done_impl(int view_id, void* boxed_closure) {
+    FrameState* st = frame_state_at(view_id);
+    if (st) st->on_done = (AeClosure*)boxed_closure;
+}
+
+int aether_ui_frame_view_layouts_impl(int fourcc, void* out, int room) {
+    int found = 0;
+#if GTK_CHECK_VERSION(4, 14, 0)
+    GdkDisplay* dpy = gdk_display_get_default();
+    if (!dpy) return 0;
+    GdkDmabufFormats* all = gdk_display_get_dmabuf_formats(dpy);
+    gsize n = all ? gdk_dmabuf_formats_get_n_formats(all) : 0;
+    for (gsize i = 0; i < n; i++) {
+        guint32 code = 0;
+        guint64 layout = 0;
+        gdk_dmabuf_formats_get_format(all, i, &code, &layout);
+        if (code != (guint32)fourcc) continue;
+        if (out && found < room) ((guint64*)out)[found] = layout;
+        found++;
+    }
+#else
+    (void)fourcc; (void)out; (void)room;
+#endif
+    return found;
+}
+
+/* `next` in place of what the view shows; the reference is the view's. The
+ * old one goes last: letting go of it may call the app. */
+static void frame_view_put(FrameState* st, GdkTexture* next, int shared) {
+    GdkTexture* last = st->shown;
+    st->shown = next;
+    st->shared = shared;
+    st->error[0] = '\0';
+    gtk_widget_queue_draw(st->view);
+    if (last) g_object_unref(last);
+}
+
+#if GTK_CHECK_VERSION(4, 14, 0)
+typedef struct { int view_id; void* frame; } FrameOut;
+
+static gboolean frame_view_done(gpointer user) {
+    FrameOut* o = user;
+    FrameState* st = frame_state_at(o->view_id);
+    AeClosure* done = st ? st->on_done : NULL;
+    void* frame = o->frame;
+    g_free(o);
+    if (done && done->fn) ((void(*)(void*, void*))done->fn)(done->env, frame);
+    return G_SOURCE_REMOVE;
+}
+/* GTK lets go of a texture where its last user was, which need not be the UI
+ * thread; the app is only ever called on that. */
+static void frame_view_released(gpointer user) {
+    if (aether_ui_on_ui_thread_impl()) frame_view_done(user);
+    else g_idle_add(frame_view_done, user);
+}
+#endif
+
+int aether_ui_frame_view_show_impl(int view_id, void* frame, int w, int h, int fourcc,
+                                   long long layout, const int* planes, int count) {
+    FrameState* st = frame_state_at(view_id);
+    if (!st) return 0;
+    if (!st->view || !planes || w <= 0 || h <= 0 || count < 1 || count > 4) {
+        g_strlcpy(st->error, "the view is gone, or the frame has no size or no planes", sizeof st->error);
+        return 0;
+    }
+#if GTK_CHECK_VERSION(4, 14, 0)
+    /* GTK may find out that a plane is no image only as it draws it, and GTK
+     * 4.22 aborts there: a plane that is not open, or ends too soon, is
+     * refused here. A dmabuf tells its size as a file does. */
+    for (int i = 0; i < count; i++) {
+        long long stride = planes[i * 3 + 1], offset = planes[i * 3 + 2];
+        long long size = planes[i * 3] > 0 ? (long long)lseek(planes[i * 3], 0, SEEK_END) : -1;
+        long long needs = layout == 0 && count == 1 ? offset + stride * h : offset + 1;
+        if (size < 0 || stride <= 0 || offset < 0 || size < needs) {
+            g_snprintf(st->error, sizeof st->error, "plane %d is not an image of %d by %d (its file is %lld bytes)", i, w, h, size);
+            return 0;
+        }
+    }
+    GdkDmabufTextureBuilder* b = gdk_dmabuf_texture_builder_new();
+    gdk_dmabuf_texture_builder_set_display(b, gtk_widget_get_display(st->view));
+    gdk_dmabuf_texture_builder_set_width(b, (unsigned)w);
+    gdk_dmabuf_texture_builder_set_height(b, (unsigned)h);
+    gdk_dmabuf_texture_builder_set_fourcc(b, (guint32)fourcc);
+    gdk_dmabuf_texture_builder_set_modifier(b, (guint64)layout);
+    gdk_dmabuf_texture_builder_set_n_planes(b, (unsigned)count);
+    for (int i = 0; i < count; i++) {
+        gdk_dmabuf_texture_builder_set_fd(b, (unsigned)i, planes[i * 3]);
+        gdk_dmabuf_texture_builder_set_stride(b, (unsigned)i, (unsigned)planes[i * 3 + 1]);
+        gdk_dmabuf_texture_builder_set_offset(b, (unsigned)i, (unsigned)planes[i * 3 + 2]);
+    }
+    FrameOut* out = g_new(FrameOut, 1);
+    out->view_id = view_id;
+    out->frame = frame;
+    GError* why = NULL;
+    GdkTexture* t = gdk_dmabuf_texture_builder_build(b, frame_view_released, out, &why);
+    g_object_unref(b);
+    if (!t) {
+        g_free(out);
+        g_strlcpy(st->error, why ? why->message : "GTK refused the frame", sizeof st->error);
+        g_clear_error(&why);
+        return 0;
+    }
+    frame_view_put(st, t, 1);
+    return 1;
+#else
+    (void)frame; (void)fourcc; (void)layout;
+    g_strlcpy(st->error, "this GTK is older than 4.14, which first took shared images", sizeof st->error);
+    return 0;
+#endif
+}
+
+int aether_ui_frame_view_pixels_impl(int view_id, const void* rgba, int w, int h) {
+    FrameState* st = frame_state_at(view_id);
+    if (!st) return 0;
+    if (!st->view || !rgba || w <= 0 || h <= 0 || (gsize)h > G_MAXSIZE / 4 / (gsize)w) {
+        g_strlcpy(st->error, "the view is gone, or the frame has no size or no pixels", sizeof st->error);
+        return 0;
+    }
+    gsize bytes = (gsize)w * (gsize)h * 4;
+    guchar* kept = g_try_malloc(bytes);
+    if (!kept) {
+        g_strlcpy(st->error, "no memory for the frame", sizeof st->error);
+        return 0;
+    }
+    memcpy(kept, rgba, bytes);
+    GdkMemoryFormat format = GDK_MEMORY_R8G8B8A8_PREMULTIPLIED;
+#if GTK_CHECK_VERSION(4, 14, 0)
+    format = GDK_MEMORY_R8G8B8X8;
+#else
+    for (gsize i = 3; i < bytes; i += 4) kept[i] = 255;
+#endif
+    GBytes* held = g_bytes_new_take(kept, bytes);
+    GdkTexture* t = gdk_memory_texture_new(w, h, format, held, (gsize)w * 4);
+    g_bytes_unref(held);
+    frame_view_put(st, t, 0);
+    return 1;
+}
+
+/* The driver's: a pixel of the frame on show, read back from the GPU where it
+ * is a shared one. */
+static int hook_frame_view_pixel(int view_id, int x, int y, unsigned* rgba, int* w, int* h) {
+    FrameState* st = frame_state_at(view_id);
+    if (!st || !st->shown) return 0;
+    *w = gdk_texture_get_width(st->shown);
+    *h = gdk_texture_get_height(st->shown);
+    if (x < 0 || y < 0 || x >= *w || y >= *h) return 1;
+    guint32* all = g_try_new(guint32, (gsize)*w * (gsize)*h);
+    if (!all) return 0;
+    gdk_texture_download(st->shown, (guchar*)all, (gsize)*w * 4);   /* 0xAARRGGBB */
+    guint32 p = all[(gsize)y * (gsize)*w + (gsize)x];
+    g_free(all);
+    *rgba = (p << 8) | (p >> 24);
+    return 1;
+}
+
+int aether_ui_frame_view_shared_impl(int view_id) {
+    FrameState* st = frame_state_at(view_id);
+    return st && st->shown ? st->shared : 0;
+}
+const char* aether_ui_frame_view_error_impl(int view_id) {
+    FrameState* st = frame_state_at(view_id);
+    return st ? st->error : "no such frame view";
 }
 
 int aether_ui_gpuview_available_impl(void) {
@@ -10450,9 +11332,19 @@ double aether_ui_canvas_text_width_impl(double font_size, const char* text,
     cairo_save(cr);
     canvas_select_font_family(cr, font_flags, font_family);
     cairo_set_font_size(cr, font_size);
-    cairo_text_extents(cr, text, &ext);
+    double wide;
+    PangoLayout* run = canvas_pango_run(cr, text, font_flags, font_family, font_size);
+    if (run) {
+        PangoRectangle box;
+        pango_layout_line_get_extents(pango_layout_get_line_readonly(run, 0), NULL, &box);
+        wide = (double)box.width / PANGO_SCALE;
+        g_object_unref(run);
+    } else {
+        cairo_text_extents(cr, text, &ext);
+        wide = ext.x_advance;
+    }
     cairo_restore(cr);
-    return ext.x_advance;
+    return wide;
 }
 
 // The file fontconfig has for a family stack: the matcher cairo's own face
@@ -10660,24 +11552,7 @@ void aether_ui_canvas_fill_radial_gradient_impl(int canvas_id,
 void aether_ui_canvas_clear_impl(int canvas_id) {
     CanvasState* cs = get_canvas_state(canvas_id);
     if (cs) {
-        // Free any owned text strings / image buffers / gradient stops.
-        for (int i = 0; i < cs->count; i++) {
-            CanvasCmd* c = &cs->cmds[i];
-            if (c->font_family) { free(c->font_family); c->font_family = NULL; }
-            if ((c->type == CANVAS_FILL_TEXT || c->type == CANVAS_STROKE_TEXT) && c->text) {
-                free(c->text); c->text = NULL;
-            }
-            if (c->type == CANVAS_DRAW_IMAGE && c->pixels) {
-                /* #102: a borrowed buffer belongs to the caller. */
-                if (!c->pixels_borrowed) free(c->pixels);
-                c->pixels = NULL;
-            }
-            if (c->type == CANVAS_FILL_LINEAR || c->type == CANVAS_FILL_RADIAL) {
-                free(c->stop_off);  c->stop_off = NULL;
-                free(c->stop_rgba); c->stop_rgba = NULL;
-            }
-        }
-        cs->count = 0;
+        canvas_free_cmds(cs);
         cs->gen++;   // invalidates the read_pixel replay cache
         cs->paint_surface_dirty = 1;
         if (getenv("AEUI_CANVAS_DEBUG"))
@@ -10717,9 +11592,11 @@ static void on_hover_leave(GtkEventControllerMotion* ctrl, gpointer data) {
 }
 
 // ── on_drag: press, drag and release on any widget ───────────────────
-// GtkGestureDrag reports the press point widget-local and then offsets from
-// it, which is the closure's own shape. The closure is stored on the widget
-// for the driver's /drag route.
+// GtkGestureDrag reports the press point widget-local, as the closure wants
+// it, and then offsets from it that are widget-local too: a widget that moves
+// as it is dragged takes them with it, and went about half as far as the
+// pointer. So the offsets told are measured in the root's coordinates. The
+// closure is stored on the widget for the driver's /drag route.
 static void aeui_drag_call(AeClosure* c, int phase, double x, double y) {
     if (c && c->fn)
         ((void(*)(void*, intptr_t, double, double))c->fn)(c->env, (intptr_t)phase, x, y);
@@ -10738,7 +11615,7 @@ static void aeui_wdrag_tell(GtkGestureDrag* g, gpointer d, int phase, double x, 
 // offset the drag had.
 #define AEUI_WDRAG_LIVE "aeui-wdrag-live"
 #define AEUI_WDRAG_X "aeui-wdrag-x"
-#define AEUI_WDRAG_Y "aeui-wdrag-y"
+#define AEUI_WDRAG_FROM "aeui-wdrag-from"
 static void aeui_wdrag_keep(GtkGestureDrag* g, double x, double y) {
     double* at = g_object_get_data(G_OBJECT(g), AEUI_WDRAG_X);
     if (!at) {
@@ -10754,19 +11631,49 @@ static void aeui_wdrag_finish(GtkGestureDrag* g, gpointer d, double x, double y,
     aeui_wdrag_tell(g, d, 2, x, y);
     aether_ui_drag_end_called_off(0);
 }
+// A point of the gesture's widget, where the widget is now, in its root.
+static void aeui_wdrag_in_root(GtkGestureDrag* g, double* x, double* y) {
+    GtkWidget* w = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(g));
+    GtkRoot* root = w ? gtk_widget_get_root(w) : NULL;
+    graphene_point_t at = GRAPHENE_POINT_INIT((float)*x, (float)*y), out;
+    if (root && gtk_widget_compute_point(w, GTK_WIDGET(root), &at, &out)) {
+        *x = out.x; *y = out.y;
+    }
+}
+// The offset GTK gave, made the pointer's own. Only while the event that moved
+// the pointer is being handled: GTK read it with the widget where it is now.
+static void aeui_wdrag_offset(GtkGestureDrag* g, double* x, double* y) {
+    double* from = g_object_get_data(G_OBJECT(g), AEUI_WDRAG_FROM);
+    double sx = 0, sy = 0;
+    if (!from || !gtk_gesture_drag_get_start_point(g, &sx, &sy)) return;
+    sx += *x; sy += *y;
+    aeui_wdrag_in_root(g, &sx, &sy);
+    // Through GTK's floats and back: 100 is 100, not 99.99999.
+    *x = round((sx - from[0]) * 256.0) / 256.0;
+    *y = round((sy - from[1]) * 256.0) / 256.0;
+}
 static void on_wdrag_begin(GtkGestureDrag* g, double x, double y, gpointer d) {
+    double* from = g_new(double, 2);
+    from[0] = x; from[1] = y;
+    aeui_wdrag_in_root(g, &from[0], &from[1]);
+    g_object_set_data_full(G_OBJECT(g), AEUI_WDRAG_FROM, from, g_free);
     g_object_set_data(G_OBJECT(g), AEUI_WDRAG_LIVE, GINT_TO_POINTER(1));
     aeui_wdrag_keep(g, 0.0, 0.0);
     aeui_wdrag_tell(g, d, 0, x, y);
 }
 static void on_wdrag_update(GtkGestureDrag* g, double x, double y, gpointer d) {
+    aeui_wdrag_offset(g, &x, &y);
     aeui_wdrag_keep(g, x, y);
     aeui_wdrag_tell(g, d, 1, x, y);
 }
 static void on_wdrag_end(GtkGestureDrag* g, double x, double y, gpointer d) {
     /* Ended by a finger coming down, not by one going up: called off. */
     GdkEvent* ev = gtk_event_controller_get_current_event(GTK_EVENT_CONTROLLER(g));
-    int called_off = ev && gdk_event_get_event_type(ev) == GDK_TOUCH_BEGIN;
+    GdkEventType what = ev ? gdk_event_get_event_type(ev) : GDK_EVENT_LAST;
+    int called_off = what == GDK_TOUCH_BEGIN;
+    double* at = g_object_get_data(G_OBJECT(g), AEUI_WDRAG_X);
+    if (what == GDK_BUTTON_RELEASE || what == GDK_TOUCH_END) aeui_wdrag_offset(g, &x, &y);
+    else if (at) { x = at[0]; y = at[1]; }   // no move of its own: where it had got to
     aeui_wdrag_finish(g, d, x, y, called_off);
 }
 static void on_wdrag_cancel(GtkGesture* g, GdkEventSequence* seq, gpointer d) {
@@ -11610,6 +12517,81 @@ void aether_ui_watch_appearance_impl(void) {
                          G_CALLBACK(on_prefer_dark_notify), NULL);
 }
 
+// The person's settings (aether_ui_backend.h). GTK 4.20 says the desktop's
+// contrast; before it, GNOME's switch, or a high contrast theme. The size of
+// type is in the DPI GTK sets text by, or GNOME's own factor. Nothing says less transparency, and a
+// desktop window has nothing over it.
+#define AEUI_CONTRAST "gtk-interface-contrast"
+// One of GNOME's switches, where its schema is installed (asking for one that
+// is not ends the process). Kept: the settings object is what tells of changes.
+static GSettings* aeui_gnome_settings(int interface) {
+    static const char* const ids[2] = { "org.gnome.desktop.a11y.interface", "org.gnome.desktop.interface" };
+    static const char* const keys[2] = { "high-contrast", "text-scaling-factor" };
+    static GSettings* gs[2];
+    static int looked[2];
+    if (looked[interface]) return gs[interface];
+    looked[interface] = 1;
+    GSettingsSchemaSource* src = g_settings_schema_source_get_default();
+    GSettingsSchema* sc = src ? g_settings_schema_source_lookup(src, ids[interface], TRUE) : NULL;
+    if (sc) {
+        if (g_settings_schema_has_key(sc, keys[interface])) gs[interface] = g_settings_new(ids[interface]);
+        g_settings_schema_unref(sc);
+    }
+    return gs[interface];
+}
+int aether_ui_os_setting_check(int which) {
+    ensure_gtk_init();
+    GtkSettings* s = gtk_settings_get_default();
+    if (!s) return 0;
+    if (which == AEUI_SET_HIGH_CONTRAST) {
+        if (g_object_class_find_property(G_OBJECT_GET_CLASS(s), AEUI_CONTRAST)) {
+            int c = 0;   // 0 the desktop does not say, 1 no preference, 2 more, 3 less
+            g_object_get(s, AEUI_CONTRAST, &c, NULL);
+            if (c > 0) return c == 2;
+        }
+        GSettings* gs = aeui_gnome_settings(0);
+        if (gs && g_settings_get_boolean(gs, "high-contrast")) return 1;
+        char* theme = NULL;
+        g_object_get(s, "gtk-theme-name", &theme, NULL);
+        int high = theme && (g_str_has_prefix(theme, "HighContrast") || strstr(theme, "-hc"));
+        g_free(theme);
+        return high;
+    }
+    if (which == AEUI_SET_TEXT_SCALE) {
+        int dpi = 0;   // 1024ths; -1 for the default
+        g_object_get(s, "gtk-xft-dpi", &dpi, NULL);
+        if (dpi > 0) return (int)(dpi / 1024.0 / 96.0 * 100.0 + 0.5);
+        GSettings* gs = aeui_gnome_settings(1);   // nothing told GTK
+        return gs ? (int)(g_settings_get_double(gs, "text-scaling-factor") * 100.0 + 0.5) : 100;
+    }
+    return 0;
+}
+static void aeui_setting_notify(GObject* o, GParamSpec* p, gpointer d) {
+    (void)o; (void)p; (void)d;
+    aether_ui_settings_maybe_changed();
+}
+static void aeui_gsetting_changed(GSettings* g, const char* key, gpointer d) {
+    (void)g; (void)key; (void)d;
+    aether_ui_settings_maybe_changed();
+}
+void aether_ui_watch_settings_impl(void) {
+    static int watched = 0;
+    if (watched) return;
+    watched = 1;
+    ensure_gtk_init();
+    GtkSettings* s = gtk_settings_get_default();
+    if (!s) return;
+    g_signal_connect(s, "notify::gtk-xft-dpi", G_CALLBACK(aeui_setting_notify), NULL);
+    g_signal_connect(s, "notify::gtk-theme-name", G_CALLBACK(aeui_setting_notify), NULL);
+    g_signal_connect(s, "notify::gtk-enable-animations", G_CALLBACK(aeui_setting_notify), NULL);
+    if (g_object_class_find_property(G_OBJECT_GET_CLASS(s), AEUI_CONTRAST))
+        g_signal_connect(s, "notify::" AEUI_CONTRAST, G_CALLBACK(aeui_setting_notify), NULL);
+    GSettings* gs = aeui_gnome_settings(0);
+    GSettings* type = aeui_gnome_settings(1);
+    if (type) g_signal_connect(type, "changed::text-scaling-factor", G_CALLBACK(aeui_gsetting_changed), NULL);
+    if (gs) g_signal_connect(gs, "changed::high-contrast", G_CALLBACK(aeui_gsetting_changed), NULL);
+}
+
 static gboolean fire_appearance_idle(gpointer data) {
     aether_ui_appearance_invoke(GPOINTER_TO_INT(data));
     return G_SOURCE_REMOVE;
@@ -11932,6 +12914,7 @@ static const char* widget_type_name(GtkWidget* w) {
     if (GTK_IS_BOX(w) && g_object_get_data(G_OBJECT(w), "aeui-tabs")) return "tabs";
     if (GTK_IS_OVERLAY(w)) return "zstack";
     if (GTK_IS_DRAWING_AREA(w)) return "canvas";
+    if (AEUI_IS_FRAME_VIEW(w)) return "frame_view";
     if (GTK_IS_IMAGE(w) || GTK_IS_PICTURE(w)) return "image";
     if (GTK_IS_BOX(w)) {
         GtkOrientation o = aeui_box_orientation(w);
@@ -13299,7 +14282,9 @@ static void inject_remote_control_banner(int root_handle) {
     // way: the flip turned testable red because the banner widget existed but
     // reported "banner":false.
     aether_ui_test_server_set_banner(banner_handle);
-    gtk_box_prepend(GTK_BOX(root), banner);
+    // Under a title bar the app draws: that is the window's top edge.
+    if (aether_ui_window_wants(1, 6)) gtk_box_append(GTK_BOX(root), banner);
+    else gtk_box_prepend(GTK_BOX(root), banner);
 }
 
 static int test_server_port = 0;
@@ -13364,6 +14349,14 @@ static void aeui_drv_settle_layout(void) {
             GtkWidget* win = GTK_WIDGET(g_list_model_get_item(tops, i));
             if (!win) continue;
             int ww = gtk_widget_get_width(win), wh = gtk_widget_get_height(win);
+            // Its width and height leave out the frame GTK draws round a window
+            // with a title bar of its own (X11 with no compositor), and what is
+            // allocated has it: without this, every read took a frame off it.
+            graphene_rect_t box;
+            if (ww > 0 && wh > 0 && gtk_widget_compute_bounds(win, win, &box)) {
+                ww = (int)(box.size.width + 0.5f);
+                wh = (int)(box.size.height + 0.5f);
+            }
             // A window AETHER_UI_HEADLESS realized but never presented has no
             // size yet (nothing maps it, so no surface layout gives it one):
             // every widget in it read 0 x 0, a vg canvas included, and a spec
@@ -13618,6 +14611,18 @@ static int hook_canvas_debug(int canvas_id, int* area, int* commands,
     *commands = cs->last_paint_count;
     *w = cs->last_paint_w;
     *h = cs->last_paint_h;
+    // Not painted yet (in a headless sheet, never): the size it has, else the
+    // one it was made at, so /canvas/{id}/pixel needs no w and h. The area
+    // stays 0, which says there was no paint.
+    GtkWidget* da = aether_ui_get_widget(aether_ui_canvas_get_widget(canvas_id));
+    if ((*w <= 0 || *h <= 0) && da) {
+        *w = gtk_widget_get_width(da);
+        *h = gtk_widget_get_height(da);
+        if (*w <= 0 || *h <= 0) {
+            *w = gtk_drawing_area_get_content_width(GTK_DRAWING_AREA(da));
+            *h = gtk_drawing_area_get_content_height(GTK_DRAWING_AREA(da));
+        }
+    }
     return 0;
 }
 
@@ -13990,6 +14995,9 @@ static int hook_screenshot_png(unsigned char** out_data, size_t* out_len) {
     ss_result_len  = 0;
     return 0;
 }
+int aether_ui_window_png_impl(unsigned char** out_data, size_t* out_len) {
+    return hook_screenshot_png(out_data, out_len);
+}
 
 static const AetherDriverHooks gtk4_driver_hooks = {
     .widget_count         = hook_widget_count,
@@ -14014,6 +15022,8 @@ static const AetherDriverHooks gtk4_driver_hooks = {
     .screenshot_png       = hook_screenshot_png,
     // The GTK-specific one macOS and win32 leave NULL.
     .run_on_ui_thread     = hook_run_on_ui_thread,
+    .frame_view_pixel     = hook_frame_view_pixel,
+    .titlebar_hit         = hook_titlebar_hit,
     // Still NULL, each for its own reason:
     //
     //   dispatch_action  its own commit. Must be written BY VERB, never by
@@ -14163,6 +15173,7 @@ void aether_ui_widget_add_child_ctx(void* parent_ctx, int child_handle) {
             }
         }
         gtk_box_append(GTK_BOX(parent), child);
+        aeui_align_child(parent, child);
         // Spacers outrank a merely-expanding sibling, which stock GtkBoxLayout
         // cannot express; the flex layout can (aeui_child_weight).
         if (aeui_is_spacer(child)
@@ -14810,13 +15821,10 @@ void aether_ui_menu_popup_at(int menu_handle, int anchor_widget, double x, doubl
 static void aeui_menu_show(int menu_handle, int anchor_widget, const graphene_point_t* place) {
     // A standalone popup of a menu's GMenu model, anchored under the widget.
     // Like the win32 TrackPopupMenu / macOS popUpMenuPositioningItem paths,
-    // this shows real UI, so it's a no-op under headless (CI, smoke tests) —
+    // this shows real UI, so it's a no-op where the windows are hidden —
     // there's no seat to dismiss it and no user to see it. The items remain
     // reachable via the /menu/{h}/activate driver route regardless.
-    {
-        const char* hl = getenv("AETHER_UI_HEADLESS");
-        if (hl && hl[0] && hl[0] != '0') return;
-    }
+    if (aeui_windows_hidden()) return;
     GtkMenuEntry* e = gtk_menu_at(menu_handle);
     GtkWidget* anchor = aether_ui_get_widget(anchor_widget);
     if (!e || !e->model || !anchor) return;

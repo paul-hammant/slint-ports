@@ -253,6 +253,15 @@ typedef struct {
     // at for GET /nativeview/{id}/pixel and composited at for /screenshot.
     // 0 when the id is not a native view. NULL where native views are not.
     int (*native_view_size)(int view_id, int* w, int* h);
+
+    // One pixel, 0xRRGGBBAA, of the frame a frame view shows, and that frame's
+    // size: 1, or 0 where it shows none. NULL where frame views are not.
+    int (*frame_view_pixel)(int view_id, int x, int y, unsigned* rgba, int* w, int* h);
+
+    // What a press at a point of a window's content (points from its top left)
+    // is for, where the app draws the title bar: 0 the content, 1 it moves the
+    // window, 2 one of the system's buttons. NULL where there are no windows.
+    int (*titlebar_hit)(int win_handle, int x, int y);
 } AetherDriverHooks;
 
 // Spawn the accept-loop thread. Returns immediately. The server stays up
@@ -263,6 +272,13 @@ void aether_ui_test_server_start(int port, const AetherDriverHooks* hooks);
 // each flush while the server runs (wanted() says whether it does).
 int  aether_ui_canvas_nodes_wanted(void);
 void aether_ui_canvas_nodes_publish(int canvas_id, const char* json);
+// What the things drawn on canvases are (ui/semantics.ae). The reader is a
+// boxed closure |what, canvas, a, b, c| the server asks, on the UI thread, and
+// that answers, before it returns, with a status and a JSON body: what 1 is a
+// canvas's list, 2 an action (a the id, b the action, c its value), 3 those
+// of a role a and a name b on any canvas (a JSON array with no brackets).
+void aether_ui_semantics_reader(void* boxed_closure);
+void aether_ui_semantics_answer(int status, const char* json);
 
 // Banner + seal management. Implemented in aether_ui_test_server.c and
 // callable from backends that need to query sealed state (e.g., when

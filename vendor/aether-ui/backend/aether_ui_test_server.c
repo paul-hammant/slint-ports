@@ -41,6 +41,7 @@
 #endif
 #include <stdlib.h>
 #include <string.h>
+#include <limits.h>
 #include <stdint.h>
 
 #ifdef _WIN32
@@ -138,6 +139,33 @@ static char* nodes_copy(int canvas_id) {
     char* r = g_nodes_json[canvas_id] ? strdup(g_nodes_json[canvas_id]) : NULL;
     NODES_UNLOCK();
     return r;
+}
+
+/* ── What the things drawn on canvases are (ui/semantics.ae) ──────────────
+ * Asked for when a request comes, on the UI thread, so nothing is made that
+ * nobody reads. The answer is in these until the route has sent it. */
+typedef struct { void* fn; void* env; } AeuiReaderClosure;
+static AeuiReaderClosure* g_sem_reader = NULL;
+static int   g_sem_status = 0;
+static char* g_sem_json = NULL;
+
+void aether_ui_semantics_reader(void* boxed_closure) { g_sem_reader = (AeuiReaderClosure*)boxed_closure; }
+
+void aether_ui_semantics_answer(int status, const char* json) {
+    free(g_sem_json);
+    g_sem_json = strdup(json ? json : "");
+    g_sem_status = status;
+}
+
+static int sem_ask(int what, int canvas, const char* a, const char* b, const char* c) {
+    free(g_sem_json);
+    g_sem_json = NULL;
+    g_sem_status = 0;
+    if (!g_sem_reader || !g_sem_reader->fn) return 0;
+    aether_ui_driver_acting++;
+    ((void (*)(void*, int, int, const char*, const char*, const char*))g_sem_reader->fn)(g_sem_reader->env, what, canvas, a, b, c);
+    aether_ui_driver_acting--;
+    return g_sem_status;
 }
 
 int aether_ui_test_server_linked(void) { return 1; }
@@ -355,6 +383,18 @@ static void send_http(AeuiReply* out, int status, const char* status_text,
         status, status_text, content_type, bodylen);
     send_all(out, header, hlen);
     if (body && bodylen > 0) send_all(out, body, bodylen);
+}
+
+static void send_png(AeuiReply* out, const unsigned char* data, size_t len) {
+    char header[256];
+    int hlen = snprintf(header, sizeof(header),
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: image/png\r\n"
+        "Content-Length: %lu\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
+        "Connection: close\r\n\r\n", (unsigned long)len);
+    send_all(out, header, hlen);
+    send_all(out, (const char*)data, (int)len);  // PNG can be large
 }
 
 // Append `s` to body at pos as a quoted JSON string, escaping '"', '\\' and
@@ -801,6 +841,55 @@ static void dispatch_and_reply(AeuiReply* out,
     }
 }
 
+/* Whether the path, without its query, ends with `tail`. */
+static int path_ends(const char* path, const char* tail) {
+    size_t n = strcspn(path, "?"), t = strlen(tail);
+    return n >= t && strncmp(path + n - t, tail, t) == 0;
+}
+
+/* What the reader answered; 404 where no app says what is on a canvas. */
+static void send_semantics(AeuiReply* out, int status) {
+    if (!status || !g_sem_json) {
+        send_http(out, 404, "Not Found", "application/json",
+                  "{\"error\":\"nothing says what is on this canvas\"}");
+        return;
+    }
+    const char* words = status == 200 ? "OK" : status == 404 ? "Not Found"
+                      : status == 409 ? "Conflict" : "Bad Request";
+    send_http(out, status, words, "application/json", g_sem_json);
+}
+
+static void send_found(AeuiReply* out, const AetherDriverHooks* h, const char* role, const char* name) {
+    AeuiReply body = { NULL, 0, 0 };
+    int some = 0, n = h->widget_a11y ? h->widget_count() : 0;
+    send_all(&body, "[", 1);
+    for (int i = 1; i <= n; i++) {
+        const char* type = h->widget_type(i);
+        if (!type || strcmp(type, "null") == 0) continue;
+        char r[64] = "", nm[1024] = "", d[16] = "";
+        h->widget_a11y(i, r, sizeof(r), nm, sizeof(nm), d, sizeof(d));
+        if ((role[0] && strcmp(r, role) != 0) || (name[0] && strcmp(nm, name) != 0)) continue;
+        int x = 0, y = 0, w = 0, hi = 0;
+        if (h->widget_rect) h->widget_rect(i, &x, &y, &w, &hi);
+        char line[sizeof(nm) * 6 + 512];
+        size_t at = (size_t)snprintf(line, 64, "%s{\"widget\":%d,\"role\":", some++ ? "," : "", i);
+        at = json_put_str(line, at, r);
+        at += (size_t)sprintf(line + at, ",\"name\":");
+        utf8_drop_cut_tail(nm);
+        at = json_put_str(line, at, nm);
+        at += (size_t)sprintf(line + at, ",\"visible\":%s,\"x\":%d,\"y\":%d,\"w\":%d,\"h\":%d}",
+                              h->widget_visible(i) ? "true" : "false", x, y, w, hi);
+        send_all(&body, line, (int)at);
+    }
+    if (sem_ask(3, 0, role, name, "") == 200 && g_sem_json && g_sem_json[0]) {
+        if (some) send_all(&body, ",", 1);
+        send_all(&body, g_sem_json, (int)strlen(g_sem_json));
+    }
+    send_all(&body, "]", 2);   // and the 0 that ends it
+    send_http(out, 200, "OK", "application/json", body.buf ? body.buf : "[]");
+    free(body.buf);
+}
+
 /* Payload for the UI-thread hop. See handle_request just below. */
 typedef struct {
     AeuiReply* out;
@@ -1108,15 +1197,7 @@ static void handle_request_inner(AeuiReply* out,
                 }
                 free(data);
             } else if (shot) {
-                char header[256];
-                int hlen = snprintf(header, sizeof(header),
-                    "HTTP/1.1 200 OK\r\n"
-                    "Content-Type: image/png\r\n"
-                    "Content-Length: %lu\r\n"
-                    "Access-Control-Allow-Origin: *\r\n"
-                    "Connection: close\r\n\r\n", (unsigned long)len);
-                send_all(out, header, hlen);
-                send_all(out, (const char*)data, (int)len);  // PNG can be large
+                send_png(out, data, len);
                 free(data);
             } else {
                 send_http(out, 500, "Error", "text/plain",
@@ -1135,6 +1216,40 @@ static void handle_request_inner(AeuiReply* out,
         } else {
             send_http(out, 404, "Not Found", "application/json",
                       "{\"error\":\"no vg nodes for this canvas\"}");
+        }
+    } else if (strncmp(path, "/canvas/", 8) == 0 && path_ends(path, "/semantics")) {
+        // GET /canvas/{id}/semantics -- what is drawn there, as the app says
+        // it: {"canvas","frame","at","entries":[…],"errors":[…]}. 404 when it
+        // says nothing of this canvas.
+        send_semantics(out, sem_ask(1, extract_id_from_path(path, "/canvas/"), "", "", ""));
+    } else if (strncmp(path, "/canvas/", 8) == 0 && path_ends(path, "/semantics/action")) {
+        // POST /canvas/{id}/semantics/action?id=&do=[&value=] -- what a person
+        // using it would have done: 200 and the app is told, 404 there is no
+        // such thing, 409 it is disabled, out of view or does not take it.
+        int cv = extract_id_from_path(path, "/canvas/");
+        char id[1024], action[64], value[1024];
+        query_param_decoded(path, "id", id, sizeof(id), 1);
+        query_param_decoded(path, "do", action, sizeof(action), 1);
+        query_param_decoded(path, "value", value, sizeof(value), 1);
+        if (method != 1) {
+            send_http(out, 405, "Method Not Allowed", "application/json", "{\"error\":\"POST it\"}");
+        } else if (aether_ui_test_server_is_sealed(aether_ui_canvas_get_widget(cv))) {
+            send_http(out, 403, "Forbidden", "application/json", "{\"error\":\"widget is sealed\"}");
+        } else {
+            send_semantics(out, sem_ask(2, cv, id, action, value));
+        }
+    } else if (method == 0 && strncmp(path, "/find", 5) == 0 && (path[5] == 0 || path[5] == '?')) {
+        // GET /find?role=&name= -- every widget and every thing drawn on a
+        // canvas with that role, that accessible name, or both:
+        // [{"widget":7,…},{"canvas":1,"id":"save",…}], each with its role,
+        // name, whether it shows, and where it is in the window.
+        char role[64], name[1024];
+        query_param_decoded(path, "role", role, sizeof(role), 1);
+        query_param_decoded(path, "name", name, sizeof(name), 1);
+        if (!role[0] && !name[0]) {
+            send_http(out, 400, "Bad Request", "application/json", "{\"error\":\"role= or name=\"}");
+        } else {
+            send_found(out, h, role, name);
         }
     } else if (method == 0 && strncmp(path, "/canvas/", 8) == 0
                && strstr(path, "/debug")) {
@@ -1202,6 +1317,25 @@ static void handle_request_inner(AeuiReply* out,
         }
         char body[96];
         snprintf(body, sizeof(body), "{\"pixel\":%d,\"w\":%d,\"h\":%d}", val, vw, vh);
+        send_http(out, 200, "OK", "application/json", body);
+    } else if (method == 0 && strncmp(path, "/frameview/", 11) == 0
+               && strstr(path, "/pixel")) {
+        /* GET /frameview/{id}/pixel?x=&y= -- one pixel of the frame a frame
+         * view shows, shared or copied, packed 0xRRGGBBAA, with the frame's
+         * size: as /nativeview/{id}/pixel answers. What lies over the view is
+         * not in it. -1 when there is no such view or it shows nothing. */
+        int id = extract_id_from_path(path, "/frameview/");
+        const char* xs = extract_query_param(path, "x");
+        const char* ys = extract_query_param(path, "y");
+        int px = xs ? atoi(xs) : 0;
+        int py = ys ? atoi(ys) : 0;
+        int vw = 0, vh = 0, val = -1;
+        unsigned rgba = 0;
+        if (h->frame_view_pixel && h->frame_view_pixel(id, px, py, &rgba, &vw, &vh)
+            && px >= 0 && py >= 0 && px < vw && py < vh) val = (int)rgba;
+        char body[112];
+        snprintf(body, sizeof(body), "{\"pixel\":%d,\"w\":%d,\"h\":%d,\"shared\":%d}", val, vw, vh,
+                 aether_ui_frame_view_shared_impl(id));
         send_http(out, 200, "OK", "application/json", body);
     } else if (method == 0 && strncmp(path, "/gpuview/", 9) == 0
                && strstr(path, "/pixel")) {
@@ -1380,7 +1514,10 @@ static void handle_request_inner(AeuiReply* out,
         // ?reduced_motion=N steers reduced motion the same way (-1 follows
         // the env and the OS again); a request with only that leaves dark be.
         const char* rm = extract_query_param(path, "reduced_motion");
-        if (rm) aether_ui_reduced_motion_override_set(atoi(rm));
+        if (rm) {
+            aether_ui_reduced_motion_override_set(atoi(rm));
+            aether_ui_settings_maybe_changed();
+        }
         const char* v = extract_query_param(path, "dark");
         int fired = 1;
         if (v || !rm) {
@@ -1400,6 +1537,35 @@ static void handle_request_inner(AeuiReply* out,
         char body[64];
         snprintf(body, sizeof(body), "{\"fired\":%s}", fired ? "true" : "false");
         send_http(out, 200, "OK", "application/json", body);
+    } else if (strncmp(path, "/settings", 9) == 0 && (method == 0 || method == 1)) {
+        // GET /settings: the person's settings and the window's insets, as the
+        // app is told them, and as the OS says underneath ("os").
+        // POST /settings?high_contrast=&reduced_transparency=&text_scale=
+        // (percent)&top=&right=&bottom=&left=&keyboard=  stands for the OS in
+        // those named; -1 follows it again. The app's callbacks run.
+        static const char* const names[AEUI_SET_COUNT] = { "high_contrast",
+            "reduced_transparency", "text_scale", "top", "right", "bottom", "left", "keyboard" };
+        int bad = 1;
+        for (int i = 0; method == 1 && i < AEUI_SET_COUNT; i++) {
+            const char* v = extract_query_param(path, names[i]);
+            if (v) { aether_ui_setting_override_set(i, atoi(v)); bad = 0; }
+        }
+        if (method == 1 && bad) {
+            send_http(out, 400, "Bad Request", "application/json",
+                      "{\"error\":\"names no setting\"}");
+        } else {
+            if (method == 1) aether_ui_settings_maybe_changed();
+            char body[512];
+            int n = 0;
+            for (int os = 0; os < 2; os++) {
+                n += snprintf(body + n, sizeof(body) - (size_t)n, os ? ",\"os\":{" : "{");
+                for (int i = 0; i < AEUI_SET_COUNT; i++)
+                    n += snprintf(body + n, sizeof(body) - (size_t)n, "%s\"%s\":%d", i ? "," : "",
+                                  names[i], os ? aether_ui_os_setting_check(i) : aether_ui_setting_impl(i));
+            }
+            snprintf(body + n, sizeof(body) - (size_t)n, "}}");
+            send_http(out, 200, "OK", "application/json", body);
+        }
     } else if (method == 1 && strncmp(path, "/widget/", 8) == 0
                && strstr(path, "/scroll") && !extract_query_param(path, "by")) {
         // (?by= is a scrollbar's, below.)
@@ -1453,6 +1619,7 @@ static void handle_request_inner(AeuiReply* out,
                && strstr(path, "/drag")) {
         // POST /widget/{id}/drag?x=&y=&dx=&dy= -- press at (x, y) inside the
         // widget, drag by (dx, dy), release: the widget's on_drag closure.
+        // &real=1 (AppKit): real mouse events, which the recogniser hears.
         AetherDriverActionCtx ctx = {0};
         ctx.action = AETHER_DRV_DRAG;
         ctx.handle = extract_id_from_path(path, "/widget/");
@@ -1490,7 +1657,10 @@ static void handle_request_inner(AeuiReply* out,
         // ?mods=N: the modifier keys the handler reads, as a click's.
         // The driver's pointer is not a real one: files it drags are recorded.
         aether_ui_driver_dragging = 1;
+        const char* rq = extract_query_param(path, "real");
+        aether_ui_driver_real_events_now = rq && atoi(rq) ? 1 : 0;   // as /click's (AppKit)
         dispatch_and_reply(out, h, &ctx, "dragged");
+        aether_ui_driver_real_events_now = 0;
         aether_ui_driver_dragging = 0;
     } else if (method == 1 && strncmp(path, "/widget/", 8) == 0
                && strstr(path, "/text_click")) {
@@ -2129,7 +2299,7 @@ static void handle_request_inner(AeuiReply* out,
         // Every top-level window: 1=primary, 2..=extras. "live": it exists and is not
         // closed; "mapped": the OS has it on screen (backend hook window_mapped_impl).
         int nw = aether_ui_window_count_impl();
-        char* body = (char*)malloc(64 + nw * 512);
+        char* body = (char*)malloc(64 + nw * 640);
         int pos = sprintf(body, "[");
         for (int i = 1; i <= nw; i++) {
             if (i > 1) pos += sprintf(body + pos, ",");
@@ -2143,16 +2313,54 @@ static void handle_request_inner(AeuiReply* out,
                 mapped < 0 ? "null" : mapped ? "true" : "false");
             pos--;   // into the object again: how it is, and its content's size
             static const char* const states[] = { "normal", "minimized", "maximized", "fullscreen" };
-            pos += snprintf(body + pos, 200,
-                ",\"state\":\"%s\",\"on_top\":%s,\"w\":%d,\"h\":%d,\"min_w\":%d,\"min_h\":%d}",
+            pos += snprintf(body + pos, 300,
+                ",\"state\":\"%s\",\"on_top\":%s,\"w\":%d,\"h\":%d,\"min_w\":%d,\"min_h\":%d"
+                ",\"titlebar\":%d,\"room_left\":%.0f,\"room_right\":%.0f}",
                 states[aether_ui_window_state_impl(i) & 3],
                 aether_ui_window_on_top_impl(i) ? "true" : "false",
                 aether_ui_window_wants(i, 4), aether_ui_window_wants(i, 5),
-                aether_ui_window_wants(i, 0), aether_ui_window_wants(i, 1));
+                aether_ui_window_wants(i, 0), aether_ui_window_wants(i, 1),
+                aether_ui_window_wants(i, 6),
+                aether_ui_window_titlebar_room_impl(i, 0), aether_ui_window_titlebar_room_impl(i, 1));
         }
         sprintf(body + pos, "]");
         send_http(out, 200, "OK", "application/json", body);
         free(body);
+    } else if (method == 0 && strncmp(path, "/window/", 8) == 0 && strstr(path, "/titlebar?")) {
+        // GET /window/{n}/titlebar?x=&y= : what a press there is for, in a
+        // window whose title bar is the app's: "drag", "button" or "content".
+        const char* xs = extract_query_param(path, "x");
+        const char* ys = extract_query_param(path, "y");
+        int px = xs ? atoi(xs) : 0, py = ys ? atoi(ys) : 0;
+        int id = extract_id_from_path(path, "/window/");
+        if (!h->titlebar_hit || !aether_ui_window_is_open_impl(id)) {
+            send_http(out, 404, "Not Found", "application/json", "{\"error\":\"no such window\"}");
+        } else {
+            static const char* const what[] = { "content", "drag", "button" };
+            char body[48];
+            snprintf(body, sizeof body, "{\"press\":\"%s\"}", what[h->titlebar_hit(id, px, py) & 3]);
+            send_http(out, 200, "OK", "application/json", body);
+        }
+    } else if (method == 0 && strcmp(path, "/app") == 0) {
+        // Whether the app is put aside.
+        send_http(out, 200, "OK", "application/json",
+                  aether_ui_app_paused() ? "{\"paused\":true}" : "{\"paused\":false}");
+    } else if (method == 1 && (strcmp(path, "/app/pause") == 0 || strcmp(path, "/app/resume") == 0)) {
+        // As the system puts the app aside and takes it up: on_app_pause and
+        // on_app_resume run. No window is touched.
+        int pause = strcmp(path, "/app/pause") == 0;
+        if (!pause || !aether_ui_app_paused()) aether_ui_app_seen(1);
+        if (pause) aether_ui_app_seen(0);
+        send_http(out, 200, "OK", "application/json",
+                  aether_ui_app_paused() ? "{\"paused\":true}" : "{\"paused\":false}");
+    } else if (method == 1 && strncmp(path, "/app/link", 9) == 0) {
+        // POST /app/link?url=folio%3A%2F%2Fnote%2F2: a link comes, as from the
+        // system. "told" is whether an on_open_link heard it.
+        char url[4096] = "";
+        query_param_decoded(path, "url", url, sizeof(url), 0);
+        if (!url[0]) send_http(out, 400, "Bad Request", "text/plain", "url=");
+        else send_http(out, 200, "OK", "application/json",
+                       aether_ui_app_link(url) ? "{\"told\":true}" : "{\"told\":false}");
     } else if (method == 1 && strncmp(path, "/window/", 8) == 0
                && strstr(path, "/close")) {
         int id = extract_id_from_path(path, "/window/");
@@ -2463,6 +2671,34 @@ static void handle_request_inner(AeuiReply* out,
             int r = cut && atoi(cut) ? aether_ui_clipboard_cut_files(paths) : aether_ui_clipboard_write_files(paths);
             free(paths);
             send_http(out, r ? 200 : 400, r ? "OK" : "Bad Request", "text/plain", r ? "set" : "need paths");
+        }
+
+    // GET /clipboard/picture → the picture on it, a PNG; 404 when there is
+    // none. POST /clipboard/picture?file=PATH → put that PNG file's picture on
+    // it, as a screenshot does. The same buffer's rules.
+    } else if (strcmp(path, "/clipboard/picture") == 0 || strncmp(path, "/clipboard/picture?", 19) == 0) {
+        if (!aether_ui_clipboard_is_headless()) {
+            send_http(out, 409, "Conflict", "text/plain", "the clipboard is the system's unless AETHER_UI_HEADLESS or AETHER_UI_TEST_CLIPBOARD is set");
+        } else if (method == 0) {
+            int len = 0;
+            unsigned char* png = aether_ui_clipboard_read_png(&len);
+            if (png) send_png(out, png, (size_t)len);
+            else send_http(out, 404, "Not Found", "text/plain", "no picture on the clipboard");
+            free(png);
+        } else {
+            char file[4096] = "";
+            query_param_decoded(path, "file", file, sizeof(file), 1);
+            long len = 0;
+            unsigned char* png = NULL;
+            FILE* f = file[0] ? fopen(file, "rb") : NULL;
+            if (f) {
+                if (fseek(f, 0, SEEK_END) == 0 && (len = ftell(f)) > 0 && len <= INT_MAX && fseek(f, 0, SEEK_SET) == 0
+                    && (png = (unsigned char*)malloc((size_t)len))) len = (long)fread(png, 1, (size_t)len, f);
+                fclose(f);
+            }
+            int r = png ? aether_ui_clipboard_write_png(png, (int)len) : 0;
+            free(png);
+            send_http(out, r ? 200 : 400, r ? "OK" : "Bad Request", "text/plain", r ? "set" : "need file, a PNG the app can read");
         }
 
     // --- /system ---

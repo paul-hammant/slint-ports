@@ -1,0 +1,136 @@
+// ae2d/picture.ae — a scene written as what is in it.
+//
+//   import ae2d.picture (picture, at, turned, disc, rect, rgb, turn)
+//
+//   picture(s) {
+//       red = rgb(214.0, 58.0, 44.0)
+//       at(160.0, 160.0) {
+//           for (i = 0; i < 60; i++) {
+//               turned(i * 6.0) { rect(-2.0, -150.0, 4.0, 8.0, 2.0, rgb(29.0, 33.0, 38.0)) }
+//           }
+//           hand = turned(48.0) { rect(-4.0, -118.0, 8.0, 144.0, 4.0, red) }
+//       }
+//   }
+//   turn(hand, 90.0)            // later: it moves, and nothing is built again
+//
+// A place can have a name, to be found by later instead of kept:
+//
+//   picture(s) {
+//       named("Bridge") {
+//           named("Cables") { rect(0.0, 0.0, 200.0, 2.0, 1.0, grey) }
+//       }
+//   }
+//   cables = find(s, "Cables")  // null when there is none
+//   move(cables, 0.0, 12.0)     // 12 down from where it was written
+//   show(cables, false)         // and show(cables, true)
+//
+// What is drawn in it has its id (scene.scene_name), so a consumer can tell
+// one group's shapes from another's. A picture baked by ae2d.scenecode has
+// its names too.
+//
+// A block is inside the place it is written after, and a shape is drawn at
+// the place its block is. Nothing here is a second kind of picture: each word
+// is a call or two of ae2d.scene's, the blocks run once, as code, and what is
+// left is the scene's records. So a loop is `for`, a choice is `if`, and
+// either kind of call can be used on the one scene (place_xf gives a place's
+// transform).
+//
+// A function that adds to a picture takes the place as `_ctx: ptr`, first,
+// and is called without it from inside a block:
+//
+//   leaf(_ctx: ptr, size: float) { at(_ctx, 0.0, 0.0, size: size) { disc(4.0, rgb(40.0, 160.0, 60.0)) } }
+
+exports ( picture, at, turned, named, find, show, disc, ring, rect, rgb, move, turn, place_xf )
+
+import std.math
+import ae2d.scene
+
+const RAD = 0.0174532925199433
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+
+// The scene itself, as the place its outermost things are.
+picture(s: ptr) -> ptr { return scene.scene_place(s, 0) }
+
+// A place inside this one: at (x, y), turned clockwise by `degrees` there, and
+// `size` times as big: at(x, y, 45), at(x, y, size: 2). (Leaving one out before
+// a block needs Aether 0.1038.0.)
+at(_ctx: ptr, x: float, y: float, degrees: float = 0.0, size: float = 1.0) -> ptr {
+    s = scene.scene_place_scene(_ctx)
+    c = cos(degrees * RAD) * size
+    n = sin(degrees * RAD) * size
+    return scene.scene_place(s, scene.scene_xf(s, scene.scene_place_xf(_ctx), c, n, 0.0 - n, c, x, y))
+}
+
+// The same place, turned clockwise by `degrees`.
+turned(_ctx: ptr, degrees: float) -> ptr { return at(_ctx, 0.0, 0.0, degrees) }
+
+// A place with a name, where this one is until it is moved.
+named(_ctx: ptr, name: string) -> ptr {
+    s = scene.scene_place_scene(_ctx)
+    slot = scene.scene_xf(s, scene.scene_place_xf(_ctx), 1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+    _id = scene.scene_name(s, slot, name)
+    return scene.scene_name_place(s, scene.scene_xf_name(s, slot))
+}
+
+// A colour, 0 to 255 each and `a` from 0 to 1. Every call is a paint of its
+// own: name one and use it twice, and scene_paint_set_solid changes both.
+rgb(_ctx: ptr, r: float, g: float, b: float, a: float = 1.0) -> int {
+    return scene.scene_paint_solid(scene.scene_place_scene(_ctx), r, g, b, a)
+}
+
+// The scene, with what is drawn next put at this place.
+_here(_ctx: ptr) -> ptr {
+    s = scene.scene_place_scene(_ctx)
+    scene.scene_use_xf(s, scene.scene_place_xf(_ctx))
+    return s
+}
+
+// Shapes, about the place. Each gives the scene's number for it.
+disc(_ctx: ptr, radius: float, paint: int) -> int {
+    return scene.scene_disc(_here(_ctx), 0.0, 0.0, radius, paint)
+}
+ring(_ctx: ptr, radius: float, width: float, paint: int) -> int {
+    return scene.scene_ring(_here(_ctx), 0.0, 0.0, radius, width, paint)
+}
+rect(_ctx: ptr, x: float, y: float, w: float, h: float, round: float, paint: int) -> int {
+    return scene.scene_rect(_here(_ctx), x, y, x + w, y + h, round, round, paint)
+}
+
+// Afterwards: a place put somewhere else, or turned another way. What is in
+// it goes with it at the next scene_settle.
+move(place: ptr, x: float, y: float) {
+    scene.scene_xf_move(scene.scene_place_scene(place), scene.scene_place_xf(place), x, y)
+}
+turn(place: ptr, degrees: float) {
+    s = scene.scene_place_scene(place)
+    slot = scene.scene_place_xf(place)
+    a, b, _c, _d, x, y = scene.scene_xf_local(s, slot)
+    size = math.sqrt(a * a + b * b)
+    c = cos(degrees * RAD) * size
+    n = sin(degrees * RAD) * size
+    scene.scene_xf_set(s, slot, c, n, 0.0 - n, c, x, y)
+}
+
+// Afterwards: the first place of that name, or null. `inside` is a place to
+// look in, for a name there are several of. Reads every name the scene has:
+// keep what it gives, which lasts as long as any place.
+find(s: ptr, name: string, inside: ptr = null) -> ptr {
+    within = 0
+    if inside != null { within = scene.scene_place_xf(inside) }
+    slot = scene.scene_named(s, name, within)
+    if slot < 0 { return null }
+    return scene.scene_name_place(s, scene.scene_xf_name(s, slot))
+}
+
+// Afterwards: a place and all that is in it drawn, or not. One that is not
+// shown itself, inside one that is, stays so.
+show(place: ptr, shown: bool) {
+    hidden = 1
+    if shown { hidden = 0 }
+    scene.scene_xf_hide(scene.scene_place_scene(place), scene.scene_place_xf(place), hidden)
+}
+
+// The scene's number for a place's transform.
+place_xf(place: ptr) -> int { return scene.scene_place_xf(place) }

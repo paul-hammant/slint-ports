@@ -583,7 +583,10 @@ void aether_ui_bind_hidden_impl(int state_handle, int widget_handle, int invert)
 // ---------------------------------------------------------------------------
 
 static void aeui_window_watch(NSWindow* w);
+static void aeui_titlebar_take(NSWindow* w);
+static void aeui_titlebar_presses(void);
 static void aeui_window_report(NSWindow* w);
+static void aeui_app_look(void);
 
 @interface AetherAppDelegate : NSObject <NSApplicationDelegate>
 @property (strong) NSWindow* window;
@@ -872,6 +875,19 @@ static NSLayoutConstraint* aeui_win_cap_h = nil;
     }
     aether_ui_window_apply_impl(1, AEUI_WINDOW_WANT_ALL);   // asked before it ran
     aeui_window_report(self.window);
+    aeui_app_look();
+}
+
+- (void)applicationDidHide:(NSNotification*)n { (void)n; aeui_app_look(); }
+- (void)applicationDidUnhide:(NSNotification*)n { (void)n; aeui_app_look(); }
+
+// A link of a scheme the bundle's Info.plist claims (CFBundleURLTypes), as the
+// app is started for it or while it runs. Files come as file: links, which no
+// on_open_link asks for.
+- (void)application:(NSApplication*)app openURLs:(NSArray<NSURL*>*)urls {
+    (void)app;
+    for (NSURL* u in urls)
+        if (![u isFileURL]) aether_ui_app_link([[u absoluteString] UTF8String]);
 }
 
 // The last window closed, Quit, or the driver's /shutdown: the run loop
@@ -982,6 +998,7 @@ int aether_ui_app_create(const char* title, int width, int height) {
     primary_open = 1;
     [window setReleasedWhenClosed:NO];   // ours to keep, as the extras are
     aeui_window_watch(window);
+    aeui_titlebar_take(window);   // asked for before there was a window
     // on_focus_change: the window's first responder is where focus moved
     // (it does not change when the app is merely deactivated).
     static AeuiFocusObserver* focus_observer;
@@ -1013,14 +1030,24 @@ static BOOL aeui_menu_uses_key(NSMenu* m, NSString* key, NSEventModifierFlags ma
 }
 
 // The standard Edit menu's items keep a key equivalent only while none of the
-// app's own items has it: AppKit runs the FIRST item with a key, and the Edit
+// app's own items has it: AppKit runs the FIRST item with a key, and that Edit
 // menu sits before the app's menus, so it would otherwise take an app's own
 // Command-C. Each item keeps its own key in representedObject, so the key
-// comes back if the app's item with it goes.
+// comes back if the app's item with it goes. Beside an "Edit" menu of the
+// app's own the standard one is not shown, and only its keys are there: that
+// menu need not have a Copy, nor a key for it, and a text field still wants
+// Command-C.
 static void aeui_edit_menu_dedupe(NSMenu* bar) {
     NSInteger i = [bar indexOfItemWithTag:AEUI_EDIT_MENU_TAG];
     if (i < 0) return;
+    BOOL own = NO;
+    for (NSMenuItem* it in [bar itemArray])
+        if ([it tag] != AEUI_EDIT_MENU_TAG && ([[it title] isEqualToString:@"Edit"]
+            || [[[it submenu] title] isEqualToString:@"Edit"])) own = YES;
+    [[bar itemAtIndex:i] setHidden:own];
+    [[bar itemAtIndex:i] setAllowsKeyEquivalentWhenHidden:YES];
     for (NSMenuItem* it in [[[bar itemAtIndex:i] submenu] itemArray]) {
+        [it setAllowsKeyEquivalentWhenHidden:YES];
         NSString* key = [it representedObject];
         if (![key isKindOfClass:[NSString class]]) continue;
         NSEventModifierFlags mask = NSEventModifierFlagCommand;
@@ -1037,12 +1064,10 @@ static void aeui_edit_menu_dedupe(NSMenu* bar) {
 // The standard Edit menu, sent to the first responder: without it macOS has
 // no Command-C, -V, -X, -A or -Z for any text field or text_editor (AppKit
 // gives those keys to text views through the main menu's key equivalents,
-// not the view's own key handling). Not added when the app's bar has an
+// not the view's own key handling). Not shown when the app's bar has an
 // "Edit" menu of its own.
 static void aeui_bar_with_edit_menu(NSMenu* bar) {
     if ([bar indexOfItemWithTag:AEUI_EDIT_MENU_TAG] >= 0) { aeui_edit_menu_dedupe(bar); return; }
-    for (NSMenuItem* it in [bar itemArray])
-        if ([[it title] isEqualToString:@"Edit"] || [[[it submenu] title] isEqualToString:@"Edit"]) return;
     NSMenu* edit = [[NSMenu alloc] initWithTitle:@"Edit"];
     static const struct { NSString* __unsafe_unretained t; const char* sel; NSString* __unsafe_unretained k; } I[] = {
         {@"Undo", "undo:", @"z"}, {@"Redo", "redo:", @"Z"}, {nil, NULL, nil},
@@ -5345,6 +5370,7 @@ void aether_ui_zstack_place(int handle, int x, int y) {
         lx.constant = x;
         ly.constant = y;
     }
+    [p setNeedsLayout:YES];   // so that widget_rect knows the frames are owed
 }
 
 // zstack_raise: the last subview is the topmost. They are sorted, not added
@@ -6327,7 +6353,14 @@ void aether_ui_set_distribution(int handle, int distribution) {
 void aether_ui_set_alignment(int handle, int alignment) {
     NSView* v = (__bridge NSView*)aether_ui_get_widget(handle);
     if (v && [v isKindOfClass:[NSStackView class]]) {
-        [(NSStackView*)v setAlignment:alignment];
+        NSStackView* s = (NSStackView*)v;
+        [s setAlignment:alignment];
+        // A stack taller than its tallest child pulls the softest of them (a
+        // button) to its height, whatever they are aligned to: let it go.
+        NSLayoutConstraintOrientation across = s.orientation == NSUserInterfaceLayoutOrientationHorizontal
+            ? NSLayoutConstraintOrientationVertical : NSLayoutConstraintOrientationHorizontal;
+        if (alignment == NSLayoutAttributeCenterY && across == NSLayoutConstraintOrientationVertical)
+            [s setHuggingPriority:1 forOrientation:across];
     }
 }
 
@@ -6610,6 +6643,34 @@ char* aether_ui_clipboard_read_files_impl(void) {
     for (NSURL* u in urls)   // a name with a newline in it can't be told apart
         if (u.path.length && [u.path rangeOfString:@"\n"].location == NSNotFound) [paths addObject:u.path];
     return strdup([paths componentsJoinedByString:@"\n"].UTF8String ?: "");
+}
+
+// A PNG as it is; else the TIFF, which is what a screenshot to the clipboard
+// and Preview leave. Not when files are on it: Finder's Copy puts the file's
+// icon there as a TIFF, which is no picture of anything.
+unsigned char* aether_ui_clipboard_read_png_impl(int* out_len) {
+    @autoreleasepool {
+        NSPasteboard* pb = [NSPasteboard generalPasteboard];
+        NSString* has = [pb availableTypeFromArray:@[NSPasteboardTypePNG, NSPasteboardTypeTIFF]];
+        if (!has || [pb availableTypeFromArray:@[NSPasteboardTypeFileURL]]) return NULL;
+        NSData* d = [pb dataForType:has];
+        if (d.length && ![has isEqualToString:NSPasteboardTypePNG])
+            d = [[NSBitmapImageRep imageRepWithData:d] representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+        if (!d.length || d.length > INT_MAX) return NULL;
+        unsigned char* out = (unsigned char*)malloc(d.length);
+        if (!out) return NULL;
+        memcpy(out, d.bytes, d.length);
+        *out_len = (int)d.length;
+        return out;
+    }
+}
+
+int aether_ui_clipboard_write_png_impl(const unsigned char* png, int len) {
+    @autoreleasepool {
+        NSPasteboard* pb = [NSPasteboard generalPasteboard];
+        [pb clearContents];
+        return [pb setData:[NSData dataWithBytes:png length:(NSUInteger)len] forType:NSPasteboardTypePNG];
+    }
 }
 
 int aether_ui_reveal_impl(const char* path) {
@@ -7020,17 +7081,24 @@ static NSMutableArray<NSWindow*>* sheet_windows = nil;
 
 static void unregister_view_tree(NSView* v);
 static int  aeui_window_id(NSWindow* w);
+static void aeui_titlebar_place(NSWindow* w);
+static int  hook_titlebar_hit(int id, int x, int y);
 static void aeui_window_note_state(int id);
 static int aeui_window_id(NSWindow* w);
 
 @interface AetherWindowDelegate : NSObject <NSWindowDelegate>
 @end
 @implementation AetherWindowDelegate
-- (void)windowDidResize:(NSNotification*)n { aeui_window_report([n object]); }
+- (void)windowDidResize:(NSNotification*)n { aeui_titlebar_place([n object]); aeui_window_report([n object]); }
+- (void)windowDidBecomeKey:(NSNotification*)n { aeui_titlebar_place([n object]); }
+- (void)windowDidResignKey:(NSNotification*)n { aeui_titlebar_place([n object]); }
+- (void)windowDidMiniaturize:(NSNotification*)n { (void)n; aeui_app_look(); }
+- (void)windowDidDeminiaturize:(NSNotification*)n { (void)n; aeui_app_look(); }
 - (void)windowDidExitFullScreen:(NSNotification*)n {
     // Leaving full screen takes a moment, and the rest of what was asked for
     // (maximised, say) waits for it.
     aether_ui_window_apply_impl(aeui_window_id([n object]), AEUI_WINDOW_WANT_STATE);
+    aeui_titlebar_place([n object]);
 }
 - (void)windowDidEnterFullScreen:(NSNotification*)n {
     // Entered with its own button: not something to be undone by the above.
@@ -7155,6 +7223,7 @@ void aether_ui_window_show_impl(int win_handle) {
     [win makeKeyAndOrderFront:nil];
     if (first) aether_ui_window_apply_impl(win_handle + 1, AEUI_WINDOW_WANT_ALL);
     aeui_window_report(win);
+    aeui_app_look();
 }
 
 // -[NSWindow close] must run on the main thread; the driver's /window/{id}/close
@@ -7231,6 +7300,21 @@ static void aeui_window_report(NSWindow* w) {
     NSSize s = [[w contentView] bounds].size;
     aether_ui_window_resized(id, (int)lround(s.width), (int)lround(s.height));
 }
+
+// Whether any of the app can be seen: a window on the screen, the Mac's own
+// Hide not in force.
+static void aeui_app_look(void) {
+    if (aeui_is_headless()) return;
+    int open = 0, seen = 0;
+    for (int id = 1; id <= aether_ui_window_count_impl(); id++) {
+        NSWindow* w = aether_ui_window_is_open_impl(id) ? mac_window_for_handle(id) : nil;
+        if (!w || (![w isVisible] && ![w isMiniaturized] && ![NSApp isHidden])) continue;
+        open = 1;
+        if (![w isMiniaturized] && ![NSApp isHidden]) seen = 1;
+    }
+    if (open) aether_ui_app_seen(seen);
+}
+int aether_ui_link_handoff_impl(const char* scheme, const char* link) { (void)scheme; (void)link; return 0; }
 
 int aether_ui_window_ref_impl(int win) {
     if (win == 0) return !primary_window || primary_open ? 1 : 0;
@@ -7582,6 +7666,24 @@ int aether_ui_os_reduced_motion_check(void) {
     return [[NSWorkspace sharedWorkspace] accessibilityDisplayShouldReduceMotion] ? 1 : 0;
 }
 
+// The same page's Increase contrast and Reduce transparency. macOS has no size
+// of type for a whole system that an app may ask, and no bars over a window.
+int aether_ui_os_setting_check(int which) {
+    NSWorkspace* ws = [NSWorkspace sharedWorkspace];
+    if (which == AEUI_SET_HIGH_CONTRAST) return [ws accessibilityDisplayShouldIncreaseContrast] ? 1 : 0;
+    if (which == AEUI_SET_REDUCED_TRANSPARENCY) return [ws accessibilityDisplayShouldReduceTransparency] ? 1 : 0;
+    return which == AEUI_SET_TEXT_SCALE ? 100 : 0;
+}
+void aether_ui_watch_settings_impl(void) {
+    static int watched = 0;
+    if (watched) return;
+    watched = 1;
+    [[[NSWorkspace sharedWorkspace] notificationCenter]
+        addObserverForName:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification
+                    object:nil queue:[NSOperationQueue mainQueue]
+                usingBlock:^(NSNotification* n) { (void)n; aether_ui_settings_maybe_changed(); }];
+}
+
 // Tear an overlay entry's views out of the tree and mark it dead. Shared by the
 // instant path and the animated path's completion.
 static void overlay_finalize_close(int overlay_handle) {
@@ -7703,6 +7805,7 @@ void aether_ui_overlay_set_material_impl(int overlay_handle, const char* kind) {
     const char* eff = "dim";
     if (kind && strcmp(kind, "blur") == 0)      eff = "blur";
     else if (kind && strcmp(kind, "tint") == 0) eff = "tint";
+    else if (kind && strcmp(kind, "clear") == 0) eff = "clear";   // there, and not seen
     free(e->material);
     e->material = strdup(eff);
 
@@ -7731,6 +7834,8 @@ void aether_ui_overlay_set_material_impl(int overlay_handle, const char* kind) {
         } else if (strcmp(eff, "tint") == 0) {
             scrim.layer.backgroundColor =
                 [[NSColor colorWithRed:0.95 green:0.95 blue:0.98 alpha:0.35] CGColor];
+        } else if (strcmp(eff, "clear") == 0) {
+            scrim.layer.backgroundColor = [[NSColor clearColor] CGColor];
         } else {
             scrim.layer.backgroundColor =
                 [[NSColor colorWithRed:0 green:0 blue:0 alpha:0.45] CGColor];
@@ -8626,6 +8731,7 @@ typedef struct {
     unsigned char* rb_buf;
     int rb_w, rb_h, rb_count;
     unsigned long rb_gen, gen;
+    int gone;              // its view is retired: nothing here is any use
 } CanvasState;
 
 static NSRecursiveLock* canvas_rb_lock(void);   // guards the readback bitmaps (below)
@@ -8638,12 +8744,25 @@ extern double floatarr_get_raw(void* arr, int i);
 
 static CanvasState* get_canvas_state(int canvas_id) {
     if (canvas_id < 1 || canvas_id > canvas_state_count) return NULL;
+    // An app may hold on to the id of a canvas it took away.
+    if (canvas_states[canvas_id - 1].gone) return NULL;
     return &canvas_states[canvas_id - 1];
+}
+
+// What one command owns: its text and font stack, its image buffer (unless it
+// is borrowed: #102, that one is the caller's) and its gradient stops.
+static void canvas_cmd_free(CanvasCmd* c) {
+    free(c->text);        c->text = NULL;
+    free(c->font_family); c->font_family = NULL;
+    if (!c->pixels_borrowed) free(c->pixels);
+    c->pixels = NULL;
+    free(c->stop_off);    c->stop_off = NULL;
+    free(c->stop_rgba);   c->stop_rgba = NULL;
 }
 
 static void canvas_add_cmd(int canvas_id, CanvasCmd cmd) {
     CanvasState* cs = get_canvas_state(canvas_id);
-    if (!cs) return;
+    if (!cs) { canvas_cmd_free(&cmd); return; }
     if (cs->count >= cs->capacity) {
         cs->capacity = cs->capacity == 0 ? 64 : cs->capacity * 2;
         cs->cmds = realloc(cs->cmds, sizeof(CanvasCmd) * cs->capacity);
@@ -8810,6 +8929,22 @@ static int aeui_expand_gradient_stops(const CanvasCmd* c, int reps, int reflect,
     return w;
 }
 
+/* Whether [start, end) blends a group with what is under it. The range is then
+   drawn apart and laid down whole, so "under it" is what the canvas has drawn,
+   on screen as in a pixel read, and never what the view stands on. */
+static int canvas_range_blends(CanvasState* cs, int start, int end) {
+    for (int i = start; i < end; i++)
+        if (cs->cmds[i].type == CANVAS_GROUP_END && cs->cmds[i].iw != AEUI_BLEND_NORMAL) return 1;
+    return 0;
+}
+
+static CGBlendMode canvas_cg_blend(int mode) {
+    /* Core Graphics has the W3C's order but for these two. */
+    if (mode == AEUI_BLEND_HARD_LIGHT) return kCGBlendModeHardLight;
+    if (mode == AEUI_BLEND_SOFT_LIGHT) return kCGBlendModeSoftLight;
+    return (CGBlendMode)(kCGBlendModeNormal + mode);
+}
+
 static void canvas_replay_range(CGContextRef cg, CanvasState* cs,
                                 int start, int end) {
     if (!cg || !cs) return;
@@ -8826,6 +8961,8 @@ static void canvas_replay_range(CGContextRef cg, CanvasState* cs,
         if (cs->cmds[j].type == CANVAS_IMAGE_SMOOTHING) { smooth = cs->cmds[j].x != 0.0; break; }
     }
     int open = 0;   /* groups the range has begun and not ended */
+    int apart = canvas_range_blends(cs, start, end);
+    if (apart) CGContextBeginTransparencyLayer(cg, NULL);
     CGContextSaveGState(cg);
     for (int i = start; i < end; i++) {
         CanvasCmd* c = &cs->cmds[i];
@@ -8869,16 +9006,18 @@ static void canvas_replay_range(CGContextRef cg, CanvasState* cs,
                    ahead for the matching END and set it now. Depth-counted:
                    a nested group's END must not be mistaken for this one's. */
                 double ga = 1.0;
+                int gm = AEUI_BLEND_NORMAL;
                 int depth = 1;
                 for (int j = i + 1; j < end; j++) {
                     if (cs->cmds[j].type == CANVAS_GROUP_BEGIN) depth++;
                     else if (cs->cmds[j].type == CANVAS_GROUP_END) {
                         depth--;
-                        if (depth == 0) { ga = cs->cmds[j].x; break; }
+                        if (depth == 0) { ga = cs->cmds[j].x; gm = cs->cmds[j].iw; break; }
                     }
                 }
                 CGContextSaveGState(cg);
                 CGContextSetAlpha(cg, ga);
+                CGContextSetBlendMode(cg, canvas_cg_blend(gm));   /* as the alpha: the layer's, not its items' */
                 CGContextBeginTransparencyLayer(cg, NULL);
                 CGContextSaveGState(cg);
                 open++;
@@ -9187,6 +9326,7 @@ static void canvas_replay_range(CGContextRef cg, CanvasState* cs,
         CGContextRestoreGState(cg);
     }
     CGContextRestoreGState(cg);
+    if (apart) CGContextEndTransparencyLayer(cg);
     }
 }
 
@@ -9266,8 +9406,16 @@ int aether_ui_canvas_render_range_rgba_impl(int canvas_id, int start, int end,
     return need;
 }
 
+// The first press on a window that is not the key one only brings it forward,
+// as everywhere on macOS. The driver's own are let through: a headless window
+// is never key. (A label takes such a press in any case.)
+static int aeui_driver_mouse_now = 0;
 @implementation AetherCanvasView
 - (BOOL)isFlipped { return YES; }
+- (BOOL)mouseDownCanMoveWindow { return NO; }   // in a title bar the app draws
+- (BOOL)acceptsFirstMouse:(NSEvent*)e {
+    return aeui_driver_mouse_now ? YES : [super acceptsFirstMouse:e];
+}
 
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
@@ -9894,6 +10042,28 @@ static NativeViewState* native_view_at(int view_id) {
 }
 @end
 
+/* --- Frame view ---------------------------------------------------------
+ * Not here: an engine presents straight into a native view.
+ */
+int   aether_ui_frame_view_available_impl(void) { return 0; }
+int   aether_ui_frame_view_create_impl(int width, int height) { (void)width; (void)height; return 0; }
+int   aether_ui_frame_view_get_widget(int view_id) { (void)view_id; return 0; }
+void  aether_ui_frame_view_on_realize_impl(int view_id, void* boxed_closure) { (void)view_id; (void)boxed_closure; }
+void  aether_ui_frame_view_on_resize_impl(int view_id, void* boxed_closure) { (void)view_id; (void)boxed_closure; }
+int   aether_ui_frame_view_layouts_impl(int fourcc, void* out, int room) { (void)fourcc; (void)out; (void)room; return 0; }
+int   aether_ui_frame_view_show_impl(int view_id, void* frame, int w, int h, int fourcc,
+                                     long long layout, const int* planes, int count) {
+    (void)view_id; (void)frame; (void)w; (void)h; (void)fourcc; (void)layout; (void)planes; (void)count;
+    return 0;
+}
+void  aether_ui_frame_view_on_done_impl(int view_id, void* boxed_closure) { (void)view_id; (void)boxed_closure; }
+int   aether_ui_frame_view_pixels_impl(int view_id, const void* rgba, int w, int h) {
+    (void)view_id; (void)rgba; (void)w; (void)h;
+    return 0;
+}
+int   aether_ui_frame_view_shared_impl(int view_id) { (void)view_id; return 0; }
+const char* aether_ui_frame_view_error_impl(int view_id) { (void)view_id; return "there are no frame views on this backend"; }
+
 int aether_ui_native_view_available_impl(void) { return 1; }
 
 int aether_ui_native_view_kind_impl(void) { return 2; }   // an NSView
@@ -10441,6 +10611,10 @@ void aether_ui_canvas_group_end_impl(int canvas_id, double alpha) {
     // Alpha rides in x, matching the GTK4 record (cairo_paint_with_alpha(c->x)).
     canvas_add_cmd(canvas_id, (CanvasCmd){ .type = CANVAS_GROUP_END, .x = alpha });
 }
+void aether_ui_canvas_group_end_blend_impl(int canvas_id, double alpha, int mode) {
+    if (mode < AEUI_BLEND_NORMAL || mode > AEUI_BLEND_EXCLUSION) mode = AEUI_BLEND_NORMAL;
+    canvas_add_cmd(canvas_id, (CanvasCmd){ .type = CANVAS_GROUP_END, .x = alpha, .iw = mode });
+}
 
 void aether_ui_canvas_clip_rect_impl(int canvas_id, double x, double y,
                                      double w, double h) {
@@ -10775,24 +10949,26 @@ void aether_ui_canvas_fill_radial_gradient_impl(int canvas_id,
     canvas_add_cmd(canvas_id, cmd);
 }
 
+// The canvas's view is retired: what was kept to paint it goes too, and a
+// pointer it holds is let go. The slot stays, marked, as ids are not reused.
+static void canvas_gone(int canvas_id) {
+    if (aeui_captured_canvas == canvas_id) aeui_release_capture();
+    CanvasState* cs = get_canvas_state(canvas_id);
+    if (!cs) return;
+    [canvas_rb_lock() lock];
+    for (int i = 0; i < cs->count; i++) canvas_cmd_free(&cs->cmds[i]);
+    free(cs->cmds);
+    free(cs->paint_clip_rects);
+    free(cs->rb_buf);
+    memset(cs, 0, sizeof(*cs));
+    cs->gone = 1;
+    [canvas_rb_lock() unlock];
+}
+
 void aether_ui_canvas_clear_impl(int canvas_id) {
     CanvasState* cs = get_canvas_state(canvas_id);
     if (!cs) return;
-    for (int i = 0; i < cs->count; i++) {
-        CanvasCmd* c = &cs->cmds[i];
-        // Filled and stroked text both own their string and font stack.
-        free(c->text);        c->text = NULL;
-        free(c->font_family); c->font_family = NULL;
-        if (c->type == CANVAS_DRAW_IMAGE && c->pixels) {
-            /* #102: a borrowed buffer belongs to the caller. */
-            if (!c->pixels_borrowed) free(c->pixels);
-            c->pixels = NULL;
-        }
-        if (c->type == CANVAS_FILL_LINEAR || c->type == CANVAS_FILL_RADIAL) {
-            free(c->stop_off);  c->stop_off = NULL;
-            free(c->stop_rgba); c->stop_rgba = NULL;
-        }
-    }
+    for (int i = 0; i < cs->count; i++) canvas_cmd_free(&cs->cmds[i]);
     cs->count = 0;
     // The readback bitmap is of the canvas as it was (a reader on another
     // thread may be inside canvas_rb_get: hence the lock).
@@ -11041,19 +11217,67 @@ static void aeui_drag_call(AeClosure* c, int phase, double x, double y) {
 
 @interface AeuiWidgetDrag : NSPanGestureRecognizer
 @property (nonatomic) AeClosure* closure;
+@property (nonatomic) BOOL told;   // phase 0 was given and phase 2 is owed
 @end
+static __weak AeuiWidgetDrag* aeui_panning = nil;   // the one whose closure runs
 @implementation AeuiWidgetDrag {
     NSPoint _downAt;
     BOOL _moved;
+}
+- (void)tell:(int)phase x:(double)x y:(double)y {
+    self.told = phase != 2;
+    aeui_panning = self;   // aether_ui_drag_files, from the closure
+    aeui_drag_call(self.closure, phase, x, y);
+    aeui_panning = nil;
+}
+// A control inside the widget (a button in a dragged row) has the press for
+// its own, as on GTK4; the widget hears of it only if it becomes a drag.
+- (BOOL)pressIsAControls:(NSEvent*)e {
+    NSView* top = [[[self view] window] contentView];
+    NSView* hit = [top hitTest:[[top superview] convertPoint:[e locationInWindow] fromView:nil]];
+    for (NSView* p = hit; p && p != [self view]; p = [p superview]) {
+        if ([p isKindOfClass:[NSTextView class]]) return YES;
+        if (![p isKindOfClass:[NSControl class]] || ![(NSControl*)p isEnabled]) continue;
+        if ([p isKindOfClass:[NSImageView class]]) continue;
+        if ([p isKindOfClass:[NSTextField class]]
+            && ![(NSTextField*)p isEditable] && ![(NSTextField*)p isSelectable]) continue;   // a label
+        return YES;
+    }
+    return NO;
 }
 // A pan recogniser begins at the first point of movement, and beginning takes
 // the press away from a click recogniser: a click whose pointer slipped by a
 // point was no click. Movement counts from 3 points on, about what the
 // platform allows a click. The offsets are still from the press.
+// The press and the release are told from here, moved or not, so that a still
+// click is a 0 and a 2 as on the other platforms, and a click recogniser on the
+// same widget has its click as well.
 - (void)mouseDown:(NSEvent*)e {
+    __strong AeuiWidgetDrag* me = self;   // the closure may take the widget down
     _downAt = [e locationInWindow];
     _moved = NO;
     [super mouseDown:e];
+    NSView* v = [me view];
+    if (!v || me.told || [me pressIsAControls:e]) return;
+    NSPoint at = [v convertPoint:_downAt fromView:nil];
+    [me tell:0 x:at.x y:[v isFlipped] ? at.y : [v bounds].size.height - at.y];
+}
+- (void)mouseUp:(NSEvent*)e {
+    __strong AeuiWidgetDrag* me = self;
+    [super mouseUp:e];
+    if (me.told && !_moved) [me tell:2 x:0 y:0];
+}
+// Over without a release heard. A click taken by another recogniser ends this
+// one on the button's way up; anything else (a drag begun further in, the
+// recogniser turned off) called it off.
+- (void)reset {
+    __strong AeuiWidgetDrag* me = self;
+    [super reset];
+    if (!me.told) return;
+    int off = [[NSApp currentEvent] type] != NSEventTypeLeftMouseUp && ([NSEvent pressedMouseButtons] & 1);
+    aether_ui_drag_end_called_off(off);
+    [me tell:2 x:0 y:0];
+    aether_ui_drag_end_called_off(0);
 }
 - (void)mouseDragged:(NSEvent*)e {
     if (!_moved) {
@@ -11065,17 +11289,13 @@ static void aeui_drag_call(AeClosure* c, int phase, double x, double y) {
 }
 @end
 
-static __weak AeuiWidgetDrag* aeui_panning = nil;
 @interface AeuiWidgetDragTarget : NSObject
 + (void)pan:(AeuiWidgetDrag*)g;
 @end
 @implementation AeuiWidgetDragTarget
 + (void)pan:(AeuiWidgetDrag*)g {
     NSView* v = [g view];
-    if (!v) return;
-    aeui_panning = g;   // aether_ui_drag_files, from the closure
-    [self tell:g in:v];
-    aeui_panning = nil;
+    if (v) [self tell:g in:v];
 }
 + (void)tell:(AeuiWidgetDrag*)g in:(NSView*)v {
     NSPoint t = [g translationInView:v];
@@ -11085,16 +11305,16 @@ static __weak AeuiWidgetDrag* aeui_panning = nil;
             NSPoint at = [g locationInView:v];
             double sx = at.x - t.x, sy = at.y - t.y;
             if (![v isFlipped]) sy = [v bounds].size.height - sy;
-            aeui_drag_call(g.closure, 0, sx, sy);
-            aeui_drag_call(g.closure, 1, t.x, ty);
+            if (!g.told) [g tell:0 x:sx y:sy];
+            [g tell:1 x:t.x y:ty];
             break;
         }
         case NSGestureRecognizerStateChanged:
-            aeui_drag_call(g.closure, 1, t.x, ty);
+            [g tell:1 x:t.x y:ty];
             break;
         case NSGestureRecognizerStateEnded:
         case NSGestureRecognizerStateCancelled:
-            aeui_drag_call(g.closure, 2, t.x, ty);
+            [g tell:2 x:t.x y:ty];
             break;
         default:
             break;
@@ -11677,6 +11897,7 @@ static void unregister_view_tree(NSView* v) {
     }
     int h = handle_for_view(v);
     if (h < 1) return;
+    if ([v isKindOfClass:[AetherCanvasView class]]) canvas_gone(((AetherCanvasView*)v).canvasId);
     aether_ui_richtext_forget(h); aether_ui_pinch_forget(h);
     widgets[h - 1] = nil;
     free(widget_classes[h - 1]);
@@ -12446,6 +12667,9 @@ int aether_ui_widget_rect_impl(int handle, int part) {
     NSView* v = (__bridge NSView*)aether_ui_get_widget(handle);
     int x = 0, y = 0, w = 0, h = 0;
     if (!v || ![v window] || part < 0 || part > 7) return 0;
+    // What was added or placed this turn counts, as on Win32. Asked of the
+    // parent alone: inside a layout pass there is nothing left to do for it.
+    if ([[v superview] needsLayout]) [[[v window] contentView] layoutSubtreeIfNeeded];
     if (hook_widget_rect(handle, &x, &y, &w, &h) != 0) return 0;
     if (part > 3) {
         if ([v isHiddenOrHasHiddenAncestor]) return 0;
@@ -13189,7 +13413,9 @@ static void driver_perform(AetherDriverActionCtx* ctx) {
                         [NSApp sendEvent:e];
                         break;
                     }
+                    aeui_driver_mouse_now = 1;
                     [NSApp sendEvent:e];
+                    aeui_driver_mouse_now = 0;
                 }
                 if (hidden) {
                     [w orderOut:nil];
@@ -13222,6 +13448,41 @@ static void driver_perform(AetherDriverActionCtx* ctx) {
                     ctx->result = 0; return;
                 }
                 ctx->result = 3; return;
+            }
+            if (aeui_driver_real_events() && [v window]) {
+                // Real events, at the press and along the way: the recogniser
+                // hears them, not its closure. (As /click: a window that is
+                // not up is put up unseen for it.)
+                NSWindow* w = [v window];
+                double py = [v isFlipped] ? ctx->dval2 : [v bounds].size.height - ctx->dval2;
+                NSPoint at = [v convertPoint:NSMakePoint(ctx->dval, py) toView:nil];
+                BOOL hidden = ![w isVisible];
+                CGFloat alpha = [w alphaValue];
+                BOOL ignores = [w ignoresMouseEvents];
+                if (hidden) {
+                    [w setAlphaValue:0.0];
+                    [w setIgnoresMouseEvents:YES];
+                    [w orderFrontRegardless];
+                }
+                int still = ctx->dval3 == 0 && ctx->dval4 == 0;
+                for (int k = 0; k < 4; k++) {
+                    if (still && (k == 1 || k == 2)) continue;
+                    double f = k == 0 ? 0.0 : k == 1 ? 0.5 : 1.0;
+                    NSEvent* ev = [NSEvent mouseEventWithType:(k == 0 ? NSEventTypeLeftMouseDown : k == 3 ? NSEventTypeLeftMouseUp : NSEventTypeLeftMouseDragged)
+                        location:NSMakePoint(at.x + ctx->dval3 * f, at.y - ctx->dval4 * f) modifierFlags:0
+                        timestamp:[[NSProcessInfo processInfo] systemUptime] windowNumber:[w windowNumber]
+                        context:nil eventNumber:0 clickCount:1 pressure:(k == 3 ? 0.0f : 1.0f)];
+                    aeui_driver_mouse_now = 1;
+                    [NSApp sendEvent:ev];
+                    aeui_driver_mouse_now = 0;
+                }
+                if (hidden) {
+                    [w orderOut:nil];
+                    [w setIgnoresMouseEvents:ignores];
+                    [w setAlphaValue:alpha];
+                }
+                ctx->result = 0;
+                return;
             }
             aeui_drag_call(c, 0, ctx->dval, ctx->dval2);
             aeui_drag_call(c, 1, ctx->dval3 / 2.0, ctx->dval4 / 2.0);
@@ -13454,12 +13715,10 @@ static void aeui_paint_over(CGContextRef cg, NSView* root, int ch, NSView* gv, C
     }
 }
 
-static void aeui_composite_gpu_views(CGContextRef cg, NSView* root, int ch) {
+static void aeui_composite_gpu_view(CGContextRef cg, NSView* root, int ch, NSView* gv) {
     for (int gid = 1; gid <= gpu_state_count; gid++) {
         GpuState* st = get_gpu_state(gid);
-        if (!st) continue;
-        NSView* gv = (__bridge NSView*)aether_ui_get_widget(st->widget_handle);
-        if (!gv || [gv isHiddenOrHasHiddenAncestor] || ![gv isDescendantOf:root]) continue;
+        if (!st || (__bridge NSView*)aether_ui_get_widget(st->widget_handle) != gv) continue;
         int fw = 0, fh = 0;
         unsigned char* px = aeui_gpu_frame_rgba(gid, &fw, &fh);
         if (!px) continue;
@@ -13483,15 +13742,12 @@ static void aeui_composite_gpu_views(CGContextRef cg, NSView* root, int ch) {
 /* A native view's frame is the engine's (#193): asked of the app's
  * on_native_view_pixels closure, painted where the panel lies, and what lies
  * over it painted again. */
-static void aeui_composite_native_views(CGContextRef cg, NSView* root, int ch) {
-    for (int vid = 1; vid <= native_view_count; vid++) {
-        NativeViewState* st = native_view_at(vid);
-        if (!st || !st->realized) continue;
-        NSView* nv = (__bridge NSView*)aether_ui_get_widget(st->widget_handle);
-        if (!nv || [nv isHiddenOrHasHiddenAncestor] || ![nv isDescendantOf:root]) continue;
+static void aeui_composite_native_view(CGContextRef cg, NSView* root, int ch, AetherNativeView* nv) {
+    NativeViewState* st = native_view_at(nv.viewId);
+    if (st && st->realized) {
         int fw = st->width, fh = st->height;
-        const unsigned char* px = aether_ui_native_view_frame(vid, fw, fh);
-        if (!px) continue;
+        const unsigned char* px = aether_ui_native_view_frame(nv.viewId, fw, fh);
+        if (!px) return;
         CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
         CGDataProviderRef dp = CGDataProviderCreateWithData(NULL, px, (size_t)fw * (size_t)fh * 4, NULL);
         CGImageRef img = CGImageCreate((size_t)fw, (size_t)fh, 8, 32, (size_t)fw * 4, cs,
@@ -13506,6 +13762,20 @@ static void aeui_composite_native_views(CGContextRef cg, NSView* root, int ch) {
         }
         aeui_paint_over(cg, root, ch, nv, at);
     }
+}
+
+/* Every such view under `v`, the furthest back first, so one that lies over
+ * another is painted after it, in whichever order they were made. */
+static void aeui_composite_engine_views(CGContextRef cg, NSView* root, int ch, NSView* v) {
+    if ([v isHidden]) return;
+    if ([v isKindOfClass:[AetherNativeView class]]) aeui_composite_native_view(cg, root, ch, (AetherNativeView*)v);
+    /* An engine's own view may be a plain NSOpenGLView; the class is only
+     * named here, so the deprecation is let by for this line alone. */
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    else if ([v isKindOfClass:[NSOpenGLView class]]) aeui_composite_gpu_view(cg, root, ch, v);
+#pragma clang diagnostic pop
+    for (NSView* sub in [v subviews]) aeui_composite_engine_views(cg, root, ch, sub);
 }
 
 static int hook_screenshot_png(unsigned char** out_data, size_t* out_len) {
@@ -13539,8 +13809,7 @@ static int hook_screenshot_png(unsigned char** out_data, size_t* out_len) {
                     CGContextFillRect(cg, CGRectMake(0, 0, w, h));
                 }
                 [pres renderInContext:cg];
-                aeui_composite_gpu_views(cg, v, h);
-                aeui_composite_native_views(cg, v, h);
+                aeui_composite_engine_views(cg, v, h, v);
                 CGImageRef img = CGBitmapContextCreateImage(cg);
                 CGContextRelease(cg);
                 if (img) {
@@ -13568,6 +13837,9 @@ static int hook_screenshot_png(unsigned char** out_data, size_t* out_len) {
     memcpy(*out_data, [png bytes], *out_len);
     return 0;
 }
+int aether_ui_window_png_impl(unsigned char** out_data, size_t* out_len) {
+    return hook_screenshot_png(out_data, out_len);
+}
 
 // Last-paint metrics for GET /canvas/{id}/debug. 0 on success, non-zero
 // when the canvas id is unknown (the shared server maps that to 404; a
@@ -13578,8 +13850,16 @@ static int hook_canvas_debug(int canvas_id, int* area, int* commands,
     if (!cs) return 1;
     if (area) *area = cs->last_paint_area;
     if (commands) *commands = cs->last_paint_count;
-    if (w) *w = cs->last_paint_w;
-    if (h) *h = cs->last_paint_h;
+    // Not painted yet: the size it has (made with, until it is laid out), as
+    // the other backends say. The area stays 0: there was no paint.
+    int pw = cs->last_paint_w, ph = cs->last_paint_h;
+    NSView* v = (__bridge NSView*)aether_ui_get_widget(aether_ui_canvas_get_widget(canvas_id));
+    if ((pw <= 0 || ph <= 0) && v) {
+        pw = (int)lround(v.bounds.size.width);
+        ph = (int)lround(v.bounds.size.height);
+    }
+    if (w) *w = pw;
+    if (h) *h = ph;
     return 0;
 }
 
@@ -13620,6 +13900,7 @@ static const AetherDriverHooks macos_driver_hooks = {
     .widget_pressed       = hook_widget_pressed,
     .screenshot_png       = hook_screenshot_png,
     .native_view_size     = hook_native_view_size,
+    .titlebar_hit         = hook_titlebar_hit,
     .canvas_debug         = hook_canvas_debug,
     .canvas_paint_counters = hook_canvas_paint_counters,
     .run_on_ui_thread     = hook_run_on_ui_thread,
@@ -13648,7 +13929,9 @@ static void inject_remote_control_banner(int root_handle) {
     [banner.heightAnchor constraintEqualToConstant:24].active = YES;
 
     int bh = register_widget_typed((__bridge void*)banner, AUI_BANNER);
-    [(NSStackView*)root insertArrangedSubview:banner atIndex:0];
+    // Under a title bar the app draws: that is the window's top edge.
+    [(NSStackView*)root insertArrangedSubview:banner
+        atIndex:aether_ui_window_wants(1, 6) ? [[(NSStackView*)root arrangedSubviews] count] : 0];
     [banner.leadingAnchor constraintEqualToAnchor:root.leadingAnchor].active = YES;
     [banner.trailingAnchor constraintEqualToAnchor:root.trailingAnchor].active = YES;
 
@@ -13933,6 +14216,137 @@ static NSEvent* aeui_secondary_event(NSEvent* e) {
         }
     }
     return e;
+}
+
+// ---- A title bar the app draws (aether_ui_backend.h) -----------------------
+
+// AppKit's title bar is as high as it likes and its buttons are half way down
+// that: in one of another height they would hang near the top, so the strip
+// they are in is made as high as the app's. AppKit puts it back whenever it
+// lays the window out, and this is called after each time.
+static void aeui_titlebar_place(NSWindow* w) {
+    int h = aether_ui_window_wants(aeui_window_id(w), 6);
+    NSButton* close = [w standardWindowButton:NSWindowCloseButton];
+    NSView* strip = [[close superview] superview];
+    if (!h || !strip || ![strip superview] || ([w styleMask] & NSWindowStyleMaskFullScreen)) return;
+    NSRect f = [strip frame];
+    f.size.height = h;
+    f.origin.y = [[strip superview] bounds].size.height - h;
+    [strip setFrame:f];
+    for (NSNumber* n in @[@(NSWindowCloseButton), @(NSWindowMiniaturizeButton), @(NSWindowZoomButton)]) {
+        NSButton* b = [w standardWindowButton:[n integerValue]];
+        NSRect r = [b frame];
+        r.origin.y = round((h - r.size.height) / 2);
+        [b setFrameOrigin:r.origin];
+        [b setHidden:aether_ui_window_wants(aeui_window_id(w), 7) != 0];
+    }
+}
+
+static void aeui_titlebar_take(NSWindow* w) {
+    if (!w || !aether_ui_window_wants(aeui_window_id(w), 6)) return;
+    aeui_titlebar_presses();
+    NSSize was = [[w contentView] bounds].size;
+    [w setStyleMask:[w styleMask] | NSWindowStyleMaskFullSizeContentView];
+    [w setTitlebarAppearsTransparent:YES];
+    [w setTitleVisibility:NSWindowTitleHidden];
+    [w setContentSize:was];   // the size asked for is the content's, title bar and all
+    aeui_titlebar_place(w);
+}
+int aether_ui_window_own_titlebar_impl(int id, int height) {
+    if (id < 1 || height < 1) return 0;
+    aeui_window_titlebar_note(id, height);
+    aeui_titlebar_take(aether_ui_window_is_open_impl(id) ? mac_window_for_handle(id) : nil);
+    return 1;
+}
+
+void aether_ui_window_titlebar_buttons_impl(int id, int shown) {
+    aeui_window_no_buttons_note(id, !shown);
+    if (aether_ui_window_is_open_impl(id)) aeui_titlebar_place(mac_window_for_handle(id));
+}
+
+double aether_ui_window_titlebar_room_impl(int id, int side) {
+    if (aether_ui_window_wants(id, 7)) return 0;
+    if (id == 1 && !primary_window && aether_ui_window_wants(1, 6)) return side ? 0 : 78;   // as it will be
+    NSWindow* w = aether_ui_window_is_open_impl(id) ? mac_window_for_handle(id) : nil;
+    if (!w || !aether_ui_window_wants(id, 6) || ([w styleMask] & NSWindowStyleMaskFullScreen)) return 0;
+    NSButton* close = [w standardWindowButton:NSWindowCloseButton];
+    NSButton* zoom = [w standardWindowButton:NSWindowZoomButton];
+    if (!close || !zoom) return 0;
+    double a = NSMinX([close frame]), b = NSMaxX([zoom frame]), all = [w frame].size.width;
+    // As far past them as they are from the edge. Right to left, they are at
+    // the right, the close button outermost.
+    if (a < all / 2) return side == 0 ? a + b : 0;
+    return side == 1 ? 2 * all - NSMinX([zoom frame]) - NSMaxX([close frame]) : 0;
+}
+
+// The drag area a press at a point of the window is for: the nearest one round
+// what is there, unless something nearer takes presses itself.
+static NSView* aeui_drag_area_at(NSWindow* w, NSPoint inWindow) {
+    NSView* root = [w contentView];
+    if (!root) return nil;
+    NSPoint at = [root.superview ?: root convertPoint:inWindow fromView:nil];
+    for (NSView* v = [root hitTest:at]; v; v = v.superview) {
+        if (aeui_is_drag_area(handle_for_view(v))) return v;
+        if ([v isKindOfClass:[AetherScrimView class]] || [v isKindOfClass:[AetherCanvasView class]]
+            || [v isKindOfClass:[NSTextView class]] || [v isKindOfClass:[NSScroller class]]) return nil;
+        for (NSGestureRecognizer* g in v.gestureRecognizers)   // ours: AppKit's labels have their own
+            if ([g isKindOfClass:[AetherClickRecognizer class]] || [g isKindOfClass:[AeuiWidgetDrag class]]
+                || [g isKindOfClass:[AetherDragRecognizer class]] || [g isKindOfClass:[AetherReorderRecognizer class]]) return nil;
+        if (![v isKindOfClass:[NSControl class]] || [v isKindOfClass:[NSImageView class]]) continue;
+        if ([v isKindOfClass:[NSTextField class]]
+            && ![(NSTextField*)v isEditable] && ![(NSTextField*)v isSelectable]) continue;   // a label
+        return nil;
+    }
+    return nil;
+}
+
+// System Settings, Desktop & Dock: what a double click on a title bar does.
+static void aeui_titlebar_double_click(NSWindow* w) {
+    NSUserDefaults* d = [NSUserDefaults standardUserDefaults];
+    NSString* does = [d stringForKey:@"AppleActionOnDoubleClick"];
+    if ([does isEqualToString:@"None"]) return;
+    if ([does isEqualToString:@"Minimize"]) [w performMiniaturize:nil];
+    else [w performZoom:nil];
+}
+
+static void aeui_titlebar_presses(void) {
+    static id monitor;
+    if (monitor) return;
+    monitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown
+        handler:^NSEvent*(NSEvent* e) {
+            NSWindow* w = e.window;
+            int id = aeui_window_id(w);
+            if (!id) return e;
+            int y = (int)([w.contentView bounds].size.height - e.locationInWindow.y);
+            if (hook_titlebar_hit(id, (int)e.locationInWindow.x, y) != 1) {
+                // AppKit still moves the window by what is where its title
+                // bar was, a field being written in too: dragging over its
+                // text has to select it. Held still while this press is given out.
+                if (y < aether_ui_window_wants(id, 6) && w.movable) {
+                    w.movable = NO;
+                    dispatch_async(dispatch_get_main_queue(), ^{ w.movable = YES; });
+                }
+                return e;
+            }
+            if (e.clickCount == 2) aeui_titlebar_double_click(w);
+            else [w performWindowDragWithEvent:e];
+            return nil;
+        }];
+}
+
+void aether_ui_widget_drag_area_impl(int handle) {
+    aeui_drag_area_note(handle);
+    aeui_titlebar_presses();
+}
+
+static int hook_titlebar_hit(int id, int x, int y) {
+    NSWindow* w = mac_window_for_handle(id);
+    NSPoint at = NSMakePoint(x, [[w contentView] bounds].size.height - y);
+    for (NSNumber* n in @[@(NSWindowCloseButton), @(NSWindowMiniaturizeButton), @(NSWindowZoomButton)]) {
+        NSButton* b = [w standardWindowButton:[n integerValue]];
+        if (b && ![b isHidden] && aether_ui_window_wants(id, 6) && NSPointInRect(at, [b convertRect:[b bounds] toView:nil])) return 2;
+    }
+    return aeui_drag_area_at(w, at) ? 1 : 0;
 }
 
 // The other buttons: 2 is the middle one, 3 and 4 a mouse's back and forward.

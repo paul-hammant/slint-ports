@@ -80,6 +80,7 @@ extern aether_ui_canvas_fill_text_impl(canvas_id: int, text: string,
                                        x: float, y: float, font_size: float,
                                        font_flags: int, font_family: string,
                                        r: float, g: float, b: float, a: float)
+extern aether_ui_canvas_turn_text_impl(canvas_id: int, degrees: float)
 extern aether_ui_canvas_stroke_text_impl(canvas_id: int, text: string,
                                          x: float, y: float, font_size: float,
                                          line_width: float, font_flags: int,
@@ -102,6 +103,8 @@ extern aether_ui_canvas_fill_radial_gradient_impl(canvas_id: int,
         cap: int, join: int, rx: float, ry: float, rot_deg: float)
 extern aether_ui_canvas_group_begin_impl(canvas_id: int)
 extern aether_ui_canvas_group_end_impl(canvas_id: int, alpha: float)
+extern aether_ui_canvas_group_end_blend_impl(canvas_id: int, alpha: float, mode: int)
+extern aether_ui_blend_mode(name: string) -> int
 extern aether_ui_canvas_clip_path_impl(canvas_id: int, even_odd: int)
 extern aether_ui_canvas_redraw_impl(canvas_id: int)
 extern aether_ui_canvas_cmd_count_impl(canvas_id: int) -> int
@@ -194,7 +197,8 @@ canvas_group_begin_op(p: ptr) -> ptr {
 }
 canvas_group_end_op(p: ptr, opts: ptr) -> ptr {
     b = p as *CanvasBackend
-    aether_ui_canvas_group_end_impl(b.canvas_id, opt_f(opts, "alpha", 1.0))
+    aether_ui_canvas_group_end_blend_impl(b.canvas_id, opt_f(opts, "alpha", 1.0),
+        aether_ui_blend_mode(opt_s(opts, "blend")))
     return fresh_handle()
 }
 
@@ -712,8 +716,13 @@ canvas_text(p: ptr, opts: ptr) -> ptr {
     if opt_i(opts, "italic", 0) == 1    { fflags = fflags + 4 }
 
     ffam = opt_s(opts, "fontFamily")
-    aether_ui_canvas_fill_text_impl(cid, text, x, y, size, fflags, ffam,
-        color_r01(color), color_g01(color), color_b01(color), color_a01(color))
+    // (the canvas turns the text last drawn on it)
+    turn = opt_f(opts, "angle", 0.0)
+    if string.equals(color, "none") == 0 {      // ("none" is an outline alone)
+        aether_ui_canvas_fill_text_impl(cid, text, x, y, size, fflags, ffam,
+            color_r01(color), color_g01(color), color_b01(color), color_a01(color))
+        if turn != 0.0 { aether_ui_canvas_turn_text_impl(cid, turn) }
+    }
 
     // Stroked text (SVG stroke on <text>): paint the outline over the fill.
     sw = opt_f(opts, "strokeWidth", 0.0)
@@ -722,6 +731,7 @@ canvas_text(p: ptr, opts: ptr) -> ptr {
         if string.length(sc) > 0 {
             aether_ui_canvas_stroke_text_impl(cid, text, x, y, size, sw, fflags, ffam,
                 color_r01(sc), color_g01(sc), color_b01(sc), color_a01(sc))
+            if turn != 0.0 { aether_ui_canvas_turn_text_impl(cid, turn) }
         }
     }
     return fresh_handle()

@@ -71,6 +71,15 @@ source; the summary:
   and `theme.sls` (github.com/moi-meta/moi, MIT, Copyright (c) 2026
   Mohammadreza Hajianpour; `ui/LICENSE-moi`). The motion and contrast tests
   take their expected values from moi's own code, run in its Scheme.
+- **The month a calendar shows, and where its keys go** (`ui/month.ae`, which
+  `ui/datefield.ae` draws) is Schevana's `sch_month` (MIT, Copyright (c) 2026
+  Pavel Uvarov; `ui/LICENSE-schevana`).
+- **Where a board's cards lie and land** (`ui/lanes.ae`, which `ui/board.ae`
+  stands on) is Schevana's `sch_lanes` (MIT, Copyright (c) 2026 Pavel Uvarov;
+  `ui/LICENSE-schevana`).
+- **27 of the icons** (`ui/icons.ae`, `ICON_ADD` to `ICON_TRASH`) are
+  moi-icons 0.5.0 (MIT, Copyright (c) 2026 Mohammadreza Hajianpour;
+  `ui/LICENSE-moi`), made into path data on a 24 by 24 grid by moi's ports.
 - **The toolbar's keyboard rules, keycaps, quiet surfaces and the inline
   notice** (`toolbar`, `kbd`, `quiet_surfaces`, and a recipe in
   `docs/guide/by-task.md`) follow TokitoUI's `layout/toolbar.rs`,
@@ -313,7 +322,8 @@ a live window has "a life of its own" that ends on an external event, so only
 | Grid        | `grid(cols, rspace, cspace) { ... }` (children fill it row by row; `equal_cells()` for a keypad), or `ui.root_grid(...)` + `grid_place(...)` | GtkGrid   | NSGridView              | AetherUIGrid (custom)      |
 | Menu bar    | `ui.menu_bar()` + `menu()` + `menu_item()`     | GMenu / GActionMap | NSMenu                  | HMENU (CreateMenu/SetMenu) |
 | GPU view    | `ui.gpuview_create(w, h)` (#92)                | GtkGLArea          | NSOpenGLView            | not yet (reports 0)        |
-| Native view | `ui.native_view(w, h)` (#193)                  | not yet (reports 0) | not yet (reports 0)    | child HWND, handle handed to the app |
+| Native view | `ui.native_view(w, h)` (#193)                  | not here: frame view | NSView with a CAMetalLayer | child HWND, handle handed to the app |
+| Frame view  | `ui.frame_view(w, h)`                          | an engine's shared GPU images, drawn with no copy | not here: native view | not here: native view |
 | Tabs        | `ui.tabs() { tab("title") { … } }`, `tab_remove`, `tab_move`, `tab_set_title` | GtkStackSwitcher + GtkStack | NSTabView      | button strip over a page zstack |
 | SplitView   | `ui.splitview("h") { pane1 pane2 }`            | GtkPaned           | NSSplitView             | own divider band, mouse-capture drag |
 | ListBox     | `ui.listbox(spacing) callback \|item, i, row\|` | composed from a stack of rows, identical on all backends |||
@@ -344,11 +354,17 @@ if ui.native_view_available() == 1 {
 }
 ```
 
-**Ask `native_view_available()` first**, as with `gpuview`: win32 answers 1
-today and the others answer 0, and an app that checks keeps its software path
-instead of showing a rectangle nobody presents into. `native_view_kind()` says
-what the handle is (1 = Win32 `HWND`), because an engine has to know what to
-pass to its platform surface call.
+**Ask `native_view_available()` first**, as with `gpuview`: Windows, macOS and
+Android answer 1; GTK4 answers 0, and there a frame view takes the engine's
+finished frames; iOS answers 0 and has neither yet. `native_view_kind()` says what the handle is, because an engine
+has to know what to pass to its platform surface call.
+
+**Draw over it with a canvas.** In a `zstack`, a canvas after the view is clear
+where nothing is drawn, half-clear drawing is blended over the engine's picture,
+and it takes the pointer. Such panels can overlap, be moved (`zstack_place`) and
+be raised (`zstack_raise`): `examples/enginepanel_demo`. On Windows this needs a
+manifest that names Windows 8 or later, which Aether's own does from 0.1038.0;
+without one the canvas is opaque and hides the picture.
 
 **Take the handle in the realize hook, not after `native_view()`.** There is
 no window to present into until the layout has placed one; realize fires on
@@ -1097,7 +1113,9 @@ reference and end-to-end examples in
 [`tests/test_driver.sh`](tests/test_driver.sh) (curl against every route)
 and the Aether specs under [`tests/`](tests) driven by
 [`tests/lib/uidriver.ae`](tests/lib/uidriver.ae). Set `AETHER_UI_HEADLESS=1`
-to run any of them with no window on screen.
+to run any of them with no window on screen. On Linux a window that is not up
+has nothing under the pointer and gets no real key: `AETHER_UI_HEADLESS=window`,
+on a virtual screen (`xvfb-run`), puts it up and keeps the rest headless.
 
 For most native UI frameworks you have to bolt on Selenium/Appium. With
 Aether UI it's part of the framework and works identically on macOS,

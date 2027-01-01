@@ -75,6 +75,7 @@
 // ===========================================================================
 
 #import <UIKit/UIKit.h>
+#import <UIKit/UIGestureRecognizerSubclass.h>
 #include <dlfcn.h>
 #import <QuartzCore/QuartzCore.h>
 #import <CoreText/CoreText.h>
@@ -372,10 +373,17 @@ static void aeui_traits_changed(void);
     [super viewDidLayoutSubviews];
     CGSize s = self.view.bounds.size;
     aether_ui_window_resized(1, (int)lround(s.width), (int)lround(s.height));
+    aether_ui_settings_maybe_changed();   // turned: the insets are other ones
+}
+- (void)viewSafeAreaInsetsDidChange {
+    [super viewSafeAreaInsetsDidChange];
+    aether_ui_settings_maybe_changed();
 }
 @end
 
+static void aeui_watch_keyboard(void);
 static UIViewController* aeui_build_root_vc(void) {
+    aeui_watch_keyboard();
     UIViewController* vc = [[AeuiRootVC alloc] init];
     vc.view.backgroundColor = [UIColor systemBackgroundColor];
     UIView* root = (__bridge UIView*)aether_ui_get_widget(g_root_handle);
@@ -418,15 +426,25 @@ static void aeui_window_take_appearance(UIWindow* w);
 @implementation AetherSceneDelegate
 - (void)scene:(UIScene*)scene willConnectToSession:(UISceneSession*)session
       options:(UISceneConnectionOptions*)connectionOptions {
-    (void)session; (void)connectionOptions;
+    (void)session;
     if (![scene isKindOfClass:[UIWindowScene class]]) return;
     self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene*)scene];
     aeui_window_take_appearance(self.window);
     self.window.rootViewController = aeui_build_root_vc();
     aeui_window_hears_nav(self.window);
     [self.window makeKeyAndVisible];
+    [self scene:scene openURLContexts:connectionOptions.URLContexts];   // started for it
 }
+// A link of a scheme the app's Info.plist claims (CFBundleURLTypes).
+- (void)scene:(UIScene*)scene openURLContexts:(NSSet<UIOpenURLContext*>*)contexts {
+    (void)scene;
+    for (UIOpenURLContext* c in contexts)
+        if (![c.URL isFileURL]) aether_ui_app_link([[c.URL absoluteString] UTF8String]);
+}
+- (void)sceneWillEnterForeground:(UIScene*)scene { (void)scene; aether_ui_app_seen(1); }
+- (void)sceneDidEnterBackground:(UIScene*)scene { (void)scene; aether_ui_app_seen(0); }
 @end
+int aether_ui_link_handoff_impl(const char* scheme, const char* link) { (void)scheme; (void)link; return 0; }
 
 @interface AetherAppDelegate : UIResponder <UIApplicationDelegate>
 @property (strong, nonatomic) UIWindow* window;
@@ -3499,6 +3517,7 @@ typedef struct {
     CGContextRef rb_ctx;
     int rb_w, rb_h, rb_count;
     unsigned long rb_gen, gen;
+    int gone;              // its view is retired: nothing here is any use
 } CanvasState;
 static NSRecursiveLock* canvas_rb_lock(void);   // guards the readback bitmaps (below)
 
@@ -3510,12 +3529,25 @@ extern double floatarr_get_raw(void* arr, int i);
 
 static CanvasState* get_canvas_state(int canvas_id) {
     if (canvas_id < 1 || canvas_id > canvas_state_count) return NULL;
+    // An app may hold on to the id of a canvas it took away.
+    if (canvas_states[canvas_id - 1].gone) return NULL;
     return &canvas_states[canvas_id - 1];
+}
+
+// What one command owns: its text and font stack, its image buffer (unless it
+// is borrowed: #102, that one is the caller's) and its gradient stops.
+static void canvas_cmd_free(CanvasCmd* c) {
+    free(c->text);        c->text = NULL;
+    free(c->font_family); c->font_family = NULL;
+    if (!c->pixels_borrowed) free(c->pixels);
+    c->pixels = NULL;
+    free(c->stop_off);    c->stop_off = NULL;
+    free(c->stop_rgba);   c->stop_rgba = NULL;
 }
 
 static void canvas_add_cmd(int canvas_id, CanvasCmd cmd) {
     CanvasState* cs = get_canvas_state(canvas_id);
-    if (!cs) return;
+    if (!cs) { canvas_cmd_free(&cmd); return; }
     if (cs->count >= cs->capacity) {
         cs->capacity = cs->capacity == 0 ? 64 : cs->capacity * 2;
         cs->cmds = realloc(cs->cmds, sizeof(CanvasCmd) * cs->capacity);
@@ -3631,6 +3663,22 @@ static UIFont* aeui_metrics_font(double size) {
 @property (assign) BOOL aeuiSecondaryDown; // the touch in progress is a pointer's secondary button
 @end
 
+/* Whether [start, end) blends a group with what is under it. The range is then
+   drawn apart and laid down whole, so "under it" is what the canvas has drawn,
+   on screen as in a pixel read, and never what the view stands on. */
+static int canvas_range_blends(CanvasState* cs, int start, int end) {
+    for (int i = start; i < end; i++)
+        if (cs->cmds[i].type == CANVAS_GROUP_END && cs->cmds[i].iw != AEUI_BLEND_NORMAL) return 1;
+    return 0;
+}
+
+static CGBlendMode canvas_cg_blend(int mode) {
+    /* Core Graphics has the W3C's order but for these two. */
+    if (mode == AEUI_BLEND_HARD_LIGHT) return kCGBlendModeHardLight;
+    if (mode == AEUI_BLEND_SOFT_LIGHT) return kCGBlendModeSoftLight;
+    return (CGBlendMode)(kCGBlendModeNormal + mode);
+}
+
 static void canvas_replay_range(CGContextRef cg, CanvasState* cs,
                                 int start, int end) {
     if (!cg || !cs) return;
@@ -3647,6 +3695,8 @@ static void canvas_replay_range(CGContextRef cg, CanvasState* cs,
         if (cs->cmds[j].type == CANVAS_IMAGE_SMOOTHING) { smooth = cs->cmds[j].x != 0.0; break; }
     }
     int open = 0;   /* groups the range has begun and not ended */
+    int apart = canvas_range_blends(cs, start, end);
+    if (apart) CGContextBeginTransparencyLayer(cg, NULL);
     CGContextSaveGState(cg);
     for (int i = start; i < end; i++) {
         CanvasCmd* c = &cs->cmds[i];
@@ -3690,16 +3740,18 @@ static void canvas_replay_range(CGContextRef cg, CanvasState* cs,
                    ahead for the matching END and set it now. Depth-counted:
                    a nested group's END must not be mistaken for this one's. */
                 double ga = 1.0;
+                int gm = AEUI_BLEND_NORMAL;
                 int depth = 1;
                 for (int j = i + 1; j < end; j++) {
                     if (cs->cmds[j].type == CANVAS_GROUP_BEGIN) depth++;
                     else if (cs->cmds[j].type == CANVAS_GROUP_END) {
                         depth--;
-                        if (depth == 0) { ga = cs->cmds[j].x; break; }
+                        if (depth == 0) { ga = cs->cmds[j].x; gm = cs->cmds[j].iw; break; }
                     }
                 }
                 CGContextSaveGState(cg);
                 CGContextSetAlpha(cg, ga);
+                CGContextSetBlendMode(cg, canvas_cg_blend(gm));   /* as the alpha: the layer's, not its items' */
                 CGContextBeginTransparencyLayer(cg, NULL);
                 CGContextSaveGState(cg);
                 open++;
@@ -4008,6 +4060,7 @@ static void canvas_replay_range(CGContextRef cg, CanvasState* cs,
         CGContextRestoreGState(cg);
     }
     CGContextRestoreGState(cg);
+    if (apart) CGContextEndTransparencyLayer(cg);
     }
 }
 
@@ -4417,6 +4470,28 @@ void  aether_ui_native_view_on_resize_impl(int view_id, void* boxed_closure) {
     (void)view_id; (void)boxed_closure;
 }
 
+/* --- Frame view ---------------------------------------------------------
+ * Not here, as a native view is not: an app keeps its canvas.
+ */
+int   aether_ui_frame_view_available_impl(void) { return 0; }
+int   aether_ui_frame_view_create_impl(int width, int height) { (void)width; (void)height; return 0; }
+int   aether_ui_frame_view_get_widget(int view_id) { (void)view_id; return 0; }
+void  aether_ui_frame_view_on_realize_impl(int view_id, void* boxed_closure) { (void)view_id; (void)boxed_closure; }
+void  aether_ui_frame_view_on_resize_impl(int view_id, void* boxed_closure) { (void)view_id; (void)boxed_closure; }
+int   aether_ui_frame_view_layouts_impl(int fourcc, void* out, int room) { (void)fourcc; (void)out; (void)room; return 0; }
+int   aether_ui_frame_view_show_impl(int view_id, void* frame, int w, int h, int fourcc,
+                                     long long layout, const int* planes, int count) {
+    (void)view_id; (void)frame; (void)w; (void)h; (void)fourcc; (void)layout; (void)planes; (void)count;
+    return 0;
+}
+void  aether_ui_frame_view_on_done_impl(int view_id, void* boxed_closure) { (void)view_id; (void)boxed_closure; }
+int   aether_ui_frame_view_pixels_impl(int view_id, const void* rgba, int w, int h) {
+    (void)view_id; (void)rgba; (void)w; (void)h;
+    return 0;
+}
+int   aether_ui_frame_view_shared_impl(int view_id) { (void)view_id; return 0; }
+const char* aether_ui_frame_view_error_impl(int view_id) { (void)view_id; return "there are no frame views on this backend"; }
+
 int aether_ui_gpuview_available_impl(void) { return 0; }
 
 int aether_ui_gpuview_create_impl(int width, int height) {
@@ -4786,6 +4861,10 @@ void aether_ui_canvas_group_begin_impl(int canvas_id) {
 void aether_ui_canvas_group_end_impl(int canvas_id, double alpha) {
     // Alpha rides in x, matching the GTK4 record (cairo_paint_with_alpha(c->x)).
     canvas_add_cmd(canvas_id, (CanvasCmd){ .type = CANVAS_GROUP_END, .x = alpha });
+}
+void aether_ui_canvas_group_end_blend_impl(int canvas_id, double alpha, int mode) {
+    if (mode < AEUI_BLEND_NORMAL || mode > AEUI_BLEND_EXCLUSION) mode = AEUI_BLEND_NORMAL;
+    canvas_add_cmd(canvas_id, (CanvasCmd){ .type = CANVAS_GROUP_END, .x = alpha, .iw = mode });
 }
 
 void aether_ui_canvas_clip_rect_impl(int canvas_id, double x, double y,
@@ -5160,25 +5239,26 @@ void aether_ui_canvas_fill_radial_gradient_impl(int canvas_id,
     canvas_add_cmd(canvas_id, cmd);
 }
 
+// The canvas's view is retired: what was kept to paint it goes too, and a
+// pointer it holds is let go. The slot stays, marked, as ids are not reused.
+static void canvas_gone(int canvas_id) {
+    if (aeui_locked_canvas == canvas_id) aether_ui_canvas_capture_pointer_impl(canvas_id, 0);
+    CanvasState* cs = get_canvas_state(canvas_id);
+    if (!cs) return;
+    [canvas_rb_lock() lock];
+    for (int i = 0; i < cs->count; i++) canvas_cmd_free(&cs->cmds[i]);
+    free(cs->cmds);
+    free(cs->paint_clip_rects);
+    if (cs->rb_ctx) CGContextRelease(cs->rb_ctx);
+    memset(cs, 0, sizeof(*cs));
+    cs->gone = 1;
+    [canvas_rb_lock() unlock];
+}
+
 void aether_ui_canvas_clear_impl(int canvas_id) {
     CanvasState* cs = get_canvas_state(canvas_id);
     if (!cs) return;
-    for (int i = 0; i < cs->count; i++) {
-        CanvasCmd* c = &cs->cmds[i];
-        // Filled and stroked text both own their string and font stack.
-        free(c->text);        c->text = NULL;
-        free(c->font_family); c->font_family = NULL;
-        if (c->type == CANVAS_DRAW_IMAGE && c->pixels) {
-            /* CRITICAL: a borrowed buffer belongs to the caller. Freeing it
-             * here frees memory we never allocated. */
-            if (!c->pixels_borrowed) free(c->pixels);
-            c->pixels = NULL;
-        }
-        if (c->type == CANVAS_FILL_LINEAR || c->type == CANVAS_FILL_RADIAL) {
-            free(c->stop_off);  c->stop_off = NULL;
-            free(c->stop_rgba); c->stop_rgba = NULL;
-        }
-    }
+    for (int i = 0; i < cs->count; i++) canvas_cmd_free(&cs->cmds[i]);
     cs->count = 0;
     // The readback bitmap is of the canvas as it was (a reader on another
     // thread may be inside canvas_rb_get: hence the lock).
@@ -5989,6 +6069,8 @@ int aether_ui_clipboard_write_impl(const char* text) {
 int aether_ui_clipboard_write_files_impl(const char* joined, int cut) { (void)joined; (void)cut; return 0; }
 int aether_ui_clipboard_files_cut_impl(void) { return 0; }
 char* aether_ui_clipboard_read_files_impl(void) { return strdup(""); }
+int aether_ui_clipboard_write_png_impl(const unsigned char* png, int len) { (void)png; (void)len; return 0; }
+unsigned char* aether_ui_clipboard_read_png_impl(int* out_len) { *out_len = 0; return NULL; }
 int aether_ui_reveal_impl(const char* path) { (void)path; return 0; }
 int aether_ui_open_with_impl(const char* path, const char* app) { (void)path; (void)app; return 0; }
 
@@ -6335,8 +6417,9 @@ int aether_ui_fire_double_click(int handle) {
 
 // Pointer hover (iPad, iOS 13.4+ trackpad/Magic-Keyboard). No-op on plain touch.
 // ── on_drag: press, drag and release on any widget ───────────────────
-// A pan recogniser: the press point is where the touch is less the
-// translation so far (UIKit's coordinates are already top-left).
+// A pan recogniser. It counts its translation from where it was recognised,
+// ten points or more after the press, so what was travelled before that
+// (lead) is added: the offsets are from the press, as on every backend.
 static void aeui_drag_call(AeClosure* c, int phase, double x, double y) {
     if (c && c->fn)
         ((void(*)(void*, intptr_t, double, double))c->fn)(c->env, (intptr_t)phase, x, y);
@@ -6344,8 +6427,45 @@ static void aeui_drag_call(AeClosure* c, int phase, double x, double y) {
 
 @interface AeuiWidgetDrag : UIPanGestureRecognizer
 @property (nonatomic) AeClosure* closure;
+@property (nonatomic) CGPoint downAt;   // in the view
+@property (nonatomic) CGPoint lead;
+@property (nonatomic) BOOL told;    // phase 0 was given and phase 2 is owed
 @end
-@implementation AeuiWidgetDrag
+@implementation AeuiWidgetDrag {
+    UITouch* _first;
+}
+- (void)tell:(int)phase x:(double)x y:(double)y {
+    self.told = phase != 2;
+    aeui_drag_call(self.closure, phase, x, y);
+}
+// The touch and its end are told from here, moved or not, as on the other
+// platforms: a tap is a 0 and a 2. A control inside the widget has the touch
+// for its own, and the widget hears of it only if it becomes a drag.
+- (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+    __strong AeuiWidgetDrag* me = self;   // the closure may take the widget down
+    BOOL first = self.numberOfTouches == 0;
+    if (first) {
+        _first = touches.anyObject;
+        self.downAt = [_first locationInView:self.view];
+    }
+    [super touchesBegan:touches withEvent:event];
+    if (!first || me.told) return;
+    for (UIView* p = _first.view; p && p != me.view; p = p.superview)
+        if ([p isKindOfClass:[UIControl class]] || [p isKindOfClass:[UITextView class]]) return;
+    [me tell:0 x:me.downAt.x y:me.downAt.y];
+}
+// Over, and no drag had begun (a drag's end is told by its target): the finger
+// came up, or the touch was taken away, by a scroll or a drag further in.
+- (void)reset {
+    __strong AeuiWidgetDrag* me = self;
+    UITouch* t = _first;
+    _first = nil;
+    [super reset];
+    if (!me.told) return;
+    aether_ui_drag_end_called_off(t.phase != UITouchPhaseEnded);
+    [me tell:2 x:0 y:0];
+    aether_ui_drag_end_called_off(0);
+}
 @end
 
 @interface AeuiWidgetDragTarget : NSObject
@@ -6356,22 +6476,26 @@ static void aeui_drag_call(AeClosure* c, int phase, double x, double y) {
     UIView* v = g.view;
     if (!v) return;
     CGPoint t = [g translationInView:v];
+    if (g.state == UIGestureRecognizerStateBegan) {
+        CGPoint at = [g locationInView:v];
+        g.lead = CGPointMake(at.x - g.downAt.x - t.x, at.y - g.downAt.y - t.y);
+    }
+    t.x += g.lead.x; t.y += g.lead.y;
     switch (g.state) {
         case UIGestureRecognizerStateBegan: {
-            CGPoint at = [g locationInView:v];
-            aeui_drag_call(g.closure, 0, at.x - t.x, at.y - t.y);
-            aeui_drag_call(g.closure, 1, t.x, t.y);
+            if (!g.told) [g tell:0 x:g.downAt.x y:g.downAt.y];
+            [g tell:1 x:t.x y:t.y];
             break;
         }
         case UIGestureRecognizerStateChanged:
-            aeui_drag_call(g.closure, 1, t.x, t.y);
+            [g tell:1 x:t.x y:t.y];
             break;
         case UIGestureRecognizerStateEnded:
-            aeui_drag_call(g.closure, 2, t.x, t.y);
+            [g tell:2 x:t.x y:t.y];
             break;
         case UIGestureRecognizerStateCancelled:   // a call coming in, the system's own gesture
             aether_ui_drag_end_called_off(1);
-            aeui_drag_call(g.closure, 2, t.x, t.y);
+            [g tell:2 x:t.x y:t.y];
             aether_ui_drag_end_called_off(0);
             break;
         default:
@@ -6759,6 +6883,10 @@ int  aether_ui_window_ref_impl(int win) { return win == 0 || win == 1 ? 1 : 0; }
 void aether_ui_window_apply_impl(int win_handle, int what) { (void)win_handle; (void)what; }
 int  aether_ui_window_state_now_impl(int win_handle) { (void)win_handle; return AEUI_WINDOW_NORMAL; }
 int  aether_ui_window_on_top_now_impl(int win_handle) { (void)win_handle; return 0; }
+int  aether_ui_window_own_titlebar_impl(int win_handle, int height) { (void)win_handle; (void)height; return 0; }
+void aether_ui_window_titlebar_buttons_impl(int win_handle, int shown) { (void)win_handle; (void)shown; }
+double aether_ui_window_titlebar_room_impl(int win_handle, int side) { (void)win_handle; (void)side; return 0; }
+void aether_ui_widget_drag_area_impl(int handle) { (void)handle; }
 void aether_ui_window_close_impl(int win_handle) { (void)win_handle; }
 void aether_ui_close_window_by_handle_impl(int win_handle) { (void)win_handle; }
 void aether_ui_window_set_title_impl(int win_handle, const char* title) {
@@ -7165,6 +7293,61 @@ int aether_ui_os_reduced_motion_check(void) {
     return UIAccessibilityIsReduceMotionEnabled() ? 1 : 0;
 }
 
+// The person's settings, and the insets. The body is laid out inside the safe
+// area (aeui_build_root_vc), and the software keyboard comes up over it: what
+// it covers of the body is measured from where each is in the window.
+static CGRect aeui_keyboard_frame;   // the screen's, where it is going to be
+int aether_ui_os_setting_check(int which) {
+    if (which == AEUI_SET_HIGH_CONTRAST) return UIAccessibilityDarkerSystemColorsEnabled() ? 1 : 0;
+    if (which == AEUI_SET_REDUCED_TRANSPARENCY) return UIAccessibilityIsReduceTransparencyEnabled() ? 1 : 0;
+    if (which == AEUI_SET_TEXT_SCALE)
+        return (int)lround([UIFont preferredFontForTextStyle:UIFontTextStyleBody].pointSize / 17.0 * 100.0);
+    UIView* body = (__bridge UIView*)aether_ui_get_widget(g_root_handle);
+    UIWindow* w = body.window;
+    if (!w) return 0;
+    if (which == AEUI_SET_INSET_KEYBOARD) {
+        if (CGRectIsEmpty(aeui_keyboard_frame)) return 0;
+        CGRect k = [w convertRect:aeui_keyboard_frame fromCoordinateSpace:w.screen.coordinateSpace];
+        CGRect b = [body convertRect:body.bounds toView:w];
+        // One that floats or is split does not cover the foot.
+        if (!CGRectIntersectsRect(k, b) || CGRectGetMaxY(k) < CGRectGetMaxY(b)) return 0;
+        return (int)lround(CGRectGetMaxY(b) - MAX(CGRectGetMinY(k), CGRectGetMinY(b)));
+    }
+    UIEdgeInsets i = w.safeAreaInsets;
+    CGFloat v = which == AEUI_SET_INSET_TOP ? i.top : which == AEUI_SET_INSET_RIGHT ? i.right
+              : which == AEUI_SET_INSET_BOTTOM ? i.bottom : i.left;
+    return (int)ceil(v);
+}
+// From the start, not from the first question: a keyboard may be up by then.
+static void aeui_watch_keyboard(void) {
+    static int watched = 0;
+    if (watched) return;
+    watched = 1;
+    [[NSNotificationCenter defaultCenter] addObserverForName:UIKeyboardWillChangeFrameNotification
+        object:nil queue:nil usingBlock:^(NSNotification* n) {
+            aeui_keyboard_frame = [n.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
+            aether_ui_settings_maybe_changed();
+        }];
+    [[NSNotificationCenter defaultCenter] addObserverForName:UIKeyboardWillHideNotification
+        object:nil queue:nil usingBlock:^(NSNotification* n) {
+            (void)n;
+            aeui_keyboard_frame = CGRectZero;
+            aether_ui_settings_maybe_changed();
+        }];
+}
+void aether_ui_watch_settings_impl(void) {
+    static int watched = 0;
+    if (watched) return;
+    watched = 1;
+    for (NSNotificationName name in @[ UIAccessibilityDarkerSystemColorsStatusDidChangeNotification,
+            UIAccessibilityReduceTransparencyStatusDidChangeNotification,
+            UIAccessibilityReduceMotionStatusDidChangeNotification,
+            UIContentSizeCategoryDidChangeNotification ])
+        [[NSNotificationCenter defaultCenter] addObserverForName:name object:nil
+            queue:[NSOperationQueue mainQueue]
+            usingBlock:^(NSNotification* n) { (void)n; aether_ui_settings_maybe_changed(); }];
+}
+
 typedef struct {
     UIView* __unsafe_unretained content;   // owned by the window tree
     UIView* __unsafe_unretained scrim;
@@ -7326,6 +7509,7 @@ void aether_ui_overlay_set_transition_impl(int h, const char* kind, int ms) {
 void aether_ui_overlay_set_material_impl(int h, const char* kind) {
     OverlayEntry* e = overlay_at(h); if (!e) return;
     free(e->material); e->material = strdup(kind ? kind : "dim");
+    if (e->scrim && strcmp(e->material, "clear") == 0) e->scrim.backgroundColor = [UIColor clearColor];
 }
 const char* aether_ui_overlay_material_effective_impl(int h) {
     OverlayEntry* e = overlay_at(h);
@@ -8644,6 +8828,7 @@ static void aeui_unregister_view_tree(UIView* v) {
     for (UIView* c in [v.subviews copy]) aeui_unregister_view_tree(c);
     int h = aether_ui_handle_for_widget((__bridge void*)v);
     if (h < 1) return;
+    if ([v isKindOfClass:[AetherCanvasView class]]) canvas_gone(((AetherCanvasView*)v).canvasId);
     aether_ui_richtext_forget(h); aether_ui_pinch_forget(h);
     widgets[h - 1] = nil;
     widget_types[h - 1] = AUI_UNKNOWN;
@@ -8925,6 +9110,9 @@ static int hook_screenshot_png(unsigned char** out_data, size_t* out_len) {
     *out_data = copy;
     *out_len = png.length;
     return 0;
+}
+int aether_ui_window_png_impl(unsigned char** out_data, size_t* out_len) {
+    return hook_screenshot_png(out_data, out_len);
 }
 
 static int hook_canvas_debug(int canvas_id, int* area, int* commands,

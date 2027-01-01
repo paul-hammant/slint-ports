@@ -88,7 +88,8 @@ struct Draw {
     glyphs: ptr      // ae2d.masks
     faces: ptr       // the faces those are of, GLYPH_FACES pointers
     n_faces: int
-    gsrc: ptr        // closure (sink, face, gid, chords): a glyph's outline
+    gsrc: ptr        // closure (sink, face, gid, chords): a glyph's outline;
+                     //   boxed, and this Draw's to give back
     gpts: ptr        // floatarr: the outline being given, font units
     gn: int
     gends: ptr       // floatarr: the last point of each contour
@@ -170,6 +171,7 @@ draw_free(p: ptr) {
     free(d.faces)
     floatarr.floatarr_free(d.gpts)
     floatarr.floatarr_free(d.gends)
+    if d.gsrc != null { release_closure(d.gsrc) }
     free(p)
 }
 
@@ -201,7 +203,9 @@ draw_drawn(p: ptr) -> int { d = p as *Draw; return d.drawn }
 // `chords` lines, and draw_glyph_contour(sink) as each contour ends.
 draw_glyph_source(p: ptr, cb: @keep fn) {
     d = p as *Draw
+    old = d.gsrc
     d.gsrc = cb
+    if old != null { release_closure(old) }
 }
 
 draw_glyph_point(sink: ptr, x: float, y: float) {

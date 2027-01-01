@@ -1,0 +1,174 @@
+// vg/svg/markers.ae — where a shape's <marker>s go: its vertices, and which
+// way the line runs through each. The loader draws them (loader.ae's
+// _markers).
+//
+// A vertex is where a command ends, so a curve has none inside it, nor an arc,
+// however many cubics it is turned into. At a corner the way is halfway between
+// the way in and the way out; where a subpath closes, between its last side
+// and its first.
+
+exports ( marks_of, marks_free, marks_count, mark_x, mark_y, mark_angle )
+
+import std.string
+import std.list
+import std.math
+import std.floatarr
+import vg.svg.normalizer
+
+extern malloc(size: int) -> ptr
+extern free(p: ptr)
+
+struct Mark {
+    x: float
+    y: float
+    has_in: int     // 1: a line comes in, in the direction (ix, iy)
+    ix: float
+    iy: float
+    has_out: int
+    ox: float
+    oy: float
+}
+
+_mark(out: ptr, x: float, y: float) -> ptr {
+    m = malloc(sizeof(Mark)) as *Mark
+    m.x = x
+    m.y = y
+    m.has_in = 0
+    m.ix = 0.0
+    m.iy = 0.0
+    m.has_out = 0
+    m.ox = 0.0
+    m.oy = 0.0
+    _ = list.add(out, m as ptr)
+    return m as ptr
+}
+
+// (dx, dy) as a direction, 0 first for none.
+_way(dx: float, dy: float) -> (int, float, float) {
+    l = math.sqrt(dx * dx + dy * dy)
+    if l < 0.0000001 { return 0, 0.0, 0.0 }
+    return 1, dx / l, dy / l
+}
+
+_goes_out(p: ptr, dx: float, dy: float) {
+    m = p as *Mark
+    has, x, y = _way(dx, dy)
+    if has == 0 || m.has_out == 1 { return }
+    m.has_out = 1
+    m.ox = x
+    m.oy = y
+}
+
+_comes_in(p: ptr, dx: float, dy: float) {
+    m = p as *Mark
+    has, x, y = _way(dx, dy)
+    if has == 0 { return }
+    m.has_in = 1
+    m.ix = x
+    m.iy = y
+}
+
+// marks_of(d) — the vertices of path data, in order.
+marks_of(d: string) -> ptr {
+    out = list.new()
+    cmds = normalizer.normalize_path_to_list(d)
+    at = null       // the last vertex
+    start = null    // the subpath's first
+    x = 0.0
+    y = 0.0
+    sx = 0.0
+    sy = 0.0
+    going = 0       // in the middle of an arc
+    for (i = 0; i < list.size(cmds); i++) {
+        c, _ = list.get(cmds, i)
+        ty = normalizer.cmd_type(c)
+        a = normalizer.cmd_args(c)
+        if ty == normalizer.M_CHAR {
+            x = floatarr.get_unchecked(a, 0)
+            y = floatarr.get_unchecked(a, 1)
+            sx = x
+            sy = y
+            at = _mark(out, x, y)
+            start = at
+            continue
+        }
+        if at == null { at = _mark(out, x, y); start = at }
+        nx = sx
+        ny = sy
+        if ty == normalizer.L_CHAR {
+            nx = floatarr.get_unchecked(a, 0)
+            ny = floatarr.get_unchecked(a, 1)
+        }
+        // The way out of the vertex before, and into this one.
+        ax = nx - x
+        ay = ny - y
+        bx = ax
+        by = ay
+        if ty == normalizer.C_CHAR {
+            x1 = floatarr.get_unchecked(a, 0)
+            y1 = floatarr.get_unchecked(a, 1)
+            x2 = floatarr.get_unchecked(a, 2)
+            y2 = floatarr.get_unchecked(a, 3)
+            nx = floatarr.get_unchecked(a, 4)
+            ny = floatarr.get_unchecked(a, 5)
+            // (a handle on its own end says nothing: the next one does)
+            ax = x1 - x
+            ay = y1 - y
+            if _none(ax, ay) == 1 { ax = x2 - x; ay = y2 - y }
+            if _none(ax, ay) == 1 { ax = nx - x; ay = ny - y }
+            bx = nx - x2
+            by = ny - y2
+            if _none(bx, by) == 1 { bx = nx - x1; by = ny - y1 }
+            if _none(bx, by) == 1 { bx = nx - x; by = ny - y }
+        }
+        if going == 0 { _goes_out(at, ax, ay) }
+        going = normalizer.cmd_goes_on(c)
+        x = nx
+        y = ny
+        if going == 1 { continue }
+        m = _mark(out, x, y)
+        _comes_in(m, bx, by)
+        if ty == normalizer.Z_CHAR {
+            s = start as *Mark
+            // (closed with a line already: the way in is that line's)
+            if _none(bx, by) == 1 {
+                l = at as *Mark
+                if l.has_in == 1 { _comes_in(m, l.ix, l.iy) }
+            }
+            e = m as *Mark
+            if s.has_out == 1 { _goes_out(m, s.ox, s.oy) }
+            if e.has_in == 1 { _comes_in(start, e.ix, e.iy) }
+        }
+        at = m
+    }
+    normalizer.commands_free(cmds)
+    return out
+}
+
+_none(dx: float, dy: float) -> int {
+    has, _x, _y = _way(dx, dy)
+    return 1 - has
+}
+
+marks_count(marks: ptr) -> int { return list.size(marks) }
+mark_x(marks: ptr, i: int) -> float { it, _ = list.get(marks, i); m = it as *Mark; return m.x }
+mark_y(marks: ptr, i: int) -> float { it, _ = list.get(marks, i); m = it as *Mark; return m.y }
+
+// Which way the line runs through a vertex, in degrees.
+mark_angle(marks: ptr, i: int) -> float {
+    it, _ = list.get(marks, i)
+    m = it as *Mark
+    x = m.ix + m.ox
+    y = m.iy + m.oy
+    if _none(x, y) == 1 {       // straight back the way it came: across it
+        if m.has_out == 0 { return 0.0 }
+        x = 0.0 - m.iy
+        y = m.ix
+    }
+    return math.atan2(y, x) * math.rad_to_deg()
+}
+
+marks_free(marks: ptr) {
+    for (i = 0; i < list.size(marks); i++) { it, _ = list.get(marks, i); free(it) }
+    list.free(marks)
+}

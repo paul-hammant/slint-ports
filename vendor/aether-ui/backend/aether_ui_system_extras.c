@@ -9,6 +9,7 @@
 #endif
 
 #include "aether_ui_system_extras.h"
+#include "aether_ui_backend.h"
 #include "aether_ui_file_types.h"
 
 #include <stdio.h>
@@ -649,7 +650,9 @@ int aether_ui_prompt_queue_answer(const char* kind_name, const char* value) {
 // --- headless clipboard (see the header) ---
 
 static char* g_headless_clip = NULL;
-static char* g_headless_clip_files = NULL;   // one or the other, as on a real clipboard
+static char* g_headless_clip_files = NULL;   // one of the three, as on a real clipboard
+static unsigned char* g_headless_clip_png = NULL;
+static int g_headless_clip_png_len = 0;
 
 int aether_ui_clipboard_is_headless(void) {
     const char* v = getenv("AETHER_UI_HEADLESS");
@@ -662,11 +665,15 @@ void aether_ui_clipboard_headless_write(const char* text) {
     PROMPT_LOCK();
     char* old = g_headless_clip;
     char* files = g_headless_clip_files;
+    unsigned char* png = g_headless_clip_png;
     g_headless_clip = copy;
     g_headless_clip_files = NULL;
+    g_headless_clip_png = NULL;
+    g_headless_clip_png_len = 0;
     PROMPT_UNLOCK();
     free(old);
     free(files);
+    free(png);
 }
 
 // The backend's (aether_ui_backend.h).
@@ -707,6 +714,44 @@ char* aether_ui_clipboard_read_files(void) {
     PROMPT_LOCK();
     char* out = prompt_dup(g_headless_clip_files);
     PROMPT_UNLOCK();
+    return out;
+}
+
+static int clip_is_png(const unsigned char* p, int len) {
+    return p && len > 8 && memcmp(p, "\x89PNG\r\n\x1a\n", 8) == 0;
+}
+
+int aether_ui_clipboard_write_png(const unsigned char* png, int len) {
+    if (!clip_is_png(png, len)) return 0;
+    if (!aether_ui_clipboard_is_headless()) return aether_ui_clipboard_write_png_impl(png, len);
+    unsigned char* copy = (unsigned char*)malloc((size_t)len);
+    if (!copy) return 0;
+    memcpy(copy, png, (size_t)len);
+    aether_ui_clipboard_headless_write("");
+    PROMPT_LOCK();
+    unsigned char* old = g_headless_clip_png;
+    g_headless_clip_png = copy;
+    g_headless_clip_png_len = len;
+    PROMPT_UNLOCK();
+    free(old);
+    return 1;
+}
+
+unsigned char* aether_ui_clipboard_read_png(int* out_len) {
+    int len = 0;
+    unsigned char* out = NULL;
+    if (!aether_ui_clipboard_is_headless()) {
+        out = aether_ui_clipboard_read_png_impl(&len);
+        if (!clip_is_png(out, len)) { free(out); out = NULL; }
+    } else {
+        PROMPT_LOCK();
+        if (g_headless_clip_png && (out = (unsigned char*)malloc((size_t)g_headless_clip_png_len))) {
+            len = g_headless_clip_png_len;
+            memcpy(out, g_headless_clip_png, (size_t)len);
+        }
+        PROMPT_UNLOCK();
+    }
+    if (out_len) *out_len = out ? len : 0;
     return out;
 }
 
@@ -885,6 +930,23 @@ static void png_end_chunk(AeuiPng* o, size_t type_at) {
     png_u32(o, ~c);
 }
 
+static char* png_base64_text(const unsigned char* p, size_t len) {
+    static const char d[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    char* out = (char*)malloc((len + 2) / 3 * 4 + 1);
+    size_t n = 0;
+    for (size_t i = 0; out && i < len; i += 3) {
+        uint32_t v = (uint32_t)p[i] << 16;
+        if (i + 1 < len) v |= (uint32_t)p[i + 1] << 8;
+        if (i + 2 < len) v |= p[i + 2];
+        out[n++] = d[v >> 18];
+        out[n++] = d[(v >> 12) & 63];
+        out[n++] = i + 1 < len ? d[(v >> 6) & 63] : '=';
+        out[n++] = i + 2 < len ? d[v & 63] : '=';
+    }
+    if (out) out[n] = 0;
+    return out;
+}
+
 char* aether_ui_png_base64(const void* rgba, int w, int h) {
     if (!rgba || w <= 0 || h <= 0 || w > 16384 || h > 16384) return prompt_dup("");
     size_t row = (size_t)w * 4 + 1, raw = row * (size_t)h;
@@ -929,19 +991,7 @@ char* aether_ui_png_base64(const void* rgba, int w, int h) {
     memcpy(o.p + o.n, "IEND", 4); o.n += 4;
     png_end_chunk(&o, at);
 
-    static const char d[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    char* out = (char*)malloc((o.n + 2) / 3 * 4 + 1);
-    size_t n = 0;
-    for (size_t i = 0; out && i < o.n; i += 3) {
-        uint32_t v = (uint32_t)o.p[i] << 16;
-        if (i + 1 < o.n) v |= (uint32_t)o.p[i + 1] << 8;
-        if (i + 2 < o.n) v |= o.p[i + 2];
-        out[n++] = d[v >> 18];
-        out[n++] = d[(v >> 12) & 63];
-        out[n++] = i + 1 < o.n ? d[(v >> 6) & 63] : '=';
-        out[n++] = i + 2 < o.n ? d[v & 63] : '=';
-    }
-    if (out) out[n] = 0;
+    char* out = png_base64_text(o.p, o.n);
     free(o.p);
     return out ? out : prompt_dup("");
 }
@@ -1259,6 +1309,75 @@ int aether_ui_reduced_motion_impl(void) {
     return aether_ui_os_reduced_motion_check() ? 1 : 0;
 }
 
+// The person's other settings and the window's insets (aether_ui_backend.h).
+// Overrides are kept as v + 1, so 0 is "none".
+static int setting_override[AEUI_SET_COUNT];
+void aether_ui_setting_override_set(int which, int v) {
+    if (which >= 0 && which < AEUI_SET_COUNT) setting_override[which] = v < 0 ? 0 : v + 1;
+}
+int aether_ui_setting_impl(int which) {
+    static const char* const env[] = { "AETHER_UI_HIGH_CONTRAST",
+        "AETHER_UI_REDUCED_TRANSPARENCY", "AETHER_UI_TEXT_SCALE" };
+    if (which < 0 || which >= AEUI_SET_COUNT) return 0;
+    if (setting_override[which]) return setting_override[which] - 1;
+    const char* e = which <= AEUI_SET_TEXT_SCALE ? getenv(env[which]) : NULL;
+    if (e && e[0]) {
+        if (which != AEUI_SET_TEXT_SCALE) return e[0] != '0';
+        int pct = atoi(e);
+        if (pct > 0) return pct;
+    }
+    int v = aether_ui_os_setting_check(which);
+    if (which == AEUI_SET_TEXT_SCALE) return v > 0 ? v : 100;
+    return v > 0 ? v : 0;
+}
+
+static void** setting_boxed[2];
+static int setting_count[2], setting_cap[2];
+static int setting_seen[AEUI_SET_COUNT + 1];   // the last is reduced motion
+static int setting_now(int i) {
+    return i < AEUI_SET_COUNT ? aether_ui_setting_impl(i) : aether_ui_reduced_motion_impl();
+}
+void aether_ui_on_setting_change_impl(int group, void* boxed) {
+    if (group < 0 || group > 1 || !boxed) return;
+    if (!setting_count[0] && !setting_count[1])
+        for (int i = 0; i <= AEUI_SET_COUNT; i++) setting_seen[i] = setting_now(i);
+    if (setting_count[group] == setting_cap[group]) {
+        int cap = setting_cap[group] ? setting_cap[group] * 2 : 4;
+        void** grown = (void**)realloc(setting_boxed[group], sizeof(void*) * (size_t)cap);
+        if (!grown) return;
+        setting_boxed[group] = grown;
+        setting_cap[group] = cap;
+    }
+    setting_boxed[group][setting_count[group]++] = boxed;
+    aether_ui_watch_settings_impl();
+}
+void aether_ui_settings_maybe_changed(void) {
+    if (!setting_count[0] && !setting_count[1]) return;
+    int changed[2] = { 0, 0 };
+    for (int i = 0; i <= AEUI_SET_COUNT; i++) {
+        int v = setting_now(i);
+        if (v == setting_seen[i]) continue;
+        setting_seen[i] = v;
+        changed[i >= AEUI_SET_INSET_TOP && i < AEUI_SET_COUNT ? 1 : 0] = 1;
+    }
+    for (int g = 0; g < 2; g++) {
+        for (int i = 0; changed[g] && i < setting_count[g]; i++) {
+            AeClosureLocal* c = (AeClosureLocal*)setting_boxed[g][i];
+            if (c && c->fn) ((void (*)(void*))c->fn)(c->env);
+        }
+    }
+}
+
+char* aether_ui_window_png_base64_impl(void) {
+    unsigned char* data = NULL;
+    size_t len = 0;
+    char* out = NULL;
+    if (aether_ui_window_png_impl(&data, &len) == 0 && data && len > 0)
+        out = png_base64_text(data, len);
+    free(data);
+    return out ? out : prompt_dup("");
+}
+
 // ---------------------------------------------------------------------------
 // Placement beside an anchor (toolkit-envy T4). Ported from TokitoUI's
 // engine/placement.rs `place` (MIT, Copyright (c) 2026 TokitoAI; see
@@ -1366,6 +1485,13 @@ int aether_ui_overlay_beside_rect_impl(int win_handle, int content_handle,
     int x = aether_ui_place_impl(ax, ay, aw, ah, sw, sh, bw, bh, side, align, gap, 0, 8, 1, -2, 0);
     int y = aether_ui_place_impl(ax, ay, aw, ah, sw, sh, bw, bh, side, align, gap, 0, 8, 1, -2, 1);
     int s = aether_ui_place_impl(ax, ay, aw, ah, sw, sh, bw, bh, side, align, gap, 0, 8, 1, -2, 4);
+    // With room on neither side a modal one still shows all of itself, over its
+    // anchor if need be: nothing behind it is being used. One that is not modal
+    // stays off what it points at.
+    if (modal) {
+        if (x > bw - sw - 8) x = bw - sw - 8;
+        if (y > bh - sh - 8) y = bh - sh - 8;
+    }
     // anchor 0 is top-start: x and y are margins from the host's top left.
     int h = aether_ui_overlay_open_impl(win_handle, content_handle, 0,
                                         x > 0 ? x : 0, y > 0 ? y : 0, modal);
@@ -1575,13 +1701,30 @@ const char* aether_ui_undo_label_impl(void) {
     return undo_cursor > 0 ? undo_stack[undo_cursor - 1].label : "";
 }
 
-// ─── vg outline-font holder ──────────────────────────────────────────────
-// Aether has no module-level mutable globals, so vg/module.ae's text-path
-// verbs keep the current outline font (a vg.font TtfFont*) here. Process-
-// wide by design: one font serves every scene, use_font() swaps it.
-static void* g_aeui_vgfont = 0;
-void* aether_ui_vgfont_get(void) { return g_aeui_vgfont; }
-void aether_ui_vgfont_set(void* f) { g_aeui_vgfont = f; }
+// ─── what vg asks of its host ────────────────────────────────────────────
+// vg (the ae2d package's drawing layer) calls out by these names only
+// (deps/ae2d/vg/host.ae); its own weak ones answer nothing. Here they are this
+// toolkit's.
+double aether_ui_font_ascent(double size);
+double aether_ui_font_descent(double size);
+double aether_ui_font_height(double size);
+int aether_ui_canvas_nodes_wanted(void);
+void aether_ui_canvas_nodes_publish(int canvas_id, const char* json);
+double vg_host_text_width(double size, const char* text, int flags, const char* family) {
+    return aether_ui_canvas_text_width_impl(size, text, flags, family);
+}
+double vg_host_font_ascent(double size) { return aether_ui_font_ascent(size); }
+double vg_host_font_descent(double size) { return aether_ui_font_descent(size); }
+double vg_host_font_height(double size) { return aether_ui_font_height(size); }
+const char* vg_host_font_file(const char* family, int flags, int* face_index) {
+    return aether_ui_font_file_impl(family, flags, face_index);
+}
+unsigned char* vg_host_image_decode(const unsigned char* data, int length, int* out_w, int* out_h) {
+    return aether_ui_image_decode_rgba_impl(data, length, out_w, out_h);
+}
+int vg_host_reduced_motion(void) { return aether_ui_reduced_motion_impl(); }
+int vg_host_nodes_wanted(void) { return aether_ui_canvas_nodes_wanted(); }
+void vg_host_nodes_publish(int canvas_id, const char* json) { aether_ui_canvas_nodes_publish(canvas_id, json); }
 
 // ---------------------------------------------------------------------------
 // Image bytes: shared pieces of the vg image element (aether_ui_backend.h).
@@ -2391,6 +2534,8 @@ int aether_ui_key_claim_take(void) { int c = g_key_claimed; g_key_claimed = 0; r
 typedef struct {
     int min_w, min_h, state, on_top;
     int w, h;
+    int titlebar;
+    int no_buttons;   // the title bar is without the system's
     void* on_close;
     void* on_resize;
     void* ask_close;
@@ -2423,6 +2568,8 @@ int aether_ui_window_wants(int id, int what) {
         case 3: return w->on_top;
         case 4: return w->w;
         case 5: return w->h;
+        case 6: return w->titlebar;
+        case 7: return w->no_buttons;
     }
     return 0;
 }
@@ -2471,6 +2618,31 @@ void aether_ui_window_set_min_size_impl(int id, int mw, int mh) {
     w->min_h = mh > 0 ? mh : 0;
     aether_ui_window_apply_impl(id, AEUI_WINDOW_WANT_MIN_SIZE);
 }
+void aeui_window_titlebar_note(int id, int height) {
+    WindowWants* w = window_wants(id);
+    if (w) w->titlebar = height > 0 ? height : 0;
+}
+void aeui_window_no_buttons_note(int id, int none) {
+    WindowWants* w = window_wants(id);
+    if (w) w->no_buttons = none ? 1 : 0;
+}
+static unsigned char* g_drag_areas = NULL;   // by widget handle
+static int g_drag_areas_n = 0;
+void aeui_drag_area_note(int handle) {
+    if (handle < 1) return;
+    if (handle >= g_drag_areas_n) {
+        int n = handle + 64;
+        unsigned char* grown = (unsigned char*)realloc(g_drag_areas, (size_t)n);
+        if (!grown) return;
+        memset(grown + g_drag_areas_n, 0, (size_t)(n - g_drag_areas_n));
+        g_drag_areas = grown;
+        g_drag_areas_n = n;
+    }
+    g_drag_areas[handle] = 1;
+}
+int aeui_is_drag_area(int handle) {
+    return handle > 0 && handle < g_drag_areas_n && g_drag_areas[handle];
+}
 void aether_ui_window_set_state_impl(int id, int state) {
     WindowWants* w = window_wants(id);
     if (!w || state < AEUI_WINDOW_NORMAL || state > AEUI_WINDOW_FULLSCREEN) return;
@@ -2512,6 +2684,107 @@ void aether_ui_window_closed(int id) {
     AeClosureLocal* c = (AeClosureLocal*)box;
     if (c && c->fn) ((void (*)(void*))c->fn)(c->env);
     aeui_box_release(box);
+}
+
+// ---------------------------------------------------------------------------
+// The app put aside, and opened by a link (see aether_ui_backend.h)
+// ---------------------------------------------------------------------------
+static void* g_on_pause = NULL;
+static void* g_on_resume = NULL;
+static int g_app_was_seen = 0, g_app_paused = 0;
+
+void aether_ui_app_on_pause(void* boxed) {
+    aeui_box_release(g_on_pause);
+    g_on_pause = boxed;
+}
+void aether_ui_app_on_resume(void* boxed) {
+    aeui_box_release(g_on_resume);
+    g_on_resume = boxed;
+}
+int aether_ui_app_paused(void) { return g_app_paused; }
+
+void aether_ui_app_seen(int seen) {
+    if (seen) g_app_was_seen = 1;
+    if (!g_app_was_seen || g_app_paused == !seen) return;
+    g_app_paused = !seen;
+    AeClosureLocal* c = (AeClosureLocal*)(seen ? g_on_resume : g_on_pause);
+    if (c && c->fn) ((void (*)(void*))c->fn)(c->env);
+}
+
+typedef struct { char* scheme; void* box; } LinkHandler;
+static LinkHandler* g_links = NULL;
+static int g_links_n = 0, g_links_ready = 0;
+static char** g_link_kept = NULL;       // came before they could be told, in order
+static int g_link_kept_n = 0;
+
+static int link_is_of(const char* link, const char* scheme) {
+    size_t i = 0;
+    for (; scheme[i]; i++) {   // a scheme's case says nothing (RFC 3986)
+        char a = link[i], b = scheme[i];
+        if (a >= 'A' && a <= 'Z') a += 32;
+        if (b >= 'A' && b <= 'Z') b += 32;
+        if (a != b) return 0;
+    }
+    return i > 0 && link[i] == ':';
+}
+
+static int link_tell(const char* link) {
+    for (int i = 0; g_links_ready && i < g_links_n; i++) {
+        if (!link_is_of(link, g_links[i].scheme)) continue;
+        AeClosureLocal* c = (AeClosureLocal*)g_links[i].box;
+        if (!c || !c->fn) return 0;
+        ((void (*)(void*, const char*))c->fn)(c->env, link);
+        return 1;
+    }
+    return 0;
+}
+
+void aether_ui_app_on_link(const char* scheme, void* boxed) {
+    if (!scheme || !scheme[0]) { aeui_box_release(boxed); return; }
+    for (int i = 0; i < g_links_n; i++) {
+        if (strcmp(g_links[i].scheme, scheme) != 0) continue;
+        aeui_box_release(g_links[i].box);
+        g_links[i].box = boxed;
+        return;
+    }
+    LinkHandler* grown = (LinkHandler*)realloc(g_links, sizeof(LinkHandler) * (size_t)(g_links_n + 1));
+    if (!grown) { aeui_box_release(boxed); return; }
+    g_links = grown;
+    g_links[g_links_n].scheme = aeui_copy_str(scheme);
+    g_links[g_links_n++].box = boxed;
+}
+
+int aether_ui_app_link(const char* link) {
+    if (!link || !link[0]) return 0;
+    if (link_tell(link)) return 1;
+    char** grown = (char**)realloc(g_link_kept, sizeof(char*) * (size_t)(g_link_kept_n + 1));
+    if (!grown) return 0;
+    g_link_kept = grown;
+    g_link_kept[g_link_kept_n++] = aeui_copy_str(link);
+    return 0;
+}
+
+void aether_ui_app_links_ready(void) {
+    g_links_ready = 1;
+    char** kept = g_link_kept;
+    int n = g_link_kept_n;
+    g_link_kept = NULL;
+    g_link_kept_n = 0;
+    for (int i = 0; i < n; i++) {   // one with nobody to hear it is kept again
+        if (kept[i]) aether_ui_app_link(kept[i]);
+        free(kept[i]);
+    }
+    free(kept);
+}
+
+int aether_ui_blend_mode(const char* name) {
+    static const char* const names[] = { "normal", "multiply", "screen", "overlay", "darken",
+        "lighten", "color-dodge", "color-burn", "hard-light", "soft-light", "difference", "exclusion" };
+    if (!name || !name[0]) return AEUI_BLEND_NORMAL;
+    for (int i = AEUI_BLEND_NORMAL; i <= AEUI_BLEND_EXCLUSION; i++)
+        if (strcmp(name, names[i]) == 0) return i;
+    fprintf(stderr, "aether-ui: no blend mode is called '%s'; drawn as normal\n", name);
+    return AEUI_BLEND_NORMAL;
 }
 
 // ---------------------------------------------------------------------------

@@ -243,8 +243,12 @@ turned(src: ptr, pw: int, sx: int, sy: int, sw: int, sh: int, nearest: int,
     kx = _dist(ax, ay)       // picture px a result px spans, across and down
     ky = _dist(bx, by)
     smooth = kx <= 1.0 && ky <= 1.0
+    small = kx > 1.0 && ky > 1.0
+    texels = (src as int[])[0..(sy + sh - 1) * pw + sx + sw]
     out = malloc(ow * oh * 4)
     px = malloc(16)
+    nx = _taps(kx)
+    ny = _taps(ky)
     for (y = 0; y < oh; y++) {
         for (x = 0; x < ow; x++) {
             t = (y * ow + x) * 4
@@ -259,7 +263,30 @@ turned(src: ptr, pw: int, sx: int, sy: int, sw: int, sh: int, nearest: int,
                 _0 = mem.set_int_unchecked(out, t, 0)
                 continue
             }
-            if nearest == 1 {
+            if small && nearest == 0 {
+                // _colour_at's sum where every sample weighs the same, in
+                // whole numbers and a texel at a time: this is most of what
+                // a picture that turns each frame costs.
+                r = 0; g = 0; b = 0; a = 0
+                for (j = 0; j < ny; j++) {
+                    row = (sy + _floor_in(v - ky / 2.0 + ky * (j + 0.5) / ny, sh - 1)) * pw + sx
+                    for (i = 0; i < nx; i++) {
+                        q = texels[row + _floor_in(u - kx / 2.0 + kx * (i + 0.5) / nx, sw - 1)]
+                        qa = (q >> 24) & 255
+                        r += (q & 255) * qa
+                        g += ((q >> 8) & 255) * qa
+                        b += ((q >> 16) & 255) * qa
+                        a += qa
+                    }
+                }
+                if a == 0 {
+                    _0 = mem.set_int_unchecked(out, t, 0)
+                    continue
+                }
+                af = a * 1.0
+                al = (af / (nx * ny) + 0.5) as int
+                _1 = mem.set_int_unchecked(out, t, (r / af + 0.5) as int | ((g / af + 0.5) as int << 8) | ((b / af + 0.5) as int << 16) | (al << 24))
+            } else if nearest == 1 {
                 o = ((sy + _clamp(math.floor(v) as int, 0, sh - 1)) * pw + sx + _clamp(math.floor(u) as int, 0, sw - 1)) * 4
                 _1 = mem.set_int_unchecked(out, t, mem.get_int_unchecked(src, o))
             } else {
@@ -272,6 +299,14 @@ turned(src: ptr, pw: int, sx: int, sy: int, sw: int, sh: int, nearest: int,
     }
     free(px)
     return out
+}
+
+// floor(v), no less than 0 and no more than `hi`.
+_floor_in(v: float, hi: int) -> int {
+    if v <= 0.0 { return 0 }
+    i = v as int
+    if i > hi { return hi }
+    return i
 }
 
 // The colour at (x, y), between the four pixels round it.

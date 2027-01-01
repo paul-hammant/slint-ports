@@ -168,6 +168,7 @@ gpu_layout(to: fn) {
         field("colour", 4)    // premultiplied r g b a, 0..1
         field("from", 4)      // added to a pixel to get its texel: of its tile (x y), of its clip (x y)
     }
+    release_closure(l.to)   // the box the store above made
     free(l as ptr)
 }
 
@@ -179,7 +180,7 @@ const TILE: int = 24
 struct Gpu {
     w: int
     h: int
-    dev: ptr         // the device's closure
+    dev: ptr         // the device's closure: boxed, and this Gpu's to give back
     own: ptr        //   and what it is given first
     td: ptr          // ae2d.draw: what tiles are drawn with
     inst: ptr        // instances not yet drawn
@@ -270,6 +271,7 @@ gpu_free(p: ptr) {
     free(g.tt)
     free(g.ax)
     if g.clipt != null { free(g.clipt) }
+    if g.dev != null { release_closure(g.dev) }
     free(p)
 }
 
@@ -277,7 +279,9 @@ gpu_free(p: ptr) {
 gpu_device(p: ptr, own: @keep ptr, cb: @keep fn) {
     g = p as *Gpu
     g.own = own
+    old = g.dev
     g.dev = cb
+    if old != null { release_closure(old) }
 }
 
 // gpu_forget(g) — every tile is let go, and the next frame is drawn whole:
