@@ -36,6 +36,7 @@ typedef enum {
     AETHER_ERR_USE_AFTER_FREE = 903,     // a value used or freed after it was freed, or a view after its storage went (#1300)
     AETHER_ERR_FREES_MODE = 904,         // a `@frees` or `@moves` parameter its function does not honour (#1300)
     AETHER_ERR_OWNED = 905,              // an owned `ptr` given a second owner, freed, or kept where it cannot be (#3142)
+    AETHER_ERR_RETURN_FROM = 907,        // a `return E from f` no call of f is sure to be there for, or whose E is no result of f
     AETHER_ERR_USE_AFTER_MOVE = 906,     // an owned slice used after it was moved, freed or appended to
     // Warnings (W-series)
     AETHER_WARN_UNUSED_VAR = 1001,
@@ -49,7 +50,6 @@ typedef enum {
     AETHER_WARN_REPLY_TYPE = 1010,       // replies to one request of types an ask does not read alike (#4295)
     AETHER_WARN_SENT_FRAME_SLICE = 1011, // a send gives a slice of storage that may end first (#4294)
     AETHER_WARN_IDLE_ACTOR_CODE = 1012,  // a statement in an actor's body, which nothing runs
-    AETHER_WARN_LOST_PUSH = 1901,        // slint-ports' own, clear of the next ones here: a push into a struct parameter's slice that the caller does not see
 } AetherErrorCode;
 
 // Error reporting with source context
