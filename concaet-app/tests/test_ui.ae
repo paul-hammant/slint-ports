@@ -11,7 +11,7 @@ import core.model
 import core.retime
 import core.retime (SpeedPoint)
 import core.shaping
-import core.model (Blend, Project, Clip, Media, MediaKind, Content, ShapeKind, LaneSize, MaskShape, MaskMode, BeatMarks)
+import core.model (Blend, Project, Clip, Media, MediaKind, Content, ShapeKind, LaneSize, MaskShape, MaskMode, BeatMarks, Stream)
 import core.project_file
 import engine.compose (Fonts)
 import engine.exporter (Encoder, Settings)
@@ -104,9 +104,12 @@ mock(w: @keep *World) -> Host {
             picture.fill(p, 0x336699)
             return p
         },
-        sound: |_file: string| {
+        sound: |_file: string, index: int| {
             xs = make([]float, 48000)
-            for (i = 0; i < 48000; i++) { xs[i] = 0.5 }
+            // The fourth of what is in a file is a quiet one.
+            loud = 0.5
+            if index == 3 { loud = 0.2 }
+            for (i = 0; i < 48000; i++) { xs[i] = loud }
             return Sound { rate: 48000, channels: 1, frames: 48000, samples: xs }
         },
         assets: "assets",
@@ -1664,6 +1667,39 @@ main() {
             spec.assert_eq(edits.treated_by(editor.project(ed), ed.selected, "concat.denoise"), 0, "neither")
             editor.undo(ed)
             spec.assert_eq(edits.treated_by(editor.project(ed), ed.selected, "concat.denoise"), 2, "in one step")
+        }
+    }
+    spec.describe(fw, "a film with several sounds") {
+        spec.it("plays its first until another is chosen, and is drawn and saved as it is") callback {
+            w = world()
+            ed = with_clip(w)
+            s = side_of(ed)
+            press(s, "Audio")
+            spec.assert_false(shows(s, "Audio track"), "nothing to choose")
+            p = editor.project(ed)
+            p.media[0].streams.push(Stream { index: 1, channels: 1, rate: 48000, codec: "aac", language: "", title: "" })
+            p.media[0].streams.push(Stream { index: 3, channels: 2, rate: 48000, codec: "aac", language: "fra", title: "Commentary" })
+            editor.changed(ed)
+            c = clips(ed, 0)[0]
+            spec.assert_true(model.stream_of(p, c) == 1, "its first")
+            first = editor.peaks(ed, c)[0]
+            m = menu_of(ed)
+            press(s, "Audio track")
+            press(m, "Menu Commentary · stereo")
+            c = clips(ed, 0)[0]
+            p = editor.project(ed)
+            spec.assert_true(c.stream == 3 && model.stream_of(p, c) == 3, "the other")
+            spec.assert_true(editor.peaks(ed, c)[0] < first, "which is not as loud")
+            text = project_file.to_text(p)
+            spec.assert_contains(text, "\"stream\"", "")
+            q, _why = project_file.from_text(text)
+            k = q.timelines[0].lanes[0].clips[0]
+            spec.assert_true(k.stream == 3 && q.media[0].streams.len == 2 && q.media[0].streams[1].title == "Commentary" && q.media[0].streams[1].language == "fra", "and is so when it is opened")
+            press(s, "Audio track")
+            press(m, "Menu Track 1 · mono")
+            spec.assert_true(clips(ed, 0)[0].stream == -1, "the first is no choice")
+            editor.change(ed, "Gone", |n: Clip| { j = n  j.stream = 77  return j })
+            spec.assert_true(model.stream_of(editor.project(ed), clips(ed, 0)[0]) == 1, "nor is one that the file has not")
         }
     }
     spec.describe(fw, "a song's beats") {

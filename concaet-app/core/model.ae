@@ -9,7 +9,7 @@
 // sample rate divides it, so a cut on a frame is exactly on it.
 
 exports (
-    SECOND, MediaKind, Content, ShapeKind, Align, LaneSize, Media, BeatMarks, Title, Shape, Effect, Param, Key, Track, Mask, MaskShape, MaskMode, Blend, Crop, Steady, Clip, Lane, Timeline, Project,
+    SECOND, MediaKind, Content, ShapeKind, Align, LaneSize, Media, Stream, stream_of, BeatMarks, Title, Shape, Effect, Param, Key, Track, Mask, MaskShape, MaskMode, Blend, Crop, Steady, Clip, Lane, Timeline, Project,
     new_project, new_clip, new_steady, new_title, new_shape, new_mask, new_lane, new_timeline, mint, copy_project, copy_lane, copy_clip, copy_tracks, current,
     is_stretched, nested, reached, has_within, is_framed, frame_of, media_index, timeline_index, find_clip, clip_end, lane_end, timeline_end, overlaps, source_at, has_ramp, mean_speed, first_free, before_of, cut_at, cut_id, CUT_IDS,
     seconds, ticks, frame_len, to_frame, timecode, from_timecode, has_picture, has_sound, clip_name, check, lanes_of, MIN_LEN, MAX_SPEED, MIN_SPEED
@@ -36,6 +36,10 @@ enum LaneSize { Auto, Small, Medium, Large }
 // of them, each second one or the first of each bar.
 enum BeatMarks { Off, Zoom, Every, Second, Bar }
 
+// One of a file's sounds: a film may have a voice for each language, or one to a microphone. It
+// is known by its place among all that is in the file.
+struct Stream { index: int  channels: int  rate: int  codec: string  language: string  title: string }
+
 struct Media {
     id: int
     path: string
@@ -48,6 +52,7 @@ struct Media {
     height: int
     sound: bool
     beats: BeatMarks
+    streams: Stream[]        // of its sound, as they come in the file
 }
 
 struct Title {
@@ -141,6 +146,7 @@ struct Clip {
     media: int
     nest: int                // the timeline it is, for a Nest
     sound_only: bool
+    stream: int              // which of its file's sounds, by its index; -1 for the first
     speed: float
     ramp: Ramp               // or a speed that changes; `speed` is then not used
     title: Title
@@ -194,7 +200,7 @@ new_clip(id: int, content: Content, start: long, len: long) -> Clip {
     Track[] no_keys = []
     Param[] no_params = []
     return Clip {
-        id: id, name: "", start: start, len: len, offset: 0, content: content, media: 0, nest: 0, sound_only: false, speed: 1.0, ramp: retime.no_ramp(),
+        id: id, name: "", start: start, len: len, offset: 0, content: content, media: 0, nest: 0, sound_only: false, stream: -1, speed: 1.0, ramp: retime.no_ramp(),
         title: new_title(), shape: new_shape(ShapeKind.Square), x: 0.0, y: 0.0, scale: 1.0, stretch_x: 1.0, stretch_y: 1.0, rotation: 0.0, opacity: 1.0,
         blend: Blend.Normal, crop: Crop { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 }, steady: new_steady(),
         flip_h: false, flip_v: false, volume: 1.0, fade_in: 0, fade_out: 0, keep_pitch: true, muted: false, effects: none_, masks: no_masks, tracks: no_keys, cut: Effect { id: 0, package: "concat.dissolve", on: true, params: no_params, tracks: no_keys, mask: 0 }, cut_len: 0
@@ -382,6 +388,15 @@ source_at(c: Clip, t: long) -> long {
 }
 // Its sound is made longer or shorter, and not only played slower or faster.
 is_stretched(c: Clip) -> bool { return c.keep_pitch && (has_ramp(c) || c.speed < 0.999999 || c.speed > 1.000001) }
+// The index of the sound that it plays: its own choice, or the first when it has none or the file
+// has no such. -1 for a file with but one, which nobody has to choose.
+stream_of(p: *Project, c: Clip) -> int {
+    i = media_index(p, c.media)
+    if i < 0 || c.content != Content.Media { return -1 }
+    if p.media[i].streams.len < 2 { return -1 }
+    for s in p.media[i].streams { if s.index == c.stream { return c.stream } }
+    return p.media[i].streams[0].index
+}
 has_ramp(c: Clip) -> bool { return c.ramp.keys.len > 0 }
 // Its speed, or what one that changes comes to over all of it.
 mean_speed(c: Clip) -> float {

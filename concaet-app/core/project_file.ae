@@ -14,7 +14,7 @@ exports ( to_text, from_text, left_out, save, EXTENSION )
 import core.model
 import core.retime
 import core.retime (Ramp, TimeKey, SpeedPoint)
-import core.model (Steady, Blend, Crop, Project, Media, MediaKind, Content, ShapeKind, Align, Clip, Lane, Timeline, Title, Shape, Effect, Param, Key, Track, Mask, MaskShape, MaskMode, BeatMarks)
+import core.model (Steady, Blend, Crop, Project, Media, MediaKind, Content, ShapeKind, Align, Clip, Lane, Timeline, Title, Shape, Effect, Param, Key, Track, Mask, MaskShape, MaskMode, BeatMarks, Stream)
 import core.animate
 import core.curve
 import core.effect_table (Knob)
@@ -114,6 +114,20 @@ _media(m: Media) -> ptr {
         json.set(o, "size", s)
     }
     if m.sound { json.set(o, "has_sound", _flag(true)) }
+    if m.streams.len > 0 {
+        list = json.arr()
+        for k in m.streams {
+            s = json.obj()
+            json.set(s, "index", json.from_int(k.index))
+            _whole(s, "channels", k.channels, 0)
+            _whole(s, "sample_rate", k.rate, 0)
+            if k.codec != "" { json.set(s, "codec", json.str(k.codec)) }
+            if k.language != "" { json.set(s, "language", json.str(k.language)) }
+            if k.title != "" { json.set(s, "title", json.str(k.title)) }
+            json.push(list, s)
+        }
+        json.set(o, "streams", list)
+    }
     if m.beats != BeatMarks.Off { json.set(o, "beats", json.str(BEATS[(m.beats as int) - 1])) }
     return o
 }
@@ -235,6 +249,7 @@ _clip(lane: int, c: Clip) -> ptr {
         m = json.obj()
         if kind == "nest" { json.set(m, "sequence", json.str("tl${c.nest}")) } else { json.set(m, "media", json.str("m${c.media}")) }
         if c.sound_only { json.set(m, "take", json.str("sound")) }
+        _whole(m, "stream", c.stream, -1)
         if model.has_ramp(c) { json.set(m, "time", _choice("keyed", _ramp(c.ramp))) } else if c.speed != 1.0 {
             line = json.obj()
             json.set(line, "speed", _speed(c.speed))
@@ -369,6 +384,15 @@ to_text(p: *Project) -> string {
 // ── Reading ────────────────────────────────────────────────────────────────
 
 _get(o: ptr, k: string) -> ptr { v, _e = json.object_get(o, k)  return v }
+_streams(list: ptr) -> Stream[] {
+    Stream[] out = []
+    if list == null { return out }
+    for (i = 0; i < json.array_size(list); i++) {
+        s, _e = json.array_get(list, i)
+        out.push(Stream { index: _long(s, "index", 0) as int, channels: _long(s, "channels", 0) as int, rate: _long(s, "sample_rate", 0) as int, codec: _str(s, "codec", ""), language: _str(s, "language", ""), title: _str(s, "title", "") })
+    }
+    return out
+}
 // None for no choice; one that this does not know is as many as there is room for.
 _beats_of(s: string) -> BeatMarks {
     if s == "" { return BeatMarks.Off }
@@ -566,6 +590,7 @@ _read_clip(id: int, o: ptr) -> Clip! {
         c.media = _id(_str(m, "media", ""))
         if _get(body, "media") == null { c.content = Content.Nest  c.media = 0  c.nest = _id(_str(m, "sequence", "")) }
         c.sound_only = _str(m, "take", "whole") == "sound"
+        c.stream = _long(m, "stream", -1) as int
         line = _get(_get(m, "time"), "linear")
         if line != null {
             sp = _get(line, "speed")
@@ -663,7 +688,7 @@ from_text(text: string) -> *Project! {
         h = 0
         if r != null { num = _long(r, "num", 30) as int  den = _long(r, "den", 1) as int }
         if s != null { w = _long(s, "width", 0) as int  h = _long(s, "height", 0) as int }
-        p.media.push(Media { id: _id(k), path: _str(o, "path", ""), name: _str(o, "name", ""), kind: kind, length: _long(o, "length", 0), rate_num: num, rate_den: den, width: w, height: h, sound: _true(o, "has_sound", false), beats: _beats_of(_str(o, "beats", "")) })
+        p.media.push(Media { id: _id(k), path: _str(o, "path", ""), name: _str(o, "name", ""), kind: kind, length: _long(o, "length", 0), rate_num: num, rate_den: den, width: w, height: h, sound: _true(o, "has_sound", false), beats: _beats_of(_str(o, "beats", "")), streams: _streams(_get(o, "streams")) })
         if _id(k) > top { top = _id(k) }
     }
     qs = _get(env, "sequences")

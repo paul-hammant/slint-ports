@@ -23,7 +23,7 @@ exports (
     import_media, add_file, add_to_timeline, drop_media, drop_done, drop_at, add_title, add_shape, add_layer, add_adjustment, import_lut, import_effect, read_effects, effect_name, remove_media,
     lane_flag, lane_size, add_lane, remove_lane, move_lane, new_timeline, show_timeline, nest_timeline, can_nest, nest_selected, rename_timeline, remove_timeline,
     open_menu, close_menu, ask, ask_colour, ask_number, answer, cancel_ask, pick, new_project, adopt, open_project, open_named, save_project, save_as, title, is_dirty, leave, before_leaving,
-    open_export, close_export, pick_export_path, export_frame, is_exporting, start_export, export_step, cancel_export, set_frame, set_rate, set_ground, source_of, path_of, add_sound_effect, takes_sound, treat_sounds, treating_said, peaks, card_of,
+    open_export, close_export, pick_export_path, export_frame, is_exporting, start_export, export_step, cancel_export, set_frame, set_rate, set_ground, source_of, path_of, add_sound_effect, takes_sound, treat_sounds, treating_said, peaks, streams, stream_at, set_stream, card_of,
     HEAD_W, RULER_H, RATE, FRAME_COUNT, frame_size, frame_name, frame_note, RATE_COUNT, rate_of, rate_name
 )
 
@@ -89,7 +89,7 @@ struct Host {
     choose_save: fn      // |title, name| -> string
     probe: fn            // |path| -> Found
     picture: fn          // |path, ms, w, h| -> Picture, 0 wide when it cannot be read
-    sound: fn            // |path| -> Sound
+    sound: fn            // |path, index| -> Sound: that one of its sounds, or its only one for -1
     assets: string       // the folder of what comes with the app
     load: fn             // |path| -> string, "" when it cannot be read
     save: fn             // |project: ptr, path| -> string, "" or why not
@@ -276,7 +276,7 @@ new_editor(p: @keep *Project, host: @keep Host, fonts: @keep Fonts, out: @keep O
     ed.at = transport.new_transport(RATE, out) callback |from: long, n: int, l: float[], r: float[]| {
         if ed.hushed { return }
         d = ed.doc.project
-        sound.mix(d, d.timelines[model.current(d)], from, n, RATE, l, r, |c: Clip| { return treated.source_of(ed.treater, d, ed.looks, c, |m: int| { return _sound(ed, m) }) }, |c: Clip| { return treated.sound_of(ed.treater, d, ed.looks, c) })
+        sound.mix(d, d.timelines[model.current(d)], from, n, RATE, l, r, |c: Clip| { return treated.source_of(ed.treater, d, ed.looks, c, |k: Clip| { return _sound(ed, k) }) }, |c: Clip| { return treated.sound_of(ed.treater, d, ed.looks, c) })
         if ed.meters { levels.note(ed.levels, from, n, l, r) }
     }
     return ed
@@ -308,14 +308,43 @@ _media_path(ed: *Editor, id: int) -> string {
     return ed.doc.project.media[i].path
 }
 
-_sound(ed: *Editor, id: int) -> Sound {
+_sound(ed: *Editor, c: Clip) -> Sound {
     f = ed.host.sound
-    Sound s = call(f, _media_path(ed, id))
+    Sound s = call(f, _media_path(ed, c.media), model.stream_of(ed.doc.project, c))
     return s
 }
 
-// How loud a file is along its length.
-peaks(ed: *Editor, media: int, file: string) -> float[] { return thumbs.peaks_of(ed.thumbs, file, _sound(ed, media)) }
+// How loud what a clip plays of its file is, along all of that.
+peaks(ed: *Editor, c: Clip) -> float[] { return thumbs.peaks_of(ed.thumbs, "${_media_path(ed, c.media)}#${model.stream_of(ed.doc.project, c)}", _sound(ed, c)) }
+
+// The sounds of its file by name, when there are any to choose among; and that choice.
+streams(ed: *Editor, c: Clip) -> string[] {
+    string[] out = []
+    i = model.media_index(ed.doc.project, c.media)
+    if i < 0 || c.content != Content.Media { return out }
+    all = ed.doc.project.media[i].streams
+    if all.len < 2 { return out }
+    for (k = 0; k < all.len; k++) {
+        name = all[k].title
+        if name == "" { name = "Track ${k + 1}" }
+        how = "${all[k].channels} ch"
+        if all[k].channels == 1 { how = "mono" }
+        if all[k].channels == 2 { how = "stereo" }
+        out.push("${name} · ${how}")
+    }
+    return out
+}
+stream_at(ed: *Editor, c: Clip) -> int {
+    all = ed.doc.project.media[model.media_index(ed.doc.project, c.media)].streams
+    for (k = 0; k < all.len; k++) { if all[k].index == model.stream_of(ed.doc.project, c) { return k } }
+    return 0
+}
+// The first is no choice, as the original has it.
+set_stream(ed: *Editor, c: Clip, at: int) {
+    which = -1
+    if at > 0 { which = ed.doc.project.media[model.media_index(ed.doc.project, c.media)].streams[at].index }
+    change(ed, "Audio track", |k: Clip| { n = k  n.stream = which  return n })
+}
 
 // ── Edits ──────────────────────────────────────────────────────────────────
 
@@ -837,7 +866,7 @@ add_sound_effect(ed: *Editor, package: string) {
 }
 takes_sound(ed: *Editor, c: Clip) -> bool { return c.content == Content.SoundLayer || model.has_sound(ed.doc.project, c) }
 // The next clip whose sound is to be done, if none is; the window does not wait for it.
-treat_sounds(ed: *Editor) { treated.work(ed.treater, ed.doc.project, ed.looks, |m: int| { return _sound(ed, m) }, || { changed(ed) }) }
+treat_sounds(ed: *Editor) { treated.work(ed.treater, ed.doc.project, ed.looks, |k: Clip| { return _sound(ed, k) }, || { changed(ed) }) }
 // What there is to say of what a clip's effects make of its sound; "" for nothing.
 treating_said(ed: *Editor, c: Clip) -> string {
     if treated.is_gathering(ed.treater, ed.doc.project, ed.looks, c) { return "Its sound is being put together, and is not heard until then." }
@@ -1294,10 +1323,10 @@ start_export(ed: *Editor) {
     if ed.export_path == "" { pick_export_path(ed) }
     if ed.export_path == "" { return }
     w, h = export_frame(ed)
-    treated.settle(ed.treater, ed.doc.project, ed.looks, |m: int| { return _sound(ed, m) })
+    treated.settle(ed.treater, ed.doc.project, ed.looks, |k: Clip| { return _sound(ed, k) })
     q = model.copy_project(ed.doc.project)
     ed.job = exporter.start(q, Settings { path: ed.export_path, width: w, height: h, codec: ed.export_codec, mbps: ed.export_mbps },
-        ed.host.encoder, ed.fonts, ed.looks, |c: Clip, at: long, sw: int, sh: int| { return source_of(ed, c, at, sw, sh) }, |c: Clip| { return treated.source_of(ed.treater, q, ed.looks, c, |m: int| { return _sound(ed, m) }) }, |c: Clip| { return treated.sound_of(ed.treater, q, ed.looks, c) })
+        ed.host.encoder, ed.fonts, ed.looks, |c: Clip, at: long, sw: int, sh: int| { return source_of(ed, c, at, sw, sh) }, |c: Clip| { return treated.source_of(ed.treater, q, ed.looks, c, |k: Clip| { return _sound(ed, k) }) }, |c: Clip| { return treated.sound_of(ed.treater, q, ed.looks, c) })
     _export_over(ed)
     changed(ed)
 }

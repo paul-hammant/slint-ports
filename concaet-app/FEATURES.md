@@ -73,6 +73,8 @@ Back to [the README](README.md).
   and says when that is not here.
 - All 29 of its transitions, checked the same way. One lies half either side of its cut, and
   both clips run on through it, or are held at a frame where a file has no more.
+- Which of a film's sounds a clip plays, when it has several: a language, a commentary, a
+  microphone each. What there are is asked of `ffprobe`, which comes with FFmpeg.
 - A song's beats, and which begin a bar, heard by the neural network that the original hears them
   by, Beat This!, which is written out here in Aether and says the same to a thousandth. They are
   marked along its clips, edges catch on them, clips over the song are cut on them or laid one
@@ -85,8 +87,7 @@ Back to [the README](README.md).
 ## Not ported
 
 Cutting people out by a model; effects a project carries with it, and those from the original's Hub; captions, speech, voices, transcripts and every
-AI feature; stickers and templates; pauses found in what is said, and
-a choice of the sound tracks of a file that has several;
+AI feature; stickers and templates; pauses found in what is said;
 HDR; movable panels, themes, languages and accounts.
 
 Films are decoded on the window's thread, and without a graphics card that will do pictures are

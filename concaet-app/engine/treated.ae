@@ -78,7 +78,7 @@ _asked(p: *Project, tl: Timeline, kept: *Library, c: Clip) -> (string, string) {
 // What a clip is a piece of: a file, or all that there is in a timeline.
 _file_of(p: *Project, kept: *Library, c: Clip) -> string {
     if c.content == Content.Nest { return _nest_key(p, kept, c) }
-    return p.media[model.media_index(p, c.media)].path
+    return "${p.media[model.media_index(p, c.media)].path}#${model.stream_of(p, c)}"
 }
 _nest_key(p: *Project, kept: *Library, c: Clip) -> string {
     t, ok = model.nested(p, c)
@@ -133,10 +133,10 @@ sound_of(k: *Treater, p: *Project, kept: *Library, c: Clip) -> Sound {
     if i < 0 { return _none() }
     return k.made[i].done.sound
 }
-// What a clip is a piece of, before any of that: `heard` is |media: int| -> Sound, of a file. No
+// What a clip is a piece of, before any of that: `heard` is |c: Clip| -> Sound, of a file. No
 // frames for a timeline that has yet to be put together.
 source_of(k: *Treater, p: *Project, kept: *Library, c: Clip, heard: fn) -> Sound {
-    if c.content != Content.Nest { Sound s = call(heard, c.media)  return s }
+    if c.content != Content.Nest { Sound s = call(heard, c)  return s }
     i = _find(k, _nest_key(p, kept, c))
     if i < 0 { return _none() }
     return k.made[i].done.sound
@@ -179,7 +179,7 @@ _tidy(k: *Treater, p: *Project, kept: *Library) {
 
 // What was there of each when one was begun, for the thread that it is done on: nothing of the
 // project's or the library's, which go on being changed here.
-struct Heard { id: int  s: Sound }
+struct Heard { id: int  stream: int  s: Sound }
 // `whole` is for all that is in the timeline that the clip is, and nothing done to it.
 // `files` are by their file, `nests` by their timeline and `done` by their clip.
 struct Task { p: *Project  c: Clip  chain: string  whole: bool  files: Heard[]  nests: Heard[]  done: Heard[] }
@@ -209,12 +209,12 @@ _bring(t: *Task, k: *Treater, p: *Project, kept: *Library, c: Clip, heard: fn) {
         t.nests.push(Heard { id: c.nest, s: source_of(k, p, kept, c, heard) })
         return
     }
-    for h in t.files { if h.id == c.media { return } }
-    Sound s = call(heard, c.media)
-    t.files.push(Heard { id: c.media, s: s })
+    for h in t.files { if h.id == c.media && h.stream == c.stream { return } }
+    Sound s = call(heard, c)
+    t.files.push(Heard { id: c.media, stream: c.stream, s: s })
 }
 _did(t: *Task, treat: fn) -> Done {
-    of_ = |c: Clip| { if c.content == Content.Nest { return _of(t.nests, c.nest) } return _of(t.files, c.media) }
+    of_ = |c: Clip| { if c.content == Content.Nest { return _of(t.nests, c.nest) } for h in t.files { if h.id == c.media && h.stream == c.stream { return h.s } }  return _none() }
     done = |c: Clip| { return _of(t.done, c.id) }
     // A timeline is put together, and that is all.
     if t.whole { inner, _ok = model.nested(t.p, t.c)  return Done { sound: sound.whole(t.p, inner, RATE, of_, done), why: "" } }
@@ -229,7 +229,7 @@ _did(t: *Task, treat: fn) -> Done {
     return d
 }
 
-// Starts on one that has yet to be done, if none is being. `heard` is |media: int| -> Sound,
+// Starts on one that has yet to be done, if none is being. `heard` is |c: Clip| -> Sound,
 // and `after` || { } once it has come.
 work(k: *Treater, p: *Project, kept: *Library, heard: fn, after: @keep fn) {
     if k.busy != "" { return }

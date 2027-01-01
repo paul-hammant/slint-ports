@@ -10,16 +10,20 @@ exports ( Library, open_library, probe, picture_at, sound_of, close_all )
 
 import contrib.avcodec
 import core.model
-import core.model (Media, MediaKind)
+import core.model (Media, MediaKind, Stream)
 import engine.picture
 import engine.picture (Picture)
+import soundkit.coded
 import soundkit.wav (Sound)
 import std.bytes
+import std.json
+import std.list
+import std.os
 import std.path
 import std.string
 
 struct Open { path: string  w: int  h: int  dec: ptr  at: int  held: Picture  still: bool  used: int }
-struct Heard { path: string  sound: Sound }
+struct Heard { path: string  index: int  sound: Sound }
 struct Library { open: Open[]  heard: Heard[]  clock: int }
 
 const MOST_OPEN: int = 12
@@ -39,8 +43,9 @@ _is_still(file: string) -> bool {
 // What a file is, as the bin keeps it; its id is the bin's to give.
 probe(lib: *Library, file: string) -> Media! {
     out = Media { id: 0, path: file, name: path.basename(file), kind: MediaKind.Video, length: 0, rate_num: 30, rate_den: 1, width: 0, height: 0, sound: false }
-    s = sound_of(lib, file)
+    s = sound_of(lib, file, -1)
     out.sound = s.frames > 0
+    if out.sound { out.streams = _streams(file) }
     dec, err = avcodec.open(file, 0, 0)
     if err != "" {
         if !out.sound { return out, "${out.name} is not a file FFmpeg can read" }
@@ -107,9 +112,40 @@ picture_at(lib: *Library, file: string, ms: int, w: int, h: int) -> Picture {
     return held
 }
 
-// The whole of a file's sound, kept once read; no frames when it has none.
-sound_of(lib: *Library, file: string) -> Sound {
-    for (i = 0; i < lib.heard.len; i++) { if lib.heard[i].path == file { return lib.heard[i].sound } }
+// The sounds that are in a file, by FFmpeg's ffprobe; none where that is not installed.
+_streams(file: string) -> Stream[] {
+    Stream[] out = []
+    if os.os_which("ffprobe") == null { return out }
+    argv = list.new()
+    defer list.free(argv)
+    for a in ["-v", "error", "-select_streams", "a", "-show_entries", "stream=index,channels,sample_rate,codec_name:stream_tags=language,title", "-of", "json", file] { list.add(argv, a) }
+    text, code, _err = os.run_capture("ffprobe", argv, null)
+    if code != 0 { return out }
+    all, bad = json.parse(text)
+    if bad != "" { return out }
+    defer json.free(all)
+    found, none_ = json.object_get(all, "streams")
+    if none_ != "" { return out }
+    for (i = 0; i < json.array_size(found); i++) {
+        s, _e1 = json.array_get(found, i)
+        tags, _e2 = json.object_get(s, "tags")
+        rate, _e = string.to_int(_word(s, "sample_rate"))
+        out.push(Stream { index: _count(s, "index"), channels: _count(s, "channels"), rate: rate, codec: _word(s, "codec_name"), language: _word(tags, "language"), title: _word(tags, "title") })
+    }
+    return out
+}
+_word(o: ptr, k: string) -> string { if o == null { return "" } v, bad = json.object_get(o, k)  if bad != "" || v == null { return "" } return json.get_string(v) or "" }
+_count(o: ptr, k: string) -> int { v, bad = json.object_get(o, k)  if bad != "" || v == null { return 0 } return json.get_int(v) }
+
+// The whole of one of a file's sounds, kept once read: the one that is at `index` in it, or its
+// best for -1. No frames when it has none.
+sound_of(lib: *Library, file: string, index: int) -> Sound {
+    for (i = 0; i < lib.heard.len; i++) { if lib.heard[i].path == file && lib.heard[i].index == index { return lib.heard[i].sound } }
+    if index >= 0 {
+        one, _why = coded.read_stream(file, index)
+        lib.heard.push(Heard { path: file, index: index, sound: one })
+        return one
+    }
     data, n, rate, channels, err = avcodec.audio_pcm(file)
     float[] none_ = []
     out = Sound { rate: 0, channels: 0, frames: 0, samples: none_ }
@@ -124,7 +160,7 @@ sound_of(lib: *Library, file: string) -> Sound {
         }
         out = Sound { rate: rate, channels: channels, frames: count / channels, samples: xs }
     }
-    lib.heard.push(Heard { path: file, sound: out })
+    lib.heard.push(Heard { path: file, index: -1, sound: out })
     return out
 }
 

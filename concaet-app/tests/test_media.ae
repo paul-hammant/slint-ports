@@ -11,6 +11,7 @@ import engine.media
 import engine.picture
 import engine.picture (Picture)
 import engine.sound
+import soundkit.coded
 import soundkit.wav
 import soundkit.wav (Sound)
 import std.fs
@@ -135,10 +136,31 @@ main() {
                 near((b >> 16) * 1.0, 200.0, 8.0, "the ninth")
                 c, _z = picture.pixel(media.picture_at(lib, file, 210, 64, 36), 32, 18)
                 near((c >> 16) * 1.0, 80.0, 6.0, "and back to the third")
-                s = media.sound_of(lib, file)
+                s = media.sound_of(lib, file, -1)
                 near(wav.peaks(s, 10000, 10000, 1)[0], 0.5, 0.06, "the tone")
                 _m2, bad = media.probe(lib, "${dir}/nothing.mp4")
                 spec.assert_err_contains(bad, "not a file", "one that is not there")
+                media.close_all(lib)
+                fs.delete(file)
+            }
+            spec.it("knows each of a film's sounds, and reads the one that is asked for") callback {
+                file = "${os.temp_dir()}/concaet-two-${os.now_monotonic_ns()}.mkv"
+                made = coded.ffmpeg(["-f", "lavfi", "-i", "color=c=navy:s=64x36:r=30:d=1", "-f", "lavfi", "-i", "aevalsrc='0.25*sin(2*PI*440*t)':s=48000:d=1", "-f", "lavfi", "-i", "aevalsrc='0.75*sin(2*PI*440*t)|0':s=44100:d=1",
+                    "-map", "0", "-map", "1", "-map", "2", "-metadata:s:a:1", "title=Commentary", "-metadata:s:a:1", "language=fra", "-c:a", "pcm_s16le", file])
+                spec.assert_str_eq(made, "", "made")
+                lib = media.open_library()
+                m, err = media.probe(lib, file)
+                spec.assert_ok(err, "read")
+                spec.assert_eq(m.streams.len, 2, "two")
+                a = m.streams[0]
+                b = m.streams[1]
+                spec.assert_true(a.index == 1 && a.channels == 1 && a.rate == 48000 && a.title == "", "the first")
+                spec.assert_true(b.index == 2 && b.channels == 2 && b.title == "Commentary" && b.language == "fra" && b.codec == "pcm_s16le", "the second")
+                near(wav.peaks(media.sound_of(lib, file, 1), 100, 1000, 1)[0], 0.25, 0.01, "one")
+                other = media.sound_of(lib, file, 2)
+                near(wav.peaks(other, 100, 1000, 1)[0], 0.75, 0.01, "and the other")
+                spec.assert_true(other.channels == 2 && other.rate == 44100, "as it is")
+                spec.assert_eq(media.sound_of(lib, file, 9).frames, 0, "no such")
                 media.close_all(lib)
                 fs.delete(file)
             }
