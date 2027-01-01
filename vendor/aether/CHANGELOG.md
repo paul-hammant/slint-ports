@@ -14,6 +14,18 @@ cut while your branch is open cannot fold your entry into the released section.
 
 ## [current]
 
+## [0.1059.0]
+
+### Fixed
+
+- **The ask relief panic test waits for the worker to drain the overflow (#4335).** It could report messages left behind while the worker was still dropping them. It now checks that the queue is empty and all 99 remaining messages were credited as dropped.
+
+## [0.1058.0]
+
+### Fixed
+
+- **`std.audio.fade_ms` preserves floating-point headroom after a fade (#4330).** A boosted source routed through a quieter group could distort as soon as its fade stopped moving. Held gains now preserve the same headroom as the ramp.
+
 ## [0.1057.0]
 
 ### Added
