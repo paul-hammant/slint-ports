@@ -1,0 +1,216 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// pauses.ae: where nobody speaks on a timeline, and nothing else is heard that would be missed.
+// How loud a sound is does not say that by itself, nor where there is speech: a fan is never
+// quiet, and applause is no speech. What is quiet is so beside the voice that there is: the same
+// settings cut a whisper and a shout.
+
+exports ( Talk, Span, Stretch, Plan, Known, LEVELS, SILENT, find, plan, saved, sounding, joined, closed )
+
+import core.model
+import core.model (Project, Timeline, Clip, Content)
+import std.math
+
+const LEVELS: int = 100              // to a second
+const SILENT: int = -100             // the least there is, in decibels
+
+// Seconds of a file.
+struct Span { from: float  to: float }
+// What a sound is like: how loud all along, in decibels under the most, and where somebody speaks.
+struct Talk { seconds: float  levels: int[]  speech: Span[] }
+
+const UNDER: int = 12                // as much less than the voice is quiet
+const HEARD: float = 0.2             // what is no speech is heard when it goes on as long
+const TOUCHES: float = 0.08          // or is as near to some
+const KEEP: float = 0.12             // left on either side of what is said, to breathe
+const LEAST: float = 0.08            // less is not worth a cut
+
+// How loud the voice is as a rule: the middle one of its levels. False when nobody speaks.
+_voice(t: Talk) -> (int, bool) {
+    many = make([]int, 1 - SILENT)
+    n = 0
+    for s in t.speech {
+        last = math.min_int(math.round(s.to * LEVELS) as int, t.levels.len)
+        for (i = math.round(math.max_float(s.from, 0.0) * LEVELS) as int; i < last; i++) { many[-t.levels[i]] = many[-t.levels[i]] + 1  n = n + 1 }
+    }
+    if n == 0 { return 0, false }
+    past = 0
+    for (v = SILENT; v <= 0; v++) { past = past + many[-v]  if past > n / 2 { return v, true } }
+    return 0, true
+}
+
+// Where something is heard that is louder than `over`, long enough or next to speech.
+_loud(t: Talk, over: int) -> Span[] {
+    Span[] out = []
+    began = -1
+    for (i = 0; i <= t.levels.len; i++) {
+        loud = false
+        if i < t.levels.len { loud = t.levels[i] > over }
+        if loud && began < 0 { began = i }
+        if loud || began < 0 { continue }
+        a = began * 1.0 / LEVELS
+        b = i * 1.0 / LEVELS
+        began = -1
+        keep = b - a >= HEARD - 0.000001
+        for s in t.speech { if s.to + TOUCHES >= a && s.from - TOUCHES <= b { keep = true } }
+        if keep { out.push(Span { from: a, to: b }) }
+    }
+    return out
+}
+
+// What to cut of a sound between two of its seconds: every pause of `shortest` or more, but for a
+// breath beside what is said. None when nobody speaks in all of it: a song has no pauses.
+find(t: Talk, shortest: float, keep: float, from: float, to: float) -> Span[] {
+    Span[] out = []
+    voice, any = _voice(t)
+    if !any { return out }
+    // Both are in order, and are to be together.
+    loud = _loud(t, voice - UNDER)
+    Span[] all = []
+    k = 0
+    for s in t.speech {
+        while k < loud.len { if loud[k].from > s.from { break }  all.push(loud[k])  k = k + 1 }
+        all.push(s)
+    }
+    while k < loud.len { all.push(loud[k])  k = k + 1 }
+    at = 0.0
+    spoken = false
+    for (i = 0; i <= all.len; i++) {
+        end = t.seconds
+        if i < all.len { end = all[i].from }
+        // All of it says whether it is a pause, and not what there is to see of it.
+        if end > at && end - at >= shortest - 0.000001 {
+            a = math.max_float(at, from)
+            b = math.min_float(math.min_float(end, to), t.seconds)
+            if spoken { a = math.max_float(a, at + keep) }
+            if i < all.len { b = math.min_float(b, end - keep) }
+            if b - a >= LEAST { out.push(Span { from: a, to: b }) }
+        }
+        if i < all.len { at = math.max_float(at, all[i].to) }
+        spoken = true
+    }
+    return out
+}
+// ── On a timeline ──────────────────────────────────────────────────────────
+
+struct Stretch { from: long  to: long }
+// What goes of a timeline, and the clips that it is cut out of.
+struct Plan { clips: int[]  gone: Stretch[] }
+// `ok` when it has been heard.
+struct Known { ok: bool  t: Talk }
+
+// Put in order, with those that touch made one and the empty left out.
+joined(all: Stretch[]) -> Stretch[] {
+    Stretch[] by = []
+    for s in all {
+        if s.from >= s.to { continue }
+        k = by.len
+        by.push(s)
+        while k > 0 {
+            if by[k - 1].from <= s.from { break }
+            by[k] = by[k - 1]
+            k = k - 1
+        }
+        by[k] = s
+    }
+    Stretch[] out = []
+    for s in by {
+        n = out.len
+        if n > 0 { if s.from <= out[n - 1].to { if s.to > out[n - 1].to { out[n - 1].to = s.to }  continue } }
+        out.push(s)
+    }
+    return out
+}
+// The one less the other, both in order and apart.
+_without(all: Stretch[], holes: Stretch[]) -> Stretch[] {
+    Stretch[] out = []
+    for s in all {
+        long at = s.from
+        for h in holes {
+            if h.to <= at { continue }
+            if h.from >= s.to { break }
+            if h.from > at { out.push(Stretch { from: at, to: h.from }) }
+            if h.to > at { at = h.to }
+        }
+        if at < s.to { out.push(Stretch { from: at, to: s.to }) }
+    }
+    return out
+}
+// Where a moment is once they are out.
+closed(gone: Stretch[], t: long) -> long {
+    long out = t
+    for g in gone { if g.from < t { if g.to < t { out = out - (g.to - g.from) } else { out = out - (t - g.from) } } }
+    return out
+}
+saved(pl: Plan) -> float { long all = 0  for g in pl.gone { all = all + g.to - g.from }  return model.seconds(all) }
+
+// Every clip of a file with sound, which is what anybody may speak in.
+sounding(p: *Project, tl: Timeline) -> Clip[] {
+    Clip[] out = []
+    for l in tl.lanes { for c in l.clips { if c.content == Content.Media && model.has_sound(p, c) { out.push(c) } } }
+    return out
+}
+
+// The moment that a clip has come to `source` of its file, whatever its speed does.
+_when(c: Clip, source: long) -> long {
+    long a = c.start
+    long b = model.clip_end(c)
+    back = model.source_at(c, b) < model.source_at(c, a)
+    while a < b {
+        long mid = a + (b - a) / 2
+        past = model.source_at(c, mid) >= source
+        if back { past = model.source_at(c, mid) <= source }
+        if past { b = mid } else { a = mid + 1 }
+    }
+    return a
+}
+
+// The pauses of a timeline, by what |c: Clip| -> Known says of each clip:
+//
+// - only what every clip that plays at once loses: the one's pause is the other's line;
+// - a clip that nobody speaks in has no say, as music under it all;
+// - what is wholly in a pause, a title over it or a sound put there, is there on purpose;
+// - and whole frames, no more than there are.
+plan(p: *Project, tl: Timeline, shortest: float, known: fn) -> Plan {
+    int[] clips = []
+    Stretch[] gone = []
+    Stretch[] kept = []
+    for c in sounding(p, tl) {
+        Known k = call(known, c)
+        if !k.ok { continue }
+        _v, any = _voice(k.t)
+        if !any { continue }
+        a = model.seconds(model.source_at(c, c.start))
+        b = model.seconds(model.source_at(c, model.clip_end(c)))
+        Stretch[] mine = []
+        for s in find(k.t, shortest, KEEP, math.min_float(a, b), math.max_float(a, b)) {
+            long x = _when(c, model.ticks(s.from))
+            long y = _when(c, model.ticks(s.to))
+            if x > y { long z = x  x = y  y = z }
+            mine.push(Stretch { from: x, to: y })
+        }
+        mine = joined(mine)
+        for s in _without([Stretch { from: c.start, to: model.clip_end(c) }][..], mine) { kept.push(s) }
+        for s in mine { gone.push(s) }
+        clips.push(c.id)
+    }
+    spans = _without(joined(gone), joined(kept))
+    Stretch[] there = []
+    for l in tl.lanes { for c in l.clips {
+        cut = false
+        for id in clips { if id == c.id { cut = true } }
+        if cut { continue }
+        for s in spans { if c.start >= s.from && model.clip_end(c) <= s.to { there.push(Stretch { from: c.start, to: model.clip_end(c) }) } }
+    } }
+    spans = _without(spans, joined(there))
+    Stretch[] out = []
+    long f = model.frame_len(tl)
+    for s in spans {
+        long x = (s.from + f - 1) / f * f
+        long y = s.to / f * f
+        if x < y { out.push(Stretch { from: x, to: y }) }
+    }
+    return Plan { clips: clips, gone: out }
+}

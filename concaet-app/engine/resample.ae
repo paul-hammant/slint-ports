@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+//
+// resample.ae: a sound at as many numbers to a second as whatever listens to it was taught on.
+
+exports ( slowed )
+
+import soundkit.wav (Sound)
+import std.math
+import std.worker
+
+// One side of both, `rate` numbers to a second: what is too high for so few is taken out.
+slowed(s: Sound, rate: int) -> float[] {
+    if s.frames < 1 || s.rate < 1 { float[] none_ = []  return none_ }
+    one = make([]float, s.frames)
+    for (i = 0; i < s.frames; i++) {
+        v = 0.0
+        for (c = 0; c < s.channels; c++) { v = v + s.samples[i * s.channels + c] }
+        one[i] = v / s.channels
+    }
+    if s.rate == rate { return one }
+    // So many frames here to so many there.
+    g = _common(s.rate, rate)
+    down = s.rate / g
+    up = rate / g
+    wide = down * 1.0 / up
+    if wide < 1.0 { wide = 1.0 }
+    reach = (16.0 * wide) as int + 1
+    taps = reach * 2
+    // For each place between two frames that there can be, a sinc under a Hann window.
+    by = make([]float, up * taps)
+    for (k = 0; k < up; k++) {
+        all = 0.0
+        for (i = 0; i < taps; i++) {
+            x = (i - reach + 1 - k * 1.0 / up) / wide * 0.94
+            far = (i - reach + 1 - k * 1.0 / up) / reach
+            v = 0.0
+            if far > -1.0 && far < 1.0 { v = 0.5 + 0.5 * math.cos(math.pi() * far)  if x != 0.0 { v = v * math.sin(math.pi() * x) / (math.pi() * x) } }
+            by[k * taps + i] = v
+            all = all + v
+        }
+        for (i = 0; i < taps; i++) { by[k * taps + i] = by[k * taps + i] / all }
+    }
+    long frames = s.frames
+    n = (frames * up / down) as int
+    out = make([]float, n)
+    _spread(n) callback |from: int, to: int| {
+        for (i = from; i < to; i++) {
+            long at = i
+            at = at * down
+            first = (at / up) as int - reach + 1
+            k = (at % up) as int * taps
+            v = 0.0
+            for (t = 0; t < taps; t++) { j = first + t  if j >= 0 && j < one.len { v = v + one[j] * by[k + t] } }
+            out[i] = v
+        }
+    }
+    return out
+}
+_common(a: int, b: int) -> int { if b == 0 { return a } return _common(b, a % b) }
+_spread(n: int, part: fn) {
+    parts = 16
+    if n < parts { parts = n }
+    worker.shares(parts, |k: int| {
+        long all = n
+        from = (all * k / parts) as int
+        to = (all * (k + 1) / parts) as int
+        call(part, from, to)
+    })
+}

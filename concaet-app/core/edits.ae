@@ -6,7 +6,7 @@
 // project, on the timeline showing, and gives back "" or why it cannot.
 
 exports (
-    place_nest, lay_pieces, mark_beats, gather, treatable, treated_by, treat,    hold_effect, hold_effect_new,
+    place_nest, cut_out, lay_pieces, mark_beats, gather, treatable, treated_by, treat,    hold_effect, hold_effect_new,
     add_media, remove_media, place_media, place_title, place_shape, place_layer, remove_clips, move_clips, trim_start, trim_end,
     split_clips, duplicate_clips, set_speed, set_speed_curve, detach_sound, ripple_close, add_lane, remove_lane, move_lane, add_timeline, remove_timeline,
     rename_timeline, add_effect, remove_effect, set_param, add_mask, remove_mask, move_mask, change_mask, reshape_mask, toggle_effect, change_clips, set_cut, STILL_LEN, holds
@@ -15,6 +15,8 @@ exports (
 import core.model
 import core.model (Project, Media, MediaKind, Content, ShapeKind, Clip, Lane, Timeline, Effect, Param, Mask, MaskShape, MaskMode, Track, BeatMarks)
 import core.beat (Piece)
+import core.pauses
+import core.pauses (Stretch)
 import core.animate
 import core.effects
 import core.retime
@@ -263,6 +265,62 @@ split_clips(p: *Project, ids: int[], at: long) -> string {
         }
     }
     if cut == 0 { return "the playhead is not over a clip" }
+    return ""
+}
+
+// Stretches of the timeline taken out of clips, and the lanes that they are on closed up over each.
+// As the original has its lanes, all go with the lowest. The first piece that is left of a clip is
+// the clip itself. What else is on those lanes moves with them, and is shorter by what it loses.
+cut_out(p: *Project, ids: int[], spans: Stretch[]) -> string {
+    t = model.current(p)
+    gone = pauses.joined(spans)
+    bool[] on = make([]bool, p.timelines[t].lanes.len)
+    for (l = 0; l < on.len; l++) { on[l] = false  for c in p.timelines[t].lanes[l].clips { if holds(ids, c.id) { on[l] = true } } }
+    if on.len > 0 { if on[0] { for (l = 0; l < on.len; l++) { on[l] = true } } }
+    for (l = 0; l < on.len; l++) { if on[l] && p.timelines[t].lanes[l].locked && p.timelines[t].lanes[l].clips.len > 0 { return "a lane that it would close up is locked" } }
+    for (l = 0; l < on.len; l++) {
+        if !on[l] { continue }
+        Clip[] was = []
+        for c in p.timelines[t].lanes[l].clips { was.push(c) }
+        Clip[] out = []
+        for c in was {
+            if !holds(ids, c.id) {
+                k = c
+                k.start = pauses.closed(gone, c.start)
+                k.len = pauses.closed(gone, model.clip_end(c)) - k.start
+                if k.len < model.MIN_LEN { continue }
+                if k.fade_in > k.len { k.fade_in = 0 }
+                if k.fade_out > k.len { k.fade_out = 0 }
+                if k.cut_len > k.len { k.cut_len = 0 }
+                out.push(k)
+                continue
+            }
+            long at = c.start
+            first = true
+            for (i = 0; i <= gone.len; i++) {
+                long end = model.clip_end(c)
+                long next = end
+                if i < gone.len { if gone[i].to <= at { continue }  if gone[i].from < end { end = gone[i].from  next = gone[i].to } }
+                if end - at >= model.MIN_LEN {
+                    k = model.copy_clip(c)
+                    if !first { k.id = model.mint(p)  _own_ids(p, k) }
+                    first = false
+                    k.start = pauses.closed(gone, at)
+                    k.offset = c.offset + at - c.start
+                    k.len = end - at
+                    if at > c.start { k.fade_in = 0  k.cut_len = 0 }
+                    if end < model.clip_end(c) { k.fade_out = 0 }
+                    if k.fade_in > k.len { k.fade_in = 0 }
+                    if k.fade_out > k.len { k.fade_out = 0 }
+                    if k.cut_len > k.len { k.cut_len = 0 }
+                    out.push(k)
+                }
+                at = next
+                if at >= model.clip_end(c) { break }
+            }
+        }
+        p.timelines[t].lanes[l].clips = out
+    }
     return ""
 }
 

@@ -26,7 +26,7 @@ commits that were ported. Neither author has a part in these ports or endorses t
 | Port | Screenshots | Uses | Tests | Original |
 |---|---|---|---|---|
 | [`daw-app/`](daw-app/README.md), a digital audio workstation | 9 | `scene-kit`; `std.audio`, `contrib.midi`, and an engine of its own | 808 | [Device DAW's window](https://github.com/devicedaw/device/blob/2988be7fbffcc00a51604752149894da3efd2ad3/crates/dstudio-app/ui/app.slint) and [engine](https://github.com/devicedaw/device/tree/2988be7fbffcc00a51604752149894da3efd2ad3/engine/src) |
-| [`concaet-app/`](concaet-app/README.md), Concaet, a video editor | 17 | `scene-kit`; `contrib.avcodec` over FFmpeg, and a compositor of its own | 401 | [Concat's window](https://github.com/jub0t/Concat/blob/06ae7e561e48d07a0c448d37b9db7037ec70e9dd/src/crates/concat/ui/app.slint) and [core](https://github.com/jub0t/Concat/tree/06ae7e561e48d07a0c448d37b9db7037ec70e9dd/src/crates/concat-core/src) |
+| [`concaet-app/`](concaet-app/README.md), Concaet, a video editor | 17 | `scene-kit`; `contrib.avcodec` over FFmpeg, and a compositor of its own | 415 | [Concat's window](https://github.com/jub0t/Concat/blob/06ae7e561e48d07a0c448d37b9db7037ec70e9dd/src/crates/concat/ui/app.slint) and [core](https://github.com/jub0t/Concat/tree/06ae7e561e48d07a0c448d37b9db7037ec70e9dd/src/crates/concat-core/src) |
 
 [![The studio, with its demo song](daw-app/screenshots/song.png)](daw-app/README.md)
 [![The editor, with its demo film](concaet-app/screenshots/editor.png)](concaet-app/README.md)
@@ -118,5 +118,6 @@ their authors, named at the head of each file and in each app's README. One file
 [`bungee.ae`](concaet-app/engine/bungee.ae), is not under the AGPL: it is ported from Bungee, and
 stays under Bungee's [MPL-2.0](concaet-app/engine/LICENSE-Bungee.txt) wherever it is. The weights
 of the network that hears beats, in [`beat-this`](concaet-app/assets/beat-this), are
-[MIT](concaet-app/assets/beat-this/LICENSE). Aether,
+[MIT](concaet-app/assets/beat-this/LICENSE), as are those of the one that tells speech, in
+[`silero`](concaet-app/assets/silero/LICENSE). Aether,
 aether-ui and ae2d are MIT, as [`vendor/`](vendor/README.md) says of each.

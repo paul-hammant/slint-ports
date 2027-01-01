@@ -1,0 +1,185 @@
+// Where somebody speaks: what whisper.cpp 1.8.3 itself says of tests/fixtures/talk.wav, which is
+// three sentences by a voice of FFmpeg's with a burst of noise before the last; and the pauses, by
+// the original's own cases.
+
+import core.edits
+import core.model
+import core.model (Project, Clip, Media, MediaKind, BeatMarks)
+import core.pauses
+import core.pauses (Talk, Span, Stretch, Plan, Known)
+import engine.resample
+import engine.speech
+import engine.speech (Detector)
+import soundkit.wav
+import soundkit.wav (Sound)
+import std.fs
+import std.math
+import std.spec
+import std.string
+
+const S: long = 705600000
+
+struct Own { d: *Detector  s: Sound }
+var own: Own[] = []
+all_() -> Own {
+    if own.len == 0 {
+        b, n, _e = fs.read_binary("assets/silero/ggml-silero-v6.2.0.bin")
+        d, why = speech.detector(string.bytes(b), n as int)
+        spec.assert_str_eq(why, "", "the network")
+        s, bad = wav.read("tests/fixtures/talk.wav")
+        spec.assert_str_eq(bad, "", "the talk")
+        own.push(Own { d: d, s: s })
+    }
+    return own[0]
+}
+close(a: float, b: float, by: float, what: string) { spec.assert_true(math.abs_float(a - b) <= by, "${what}: ${a} is about ${b}") }
+
+// Ten seconds at -60 decibels, with speech at -20 and whatever else at what it is.
+struct Loud { from: float  to: float  level: int }
+sound(said: float[], loud: Loud[]) -> Talk {
+    levels = make([]int, 1000)
+    for (i = 0; i < 1000; i++) { levels[i] = -60 }
+    Span[] spoken = []
+    for (k = 0; k < said.len; k += 2) {
+        for (i = math.round(said[k] * 100.0) as int; i < math.round(said[k + 1] * 100.0) as int; i++) { levels[i] = -20 }
+        spoken.push(Span { from: said[k], to: said[k + 1] })
+    }
+    for l in loud { for (i = math.round(l.from * 100.0) as int; i < math.round(l.to * 100.0) as int; i++) { levels[i] = l.level } }
+    return Talk { seconds: 10.0, levels: levels, speech: spoken }
+}
+none_() -> Loud[] { Loud[] out = []  return out }
+told(found: Span[]) -> string { s = ""  for f in found { s = "${s}${math.round(f.from * 100.0) as int}-${math.round(f.to * 100.0) as int} " }  return s }
+found(t: Talk, from: float, to: float) -> string { return told(pauses.find(t, 0.5, 0.1, from, to)) }
+
+// Of the file `first` one speaks to 2 seconds and from 6; of any other, to 4 and from 8.
+saying(first: int, c: Clip) -> Known {
+    if c.media == first { return Known { ok: true, t: sound([0.0, 2.0, 6.0, 10.0][..], none_()) } }
+    return Known { ok: true, t: sound([0.0, 4.0, 8.0, 10.0][..], none_()) }
+}
+first_(p: *Project) -> int { return p.media[0].id }
+film(p: *Project, name: string) -> int { return edits.add_media(p, Media { id: 0, path: name, name: name, kind: MediaKind.Video, length: S * 10, rate_num: 30, rate_den: 1, width: 64, height: 36, sound: true, beats: BeatMarks.Off }) }
+frames(pl: Plan) -> string { s = ""  for g in pl.gone { s = "${s}${g.from * 30 / S}-${g.to * 30 / S} " }  return s }
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "the detector") {
+        spec.it("is as sure of each moment as whisper.cpp is") callback {
+            o = all_()
+            x = resample.slowed(o.s, speech.RATE)
+            p = speech.sureness(o.d, x, 0, x.len)
+            spec.assert_eq(p.len, 297, "a thirtieth of a second each")
+            want = [0.00434, 0.99165, 0.99931, 0.96260, 0.02494, 0.00808, 0.99990, 0.99958, 0.99993, 0.99971, 0.01715, 0.00443, 0.07552, 0.98449, 0.01864]
+            for (i = 0; i < want.len; i++) { close(p[10 + i * 20], want[i], 0.005, "at ${10 + i * 20}") }
+        }
+        spec.it("finds the same stretches, and knows a noise for none") callback {
+            o = all_()
+            t = speech.heard(o.d, o.s)
+            spec.assert_str_eq(told(t.speech), "71-288 400-617 800-873 ", "three sentences")
+            close(t.seconds, 9.5, 0.001, "all of it")
+            spec.assert_true(t.levels.len == 950 && t.levels[700] > -20 && t.levels[350] < -50, "the noise is loud: ${t.levels[700]}, the rest is not: ${t.levels[350]}")
+        }
+        spec.it("hears a long sound in parts, and what is said on over the end of one as one") callback {
+            o = all_()
+            x = resample.slowed(o.s, speech.RATE)
+            // So that the second sentence lies over the end of two minutes.
+            n = 16000 * 126
+            y = make([]float, n)
+            first = 16000 * 120 - 16000 * 5
+            for (i = 0; i < x.len; i++) { if first + i < n { y[first + i] = x[i] } }
+            t = speech.heard(o.d, Sound { rate: 16000, channels: 1, frames: n, samples: y })
+            spec.assert_eq(t.speech.len, 3, "three: ${told(t.speech)}")
+            close(t.speech[1].from, 119.0, 0.06, "from before it")
+            close(t.speech[1].to, 121.2, 0.1, "to after")
+        }
+        spec.it("is made of no other file, and keeps what it found") callback {
+            b, n, _e = fs.read_binary("assets/silero/ggml-silero-v6.2.0.bin")
+            for cut in [0, 50, 5000, n as int - 1] { _d, why = speech.detector(string.bytes(b), cut)  spec.assert_true(why != "", "cut at ${cut}") }
+            o, m, _e2 = fs.read_binary("assets/beat-this/small0.onnx")
+            _d2, other = speech.detector(string.bytes(o), m as int)
+            spec.assert_str_eq(other, "it is another sort of file", "")
+            t = sound([1.0, 3.0][..], [Loud { from: 4.0, to: 5.0, level: -100 }][..])
+            text = speech.to_text(t)
+            back, ok = speech.of_text(text)
+            spec.assert_true(ok && back.levels.len == 1000 && back.levels[150] == -20 && back.levels[450] == -100 && back.levels[999] == -60, "its levels")
+            spec.assert_str_eq(told(back.speech), "100-300 ", "")
+            for cut in [0, 12, 30, string.length(text) - 1] { _t, good = speech.of_text(string.substring(text, 0, cut))  spec.assert_true(!good, "cut at ${cut}") }
+        }
+    }
+    spec.describe(fw, "a pause") {
+        spec.it("is cut to a breath beside what is said") callback {
+            spec.assert_str_eq(found(sound([1.0, 3.0, 3.4, 5.0, 7.0, 9.0][..], none_()), 0.0, 10.0), "0-90 510-690 910-1000 ", "")
+        }
+        spec.it("is as long as it is, however much of it there is to see") callback {
+            t = sound([1.0, 3.0, 7.0, 9.0][..], none_())
+            spec.assert_str_eq(found(t, 6.7, 8.0), "670-690 ", "")
+            spec.assert_str_eq(found(t, 1.5, 3.05), "", "")
+        }
+        spec.it("has no applause in it, and may have a click") callback {
+            spec.assert_str_eq(found(sound([1.0, 3.0, 8.0, 10.0][..], [Loud { from: 4.0, to: 6.0, level: -25 }][..]), 1.0, 10.0), "310-390 610-790 ", "")
+            spec.assert_str_eq(found(sound([1.0, 3.0, 8.0, 10.0][..], [Loud { from: 5.0, to: 5.05, level: -10 }][..]), 1.0, 10.0), "310-790 ", "")
+        }
+        spec.it("does not take a word's soft end, and does take a loud room") callback {
+            spec.assert_str_eq(found(sound([0.0, 3.0, 8.0, 10.0][..], [Loud { from: 3.0, to: 3.15, level: -30 }][..]), 0.0, 10.0), "325-790 ", "")
+            spec.assert_str_eq(found(sound([0.0, 3.0, 8.0, 10.0][..], [Loud { from: 3.0, to: 8.0, level: -35 }][..]), 0.0, 10.0), "310-790 ", "")
+        }
+        spec.it("is none where nobody speaks") callback {
+            spec.assert_str_eq(found(sound(make([]float, 0), [Loud { from: 2.0, to: 4.0, level: -10 }][..]), 0.0, 10.0), "", "a song")
+        }
+    }
+    spec.describe(fw, "the pauses of a timeline") {
+        spec.it("are whole frames, where the clip plays them, at any speed") callback {
+            p = model.new_project(64, 36, 30, 1)
+            a = edits.place_media(p, film(p, "a"), 0, 0)
+            spec.assert_str_eq(frames(pauses.plan(p, p.timelines[0], 0.6, |c: Clip| { return saying(first_(p), c) })), "64-176 ", "2.12 to 5.88 seconds, inwards")
+            edits.set_speed(p, a, 2.0)
+            pl = pauses.plan(p, p.timelines[0], 0.6, |c: Clip| { return saying(first_(p), c) })
+            spec.assert_str_eq(frames(pl), "32-88 ", "twice as quick")
+            close(pauses.saved(pl), 56.0 / 30.0, 0.0001, "so much shorter")
+            spec.assert_eq(pauses.plan(p, p.timelines[0], 5.0, |c: Clip| { return saying(first_(p), c) }).gone.len, 0, "none as long")
+        }
+        spec.it("are only what every one that speaks loses, and what has not been heard has no say") callback {
+            p = model.new_project(64, 36, 30, 1)
+            edits.place_media(p, film(p, "a"), 0, 0)
+            edits.place_media(p, film(p, "b"), 1, 0)
+            spec.assert_str_eq(frames(pauses.plan(p, p.timelines[0], 0.6, |c: Clip| { return saying(first_(p), c) })), "124-176 ", "where neither does")
+            spec.assert_str_eq(frames(pauses.plan(p, p.timelines[0], 0.6, |c: Clip| { k = saying(first_(p), c)  k.ok = c.media == first_(p)  return k })), "64-176 ", "")
+        }
+        spec.it("leave what was put in one where it is") callback {
+            p = model.new_project(64, 36, 30, 1)
+            edits.place_media(p, film(p, "a"), 0, 0)
+            title = edits.place_title(p, 1, S * 3, "Here")
+            edits.change_clips(p, [title][..], |c: Clip| { k = c  k.len = S  return k })
+            spec.assert_str_eq(frames(pauses.plan(p, p.timelines[0], 0.6, |c: Clip| { return saying(first_(p), c) })), "64-90 120-176 ", "on either side of it")
+        }
+        spec.it("are cut out, and every lane closed up over them") callback {
+            p = model.new_project(64, 36, 30, 1)
+            a = edits.place_media(p, film(p, "a"), 0, 0)
+            edits.change_clips(p, [a][..], |c: Clip| { k = c  k.fade_in = S / 2  k.fade_out = S / 2  return k })
+            late = edits.place_title(p, 1, S * 7, "Later")
+            spec.assert_str_eq(edits.cut_out(p, [a][..], [Stretch { from: S * 2, to: S * 6 }][..]), "", "")
+            l = p.timelines[0].lanes[0].clips
+            spec.assert_true(l.len == 2 && l[0].id == a && l[1].id != a, "two, the first itself")
+            spec.assert_true(l[1].start == S * 2 && l[1].offset == S * 6 && l[1].len == S * 4, "one after the other")
+            spec.assert_true(l[0].fade_in == S / 2 && l[0].fade_out == 0 && l[1].fade_in == 0 && l[1].fade_out == S / 2, "fades at its own ends")
+            i, j = model.find_clip(p, late)
+            spec.assert_true(p.timelines[0].lanes[i].clips[j].start == S * 3, "the title with it")
+            spec.assert_str_eq(model.check(p), "", "a sound project")
+        }
+        spec.it("shorten what lies over one and is not cut, and lanes above do not move the lowest") callback {
+            p = model.new_project(64, 36, 30, 1)
+            edits.place_media(p, film(p, "music"), 0, 0)
+            b = edits.place_media(p, film(p, "b"), 1, 0)
+            spec.assert_str_eq(edits.cut_out(p, [b][..], [Stretch { from: 0, to: S }, Stretch { from: S * 9, to: S * 10 }][..]), "", "")
+            spec.assert_true(p.timelines[0].lanes[0].clips[0].len == S * 10, "as it was")
+            k = p.timelines[0].lanes[1].clips
+            spec.assert_true(k.len == 1 && k[0].id == b && k[0].start == 0 && k[0].offset == S && k[0].len == S * 8, "its ends")
+            m = p.timelines[0].lanes[0].clips[0].id
+            edits.cut_out(p, [m][..], [Stretch { from: S, to: S * 3 }][..])
+            k = p.timelines[0].lanes[1].clips
+            spec.assert_true(k.len == 1 && k[0].len == S * 6, "shorter by as much")
+            p.timelines[0].lanes[1].locked = true
+            spec.assert_contains(edits.cut_out(p, [m][..], [Stretch { from: 0, to: S / 2 }][..]), "locked", "")
+        }
+    }
+    return spec.run_summary(fw)
+}

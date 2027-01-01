@@ -200,7 +200,10 @@ Copyright 2026 Jareer Abdullah and Concat contributors. AGPL-3.0-or-later, see
 [`engine/bungee.ae`](engine/bungee.ae) stays under the [MPL-2.0](engine/LICENSE-Bungee.txt):
 being among files under the AGPL does not make it one of them. The weights of the network that
 hears beats, [`assets/beat-this`](assets/beat-this), are © the Institute of Computational
-Perception, JKU Linz, and [MIT](assets/beat-this/LICENSE).
+Perception, JKU Linz, and [MIT](assets/beat-this/LICENSE). Those of the one that tells speech,
+[`assets/silero`](assets/silero), are © the Silero Team and [MIT](assets/silero/LICENSE); how it is
+run follows [whisper.cpp](https://github.com/ggml-org/whisper.cpp), © The ggml authors and
+[MIT](assets/silero/LICENSE-whisper.cpp) as well.
 
 This is not Concat, and its author does not endorse it. Concat's name and logo are not licensed
 with its source: this port has a name of its own, Concaet, and no logo. It still opens and

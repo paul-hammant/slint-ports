@@ -7,7 +7,7 @@
 // numbers to each fiftieth of a second, and it says how sure it is of a beat and of a bar's
 // first at each.
 
-exports ( Hearing, BANDS, hearing, listen )
+exports ( Hearing, BANDS, hearing, listen, dense )
 
 import engine.net
 @target("avx2") import engine.net as net8
@@ -113,7 +113,7 @@ hearing(b: byte[], n: int) -> (*Hearing, string) {
 
 // ── Which processor ────────────────────────────────────────────────────────
 
-_dense(x: ptr, w: ptr, plus: ptr, m: int, n: int, to: ptr) { if lanes.cpu_has_avx2() { net8.dense(x, w, plus, m, n, to) } else { net.dense(x, w, plus, m, n, to) } }
+dense(x: ptr, w: ptr, plus: ptr, m: int, n: int, to: ptr) { if lanes.cpu_has_avx2() { net8.dense(x, w, plus, m, n, to) } else { net.dense(x, w, plus, m, n, to) } }
 _evened(x: ptr, by: ptr, n: int, to: ptr) { if lanes.cpu_has_avx2() { net8.evened(x, by, n, to) } else { net.evened(x, by, n, to) } }
 _bend(x: ptr, n: int, half: ptr) {
     if lanes.cpu_has_avx2() { net8.bent(x, n, half)  wide8.exps(half, n)  net8.unbent(x, n, half)  return }
@@ -186,8 +186,8 @@ _layer(h: *Hearing, l: Layer, x: f32[], many: int, n: int) {
         f32[] gate = make([]f32, heads)
         for (i = from; i < to; i++) {
             _evened(x[i * d..] as ptr, v[look.even..] as ptr, d, even as ptr)
-            _dense(even as ptr, v[look.ask..] as ptr, null, d, d * 3, three as ptr)
-            _dense(even as ptr, v[look.gate..] as ptr, v[look.gate_plus..] as ptr, d, heads, gate as ptr)
+            dense(even as ptr, v[look.ask..] as ptr, null, d, d * 3, three as ptr)
+            dense(even as ptr, v[look.gate..] as ptr, v[look.gate_plus..] as ptr, d, heads, gate as ptr)
             one = i / n
             where = i - one * n
             for (k = 0; k < heads; k++) {
@@ -215,12 +215,12 @@ _layer(h: *Hearing, l: Layer, x: f32[], many: int, n: int) {
             for (k = 0; k < heads; k++) {
                 _taken(asked[i * d + k * HEAD..] as ptr, keys[(one * d + k * HEAD) * full..] as ptr, values[one * n * d + k * HEAD..] as ptr, n, full, d, by, gates[i * heads + k] as float, parts as ptr, got[k * HEAD..] as ptr)
             }
-            _dense(got as ptr, v[look.out..] as ptr, null, d, d, out as ptr)
+            dense(got as ptr, v[look.out..] as ptr, null, d, d, out as ptr)
             for (k = 0; k < d; k++) { x[i * d + k] = x[i * d + k] + out[k] }
             _evened(x[i * d..] as ptr, v[think.even..] as ptr, d, got as ptr)
-            _dense(got as ptr, v[think.up..] as ptr, v[think.up_plus..] as ptr, d, d * 4, up as ptr)
+            dense(got as ptr, v[think.up..] as ptr, v[think.up_plus..] as ptr, d, d * 4, up as ptr)
             _bend(up as ptr, d * 4, half as ptr)
-            _dense(up as ptr, v[think.down..] as ptr, v[think.down_plus..] as ptr, d * 4, d, out as ptr)
+            dense(up as ptr, v[think.down..] as ptr, v[think.down_plus..] as ptr, d * 4, d, out as ptr)
             for (k = 0; k < d; k++) { x[i * d + k] = x[i * d + k] + out[k] }
         }
     }
@@ -250,7 +250,7 @@ _folded(h: *Hearing, f: Fold, x: f32[], rows: int, n: int) -> f32[] {
                 if b >= 0 && b < n { near[o] = x[((r * f.rows + a) * n + b) * f.from + c] }
                 o = o + 1
             } } }
-            _dense(near as ptr, f.w as ptr, v[f.plus..] as ptr, near.len, f.to, out[i * f.to..] as ptr)
+            dense(near as ptr, f.w as ptr, v[f.plus..] as ptr, near.len, f.to, out[i * f.to..] as ptr)
             _bend(out[i * f.to..] as ptr, f.to, half as ptr)
         }
     }
@@ -280,7 +280,7 @@ listen(h: *Hearing, heard: f32[], n: int, beat: f32[], bar: f32[]) {
         f32[] all = make([]f32, 1024)
         for (i = from; i < to; i++) {
             for (c = 0; c < 256; c++) { for (r = 0; r < 4; r++) { all[c * 4 + r] = x[(r * n + i) * 256 + c] } }
-            _dense(all as ptr, v[h.line..] as ptr, v[h.line_plus..] as ptr, 1024, BANDS, y[i * BANDS..] as ptr)
+            dense(all as ptr, v[h.line..] as ptr, v[h.line_plus..] as ptr, 1024, BANDS, y[i * BANDS..] as ptr)
         }
     }
     for l in h.deep { _layer(h, l, y, 1, n) }
@@ -288,7 +288,7 @@ listen(h: *Hearing, heard: f32[], n: int, beat: f32[], bar: f32[]) {
     f32[] said = make([]f32, 2)
     for (i = 0; i < n; i++) {
         _evened(y[i * BANDS..] as ptr, v[h.last..] as ptr, BANDS, even as ptr)
-        _dense(even as ptr, v[h.say..] as ptr, v[h.say_plus..] as ptr, BANDS, 2, said as ptr)
+        dense(even as ptr, v[h.say..] as ptr, v[h.say_plus..] as ptr, BANDS, 2, said as ptr)
         beat[i] = said[0] + said[1]
         bar[i] = said[1]
     }

@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
 //
-// weights.ae: the numbers that a neural network has learnt, out of an ONNX file: each list of
-// them by its name, or those that lost theirs when the file was made by where they come. What
-// the file says is to be done with them is not read: engine/hearing.ae has that.
+// weights.ae: the numbers that a neural network has learnt, out of an ONNX file or one of
+// whisper.cpp's: each list of them by its name, or those that lost theirs when the file was made
+// by where they come. What is to be done with them is not read: engine/hearing.ae and
+// engine/speech.ae have that.
 
-exports ( Weights, Found, read, named, nameless )
+exports ( Weights, Found, read, read_ggml, named, nameless )
 
 import std.bytes
+import std.math
 import std.string
 
 // `at` in `v` and as many as `n`: 0 of them for one that is not there.
@@ -81,6 +83,54 @@ read(b: byte[], n: int) -> (*Weights, string) {
     if w.all.len == 0 { heap.free(w)  return null, "it has no weights" }
     return w, ""
 }
+// One of whisper.cpp's: `mark`, which says what it is, so many whole numbers after that, and then
+// each list: how many ways it goes, how long its name is, whether its numbers are of 32 bits or
+// 16, how many there are each way, its name and the numbers.
+read_ggml(b: byte[], n: int, mark: string, wholes: int) -> (*Weights, string) {
+    size = string.length(mark)
+    if n < 8 + size + wholes * 4 { return null, "the file is cut short" }
+    if _whole(b, 0) != 0x67676d6c || _whole(b, 4) != size { return null, "it is another sort of file" }
+    if bytes.string_from_ptr(b[8..] as ptr, size) != mark { return null, "it is another network" }
+    w = heap.new(Weights)
+    f32[] v = make([]f32, n / 2 + 1)
+    used = 0
+    at = 8 + size + wholes * 4
+    while at < n {
+        if at + 12 > n { heap.free(w)  return null, "the file is cut short" }
+        ways = _whole(b, at)
+        long_ = _whole(b, at + 4)
+        half = _whole(b, at + 8) == 1
+        at = at + 12
+        if ways < 0 || ways > 4 || long_ < 0 || long_ > 256 || at + ways * 4 + long_ > n { heap.free(w)  return null, "the file is cut short" }
+        long many = 1
+        for (i = 0; i < ways; i++) { many = many * _whole(b, at + i * 4) }
+        at = at + ways * 4
+        name = ""
+        if long_ > 0 { name = bytes.string_from_ptr(b[at..] as ptr, long_) }
+        at = at + long_
+        long takes = many * 4
+        if half { takes = many * 2 }
+        if many < 1 || takes > n - at { heap.free(w)  return null, "the file is cut short" }
+        count = many as int
+        if half { for (i = 0; i < count; i++) { v[used + i] = _of_half((b[at + i * 2] as int) | ((b[at + i * 2 + 1] as int) << 8)) as f32 } } else { memcpy(v[used..] as ptr, b[at..] as ptr, takes) }
+        w.all.push(Found { name: name, at: used, n: count })
+        used = used + count
+        at = at + (takes as int)
+    }
+    w.v = v
+    return w, ""
+}
+_whole(b: byte[], i: int) -> int { return (b[i] as int) | ((b[i + 1] as int) << 8) | ((b[i + 2] as int) << 16) | ((b[i + 3] as int) << 24) }
+// A number of 16 bits: a sign, five for its power of two and ten for the rest.
+_of_half(h: int) -> float {
+    power = (h >> 10) & 31
+    rest = (h & 1023) / 1024.0
+    v = rest * math.pow(2.0, -14.0)
+    if power > 0 { v = (1.0 + rest) * math.pow(2.0, power - 15.0) }
+    if (h & 0x8000) != 0 { return -v }
+    return v
+}
+
 named(w: *Weights, name: string) -> Found {
     for f in w.all { if f.name == name { return f } }
     return Found { name: name, at: 0, n: 0 }

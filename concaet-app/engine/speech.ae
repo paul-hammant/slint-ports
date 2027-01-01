@@ -1,0 +1,283 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// speech.ae: where in a sound somebody speaks, and how loud it is all along. What tells speech
+// from everything else is Silero's small neural network, whose weights are in assets/silero. The
+// original has whisper.cpp run it: here it is written out, as that has it.
+
+exports ( Detector, RATE, detector, sureness, stretches, heard, to_text, of_text )
+
+import core.pauses (Talk, Span, LEVELS, SILENT)
+import engine.hearing (dense)
+import engine.resample
+import engine.weights
+import engine.weights (Weights)
+import soundkit.wav (Sound)
+import std.math
+import std.strbuilder
+import std.string
+import std.worker
+
+const RATE: int = 16000
+const WINDOW: int = 512              // heard at once, a thirtieth of a second
+const EDGE: int = 64                 // and as much again on either side, turned about
+const TAPS: int = 256
+const PITCHES: int = 129
+const DEEP: int = 128
+
+// So many numbers at each of three moments to so many at one.
+struct Fold { from: int  to: int  step: int  w: f32[]  plus: f32[] }
+struct Detector {
+    pitches: f32[]
+    folds: Fold[]
+    now: f32[]               // what it makes of this moment
+    before: f32[]            // and of what it made of the last
+    plus: f32[]
+    say: f32[]
+    say_plus: float
+}
+
+// By what goes in, as `dense` wants them, from by what comes out.
+_turned(v: f32[], at: int, from: int, to: int) -> f32[] {
+    f32[] out = make([]f32, from * to)
+    for (o = 0; o < to; o++) { for (i = 0; i < from; i++) { out[i * to + o] = v[at + o * from + i] } }
+    return out
+}
+_some(v: f32[], at: int, n: int) -> f32[] { f32[] out = make([]f32, n)  for (i = 0; i < n; i++) { out[i] = v[at + i] }  return out }
+
+// "" or why not.
+detector(b: byte[], n: int) -> (*Detector, string) {
+    w, why = weights.read_ggml(b, n, "silero-16k", 22)
+    if why != "" { return null, why }
+    d = heap.new(Detector)
+    v = w.v
+    sizes = [PITCHES, 128, 64, 64, 128]
+    steps = [1, 2, 2, 1]
+    for (k = 0; k < 4; k++) {
+        name = "_model.encoder.${k}.reparam_conv."
+        from = sizes[k]
+        to = sizes[k + 1]
+        a = weights.named(w, "${name}weight")
+        c = weights.named(w, "${name}bias")
+        if a.n != from * to * 3 || c.n != to { return null, "it is another network" }
+        f32[] turned = make([]f32, a.n)
+        for (o = 0; o < to; o++) { for (i = 0; i < from; i++) { for (t = 0; t < 3; t++) { turned[(t * from + i) * to + o] = v[a.at + (o * from + i) * 3 + t] } } }
+        d.folds.push(Fold { from: from, to: to, step: steps[k], w: turned, plus: _some(v, c.at, to) })
+    }
+    wave = weights.named(w, "_model.stft.forward_basis_buffer")
+    now_ = weights.named(w, "_model.decoder.rnn.weight_ih")
+    then = weights.named(w, "_model.decoder.rnn.weight_hh")
+    a = weights.named(w, "_model.decoder.rnn.bias_ih")
+    c = weights.named(w, "_model.decoder.rnn.bias_hh")
+    say = weights.named(w, "_model.decoder.decoder.2.weight")
+    plus = weights.named(w, "_model.decoder.decoder.2.bias")
+    if wave.n != TAPS * PITCHES * 2 || now_.n != DEEP * DEEP * 4 || then.n != now_.n || a.n != DEEP * 4 || c.n != a.n || say.n != DEEP || plus.n != 1 { return null, "it is another network" }
+    d.pitches = _turned(v, wave.at, TAPS, PITCHES * 2)
+    d.now = _turned(v, now_.at, DEEP, DEEP * 4)
+    d.before = _turned(v, then.at, DEEP, DEEP * 4)
+    f32[] both = make([]f32, DEEP * 4)
+    for (i = 0; i < DEEP * 4; i++) { both[i] = v[a.at + i] + v[c.at + i] }
+    d.plus = both
+    d.say = _some(v, say.at, DEEP)
+    d.say_plus = v[plus.at] as float
+    heap.free(w)
+    return d, ""
+}
+
+_squeezed(x: float) -> float { return 1.0 / (1.0 + math.exp(-x)) }
+// The same from -1 to 1.
+_bent(x: float) -> float { return 2.0 * _squeezed(2.0 * x) - 1.0 }
+
+// How sure it is of speech at each WINDOW of them from `from` to `to`, from 0 to 1. It goes by what
+// it has heard since `from`, and what is past `to` is silence.
+sureness(d: *Detector, x: float[], from: int, to: int) -> float[] {
+    n = (to - from + WINDOW - 1) / WINDOW
+    out = make([]float, n)
+    f32[] padded = make([]f32, WINDOW + EDGE * 2)
+    f32[] both = make([]f32, PITCHES * 2)
+    f32[] said = make([]f32, DEEP * 4)
+    f32[] more = make([]f32, DEEP * 4)
+    f32[] mind = make([]f32, DEEP)
+    f32[] hidden = make([]f32, DEEP)
+    for (k = 0; k < n; k++) {
+        for (i = 0; i < WINDOW; i++) { at = from + k * WINDOW + i  padded[EDGE + i] = 0.0  if at < to { padded[EDGE + i] = x[at] as f32 } }
+        for (i = 0; i < EDGE; i++) { padded[EDGE - 1 - i] = padded[EDGE + 1 + i]  padded[EDGE + WINDOW + i] = padded[EDGE + WINDOW - 2 - i] }
+        many = (WINDOW + EDGE * 2 - TAPS) / 128 + 1
+        f32[] here = make([]f32, many * PITCHES)
+        for (t = 0; t < many; t++) {
+            dense(padded[t * 128..] as ptr, d.pitches as ptr, null, TAPS, PITCHES * 2, both as ptr)
+            for (i = 0; i < PITCHES; i++) { a = both[i] as float  b = both[PITCHES + i] as float  here[t * PITCHES + i] = math.sqrt(a * a + b * b) as f32 }
+        }
+        for f in d.folds {
+            fewer = (many - 1) / f.step + 1
+            f32[] next = make([]f32, fewer * f.to)
+            f32[] near = make([]f32, f.from * 3)
+            for (t = 0; t < fewer; t++) {
+                for (b = 0; b < 3; b++) {
+                    at = t * f.step + b - 1
+                    for (i = 0; i < f.from; i++) { near[b * f.from + i] = 0.0  if at >= 0 && at < many { near[b * f.from + i] = here[at * f.from + i] } }
+                }
+                dense(near as ptr, f.w as ptr, f.plus as ptr, f.from * 3, f.to, next[t * f.to..] as ptr)
+            }
+            for (i = 0; i < next.len; i++) { if next[i] < 0.0 { next[i] = 0.0 } }
+            here = next
+            many = fewer
+        }
+        // What it keeps in mind: how much of this to take in, of that to keep, and to say.
+        dense(here as ptr, d.now as ptr, d.plus as ptr, DEEP, DEEP * 4, said as ptr)
+        dense(hidden as ptr, d.before as ptr, null, DEEP, DEEP * 4, more as ptr)
+        v = d.say_plus
+        for (i = 0; i < DEEP; i++) {
+            take = _squeezed((said[i] + more[i]) as float)
+            keep = _squeezed((said[DEEP + i] + more[DEEP + i]) as float)
+            new_ = _bent((said[DEEP * 2 + i] + more[DEEP * 2 + i]) as float)
+            tell = _squeezed((said[DEEP * 3 + i] + more[DEEP * 3 + i]) as float)
+            m = keep * (mind[i] as float) + take * new_
+            mind[i] = m as f32
+            h = tell * _bent(m)
+            hidden[i] = h as f32
+            if h > 0.0 { v = v + h * (d.say[i] as float) }
+        }
+        out[k] = _squeezed(v)
+    }
+    return out
+}
+
+const SURE: float = 0.5
+const UNSURE: float = 0.35           // as little as this is no speech, once it has begun
+const SPOKEN: int = 4000             // the least that is any, a quarter of a second
+const SILENCE: int = 1600            // and the least that ends it
+const BESIDE: int = 480              // kept on either side
+const NEAR: int = 3200               // no further apart than this are one
+
+struct Run { from: int  to: int }
+
+// The seconds from the first of `p` at which somebody speaks, as whisper.cpp makes them of it.
+stretches(p: float[]) -> Span[] {
+    Run[] runs = []
+    end = p.len * WINDOW
+    began = -1
+    quiet = -1
+    for (i = 0; i < p.len; i++) {
+        at = i * WINDOW
+        if p[i] >= SURE { quiet = -1  if began < 0 { began = at }  continue }
+        if p[i] >= UNSURE || began < 0 { continue }
+        if quiet < 0 { quiet = at }
+        if at - quiet < SILENCE { continue }
+        if quiet - began > SPOKEN { runs.push(Run { from: began, to: quiet }) }
+        began = -1
+        quiet = -1
+    }
+    if began >= 0 && end - began > SPOKEN { runs.push(Run { from: began, to: end }) }
+    Run[] all = []
+    for r in runs {
+        if all.len > 0 { if r.from - all[all.len - 1].to < NEAR { all[all.len - 1].to = r.to  continue } }
+        all.push(r)
+    }
+    for (i = 0; i < all.len; i++) {
+        if i == 0 { all[0].from = math.max_int(all[0].from - BESIDE, 0) }
+        if i == all.len - 1 { all[i].to = math.min_int(all[i].to + BESIDE, end)  continue }
+        gap = all[i + 1].from - all[i].to
+        side = math.min_int(gap / 2, BESIDE)
+        all[i].to = all[i].to + side
+        all[i + 1].from = all[i + 1].from - side
+    }
+    Span[] out = []
+    for r in all { out.push(Span { from: _hundredth(r.from), to: _hundredth(r.to) }) }
+    return out
+}
+_hundredth(samples: int) -> float { return math.floor(samples * 100.0 / RATE + 0.5) / 100.0 }
+
+const READ: int = 1920000            // two minutes: each is listened to afresh, and by itself
+const SEAM: float = 0.35             // what is said on over the end of one is one
+
+// All that a sound has of both.
+heard(d: *Detector, s: Sound) -> Talk {
+    x = resample.slowed(s, RATE)
+    Span[] none_ = []
+    step = RATE / LEVELS
+    levels = make([]int, (x.len + step - 1) / step)
+    for (i = 0; i < levels.len; i++) {
+        power = 0.0
+        last = math.min_int((i + 1) * step, x.len)
+        for (k = i * step; k < last; k++) { power = power + x[k] * x[k] }
+        levels[i] = _level(power / (last - i * step))
+    }
+    parts = (x.len + READ - 1) / READ
+    float[][] sure = []
+    for (k = 0; k < parts; k++) { sure.push(make([]float, 0)) }
+    worker.shares(parts, |k: int| { sure[k] = sureness(d, x, k * READ, math.min_int((k + 1) * READ, x.len)) })
+    Span[] speech = []
+    for (k = 0; k < parts; k++) {
+        began = k * READ * 1.0 / RATE
+        for q in stretches(sure[k]) {
+            n = speech.len
+            if n > 0 { if q.from + began - speech[n - 1].to <= SEAM && speech[n - 1].to <= began { speech[n - 1].to = q.to + began  continue } }
+            speech.push(Span { from: q.from + began, to: q.to + began })
+        }
+    }
+    return Talk { seconds: x.len * 1.0 / RATE, levels: levels, speech: speech }
+}
+_level(power: float) -> int {
+    if power <= 0.0000000001 { return SILENT }
+    return math.max_int(SILENT, math.min_int(0, math.round(10.0 * math.log(power) / math.log(10.0)) as int))
+}
+
+// ── Kept ───────────────────────────────────────────────────────────────────
+
+const FIRST: string = "concaet-speech 1"
+const LETTERS: string = "0123456789abcdef"
+
+// How long it is, a line to each stretch, and then the levels, two letters to each.
+to_text(t: Talk) -> string {
+    sb = strbuilder.new(64 + t.speech.len * 24 + t.levels.len * 2)
+    strbuilder.append(sb, "${FIRST}\n")
+    strbuilder.append_format(sb, "%.6f", t.seconds)
+    strbuilder.append(sb, " ${t.speech.len} ${t.levels.len}\n")
+    for s in t.speech { strbuilder.append_format(sb, "%.4f ", s.from)  strbuilder.append_format(sb, "%.4f\n", s.to) }
+    for v in t.levels { strbuilder.append(sb, string.substring(LETTERS, -v / 16, -v / 16 + 1))  strbuilder.append(sb, string.substring(LETTERS, -v % 16, -v % 16 + 1)) }
+    strbuilder.append(sb, "\n")
+    return strbuilder.finish(sb)
+}
+// False for what that did not write, or not all of it.
+of_text(text: string) -> (Talk, bool) {
+    int[] no_levels = []
+    Span[] none_ = []
+    out = Talk { seconds: 0.0, levels: no_levels, speech: none_ }
+    b = string.bytes(text)
+    n = string.length(text)
+    line = 0
+    at = 0
+    many = 0
+    long_ = 0
+    while line < 2 + many {
+        end = at
+        while end < n { if b[end] as int == 10 { break }  end = end + 1 }
+        if end == n { return out, false }
+        s = string.substring(text, at, end)
+        at = end + 1
+        line = line + 1
+        if line == 1 { if s != FIRST { return out, false }  continue }
+        cut = string.index_of(s, " ")
+        if cut < 0 { return out, false }
+        x, e1 = string.to_float(string.substring(s, 0, cut))
+        rest = string.substring(s, cut + 1, string.length(s))
+        if e1 != "" { return out, false }
+        if line > 2 { y, e2 = string.to_float(rest)  if e2 != "" { return out, false }  out.speech.push(Span { from: x, to: y })  continue }
+        out.seconds = x
+        cut = string.index_of(rest, " ")
+        if cut < 0 { return out, false }
+        a, e3 = string.to_int(string.substring(rest, 0, cut))
+        c, e4 = string.to_int(string.substring(rest, cut + 1, string.length(rest)))
+        if e3 != "" || e4 != "" || a < 0 || c < 0 { return out, false }
+        many = a
+        long_ = c
+    }
+    if n - at != long_ * 2 + 1 { return out, false }
+    levels = make([]int, long_)
+    for (i = 0; i < long_; i++) { levels[i] = -(_digit(b[at + i * 2] as int) * 16 + _digit(b[at + i * 2 + 1] as int)) }
+    out.levels = levels
+    return out, true
+}
+_digit(c: int) -> int { if c >= 97 { return c - 87 } return c - 48 }
