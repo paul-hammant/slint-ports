@@ -2,15 +2,16 @@
 
 | Directory | From | Commit | Licence |
 |---|---|---|---|
-| `aether/` | https://github.com/aether-lang-dev/aether | `6ef60c9a1b105dfd8f64598570561334af691014` (0.1057.0) | MIT, `aether/LICENSE` |
-| `aether-ui/` | https://github.com/aether-lang-dev/aether-ui | `89cc3e3d17842110b7c4d77a350eb87003e5f57e` | MIT, stated in `aether-ui/README.md` |
-| `ae2d/`, which aether-ui draws with | https://github.com/aether-lang-dev/ae2d | `cb746a26ed2c56e044cb80afdf6602c933702b2f`, the one aether-ui names | MIT, `ae2d/LICENSE` |
+| `aether/` | https://github.com/aether-lang-dev/aether | `b686533dfbf2314432b8801cd7535dce573822bd` (0.1059.0) | MIT, `aether/LICENSE` |
+| `aether-ui/` | https://github.com/aether-lang-dev/aether-ui | `4dc814490c35a182811b2467bc0aef5117eb52fa` | MIT, stated in `aether-ui/README.md` |
+| `ae2d/`, which aether-ui draws with | https://github.com/aether-lang-dev/ae2d | `e0843cdb65f17c30b68e659d9a3aa57c25840157`, the one aether-ui names | MIT, `ae2d/LICENSE` |
 
 The first commit of each, and of each later version, is upstream's files, unchanged. What was left out is
 whole directories a build does not read: Aether's `tests`, `docs` (but for
 `closures-and-builder-dsl.md`), `examples`, `benchmarks`, `editor` and `contrib`
-(but for `avcodec` and `midi`); aether-ui's `apps`, `examples`, `docs/design`, `vg/test`
-and `tests` (but for `tests/lib`), and what it has of its own at its top; ae2d's `tests`.
+(but for `avcodec` and `midi`); aether-ui's `apps`, `asks`, `benchmarks`, `examples`, `docs/design`, `vg/test`
+and `tests` (but for `tests/lib`), and what it has of its own at its top; ae2d's `tests`, `vg/test`
+and `web`.
 
 A change made here is a commit of its own after that one, so `git log -p -- vendor/aether`
 back to the last "unchanged" shows what differs from upstream and can be sent back.
@@ -26,9 +27,7 @@ compiler.
 
 What was changed in aether-ui here before, it has taken in, and nothing is changed now.
 
-When aether-ui is next moved, it is to `fec168bc` or later, with the ae2d that it names. AeVG's
-drawing layer is in ae2d from there on, so `vg/` of ae2d is to be copied as well as `ae2d/`, its
-`host.c` too, and aether-ui's own `vg/` has only what needs a window. Names and calls are the same.
-The pictures are to be looked at again then.
+AeVG, `vg`, is in both: its drawing layer is ae2d's, and what of it needs a window aether-ui's. The
+two folders are one package, so a build is given both, as the scripts here do.
 
 ae3d is not vendored: neither app draws in 3D.

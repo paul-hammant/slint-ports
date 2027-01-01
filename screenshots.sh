@@ -14,7 +14,7 @@ shots() {  # shots part port
           ae build tests/shots.ae --quick "${LIBS[@]}" -o "$OUT/$1-shots") >"$OUT/$1.build.log" 2>&1; then
         echo "FAIL $1 does not build"; grep -A4 '^error' "$OUT/$1.build.log" | head -20; return 1
     fi
-    export GDK_SCALE=2
+    export GDK_SCALE=2 LONGEST=300
     in_window "$1" "$2" "$OUT/$1-files" 3200x2000x24 "$OUT/$1" "$OUT/$1-shots" || { echo "FAIL $1"; return 1; }
     mkdir -p "$ROOT/$1/screenshots"
     local png
