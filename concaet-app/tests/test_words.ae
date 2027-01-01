@@ -1,0 +1,57 @@
+// The window's words in other languages, by the original's own files.
+import std.fs
+import std.spec
+import std.string
+import ui.words
+import ui.words (Words)
+
+file(code: string) -> string { t, _e = fs.read("assets/locales/${code}.json")  return t }
+in_(code: string) -> *Words { return words.read(code, file("en"), file(code), "") }
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "what the window says") {
+        spec.it("is the original's in each of its languages") callback {
+            de = in_("de")
+            spec.assert_str_eq(words.say(de, "Find pauses"), "Pausen suchen", "")
+            spec.assert_str_eq(words.say(de, "No such words as these"), "", "not known")
+            for l in words.LANGUAGES {
+                if l.code == words.ENGLISH { continue }
+                w = in_(l.code)
+                spec.assert_true(words.count(w) > 1200, "${l.code}: ${words.count(w)}")
+                spec.assert_true(words.say(w, "Opacity") != "" && words.say(w, "Delete") != "", l.code)
+                spec.assert_str_eq(words.name_in(file(l.code)), l.name, "what it calls itself")
+            }
+        }
+        spec.it("has what is known only as it runs put in, the word for it too") callback {
+            de = in_("de")
+            spec.assert_str_eq(words.say(de, "120 BPM"), "120 BPM", "")
+            spec.assert_str_eq(words.say(de, "Mask 3"), "Maske 3", "")
+            a = words.say(de, "Measuring the shake… 34%")
+            spec.assert_true(string.contains(a, "34") == 1 && string.index_of(a, "Measuring") < 0, a)
+            heart = words.say(de, "Add Heart")
+            spec.assert_true(string.contains(heart, "Herz") == 1, heart)
+        }
+        spec.it("is the nearest of the original's for what it has in words of its own") callback {
+            de = in_("de")
+            spec.assert_str_eq(words.say(de, "Fill color"), words.say(de, "Color"), "")
+        }
+        spec.it("may end in … or a full stop") callback {
+            de = in_("de")
+            spec.assert_str_eq(words.say(de, "Rename…"), "${words.say(de, "Rename")}…", "")
+            spec.assert_str_eq(words.say(de, "Nobody speaks on this timeline."), "${words.say(de, "Nobody speaks on this timeline")}.", "")
+        }
+        spec.it("is English for English, and for a file that cannot be read") callback {
+            spec.assert_str_eq(words.say(words.read("en", file("en"), "", ""), "Delete"), "", "nothing to change")
+            spec.assert_str_eq(words.say(words.read("de", file("en"), "{ no", ""), "Delete"), "", "")
+            spec.assert_str_eq(words.say(words.read("de", "{ no", file("de"), ""), "Delete"), "", "")
+        }
+        spec.it("is a person's own first, by the key or by the English") callback {
+            w = words.read("de", file("en"), file("de"), "{\"transcript.findPauses\": \"Stille suchen\", \"Opacity\": \"Deckung\"}")
+            spec.assert_str_eq(words.say(w, "Find pauses"), "Stille suchen", "")
+            spec.assert_str_eq(words.say(w, "Opacity"), "Deckung", "")
+            spec.assert_true(words.say(w, "Delete") == words.say(in_("de"), "Delete"), "the rest as it was")
+        }
+    }
+    return spec.run_summary(fw)
+}

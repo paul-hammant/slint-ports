@@ -80,6 +80,11 @@ Back to [the README](README.md).
   both clips run on through it, or are held at a frame where a file has no more.
 - Which of a film's sounds a clip plays, when it has several: a language, a commentary, a
   microphone each. What there are is asked of `ffprobe`, which comes with FFmpeg.
+- The window in the original's 26 other languages, by its own translations, from View, Language.
+  A `locales/de.json` beside the settings puts words of your own over them, or adds a language, by
+  the original's keys or by the English. What the original does not say in the same words stays
+  English, as do effects and their settings, which are English there too. Arabic, Hebrew, Persian
+  and Urdu are written from the right, but the window is not turned round for them.
 - The dark theme and the light one, in the original's own colours, with its six accents or one of
   your own, from the View menu; remembered. The playhead stays lime, where the original lets that
   be chosen as well, and the size of everything is the display's.
@@ -101,7 +106,7 @@ Back to [the README](README.md).
 
 Cutting people out by a model; effects from the original's Hub; captions, speech, voices, transcripts and every
 AI feature; stickers and templates;
-HDR; movable panels, languages and accounts.
+HDR; movable panels and accounts.
 
 Films are decoded on the window's thread, and without a graphics card that will do pictures are
 composed by the processor: 1080p previews well at half size, and 4K sources or many layers will

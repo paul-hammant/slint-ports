@@ -27,6 +27,7 @@ different sizes, and has to give the same to the last bit or near it.
   original's own loader and saver and back, with nothing lost; Concat's was read off its source.
 - Real sound cards, microphones and keyboards. The tests have a virtual card whose
   microphone hears its speakers, and a stand-in for ALSA's keyboards.
+- The translations: nobody who speaks the languages has looked at the window in them.
 - macOS and Windows.
 - A real graphics card: only Mesa's OpenGL, which is a program. `./card-speed.sh` compares the two
   ways on whatever there is.

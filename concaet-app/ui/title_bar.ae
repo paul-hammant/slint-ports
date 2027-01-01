@@ -9,7 +9,7 @@ exports ( title_bar )
 import scenekit.menu
 import scenekit.menu (MenuItem, window_xy)
 import scenekit.paint
-import scenekit.scene (element, tint, wash, text_in, touch_area, clicked, hovering, width_of)
+import scenekit.scene (element, tint, wash, text_in, touch_area, clicked, hovering, width_of, wide_of, as_is)
 import core.document
 import ui.colours
 import ui.editor
@@ -23,16 +23,24 @@ title_bar(_ctx: ptr, ed: @keep *Editor) {
     w = width_of(_ctx)
     tint(_ctx, 0.0, 0.0, w, tokens.TITLE_H, tokens.PAGE, 1.0)
     if !ed.started { return }
-    _menu(_ctx, 8.0, 42.0, "File") callback |x: float, y: float| { _file(ed, x, y) }
-    _menu(_ctx, 52.0, 42.0, "Edit") callback |x: float, y: float| { _edit(ed, x, y) }
-    _menu(_ctx, 96.0, 46.0, "View") callback |x: float, y: float| { _view(ed, x, y) }
+    // Each as wide as its name is in the language there is.
+    first = _room(_ctx, "File", 42.0)
+    second = _room(_ctx, "Edit", 42.0)
+    _menu(_ctx, 8.0, first, "File") callback |x: float, y: float| { _file(ed, x, y) }
+    _menu(_ctx, 10.0 + first, second, "Edit") callback |x: float, y: float| { _edit(ed, x, y) }
+    _menu(_ctx, 12.0 + first + second, _room(_ctx, "View", 46.0), "View") callback |x: float, y: float| { _view(ed, x, y) }
     state = "saved"
     if editor.is_dirty(ed) { state = "edited" }
     if ed.path == "" { state = "not saved yet" }
-    element(_ctx, w / 2.0 - 260.0, 0.0, 260.0, tokens.TITLE_H) { text_in(editor.title(ed), tokens.FS, paint.REGULAR, paint.RIGHT, tokens.MUTED) }
+    element(_ctx, w / 2.0 - 260.0, 0.0, 260.0, tokens.TITLE_H) { text_in(_title(ed), tokens.FS, paint.REGULAR, paint.RIGHT, tokens.MUTED) }
     element(_ctx, w / 2.0 + 7.0, 0.0, 200.0, tokens.TITLE_H) { text_in(state, tokens.FS_XS, paint.REGULAR, paint.LEFT, tokens.DIM) }
-    button(_ctx, w - 88.0, 4.0, 80.0, 24.0, "Export", icons.EXPORT, true, "Export") callback { editor.open_export(ed) }
+    wide = _room(_ctx, "Export", 80.0) + 2.0
+    if wide > 82.0 { wide = wide + 26.0 } else { wide = 80.0 }
+    button(_ctx, w - 8.0 - wide, 4.0, wide, 24.0, "Export", icons.EXPORT, true, "Export") callback { editor.open_export(ed) }
 }
+
+_room(_ctx: ptr, name: string, least: float) -> float { v = wide_of(_ctx, name, tokens.FS) * 1.08 + 18.0  if v < least { return least } return v }
+_title(ed: *Editor) -> string { if ed.path == "" { return editor.title(ed) } return as_is(editor.title(ed)) }
 
 _menu(_ctx: ptr, x: float, w: float, name: string, open: @keep fn) {
     box = element(_ctx, x, 4.0, w, 24.0) {
@@ -92,6 +100,13 @@ _edit(ed: *Editor, x: float, y: float) {
     }
 }
 
+_languages(ed: *Editor, x: float, y: float) {
+    all = editor.languages(ed)
+    MenuItem[] m = []
+    for (i = 0; i < all.len; i++) { m.push(menu.item(i, all[i].name, "", all[i].code == ed.words.code)) }
+    editor.open_menu(ed, m, x, y) callback |i: int| { editor.speak(ed, all[i].code) }
+}
+
 _said(verb: string, what: string) -> string {
     if what == "" { return verb }
     return "${verb} “${what}”"
@@ -111,10 +126,12 @@ _view(ed: *Editor, x: float, y: float) {
     card = editor.drawer(ed)
     m.push(menu.item(7, "Draw with the graphics card", "", card.on))
     m.push(menu.rule())
+    m.push(menu.item(9, "Language…", "", false))
     m.push(menu.item(8, "Light theme", "", ed.look.light))
     for (i = 0; i < colours.ACCENTS.len; i++) { m.push(menu.item(10 + i, "${colours.ACCENTS[i]} accent", "", ed.look.accent == i)) }
     m.push(menu.item(10 + colours.CUSTOM, "An accent of your own…", "", ed.look.accent == colours.CUSTOM))
     editor.open_menu(ed, m, x, y) callback |i: int| {
+        if i == 9 { _languages(ed, x, y)  return }
         k = ed.look
         if i == 8 { k.light = !k.light  editor.wear(ed, k) }
         if i >= 10 && i < 10 + colours.CUSTOM { k.accent = i - 10  editor.wear(ed, k) }

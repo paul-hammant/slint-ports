@@ -43,6 +43,7 @@ import core.beat
 import core.beat (Beat, Beats)
 import core.pauses (Talk, Span)
 import ui.beating
+import ui.dress (dress)
 import ui.pausing
 import ui.steadying
 import ui.media_pane (media_pane)
@@ -171,6 +172,12 @@ mock(w: @keep *World) -> Host {
         },
         drop: |file: string| { w.asked = "${w.asked}drop:${file} " },
         lost: |_p: string| { string[] out = []  for f in w.lost { out.push(f) }  return out },
+        locale: |code: string, own: bool| {
+            if own { if code == "xx" { return "{\"_\": {\"name\": \"Mine\"}, \"Delete\": \"Away\"}" } return "" }
+            t, _e = fs.read("assets/locales/${code}.json")
+            return t
+        },
+        locales: || { string[] out = []  out.push("xx")  return out },
         setting: |_n: string| { return w.kept_setting },
         keep_setting: |_n: string, text: string| { w.kept_setting = text },
         drawer: || { return Drawer { name: w.card, why: "there is none", on: w.card != "" && !w.no_card } },
@@ -1306,9 +1313,9 @@ main() {
             spec.assert_true(!steadying.is_waiting(ed) && string.contains(w.asked, "keep-shake:") == 1, "done, and kept")
             still = call(differ) as int
             spec.assert_true(still * 5 < shaky, "${still} where it was ${shaky}")
-            spec.assert_contains(texts(s), "Zoomed to 101 %", "")
+            spec.assert_contains(texts(s), "Zoomed to 101%", "")
             drag_to(s, "Max zoom", -400.0, 0.0)
-            spec.assert_contains(texts(s), "would take 101 %", "less, and why")
+            spec.assert_contains(texts(s), "would take 101%", "less, and why")
             spec.assert_false(steadying.is_waiting(ed), "and not measured again")
             // The same film in another window, with what was kept.
             v = world()
@@ -1484,7 +1491,7 @@ main() {
             w.refuse = "disk full"
             ed = with_clip(w)
             editor.save_project(ed)
-            spec.assert_str_eq(ed.notice, "It was not saved: disk full", "said")
+            spec.assert_str_eq(ed.notice, "Could not save: disk full", "said")
             spec.assert_true(editor.is_dirty(ed) && ed.path == "", "as it was")
         }
         spec.it("is not left with changes without being asked about") callback {
@@ -1521,7 +1528,7 @@ main() {
             w = world()
             ed = with_clip(w)
             editor.open_named(ed, "/x/gone.concat")
-            spec.assert_str_eq(ed.notice, "gone.concat could not be read", "said")
+            spec.assert_str_eq(ed.notice, "Could not read gone.concat", "said")
             w.text = "{ this is not"
             editor.open_named(ed, "/x/bad.concat")
             spec.assert_true(string.starts_with(ed.notice, "bad.concat: ") == 1, "and why: ${ed.notice}")
@@ -1728,6 +1735,40 @@ main() {
             spec.assert_contains(w.asked, "|example.sweep<examples/sweep|some.body< ", "")
         }
     }
+    spec.describe(fw, "the window's language") {
+        spec.it("is chosen from the View menu, remembered, and does not touch what is somebody's own") callback {
+            w = world()
+            ed = with_clip(w)
+            t = bar_of(ed)
+            m = menu_of(ed)
+            editor.change(ed, "Name", |c: Clip| { k = c  k.name = "Opacity"  return k })
+            side = live(ed, headless(300, 1400) callback |root: ptr| { dress(root, ed)  inspector(root, ed) })
+            lanes = live(ed, headless(1188, 500) callback |root: ptr| { dress(root, ed)  timeline_pane(root, ed) })
+            spec.assert_true(shows(side, "Opacity") && shows(lanes, "Opacity"), "English at first")
+            press(t, "View")
+            press(m, "Menu Language…")
+            press(m, "Menu Deutsch")
+            spec.assert_str_eq(w.kept_setting, "de", "remembered")
+            spec.assert_true(shows(side, "Deckkraft") && !shows(side, "Opacity"), "in German")
+            spec.assert_true(shows(lanes, "Opacity"), "a clip is called what it is")
+            press(side, "Scale")
+            spec.assert_str_eq(editor.spoken(ed, "Cancel"), "Abbrechen", "what is asked")
+            spec.assert_str_eq(editor.spoken(ed, "No such words"), "No such words", "")
+            again = fresh(w)
+            spec.assert_str_eq(again.words.code, "de", "and the next time")
+            press(t, "View")
+            press(m, "Menu Language…")
+            press(m, "Menu English")
+            spec.assert_true(shows(side, "Opacity"), "and back")
+        }
+        spec.it("may be a person's own, of a word or two") callback {
+            ed = with_clip(world())
+            all = editor.languages(ed)
+            spec.assert_str_eq(all[all.len - 1].name, "Mine", "by what it calls itself")
+            editor.speak(ed, "xx")
+            spec.assert_true(editor.spoken(ed, "Delete") == "Away" && editor.spoken(ed, "Opacity") == "Opacity", "the rest in English")
+        }
+    }
     spec.describe(fw, "the window's colours") {
         spec.it("are chosen in the View menu, and remembered") callback {
             w = world()
@@ -1800,7 +1841,7 @@ main() {
             spec.assert_eq(count(ed, 0), 1, "nothing to cut")
             editor.select_only(ed, clips(ed, 0)[0].id)
             editor.delete_selected(ed)
-            spec.assert_contains(texts(s), "Nothing on this timeline has any sound.", "")
+            spec.assert_contains(texts(s), "No clip on the timeline has sound", "")
         }
     }
     spec.describe(fw, "a film with several sounds") {

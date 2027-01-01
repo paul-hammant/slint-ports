@@ -18,6 +18,7 @@ struct Question {
     chosen: fn           // |i: int| { }
     lines: bool          // of a text: more than one line of it
     typing: bool         // a native field has the keys
+    says: fn             // |text| -> string, each of its texts as it is to be said
     shown: int           // the overlay it is in, 0 while there is none
 }
 
@@ -29,6 +30,7 @@ new_question() -> *Question {
     string[] none_ = []
     q.buttons = none_
     q.chosen = |_i: int| { return }
+    q.says = |t: string| { return t }
     return q
 }
 
@@ -103,6 +105,7 @@ _button(_ctx: ptr, text: string, i: int, picked: @keep fn) { btn(_ctx, text) cal
 
 // Put the question up, or take it away. `answered` is |text: string|, `cancelled` || { } and
 // `picked` |i: int|: the app's own, which redraw as well.
+_said(q: *Question, text: string) -> string { f = q.says  string out = call(f, text)  return out }
 show_asked(q: *Question, answered: @keep fn, cancelled: @keep fn, picked: @keep fn) {
     if q.title == "" {
         if q.shown > 0 { ui.dismiss_overlay(q.shown)  q.shown = 0  q.typing = false }
@@ -116,11 +119,11 @@ show_asked(q: *Question, answered: @keep fn, cancelled: @keep fn, picked: @keep 
             corner_radius(8.0)
             vstack(10) {
                 margin(16, 16, 16, 16)
-                text(q.title) { text_color(1.0, 1.0, 1.0)  font_bold() }
-                text(q.text) { text_color(0.7, 0.71, 0.73) }
+                text(_said(q, q.title)) { text_color(1.0, 1.0, 1.0)  font_bold() }
+                text(_said(q, q.text)) { text_color(0.7, 0.71, 0.73) }
                 hstack(8) {
                     spacer()
-                    for (i = 0; i < q.buttons.len; i++) { _button(q.buttons[i], i, picked) }
+                    for (i = 0; i < q.buttons.len; i++) { _button(_said(q, q.buttons[i]), i, picked) }
                 }
             }
         }
@@ -136,7 +139,7 @@ show_asked(q: *Question, answered: @keep fn, cancelled: @keep fn, picked: @keep 
         corner_radius(8.0)
         vstack(10) {
             margin(16, 16, 16, 16)
-            text(q.title) { text_color(1.0, 1.0, 1.0)  font_bold() }
+            text(_said(q, q.title)) { text_color(1.0, 1.0, 1.0)  font_bold() }
             if q.lines {
                 box = textarea("") callback |s: string| { typed = string.copy(s) }
                 ui.textarea_wrap(box, true)
@@ -151,8 +154,8 @@ show_asked(q: *Question, answered: @keep fn, cancelled: @keep fn, picked: @keep 
             }
             hstack(8) {
                 spacer()
-                btn("Cancel") callback { call(cancelled) }
-                btn("OK") callback { call(answered, typed) }
+                btn(_said(q, "Cancel")) callback { call(cancelled) }
+                btn(_said(q, "OK")) callback { call(answered, typed) }
             }
         }
     }

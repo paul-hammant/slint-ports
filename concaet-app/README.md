@@ -24,6 +24,9 @@ and so Concat with an *ae* in it.
 ![The same demo in the light theme](screenshots/light.png)
 *The light theme, with the accent sky.*
 
+![The window in Japanese, its Edit menu open](screenshots/languages.png)
+*In Japanese, one of 27 languages.*
+
 ![The Filters page, each filter on a small view](screenshots/filters.png)
 *The filters on the Retro shelf, and Vintage laid over the demo film.*
 
@@ -204,7 +207,8 @@ Copyright 2026 Jareer Abdullah and Concat contributors. AGPL-3.0-or-later, see
 [Lucide's](assets/LICENSE-Lucide.txt), and the time stretcher is ported from
 [Bungee](https://github.com/bungee-audio-stretch/bungee), © Parabola Research Limited, whose file
 [`engine/bungee.ae`](engine/bungee.ae) stays under the [MPL-2.0](engine/LICENSE-Bungee.txt):
-being among files under the AGPL does not make it one of them. The weights of the network that
+being among files under the AGPL does not make it one of them. The translations in
+[`assets/locales`](assets/locales) are Concat's own files, under its licence. The weights of the network that
 hears beats, [`assets/beat-this`](assets/beat-this), are © the Institute of Computational
 Perception, JKU Linz, and [MIT](assets/beat-this/LICENSE). Those of the one that tells speech,
 [`assets/silero`](assets/silero), are © the Silero Team and [MIT](assets/silero/LICENSE); how it is

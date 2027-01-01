@@ -21,7 +21,7 @@
 
 exports (
     Surface, El, Touch,
-    surface, refresh, set_zoom, set_light, set_colours, surface_widget, surface_of, key_let_go, headless,
+    surface, refresh, set_zoom, set_light, set_colours, set_words, as_is, surface_widget, surface_of, key_let_go, headless,
     within, element, column, stacked, gap, used_by, rectangle, bordered, faded, clipped,
     text_at, text_in, text_elided, lines_of, wide_of, path_icon, path_icon_in, image_at, modifiers_of, circle, arc_at, line_at, tint, wash,
     touch_area, clicked, double_clicked, right_clicked, dragged, scrolled, moved_over,
@@ -75,6 +75,8 @@ struct Touch {
 // interface grows and shrinks by one number (set_zoom).
 struct Surface {
     light: *Turned       // a light theme's colours, null in the dark
+    says: fn             // |text| -> string, each text as it is to be said, while `spoken`
+    spoken: bool
     canvas: int
     z: float
     w: float             // units
@@ -319,6 +321,27 @@ set_colours(s: *Surface, key: int, own: fn, all: bool) {
 _ink(s: *Surface, hex: int, a: float) -> int { if s.light == null { return hex } return light.inked(s.light, hex, a) }
 _words(s: *Surface, hex: int) -> int { if s.light == null { return hex } return light.inked_text(s.light, hex) }
 
+// Every text on it said by `says`, |text: string| -> string: "" for one that it does not know. But
+// for those that are somebody's own, which are given by `as_is`.
+set_words(s: *Surface, on: bool, says: @keep fn) { s.spoken = on  s.says = says }
+const OWN: string = "\u{1}"
+as_is(text: string) -> string { return "${OWN}${text}" }
+// What a text is to be, and whether that is another than was written.
+_said(s: *Surface, text: string) -> (string, bool) {
+    if string.starts_with(text, OWN) == 1 { return string.substring(text, 1, string.length(text)), false }
+    if !s.spoken || text == "" { return text, false }
+    f = s.says
+    string other = call(f, text)
+    if other == "" || other == text { return text, false }
+    return other, true
+}
+// Another language may take more room than there is: it is smaller then, down to three quarters.
+_sized(text: string, size: float, room: float) -> float {
+    w = paint.text_width(text, size)
+    if w <= room || w <= 0.0 { return size }
+    return size * _max(room / w, 0.75)
+}
+
 _min(a: float, b: float) -> float { if a < b { return a } return b }
 _max(a: float, b: float) -> float { if a > b { return a } return b }
 
@@ -331,34 +354,57 @@ _say(e: *El, text: string, x: float, y: float) {
 }
 
 // Text at a place in the element, its middle at `mid_y`.
-text_at(_ctx: ptr, x: float, mid_y: float, s: string, size: float, weight: int, hex: int) {
+text_at(_ctx: ptr, x: float, mid_y: float, text: string, size: float, weight: int, hex: int) {
     e = _ctx as *El
     z = e.s.z
+    s, other = _said(e.s, text)
     _say(e, s, e.x + x * z, e.y + mid_y * z)
     if e.s.canvas <= 0 { return }
+    if other {
+        room = (e.w - x) * z
+        paint.label_fit(e.s.canvas, s, e.x + x * z, room, e.y + mid_y * z, _sized(s, size * z, room), weight, _words(e.s, hex), e.alpha)
+        return
+    }
     paint.label(e.s.canvas, s, e.x + x * z, e.y + mid_y * z, size * z, weight, _words(e.s, hex), e.alpha)
 }
 
 // Text across the element by `align`, centred up and down.
-text_in(_ctx: ptr, s: string, size: float, weight: int, align: int, hex: int) {
+text_in(_ctx: ptr, text: string, size: float, weight: int, align: int, hex: int) {
     e = _ctx as *El
     z = e.s.z
+    s, other = _said(e.s, text)
     _say(e, s, e.x, e.y + e.h * z / 2.0)
     if e.s.canvas <= 0 { return }
-    paint.label_in(e.s.canvas, s, e.x, e.w * z, e.y + e.h * z / 2.0, size * z, weight, align, _words(e.s, hex), e.alpha)
+    big = size * z
+    if other {
+        big = _sized(s, big, e.w * z)
+        // As much of it as there is room for, from its start.
+        if paint.text_width(s, big) > e.w * z { paint.label_fit(e.s.canvas, s, e.x, e.w * z, e.y + e.h * z / 2.0, big, weight, _words(e.s, hex), e.alpha)  return }
+    }
+    paint.label_in(e.s.canvas, s, e.x, e.w * z, e.y + e.h * z / 2.0, big, weight, align, _words(e.s, hex), e.alpha)
 }
 
 // A text as the lines that it takes in `w`, and how wide one is: as it will be drawn, since a
-// font's letters are not as wide at twice the size as twice what they were.
-lines_of(_ctx: ptr, s: string, size: float, w: float) -> string[] { z = (_ctx as *El).s.z  return paint.wrapped(s, size * z, w * z) }
-wide_of(_ctx: ptr, s: string, size: float) -> float { z = (_ctx as *El).s.z  return paint.text_width(s, size * z) / z }
+// font's letters are not as wide at twice the size as twice what they were. The lines are as they
+// are to be said.
+lines_of(_ctx: ptr, text: string, size: float, w: float) -> string[] {
+    s = (_ctx as *El).s
+    said, _other = _said(s, text)
+    out = paint.wrapped(said, size * s.z, w * s.z)
+    if s.spoken { for (i = 0; i < out.len; i++) { out[i] = as_is(out[i]) } }
+    return out
+}
+wide_of(_ctx: ptr, text: string, size: float) -> float { s = (_ctx as *El).s  said, _other = _said(s, text)  return paint.text_width(said, size * s.z) / s.z }
 
-text_elided(_ctx: ptr, x: float, mid_y: float, w: float, s: string, size: float, weight: int, hex: int) {
+text_elided(_ctx: ptr, x: float, mid_y: float, w: float, text: string, size: float, weight: int, hex: int) {
     e = _ctx as *El
     z = e.s.z
+    s, other = _said(e.s, text)
     _say(e, s, e.x + x * z, e.y + mid_y * z)
     if e.s.canvas <= 0 { return }
-    paint.label_fit(e.s.canvas, s, e.x + x * z, w * z, e.y + mid_y * z, size * z, weight, _words(e.s, hex), e.alpha)
+    big = size * z
+    if other { big = _sized(s, big, w * z) }
+    paint.label_fit(e.s.canvas, s, e.x + x * z, w * z, e.y + mid_y * z, big, weight, _words(e.s, hex), e.alpha)
 }
 
 // A path drawn in a 16 x 16 box, scaled to `size`: filled when `stroke` is 0.

@@ -273,6 +273,37 @@ main() {
             spec.assert_str_eq(joined(paint.wrapped("éééé", 10.0, 0.1)), "éééé", "nor does one that never fits go on for ever")
         }
     }
+    spec.describe(fw, "another language") {
+        spec.it("is what a text is said in, but for what is somebody's own, and back") callback {
+            s = headless(200, 100) callback |root: ptr| {
+                within(root) {
+                    text_at(0.0, 10.0, "Cat", 12.0, paint.REGULAR, 0)
+                    text_in(scene.as_is("Dog"), 12.0, paint.REGULAR, paint.LEFT, 0)
+                    scene.text_elided(0.0, 50.0, 90.0, "Fish", 12.0, paint.REGULAR, 0)
+                    for line in scene.lines_of(root, "Cat", 12.0, 90.0) { text_at(0.0, 70.0, line, 12.0, paint.REGULAR, 0) }
+                }
+            }
+            scene.set_words(s, true, |t: string| {
+                if t == "Cat" { return "Katze" }
+                if t == "Dog" { return "Hund" }
+                return ""
+            })
+            refresh(s)
+            spec.assert_true(shows(s, "Katze") && !shows(s, "Cat"), "one that is known")
+            spec.assert_true(shows(s, "Dog") && !shows(s, "Hund"), "one that is a name")
+            spec.assert_true(shows(s, "Fish"), "one that is not known")
+            scene.set_words(s, false, |_t: string| { return "" })
+            refresh(s)
+            spec.assert_true(shows(s, "Cat") && shows(s, "Dog") && !shows(s, "Katze"), "and back")
+        }
+        spec.it("is measured as it will be said") callback {
+            wide = 0.0
+            s = headless(200, 100) callback |root: ptr| { wide = scene.wide_of(root, "Cat", 12.0) }
+            scene.set_words(s, true, |_t: string| { return "Katzenkorb" })
+            refresh(s)
+            spec.assert_true(wide == paint.text_width("Katzenkorb", 12.0), "${wide}")
+        }
+    }
     spec.describe(fw, "a colour") {
         spec.it("is written and read as hex") callback {
             spec.assert_str_eq(paint.hex_text(0x3373d1), "3373d1", "written")

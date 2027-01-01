@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// words.ae: the window in other languages. Everything is written in English, and said in another
+// as it is drawn. The words are the original's own, in assets/locales: a file to a language with a
+// key to each text, and the English of every key in en.json, by which a text is found here. What no
+// file has is said in English, as effects and what they are set by are in the original too.
+
+exports ( Words, Language, LANGUAGES, ENGLISH, read, say, name_in, count )
+
+import std.json
+import std.string
+
+// By its code, and what it calls itself.
+struct Language { code: string  name: string }
+const ENGLISH: string = "en"
+const LANGUAGES[] = [
+    Language { code: "en", name: "English" }, Language { code: "ar", name: "العربية" }, Language { code: "az", name: "Azərbaycanca" },
+    Language { code: "bn", name: "বাংলা" }, Language { code: "de", name: "Deutsch" }, Language { code: "es", name: "Español" },
+    Language { code: "fa", name: "فارسی" }, Language { code: "fr", name: "Français" }, Language { code: "he", name: "עברית" },
+    Language { code: "hi", name: "हिन्दी" }, Language { code: "hr", name: "Hrvatski" }, Language { code: "hu", name: "Magyar" },
+    Language { code: "id", name: "Bahasa Indonesia" }, Language { code: "it", name: "Italiano" }, Language { code: "ja", name: "日本語" },
+    Language { code: "ko", name: "한국어" }, Language { code: "nl", name: "Nederlands" }, Language { code: "pl", name: "Polski" },
+    Language { code: "pt-BR", name: "Português (Brasil)" }, Language { code: "ru", name: "Русский" }, Language { code: "th", name: "ไทย" },
+    Language { code: "tr", name: "Türkçe" }, Language { code: "uk", name: "Українська" }, Language { code: "ur", name: "اردو" },
+    Language { code: "vi", name: "Tiếng Việt" }, Language { code: "zh-Hans", name: "简体中文" }, Language { code: "zh-TW", name: "繁體中文" }
+]
+
+// A text with something in it that is known only as it runs, `{0}`: what is on either side, and
+// what it is to be.
+struct Form { before: string  after: string  to: string  letters: int }
+// Texts by their sums: `of` is "" where there is none.
+struct Words { code: string  of: string[]  to: string[]  n: int  forms: Form[] }
+
+const ROOM: int = 4096               // a power of two, and more than twice what there are
+_place(w: *Words, text: string) -> int {
+    b = string.bytes(text)
+    long sum = -3750763034362895579
+    for (i = 0; i < string.length(text); i++) { sum = (sum ^ (b[i] as int)) * 1099511628211 }
+    at = (sum & (ROOM - 1)) as int
+    while w.of[at] != "" && w.of[at] != text { at = (at + 1) & (ROOM - 1) }
+    return at
+}
+_put(w: *Words, text: string, to: string) {
+    if text == "" || to == "" || w.n >= ROOM / 2 { return }
+    at = _place(w, text)
+    if w.of[at] == "" { w.n = w.n + 1 }
+    w.of[at] = text
+    w.to[at] = to
+    cut = string.index_of(text, "{0}")
+    if cut < 0 || string.index_of(text, "{1}") >= 0 || string.index_of(to, "{0}") < 0 { return }
+    f = Form { before: string.substring(text, 0, cut), after: string.substring(text, cut + 3, string.length(text)), to: to, letters: string.length(text) - 3 }
+    // One that says next to nothing would be found in anything.
+    if f.letters < 3 { return }
+    for (i = 0; i < w.forms.len; i++) { if w.forms[i].before == f.before && w.forms[i].after == f.after { w.forms[i] = f  return } }
+    w.forms.push(f)
+}
+count(w: *Words) -> int { return w.n }
+
+// Where several keys have the same English, the first of these parts has its say, and the phone's
+// the last.
+const PARTS[] = ["common.", "clipInspector.", "tray.", "timelinePane.", "mask.", "shapePanel.", "textPanel.", "mediaPane.", "previewPane.", "export.", "start.", "studio.", "speedRamp."]
+_rank(key: string) -> int {
+    for (i = 0; i < PARTS.len; i++) { if string.starts_with(key, PARTS[i]) == 1 { return i } }
+    if string.starts_with(key, "phone") == 1 { return PARTS.len + 1 }
+    return PARTS.len
+}
+
+_text_of(o: ptr, k: string) -> string { v, bad = json.object_get(o, k)  if bad != "" || v == null { return "" } return json.get_string(v) or "" }
+
+// `code` by its file and by a person's own, which goes over that and may have but a line or two:
+// either by keys, or by the English itself. "" for none.
+read(code: string, inventory: string, file: string, own: string) -> *Words {
+    w = heap.new(Words)
+    w.code = code
+    w.of = make([]string, ROOM)
+    w.to = make([]string, ROOM)
+    for (i = 0; i < ROOM; i++) { w.of[i] = ""  w.to[i] = "" }
+    if file == "" && own == "" { return w }
+    en, bad = json.parse(inventory)
+    if bad != "" { return w }
+    defer json.free(en)
+    for text in [file, own] {
+        if text == "" { continue }
+        them, wrong = json.parse(text)
+        if wrong != "" { continue }
+        // The last that is put stays.
+        for (r = PARTS.len + 1; r >= 0; r--) { for (i = 0; i < json.object_size(them); i++) {
+            k, v, _e = json.object_entry(them, i)
+            if k == "_" || _rank(k) != r { continue }
+            english = _text_of(en, k)
+            if english == "" { english = k }
+            _put(w, english, json.get_string(v) or "")
+        } }
+        json.free(them)
+    }
+    return w
+}
+// What a file says its language is called, "" for one that does not.
+name_in(file: string) -> string {
+    o, bad = json.parse(file)
+    if bad != "" { return "" }
+    m, none_ = json.object_get(o, "_")
+    out = ""
+    if none_ == "" && m != null { out = _text_of(m, "name") }
+    json.free(o)
+    return out
+}
+
+// What this window says in words of its own, and the original's for it.
+const SAME[] = ["Fill color", "Color", "Outline color", "Color", "Line color", "Color", "Background colour", "Background color", "Light theme", "Light", "Fades", "Fade", "Add a track at the bottom", "Add to bottom"]
+
+_found(w: *Words, text: string) -> string { if w.n == 0 { return "" } return w.to[_place(w, text)] }
+
+// "" for one that is not known. One with "…" or a full stop after it is known without.
+say(w: *Words, text: string) -> string {
+    if w.n == 0 || text == "" { return "" }
+    out = _found(w, text)
+    if out != "" { return out }
+    for (i = 0; i < SAME.len; i += 2) { if SAME[i] == text { out = _found(w, SAME[i + 1])  if out != "" { return out } } }
+    for end in ["…", "."] {
+        if string.ends_with(text, end) == 0 { continue }
+        out = _found(w, string.substring(text, 0, string.length(text) - string.length(end)))
+        if out != "" { return "${out}${end}" }
+    }
+    // As much of it as any form has.
+    best = -1
+    n = string.length(text)
+    for (i = 0; i < w.forms.len; i++) {
+        f = w.forms[i]
+        if f.letters >= n || (f.before != "" && string.starts_with(text, f.before) == 0) || (f.after != "" && string.ends_with(text, f.after) == 0) { continue }
+        if best >= 0 { if w.forms[best].letters >= f.letters { continue } }
+        best = i
+    }
+    if best < 0 { return "" }
+    f = w.forms[best]
+    inside = string.substring(text, string.length(f.before), n - string.length(f.after))
+    other = _found(w, inside)
+    if other != "" { inside = other }
+    return string.replace_all(f.to, "{0}", inside)
+}

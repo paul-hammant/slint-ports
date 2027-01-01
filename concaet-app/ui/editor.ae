@@ -13,7 +13,7 @@ exports (
     Drawer, drawer, use_card,
     treat, show_meters, clear_clipped, step_meters,
     Verb, minded, settle, on_frame, ask_lines, FRAME,
-    Editor, Host, Found, Page, new_editor, watch, changed, moved, now, say, notice_off, within_settings, wear,
+    Editor, Host, Found, Page, new_editor, watch, changed, moved, now, say, notice_off, within_settings, wear, spoken, speak, languages,
     run, drag_run, begin_drag, end_drag, undo, redo, timeline, project, length, rate_text,
     select, select_only, select_none, is_selected, one_selected, forget_gone,
     playhead, seek, toggle_play, is_playing, tick, step_frames, to_start, to_end, frame_at, preview,
@@ -82,6 +82,8 @@ import soundkit.wav (Sound)
 import std.path
 import std.math
 import std.string
+import ui.words
+import ui.words (Words, Language)
 import ui.colours
 import ui.colours (Look)
 
@@ -118,6 +120,8 @@ struct Host {
     reel: fn             // |project: string| -> Reeled, a new file beside that one for a take
     drop: fn             // |path| { }, a take that is not wanted
     lost: fn             // |project: string| -> string[], takes made since it was saved
+    locale: fn           // |code, own: bool| -> string, the file of a language that comes with the app or is a person's own, "" for none
+    locales: fn          // || -> string[], the codes of those that are their own
     setting: fn          // |name| -> string, as it was kept, "" for nothing
     keep_setting: fn     // |name, text| { }
     drawer: fn           // || -> Drawer, what effects are drawn by
@@ -227,6 +231,7 @@ struct Editor {
     lent_for: string     // the project whose own effects are here
     unread: string[]     // and those of them that this could not read, which are kept for who can
     homes: Home[]        // of the effects that are not the app's own
+    words: *Words        // what it says, in the language that is chosen
     look: Look           // the window's colours
     pausing: *Pausing    // where somebody speaks in them, and the pauses that leaves
     ear: *Ear            // and of the beats of those that they are asked for
@@ -254,6 +259,8 @@ new_editor(p: @keep *Project, host: @keep Host, fonts: @keep Fonts, out: @keep O
     ed.voice = voice.new_voiceover(RATE, voice.manners_of(manners))
     string processor = call(remembered, "drawing")
     if processor == "processor" { off = host.use_card  call(off, false) }
+    string spoken = call(remembered, "language")
+    ed.words = _in_language(host, spoken)
     string coloured = call(remembered, "colours")
     ed.look = colours.of_text(coloured)
     ed.levels = levels.new_levels()
@@ -478,6 +485,45 @@ use_card(ed: *Editor, on: bool) {
     d = drawer(ed)
     if !on { say(ed, "Pictures are drawn by the processor.") } else if d.on { say(ed, "Pictures are drawn by ${d.name}.") } else { say(ed, "Pictures are drawn by the processor: ${d.why}.") }
 }
+_in_language(host: Host, code_: string) -> *Words {
+    code = code_
+    if code == "" { code = words.ENGLISH }
+    f = host.locale
+    string inventory = call(f, words.ENGLISH, false)
+    string own = call(f, code, true)
+    string file = ""
+    if code != words.ENGLISH { string t = call(f, code, false)  file = t }
+    return words.read(code, inventory, file, own)
+}
+// A text in the language that the window is in; as it is when there is no other word for it.
+spoken(ed: *Editor, text: string) -> string { out = words.say(ed.words, text)  if out == "" { return text } return out }
+speak(ed: *Editor, code: string) {
+    was = ed.words
+    ed.words = _in_language(ed.host, code)
+    heap.free(was)
+    f = ed.host.keep_setting
+    call(f, "language", code)
+    changed(ed)
+}
+// Those that there are, a person's own after the rest.
+languages(ed: *Editor) -> Language[] {
+    Language[] out = []
+    for l in words.LANGUAGES { out.push(l) }
+    f = ed.host.locales
+    g = ed.host.locale
+    string[] codes = call(f)
+    for code in codes {
+        known = false
+        for l in out { if l.code == code { known = true } }
+        if known { continue }
+        string text = call(g, code, true)
+        name = words.name_in(text)
+        if name == "" { name = code }
+        out.push(Language { code: code, name: name })
+    }
+    return out
+}
+
 // The window in those colours from now on.
 wear(ed: *Editor, k: Look) {
     ed.look = k
@@ -927,7 +973,7 @@ import_lut(ed: *Editor) {
     load = ed.host.load
     string text = call(load, file)
     string name = cube.name_of(file)
-    if text == "" { say(ed, "${path.basename(file)} could not be read")  return }
+    if text == "" { say(ed, "Could not read ${path.basename(file)}")  return }
     t, why = cube.parse(text, name)
     if why != "" { say(ed, "${path.basename(file)}: ${why}")  return }
     keep = ed.host.keep_lut
@@ -1341,7 +1387,7 @@ _choose_project(ed: *Editor) {
 open_named(ed: *Editor, file: string) {
     f = ed.host.load
     string text = call(f, file)
-    if text == "" { say(ed, "${path.basename(file)} could not be read")  return }
+    if text == "" { say(ed, "Could not read ${path.basename(file)}")  return }
     // Its own effects first: one that nobody here knows would be left out of it.
     was = ed.path
     ed.path = file
@@ -1372,7 +1418,7 @@ save_as(ed: *Editor) {
 _save_to(ed: *Editor, file: string) {
     f = ed.host.save
     string why = call(f, ed.doc.project as ptr, file)
-    if why != "" { say(ed, "It was not saved: ${why}")  return }
+    if why != "" { say(ed, "Could not save: ${why}")  return }
     ed.path = file
     document.mark_saved(ed.doc)
     _carry(ed)
