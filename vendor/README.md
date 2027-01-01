@@ -2,7 +2,7 @@
 
 | Directory | From | Commit | Licence |
 |---|---|---|---|
-| `aether/` | https://github.com/aether-lang-dev/aether | `a54ea178f4dee4b4ac42680944ddf323ba8ae487` (0.1055.0) | MIT, `aether/LICENSE` |
+| `aether/` | https://github.com/aether-lang-dev/aether | `6ef60c9a1b105dfd8f64598570561334af691014` (0.1057.0) | MIT, `aether/LICENSE` |
 | `aether-ui/` | https://github.com/aether-lang-dev/aether-ui | `89cc3e3d17842110b7c4d77a350eb87003e5f57e` | MIT, stated in `aether-ui/README.md` |
 | `ae2d/`, which aether-ui draws with | https://github.com/aether-lang-dev/ae2d | `cb746a26ed2c56e044cb80afdf6602c933702b2f`, the one aether-ui names | MIT, `ae2d/LICENSE` |
 

@@ -39,7 +39,7 @@ unit() {   # unit part file
 # A test again with one of the compiler's sanitizers watching: `thread` for what the lock should
 # have covered, which has to see into what starts the threads; `address` for memory used when it
 # has been given back. Not where the compiler has none.
-watched() {  # watched kind part file
+watched() {  # watched kind part file [--profile]: optimised, for one that is longer in running than in building
     local kind="$1" name; name="$2-$(basename "$3" .ae)-$kind"
     echo 'int main(void) { return 0; }' >"$OUT/$name.c"
     if ! { cc -fsanitize=$kind "$OUT/$name.c" -o "$OUT/$name" && "$OUT/$name"; } >/dev/null 2>&1; then
@@ -47,7 +47,7 @@ watched() {  # watched kind part file
     fi
     # Aether's own build with the sanitizer in all of it: the workers' own C as well, for theirs
     # are the locks that it is to know of.
-    if ! (cd "$ROOT/$2" && AE_CC="cc -fsanitize=$kind -w" ae build "$3" --quick --lib . "${LIBS[@]}" --extra "$ROOT/vendor/aether/std/worker/aether_worker.c" -o "$OUT/$name") >"$OUT/$name.log" 2>&1; then
+    if ! (cd "$ROOT/$2" && AE_CC="cc -fsanitize=$kind -w" ae build "$3" "${4:---quick}" --lib . "${LIBS[@]}" --extra "$ROOT/vendor/aether/std/worker/aether_worker.c" -o "$OUT/$name") >"$OUT/$name.log" 2>&1; then
         echo "FAIL $name does not build"; grep -A4 -E 'error|undefined' "$OUT/$name.log" | head -20; return 1
     fi
     if (cd "$ROOT/$2" && CONCAET_GPU=off ASAN_OPTIONS=detect_leaks=0 timeout 120 "$OUT/$name") >"$OUT/$name.log" 2>&1; then
@@ -74,7 +74,7 @@ parts=("$@"); [ ${#parts[@]} -gt 0 ] || parts=(scene-kit daw-app concaet-app)
 jobs=(); port=9341
 for part in "${parts[@]}"; do
     for t in "$ROOT/$part"/tests/test_*.ae; do turn unit "$part" "tests/$(basename "$t")" & jobs+=($!); done
-    if [ "$part" = concaet-app ]; then for t in packs steady chain; do turn watched thread "$part" "tests/test_$t.ae" & jobs+=($!); done; for t in chain picture; do turn watched address "$part" "tests/test_$t.ae" & jobs+=($!); done; fi
+    if [ "$part" = concaet-app ]; then for t in steady chain; do turn watched thread "$part" "tests/test_$t.ae" & jobs+=($!); done; turn watched thread "$part" tests/test_packs.ae --profile & jobs+=($!); for t in chain picture; do turn watched address "$part" "tests/test_$t.ae" & jobs+=($!); done; fi
     if [ "$part" = daw-app ]; then for t in desk errand; do turn watched thread "$part" "tests/test_$t.ae" & jobs+=($!); done; fi
     port=$((port + 1))
     if [ -f "$ROOT/$part/main.ae" ]; then turn app "$part" $port & jobs+=($!); fi

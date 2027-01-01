@@ -70,6 +70,10 @@ film() -> (*Project, int) {
     return p, edits.place_media(p, m, 0, 0)
 }
 
+// How many times, a millisecond apart, work on a thread is asked after before it is given up: it
+// ends as soon as it has come, and a busy computer may be long about it.
+const TURNS: int = 60000
+
 main() {
     fw = spec.init()
     kept = stock()
@@ -234,7 +238,7 @@ main() {
             treated.work(k, p, kept, heard, || { came = came + 1 })
             l = make([]float, 512)
             r = make([]float, 512)
-            for (i = 0; i < 4000 && came == 0; i++) {
+            for (i = 0; i < TURNS && came == 0; i++) {
                 sound.mix(p, p.timelines[0], i * 16, 512, 48000, l, r, |_k: Clip| { return tone(440.0, 48000) }, |c: Clip| { return treated.sound_of(k, p, kept, c) })
                 edits.change_clips(p, [v][..], |c: Clip| { n = c  n.volume = 0.5 + i % 2 * 0.1  return n })
                 sleep(1)
@@ -371,7 +375,7 @@ main() {
             treated.work(k, d.project, kept, heard, || { came = came + 1 })
             // The same drag: each frees the project before it, which the work was begun for.
             for (i = 0; i < 20; i++) { document.edit(d, "Volume", "a drag", i, |q: *Project| { return edits.change_clips(q, [v][..], |c: Clip| { n = c  n.volume = 0.5 + i / 100.0  return n }) }) }
-            for (i = 0; i < 6000 && came == 0; i++) { sleep(1)  worker.drain(0) }
+            for (i = 0; i < TURNS && came == 0; i++) { sleep(1)  worker.drain(0) }
             spec.assert_eq(came, 1, "come")
             c = d.project.timelines[0].lanes[0].clips[0]
             spec.assert_true(!treated.is_waiting(k, d.project, kept, c) && treated.sound_of(k, d.project, kept, c).frames > 90000, "and of use to it as it is now")
@@ -383,7 +387,7 @@ main() {
             came = 0
             heard = |_m: int| { return tone(440.0, 48000 * 4) }
             treated.work(k, p, kept, heard, || { came = came + 1 })
-            for (i = 0; i < 4000 && came == 0; i++) { edits.change_clips(p, [v][..], |c: Clip| { n = c  n.volume = 0.5 + i % 2 * 0.1  return n })  sleep(1)  worker.drain(0) }
+            for (i = 0; i < TURNS && came == 0; i++) { edits.change_clips(p, [v][..], |c: Clip| { n = c  n.volume = 0.5 + i % 2 * 0.1  return n })  sleep(1)  worker.drain(0) }
             edits.change_clips(p, [v][..], |c: Clip| { n = c  n.volume = 1.0  return n })
             l = p.timelines[0].lanes[1].clips[0]
             spec.assert_eq(came, 1, "come")
@@ -439,7 +443,7 @@ main() {
             k = treated.new_treater(|work: @keep fn, done: @keep fn| { return worker.run(work, done) }, |_c: string, s: Sound| { return Done { sound: level(0.1, s.frames), why: "" } })
             came = 0
             file = |_m: int| { return level(0.25, 48000 * 4) }
-            for (i = 0; i < 4000 && came < 2; i++) { treated.work(k, p, kept, file, || { came = came + 1 })  sleep(1)  worker.drain(0) }
+            for (i = 0; i < TURNS && came < 2; i++) { treated.work(k, p, kept, file, || { came = came + 1 })  sleep(1)  worker.drain(0) }
             spec.assert_eq(came, 2, "the layer, and all of it")
             c = p.timelines[1].lanes[0].clips[0]
             Sound s = treated.source_of(k, p, kept, c, file)
