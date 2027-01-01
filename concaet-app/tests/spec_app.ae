@@ -9,7 +9,7 @@ import std.spec
 import std.string
 import soundkit.wav
 import testing.surfaces
-import testing.surfaces (ffmpeg, press, press_double, press_right, drag, turn, has, shows, wait_shows, count_like, text_inside)
+import testing.surfaces (ffmpeg, song, press, press_double, press_right, drag, turn, has, shows, wait_shows, count_like, text_inside)
 import uidriver
 
 // Two seconds of that with a tone, made by ffmpeg.
@@ -191,14 +191,30 @@ main() {
             spec.assert_true(clip_like("Clip Hall") != "" && has("Strength") && !waiting, "and one on a layer, over all that is heard")
             press("Media page")
         }
+        spec.it("hears a song's beats, while the window goes on") callback {
+            out = os.getenv("SPEC_OUT")
+            spec.assert_true(song("${out}/Song.wav", 12), "ffmpeg made one")
+            press("New timeline")
+            uidriver.answer_prompt("open", "${out}/Song.wav")
+            press("Import")
+            spec.assert_true(wait_shows("Song.wav", 80), "in the bin")
+            press_double("File Song.wav")
+            sleep(500)
+            turn("Settings", 900)
+            spec.assert_true(press("Beats"), "asked for")
+            spec.assert_true(wait_shows("120 BPM", 200) && has("Cut on beats"), "its tempo")
+            press("Beats")
+            for (i = 0; i < 40 && has("Cut on beats"); i++) { sleep(100) }
+            spec.assert_true(!has("Cut on beats") && has("Fade in"), "and off again, with the rest in view")
+        }
         spec.it("draws effects by the graphics card, or by the processor when told to") callback {
             press("View")
             press("Menu Draw with the graphics card")
-            spec.assert_true(wait_shows("Effects are drawn by the processor.", 20), "off")
+            spec.assert_true(wait_shows("Pictures are drawn by the processor.", 20), "off")
             press("View")
             press("Menu Draw with the graphics card")
             sleep(300)
-            spec.assert_false(shows("Effects are drawn by the processor."), "on, or why it is not")
+            spec.assert_false(shows("Pictures are drawn by the processor."), "on, or why it is not")
             press("View")
             press("Menu Preview: full")
         }

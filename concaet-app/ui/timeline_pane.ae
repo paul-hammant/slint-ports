@@ -8,6 +8,7 @@
 
 exports ( timeline_pane )
 
+import core.beat
 import core.animate
 import core.model
 import core.model (Project, Timeline, Lane, Clip, Content, MediaKind, LaneSize)
@@ -325,6 +326,7 @@ _clip(_ctx: ptr, ed: *Editor, c: Clip, lane: int, locked: bool, x: float, y: flo
             tint(0.0, bar, cw, 4.0, well, 1.0)
             if pictured { _strip(ed, c, x, bar, cw, body - band, view) }
             if band > 0.0 { _wave(ed, c, pictured, x, bar + body - band, cw, band, view) }
+            if sounded { _beats(ed, c, x, cw, h, view) }
         } else { wash(0.0, 0.0, cw, h, tokens.R_SM, mark, 1.0) }
         tx = 7.0
         if badge != "" && cw > 20.0 { icon(badge, 6.0, (bar - 11.0) / 2.0, 11.0, tokens.WHITE)  tx = 22.0 }
@@ -440,6 +442,24 @@ _strip(_ctx: ptr, ed: *Editor, c: Clip, x: float, y: float, cw: float, h: float,
             Picture pic = thumbs.thumb(ed.thumbs, m.path, ms, m.width, m.height)
             if pic.w > 0 { image_at(root, i * tile, 0.0, tile, h, pic.w, pic.h, pic.px) }
         }
+    }
+}
+
+// The beats of its file along its foot, when they are asked for: a short mark to each, and a tall
+// one to a bar's first.
+const RAIL: float = 9.0
+_beats(_ctx: ptr, ed: *Editor, c: Clip, x: float, cw: float, h: float, view: float) {
+    p = editor.project(ed)
+    all = beat.of_clip(ed.ear, p, c)
+    if all.len == 0 { return }
+    how = p.media[model.media_index(p, c.media)].beats
+    // Over the line round a clip that is chosen.
+    foot = h - 2.0
+    tint(_ctx, 0.0, foot - RAIL, cw, RAIL, 0x000000, 0.4)
+    for m in beat.drawn(beat.chosen(all, how), ed.px) {
+        at = model.seconds(m.at - c.start) * ed.px
+        if x + at < 0.0 || x + at > view { continue }
+        if m.bar { tint(_ctx, at, foot - RAIL, 1.5, RAIL, tokens.BEAT_BAR, 1.0) } else { tint(_ctx, at, foot - RAIL / 2.0, 1.0, RAIL / 2.0, tokens.WHITE, 0.65) }
     }
 }
 

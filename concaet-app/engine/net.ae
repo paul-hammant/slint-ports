@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+//
+// net.ae: the sums that a neural network spends its time on, eight numbers at once. A list of
+// numbers is given as where it is in memory, and how many; engine/hearing.ae has this twice, as
+// engine/shader.ae has engine/wide.ae.
+
+exports ( dense, evened, scores, settled, shared, blended, bent, unbent )
+
+import std.lanes
+import std.lanes (load8, store8, splat8)
+import std.math
+
+// `to` has for each of `n` numbers the sum of all `m` of `x` by its weights, and `plus` when
+// there is any. Weights are all of the first of `x`, then all of the second, as ONNX has them.
+dense(x: ptr, w: ptr, plus: ptr, m: int, n: int, to: ptr) {
+    xs = x as f32[]
+    ws = w as f32[]
+    ps = plus as f32[]
+    out = to as f32[]
+    j = 0
+    while j + 16 <= n {
+        a = splat8(0.0)
+        b = splat8(0.0)
+        if plus != null { a = load8(plus, j)  b = load8(plus, j + 8) }
+        at = j
+        for (i = 0; i < m; i++) {
+            k = splat8(xs[i])
+            a = a + k * load8(w, at)
+            b = b + k * load8(w, at + 8)
+            at = at + n
+        }
+        store8(to, j, a)
+        store8(to, j + 8, b)
+        j = j + 16
+    }
+    for (q = j; q < n; q++) {
+        s = 0.0
+        if plus != null { s = ps[q] }
+        for (i = 0; i < m; i++) { s = s + xs[i] * ws[i * n + q] }
+        out[q] = s as f32
+    }
+}
+
+// As long as the root of how many there are, each then by its own of `by`.
+evened(x: ptr, by: ptr, n: int, to: ptr) {
+    s = splat8(0.0)
+    for (i = 0; i < n; i += 8) { v = load8(x, i)  s = s + v * v }
+    long_ = math.sqrt(lanes.sum8(s) as float)
+    if long_ < 0.000000000001 { long_ = 0.000000000001 }
+    k = splat8((math.sqrt(n * 1.0) / long_) as f32)
+    for (i = 0; i < n; i += 8) { store8(to, i, load8(x, i) * k * load8(by, i)) }
+}
+
+// How alike the `d` numbers of `q` are to those of each of `n`, by `k` of it: `keys` has the
+// first number of all of them, then the second.
+scores(q: ptr, keys: ptr, d: int, n: int, k: float, to: ptr) {
+    qs = q as f32[]
+    by = splat8(k as f32)
+    for (j = 0; j < n; j += 8) {
+        a = splat8(0.0)
+        at = j
+        for (i = 0; i < d; i++) {
+            a = a + splat8(qs[i]) * load8(keys, at)
+            at = at + n
+        }
+        store8(to, j, a * by)
+    }
+}
+
+// Less the largest of the first `real`; those past them so little that they are none.
+settled(x: ptr, real: int, n: int) {
+    v = x as f32[]
+    most = v[0]
+    for (i = 1; i < real; i++) { if v[i] > most { most = v[i] } }
+    for (i = real; i < n; i++) { v[i] = -1000.0 }
+    m = splat8(most)
+    for (i = 0; i < n; i += 8) { store8(x, i, load8(x, i) - m) }
+}
+// Each by `k` over what they all come to.
+shared(x: ptr, n: int, k: float) {
+    s = splat8(0.0)
+    for (i = 0; i < n; i += 8) { s = s + load8(x, i) }
+    by = splat8((k / lanes.sum8(s)) as f32)
+    for (i = 0; i < n; i += 8) { store8(x, i, load8(x, i) * by) }
+}
+// 32 numbers: those of each of `n`, as much as it has of `parts`. They are `apart` from one to
+// the next.
+blended(parts: ptr, values: ptr, n: int, apart: int, to: ptr) {
+    ps = parts as f32[]
+    a = splat8(0.0)
+    b = splat8(0.0)
+    c = splat8(0.0)
+    d = splat8(0.0)
+    at = 0
+    for (i = 0; i < n; i++) {
+        k = splat8(ps[i])
+        a = a + k * load8(values, at)
+        b = b + k * load8(values, at + 8)
+        c = c + k * load8(values, at + 16)
+        d = d + k * load8(values, at + 24)
+        at = at + apart
+    }
+    store8(to, 0, a)
+    store8(to, 8, b)
+    store8(to, 16, c)
+    store8(to, 24, d)
+}
+
+// A number by how likely one of a bell curve is to be below it: none of one far below zero, all
+// of one far above, and bent between. In two halves, as what is in `half` is to have its
+// exponential taken between them; the curve is Abramowitz and Stegun's 7.1.26, to 1.5e-7.
+bent(x: ptr, n: int, half: ptr) { for (i = 0; i < n; i += 8) { v = load8(x, i)  store8(half, i, v * v * -0.5) } }
+unbent(x: ptr, n: int, half: ptr) {
+    for (i = 0; i < n; i += 8) {
+        v = load8(x, i)
+        t = splat8(1.0) / (lanes.abs8(v) * 0.23164189 + 1.0)
+        p = t * 1.061405429 - 1.453152027
+        p = p * t + 1.421413741
+        p = p * t - 0.284496736
+        p = p * t + 0.254829592
+        tail = p * t * load8(half, i) * 0.5
+        store8(x, i, v * lanes.select8(v < 0.0, tail, splat8(1.0) - tail))
+    }
+}

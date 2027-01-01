@@ -1,0 +1,161 @@
+// Beats, by the same made-up groove that the original holds its own to and the numbers it has for
+// it, which are PyTorch's.
+
+import core.beat (Beat, Beats)
+import engine.beats
+import engine.hearing
+import engine.hearing (Hearing, BANDS)
+import engine.weights
+import soundkit.wav (Sound)
+import std.fs
+import std.math
+import std.spec
+import std.string
+
+// A kick on every beat at 120 to the minute from a quarter of a second on, a snare on each second
+// one, and a hat between.
+groove(rate: int, seconds: float) -> float[] {
+    n = (seconds * rate) as int
+    y = make([]float, n)
+    two = 2.0 * math.pi()
+    for (k = 0; 0.25 + k * 0.5 < seconds - 0.3; k++) {
+        t = 0.25 + k * 0.5
+        i = _near(t * rate)
+        turn = 0.0
+        long_ = (4000.0 * rate / 22050.0) as int
+        for (m = 0; m < long_ && i + m < n; m++) {
+            s = m * 1.0 / rate
+            turn = turn + 50.0 + 100.0 * math.exp(-s * 30.0)
+            y[i + m] = y[i + m] + math.sin(two * turn / rate) * math.exp(-s * 8.0)
+            if k % 2 == 1 {
+                ring = math.sin(two * 190.0 * s) + math.sin(two * 331.0 * s) + math.sin(two * 587.0 * s) + math.sin(two * 1213.0 * s)
+                y[i + m] = y[i + m] + 0.5 * ring * math.exp(-s * 20.0)
+            }
+        }
+        h = _near((t + 0.25) * rate)
+        short = (1500.0 * rate / 22050.0) as int
+        for (m = 0; m < short && h + m < n; m++) {
+            s = m * 1.0 / rate
+            y[h + m] = y[h + m] + 0.2 * (math.sin(two * 7040.0 * s) + math.sin(two * 9011.0 * s)) * math.exp(-s * 60.0)
+        }
+    }
+    most = 0.0
+    for v in y { most = math.max_float(most, math.abs_float(v)) }
+    for (i = 0; i < n; i++) { y[i] = y[i] / most * 0.8 }
+    return y
+}
+// To the nearest, and from a half to the even one.
+_near(v: float) -> int { k = math.floor(v) as int  if v - k > 0.5 || (v - k == 0.5 && k % 2 == 1) { return k + 1 } return k }
+
+close(got: float, want: float, by: float, what: string) { spec.assert_true(math.abs_float(got - want) <= by, "${what}: ${got} is about ${want}") }
+
+struct Own { h: *Hearing }
+var own: Own[] = []
+ear() -> *Hearing {
+    if own.len == 0 {
+        b, n, _e = fs.read_binary("assets/beat-this/small0.onnx")
+        h, why = hearing.hearing(string.bytes(b), n as int)
+        spec.assert_str_eq(why, "", "the network")
+        own.push(Own { h: h })
+    }
+    return own[0].h
+}
+frames(b: Beats, bars: bool) -> string {
+    s = ""
+    for k in b.all { if k.bar || !bars { s = "${s} ${math.round(k.at * 50.0) as int}" } }
+    return s
+}
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "what is listened to") {
+        spec.it("is what the network was taught on") callback {
+            f = beats.features(groove(22050, 20.0))
+            spec.assert_eq(f.len / BANDS, 1001, "fifty to a second")
+            close(f[50 * BANDS + 64] as float, 1.352349, 0.0001, "one")
+            close(f[500 * BANDS + 30] as float, 0.807722, 0.0001, "another")
+            close(f[10 * BANDS + 5] as float, 0.0, 0.0001, "nothing")
+            all = 0.0
+            for v in f { all = all + v }
+            close(all, 81508.456, 0.5, "all of it")
+        }
+        spec.it("is as slow as that, however quick the sound is") callback {
+            n = 48000
+            x = make([]float, n * 2)
+            for (i = 0; i < n; i++) { v = math.sin(i * 440.0 * 2.0 * math.pi() / 48000.0)  x[i * 2] = v  x[i * 2 + 1] = v * 0.5 }
+            y = beats.slowed(Sound { rate: 48000, channels: 2, frames: n, samples: x[..] })
+            spec.assert_eq(y.len, 22050, "a second")
+            worst = 0.0
+            for (i = 100; i < 21950; i++) { worst = math.max_float(worst, math.abs_float(y[i] - 0.75 * math.sin(i * 440.0 * 2.0 * math.pi() / 22050.0))) }
+            spec.assert_true(worst < 0.002, "a low note as it was: ${worst}")
+            for (i = 0; i < n; i++) { v = math.sin(i * 15000.0 * 2.0 * math.pi() / 48000.0)  x[i * 2] = v  x[i * 2 + 1] = v }
+            y = beats.slowed(Sound { rate: 48000, channels: 2, frames: n, samples: x })
+            worst = 0.0
+            for (i = 100; i < 21950; i++) { worst = math.max_float(worst, math.abs_float(y[i])) }
+            spec.assert_true(worst < 0.01, "one that is too high for it is gone: ${worst}")
+        }
+        spec.it("is in lengths that lie over each other, the last ending where it does") callback {
+            a = beats.starts(1001, 1500)
+            spec.assert_true(a.len == 1 && a[0] == -6, "a short one")
+            b = beats.starts(3000, 1500)
+            spec.assert_true(b.len == 3 && b[1] == 1482 && b[2] == 1506, "a minute")
+            c = beats.starts(3000, 750)
+            spec.assert_true(c.len == 5 && c[3] == 2208 && c[4] == 2256, "in shorter ones")
+        }
+    }
+    spec.describe(fw, "the network") {
+        spec.it("says what the original's does of each moment") callback {
+            f = beats.features(groove(22050, 20.0))
+            beat, bar = beats.answers(ear(), f, 1001, 1500)
+            at = [13, 38, 338, 588, 900]
+            want = [1.07846, 0.47821, -0.00462, -0.01038, -0.94117]
+            for (i = 0; i < 5; i++) { close(beat[at[i]] as float, want[i], 0.001, "moment ${at[i]}") }
+            found = beats.read_out(beat, bar, 20.0)
+            spec.assert_str_eq(frames(found, false), " 13 38 63 88 113 138 163 188 213 238 263 288 313 363 388 413 438 463 488 513 538 563 613 663 713 738 763 813 863", "its beats")
+            spec.assert_str_eq(frames(found, true), " 13 63 113 163 213 263 313 363 413 463 513 563 613 663 763 813 863", "and the bars'")
+        }
+        spec.it("is not made of what is not one, or is another, or is cut short") callback {
+            _h, why = hearing.hearing(string.bytes("no such thing"), 13)
+            spec.assert_true(why != "", why)
+            b, n, _e = fs.read_binary("assets/beat-this/small0.onnx")
+            _k, short = hearing.hearing(string.bytes(b), n as int / 2)
+            spec.assert_true(short != "", short)
+        }
+    }
+    spec.describe(fw, "a sound's beats") {
+        spec.it("are where its kicks are, to a fiftieth of a second, and say its tempo") callback {
+            x = groove(48000, 20.0)
+            found = beats.heard(ear(), Sound { rate: 48000, channels: 1, frames: x.len, samples: x })
+            spec.assert_true(found.all.len >= 27, "nearly all: ${found.all.len}")
+            for b in found.all {
+                true_ = 0.25 + math.round((b.at - 0.25) / 0.5) * 0.5
+                spec.assert_true(math.abs_float(b.at - true_) < 0.02 && b.sure > 0.5, "${b.at}")
+            }
+            close(found.tempo, 120.0, 1.0, "its tempo")
+            close(found.seconds, 20.0, 0.001, "how long it is")
+        }
+        spec.it("are none of a blip or of silence") callback {
+            found = beats.heard(ear(), Sound { rate: 48000, channels: 1, frames: 300, samples: make([]float, 300) })
+            spec.assert_true(found.all.len == 0 && found.tempo == 0.0, "a blip")
+            found = beats.heard(ear(), Sound { rate: 48000, channels: 1, frames: 96000, samples: make([]float, 96000) })
+            spec.assert_eq(found.all.len, 0, "silence")
+        }
+        spec.it("are kept as they were, and not read from half of what was kept") callback {
+            Beat[] all = []
+            all.push(Beat { at: 0.26, sure: 0.75, bar: true })
+            all.push(Beat { at: 0.76, sure: 0.6, bar: false })
+            t = beats.to_text(Beats { all: all, tempo: 120.0, seconds: 20.0 })
+            b, ok = beats.of_text(t)
+            spec.assert_true(ok && b.all.len == 2 && b.all[0].bar && !b.all[1].bar, "both")
+            close(b.all[1].at, 0.76, 0.00001, "where")
+            close(b.tempo, 120.0, 0.00001, "the tempo")
+            for cut in [0, 10, string.length(t) - 1, string.length(t) - 16] {
+                _b, good = beats.of_text(string.substring(t, 0, cut))
+                spec.assert_true(!good, "cut at ${cut}")
+            }
+            _c, other = beats.of_text("concaet-beats 2\n1 1 0\n")
+            spec.assert_true(!other, "another's")
+        }
+    }
+    return spec.run_summary(fw)
+}

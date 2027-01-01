@@ -14,7 +14,7 @@ exports ( to_text, from_text, left_out, save, EXTENSION )
 import core.model
 import core.retime
 import core.retime (Ramp, TimeKey, SpeedPoint)
-import core.model (Steady, Blend, Crop, Project, Media, MediaKind, Content, ShapeKind, Align, Clip, Lane, Timeline, Title, Shape, Effect, Param, Key, Track, Mask, MaskShape, MaskMode)
+import core.model (Steady, Blend, Crop, Project, Media, MediaKind, Content, ShapeKind, Align, Clip, Lane, Timeline, Title, Shape, Effect, Param, Key, Track, Mask, MaskShape, MaskMode, BeatMarks)
 import core.animate
 import core.curve
 import core.effect_table (Knob)
@@ -31,6 +31,7 @@ const EDITION: int = 1
 const SHAPES[] = ["square", "circle", "triangle", "parallelogram", "trapezoid", "line", "arrow", "polygon", "star", "heart"]
 const MASK_SHAPES[] = ["linear", "mirror", "circle", "rectangle", "heart", "star"]
 const MASK_MODES[] = ["add", "subtract", "intersect", "none"]
+const BEATS[] = ["zoom", "every", "second", "bar"]
 const ALIGNS[] = ["left", "center", "right"]
 const DIGITS: string = "0123456789abcdefghijklmnopqrstuvwxyz"
 
@@ -113,6 +114,7 @@ _media(m: Media) -> ptr {
         json.set(o, "size", s)
     }
     if m.sound { json.set(o, "has_sound", _flag(true)) }
+    if m.beats != BeatMarks.Off { json.set(o, "beats", json.str(BEATS[(m.beats as int) - 1])) }
     return o
 }
 
@@ -367,6 +369,12 @@ to_text(p: *Project) -> string {
 // ── Reading ────────────────────────────────────────────────────────────────
 
 _get(o: ptr, k: string) -> ptr { v, _e = json.object_get(o, k)  return v }
+// None for no choice; one that this does not know is as many as there is room for.
+_beats_of(s: string) -> BeatMarks {
+    if s == "" { return BeatMarks.Off }
+    for (i = 0; i < BEATS.len; i++) { if BEATS[i] == s { return (i + 1) as BeatMarks } }
+    return BeatMarks.Zoom
+}
 _str(o: ptr, k: string, d: string) -> string { v = _get(o, k)  if v == null { return d } return json.get_string(v) or d }
 _long(o: ptr, k: string, d: long) -> long { v = _get(o, k)  if v == null { return d } return json.get_long(v) }
 _true(o: ptr, k: string, d: bool) -> bool { v = _get(o, k)  if v == null { return d } return json.get_bool(v) == 1 }
@@ -655,7 +663,7 @@ from_text(text: string) -> *Project! {
         h = 0
         if r != null { num = _long(r, "num", 30) as int  den = _long(r, "den", 1) as int }
         if s != null { w = _long(s, "width", 0) as int  h = _long(s, "height", 0) as int }
-        p.media.push(Media { id: _id(k), path: _str(o, "path", ""), name: _str(o, "name", ""), kind: kind, length: _long(o, "length", 0), rate_num: num, rate_den: den, width: w, height: h, sound: _true(o, "has_sound", false) })
+        p.media.push(Media { id: _id(k), path: _str(o, "path", ""), name: _str(o, "name", ""), kind: kind, length: _long(o, "length", 0), rate_num: num, rate_den: den, width: w, height: h, sound: _true(o, "has_sound", false), beats: _beats_of(_str(o, "beats", "")) })
         if _id(k) > top { top = _id(k) }
     }
     qs = _get(env, "sequences")
@@ -773,7 +781,7 @@ _sort(cs: Clip[]) {
 const BLENDS[] = ["normal", "multiply", "screen", "add", "lighten", "darken"]
 const BLEND_OF[] = [Blend.Normal, Blend.Multiply, Blend.Screen, Blend.Add, Blend.Lighten, Blend.Darken]
 const TOP: string = " concat-project mint view media sequences lanes items "
-const MEDIA: string = " path name kind length rate size has_sound streams video_codec audio_codec color range origin "
+const MEDIA: string = " beats path name kind length rate size has_sound streams video_codec audio_codec color range origin "
 const SEQUENCE: string = " name frame linkage "
 const LANE: string = " sequence order visible muted "
 const ITEM: string = " lane start len offset name content picture sound effects masks cut_in link "

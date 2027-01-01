@@ -6,14 +6,15 @@
 // project, on the timeline showing, and gives back "" or why it cannot.
 
 exports (
-    place_nest, gather, treatable, treated_by, treat,    hold_effect, hold_effect_new,
+    place_nest, lay_pieces, mark_beats, gather, treatable, treated_by, treat,    hold_effect, hold_effect_new,
     add_media, remove_media, place_media, place_title, place_shape, place_layer, remove_clips, move_clips, trim_start, trim_end,
     split_clips, duplicate_clips, set_speed, set_speed_curve, detach_sound, ripple_close, add_lane, remove_lane, move_lane, add_timeline, remove_timeline,
     rename_timeline, add_effect, remove_effect, set_param, add_mask, remove_mask, move_mask, change_mask, reshape_mask, toggle_effect, change_clips, set_cut, STILL_LEN, holds
 )
 
 import core.model
-import core.model (Project, Media, MediaKind, Content, ShapeKind, Clip, Lane, Timeline, Effect, Param, Mask, MaskShape, MaskMode, Track)
+import core.model (Project, Media, MediaKind, Content, ShapeKind, Clip, Lane, Timeline, Effect, Param, Mask, MaskShape, MaskMode, Track, BeatMarks)
+import core.beat (Piece)
 import core.animate
 import core.effects
 import core.retime
@@ -262,6 +263,67 @@ split_clips(p: *Project, ids: int[], at: long) -> string {
         }
     }
     if cut == 0 { return "the playhead is not over a clip" }
+    return ""
+}
+
+// Clips shown in pieces: the first of each is the clip itself and the rest are new, and none has
+// a transition into it. The sound taken out of a whole clip is cut as that is.
+lay_pieces(p: *Project, pieces: Piece[]) -> string {
+    t = model.current(p)
+    int[] done = []
+    for one in pieces {
+        if holds(done, one.id) { continue }
+        done.push(one.id)
+        i, j = model.find_clip(p, one.id)
+        if i < 0 { return "no such clip" }
+        if _locked(p, i) { return "the lane is locked" }
+        c = model.copy_clip(p.timelines[t].lanes[i].clips[j])
+        Clip[] also = []
+        int[] on = []
+        for (l = 0; l < p.timelines[t].lanes.len; l++) { for k in p.timelines[t].lanes[l].clips {
+            if k.sound_only && !c.sound_only && k.content == c.content && k.media == c.media && k.start == c.start && k.len == c.len && k.offset == c.offset && !p.timelines[t].lanes[l].locked { also.push(model.copy_clip(k))  on.push(l) }
+        } }
+        why = _lay_one(p, c, i, pieces, one.id)
+        for (k = 0; k < also.len; k++) { if why == "" { why = _lay_one(p, also[k], on[k], pieces, one.id) } }
+        if why != "" { return why }
+    }
+    // Nothing may be on anything else once all are where they are to be.
+    for l in p.timelines[t].lanes { for (k = 1; k < l.clips.len; k++) {
+        if l.clips[k].start < model.clip_end(l.clips[k - 1]) { return "something else is in the way on that lane" }
+    } }
+    return ""
+}
+// By the pieces of `whose`, which is another's for a sound: that goes to another lane when
+// something is in its way.
+_lay_one(p: *Project, c: Clip, lane: int, pieces: Piece[], whose: int) -> string {
+    t = model.current(p)
+    _i, at = model.find_clip(p, c.id)
+    _take(p, lane, at)
+    first = true
+    for q in pieces {
+        if q.id != whose { continue }
+        if q.from < 0 || q.start < 0 || q.len < 1 || q.from + q.len > c.len { return "a piece is of what its clip shows" }
+        n = model.copy_clip(c)
+        if !first { n.id = model.mint(p)  _own_ids(p, n) }
+        first = false
+        n.start = q.start
+        n.offset = c.offset + q.from
+        n.len = q.len
+        n.cut_len = 0
+        if q.from > 0 || n.fade_in > q.len { n.fade_in = 0 }
+        if q.from + q.len < c.len || n.fade_out > q.len { n.fade_out = 0 }
+        to = lane
+        if whose != c.id && model.overlaps(p.timelines[t].lanes[lane], n.start, n.len, -1) { to = _lane_for(p, 0, n.start, n.len) }
+        _put(p, to, n)
+    }
+    return ""
+}
+
+// Which of a file's beats are marked along its clips.
+mark_beats(p: *Project, media: int, how: BeatMarks) -> string {
+    i = model.media_index(p, media)
+    if i < 0 { return "that file is not in the bin" }
+    p.media[i].beats = how
     return ""
 }
 

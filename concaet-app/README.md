@@ -52,6 +52,9 @@ made to follow what it is on, which the original has not got.*
 ![Effects on a clip's sound](screenshots/sound.png)
 *A clip with effects on its sound, and a layer that puts all that is heard in a hall.*
 
+![A song's beats, and clips laid to them](screenshots/beats.png)
+*A song's beats marked along it, its bars taller, and a film in pieces that change on them.*
+
 ![A timeline as a clip in another](screenshots/nested.png)
 *The whole of the demo, eight clips, as one clip in another timeline: made smaller and turned.*
 
@@ -195,7 +198,9 @@ Copyright 2026 Jareer Abdullah and Concat contributors. AGPL-3.0-or-later, see
 [Lucide's](assets/LICENSE-Lucide.txt), and the time stretcher is ported from
 [Bungee](https://github.com/bungee-audio-stretch/bungee), © Parabola Research Limited, whose file
 [`engine/bungee.ae`](engine/bungee.ae) stays under the [MPL-2.0](engine/LICENSE-Bungee.txt):
-being among files under the AGPL does not make it one of them.
+being among files under the AGPL does not make it one of them. The weights of the network that
+hears beats, [`assets/beat-this`](assets/beat-this), are © the Institute of Computational
+Perception, JKU Linz, and [MIT](assets/beat-this/LICENSE).
 
 This is not Concat, and its author does not endorse it. Concat's name and logo are not licensed
 with its source: this port has a name of its own, Concaet, and no logo. It still opens and

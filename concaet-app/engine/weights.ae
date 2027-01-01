@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+//
+// weights.ae: the numbers that a neural network has learnt, out of an ONNX file: each list of
+// them by its name, or those that lost theirs when the file was made by where they come. What
+// the file says is to be done with them is not read: engine/hearing.ae has that.
+
+exports ( Weights, Found, read, named, nameless )
+
+import std.bytes
+import std.string
+
+// `at` in `v` and as many as `n`: 0 of them for one that is not there.
+struct Found { name: string  at: int  n: int }
+struct Weights { v: f32[]  all: Found[] }
+
+// Protocol buffers: a number of seven bits to a byte, the lowest first.
+_number(b: byte[], at: int, end: int) -> (long, int) {
+    long v = 0
+    i = at
+    for (s = 0; s < 63 && i < end; s += 7) {
+        long k = b[i] as int
+        i = i + 1
+        v = v | ((k & 127) << s)
+        if k < 128 { return v, i }
+    }
+    return 0, end + 1
+}
+// The next field: what it is, where what it holds is and where that ends, and -1 for the first
+// when it is cut short. One that is a number by itself holds nothing.
+_field(b: byte[], at: int, end: int) -> (int, int, int) {
+    key, i = _number(b, at, end)
+    if i > end { return -1, 0, 0 }
+    what = (key >> 3) as int
+    kind = (key & 7) as int
+    if kind == 0 { _v, j = _number(b, i, end)  if j > end { return -1, 0, 0 }  return what, j, j }
+    long n = 0
+    if kind == 1 { n = 8 } else if kind == 5 { n = 4 } else if kind == 2 { k, j = _number(b, i, end)  n = k  i = j } else { return -1, 0, 0 }
+    if n < 0 || n > end - i { return -1, 0, 0 }
+    return what, i, i + (n as int)
+}
+const GRAPH: int = 7
+const TENSOR: int = 5
+const NAME: int = 8
+const RAW: int = 9
+
+extern memcpy(to: ptr, from: ptr, n: long) -> ptr
+
+// "" or why not. Only numbers of 32 bits kept as they are in memory, which these files have.
+read(b: byte[], n: int) -> (*Weights, string) {
+    w = heap.new(Weights)
+    f32[] v = make([]f32, n / 4 + 1)
+    used = 0
+    at = 0
+    while at < n {
+        what, from, end = _field(b, at, n)
+        if what < 0 { heap.free(w)  return null, "the file is cut short" }
+        at = end
+        if what != GRAPH { continue }
+        i = from
+        while i < end {
+            k, a, z = _field(b, i, end)
+            if k < 0 { heap.free(w)  return null, "the file is cut short" }
+            i = z
+            if k != TENSOR { continue }
+            name = ""
+            size = 0
+            j = a
+            while j < z {
+                f, p, q = _field(b, j, z)
+                if f < 0 { heap.free(w)  return null, "the file is cut short" }
+                j = q
+                if f == NAME { name = bytes.string_from_ptr(b[p..q] as ptr, q - p) }
+                if f == RAW { size = (q - p) / 4  if size > 0 { memcpy(v[used..] as ptr, b[p..q] as ptr, size * 4) } }
+            }
+            w.all.push(Found { name: name, at: used, n: size })
+            used = used + size
+        }
+    }
+    w.v = v
+    if w.all.len == 0 { heap.free(w)  return null, "it has no weights" }
+    return w, ""
+}
+named(w: *Weights, name: string) -> Found {
+    for f in w.all { if f.name == name { return f } }
+    return Found { name: name, at: 0, n: 0 }
+}
+
+// Those called so and then a number, by that number: which is the order that they are used in.
+nameless(w: *Weights, called: string) -> Found[] {
+    Found[] out = []
+    int[] key = []
+    for f in w.all {
+        if string.starts_with(f.name, called) == 0 { continue }
+        k, _ok = string.to_int(string.substring(f.name, string.length(called), string.length(f.name)))
+        i = out.len
+        out.push(f)
+        key.push(k)
+        while i > 0 {
+            if key[i - 1] <= k { break }
+            out[i] = out[i - 1]
+            key[i] = key[i - 1]
+            i = i - 1
+        }
+        out[i] = f
+        key[i] = k
+    }
+    return out
+}

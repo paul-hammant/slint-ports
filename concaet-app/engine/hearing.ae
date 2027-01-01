@@ -1,0 +1,295 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+//
+// hearing.ae: the neural network that the original hears beats by: Beat This!'s small one, by
+// Foscarin, Schlüter and Widmer, whose weights are in assets/beat-this under its own licence.
+// The original has it run by ONNX Runtime; here it is written out. What it is given is 128
+// numbers to each fiftieth of a second, and it says how sure it is of a beat and of a bar's
+// first at each.
+
+exports ( Hearing, BANDS, hearing, listen )
+
+import engine.net
+@target("avx2") import engine.net as net8
+import engine.weights
+import engine.weights (Weights, Found)
+import engine.wide
+@target("avx2") import engine.wide as wide8
+import std.lanes
+import std.math
+import std.worker
+
+const BANDS: int = 128
+const HEAD: int = 32                 // numbers to each of the looks that are taken at once
+
+// Where its weights are. Looking about: every moment takes from the others what is like what it
+// asks for. Thinking: each by itself.
+struct Look { even: int  ask: int  gate: int  gate_plus: int  out: int }
+struct Think { even: int  up: int  up_plus: int  down: int  down_plus: int }
+struct Layer { d: int  look: Look  think: Think }
+// Two rows of bands and three moments made one: from `from` numbers to `to` each.
+struct Fold { rows: int  from: int  to: int  w: f32[]  plus: int }
+
+struct Hearing {
+    w: *Weights
+    v: f32[]
+    scale: f32[]             // the first step's, of each band
+    shift: f32[]
+    folds: Fold[]
+    over: Layer[]            // among the bands of one moment, in each of three rounds
+    along: Layer[]           // and along time
+    line: int
+    line_plus: int
+    deep: Layer[]
+    last: int
+    say: int
+    say_plus: int
+}
+
+_look(w: *Weights, name: string, m: Found[], at: int) -> Look {
+    return Look { even: weights.named(w, "${name}norm.gamma").at, ask: m[at].at, gate: m[at + 1].at, gate_plus: weights.named(w, "${name}to_gates.bias").at, out: m[at + 2].at }
+}
+_think(w: *Weights, name: string, m: Found[], at: int) -> Think {
+    return Think { even: weights.named(w, "${name}net.0.gamma").at, up: m[at].at, up_plus: weights.named(w, "${name}net.1.bias").at, down: m[at + 1].at, down_plus: weights.named(w, "${name}net.4.bias").at }
+}
+
+// ONNX has what each number that comes out is made of; `dense` wants what each that goes in
+// makes: so they are turned about, by row, moment and number.
+_fold(h: *Hearing, c: Found, plus: Found, rows: int, from: int, to: int) -> Fold {
+    f32[] w = make([]f32, c.n)
+    v = h.v
+    for (o = 0; o < to; o++) { for (i = 0; i < from; i++) { for (r = 0; r < rows; r++) { for (t = 0; t < 3; t++) {
+        w[(((r * 3 + t) * from) + i) * to + o] = v[c.at + ((o * from + i) * rows + r) * 3 + t]
+    } } } }
+    return Fold { rows: rows, from: from, to: to, w: w, plus: plus.at }
+}
+
+// "" or why not.
+hearing(b: byte[], n: int) -> (*Hearing, string) {
+    w, why = weights.read(b, n)
+    if why != "" { return null, why }
+    m = weights.nameless(w, "onnx::MatMul_")
+    c = weights.nameless(w, "onnx::Conv_")
+    if m.len != 62 || c.len != 8 || m[61].n != 256 { heap.free(w)  return null, "it is another network" }
+    h = heap.new(Hearing)
+    h.w = w
+    h.v = w.v
+    v = w.v
+    h.scale = make([]f32, BANDS)
+    h.shift = make([]f32, BANDS)
+    stem = "frontend.stem.bn1d."
+    by = weights.named(w, "${stem}weight").at
+    plus = weights.named(w, "${stem}bias").at
+    mean = weights.named(w, "${stem}running_mean").at
+    spread = weights.named(w, "${stem}running_var").at
+    for (i = 0; i < BANDS; i++) {
+        k = (v[by + i] as float) / math.sqrt((v[spread + i] as float) + 0.00001)
+        h.scale[i] = k as f32
+        h.shift[i] = ((v[plus + i] as float) - (v[mean + i] as float) * k) as f32
+    }
+    h.folds.push(_fold(h, c[0], c[1], 4, 1, 32))
+    at = 0
+    d = 32
+    for (k = 0; k < 3; k++) {
+        name = "frontend.blocks.${k}.partial."
+        h.over.push(Layer { d: d, look: _look(w, "${name}attnF.", m, at), think: _think(w, "${name}ffF.", m, at + 3) })
+        h.along.push(Layer { d: d, look: _look(w, "${name}attnT.", m, at + 5), think: _think(w, "${name}ffT.", m, at + 8) })
+        h.folds.push(_fold(h, c[2 + k * 2], c[3 + k * 2], 2, d, d * 2))
+        at = at + 10
+        d = d * 2
+    }
+    h.line = m[at].at
+    h.line_plus = weights.named(w, "frontend.linear.bias").at
+    at = at + 1
+    for (k = 0; k < 6; k++) {
+        h.deep.push(Layer { d: BANDS, look: _look(w, "transformer_blocks.layers.${k}.0.", m, at), think: _think(w, "transformer_blocks.layers.${k}.1.", m, at + 3) })
+        at = at + 5
+    }
+    h.last = weights.named(w, "transformer_blocks.norm.gamma").at
+    h.say = m[at].at
+    h.say_plus = weights.named(w, "task_heads.beat_downbeat_lin.bias").at
+    return h, ""
+}
+
+// ── Which processor ────────────────────────────────────────────────────────
+
+_dense(x: ptr, w: ptr, plus: ptr, m: int, n: int, to: ptr) { if lanes.cpu_has_avx2() { net8.dense(x, w, plus, m, n, to) } else { net.dense(x, w, plus, m, n, to) } }
+_evened(x: ptr, by: ptr, n: int, to: ptr) { if lanes.cpu_has_avx2() { net8.evened(x, by, n, to) } else { net.evened(x, by, n, to) } }
+_bend(x: ptr, n: int, half: ptr) {
+    if lanes.cpu_has_avx2() { net8.bent(x, n, half)  wide8.exps(half, n)  net8.unbent(x, n, half)  return }
+    net.bent(x, n, half)
+    wide.exps(half, n)
+    net.unbent(x, n, half)
+}
+// What one look takes from `n` moments, of which the first `real` are any.
+_taken(q: ptr, keys: ptr, values: ptr, real: int, n: int, apart: int, by: float, gate: float, parts: ptr, to: ptr) {
+    if lanes.cpu_has_avx2() {
+        net8.scores(q, keys, HEAD, n, by, parts)
+        net8.settled(parts, real, n)
+        wide8.exps(parts, n)
+        net8.shared(parts, n, gate)
+        net8.blended(parts, values, real, apart, to)
+        return
+    }
+    net.scores(q, keys, HEAD, n, by, parts)
+    net.settled(parts, real, n)
+    wide.exps(parts, n)
+    net.shared(parts, n, gate)
+    net.blended(parts, values, real, apart, to)
+}
+
+// ── Its steps ──────────────────────────────────────────────────────────────
+
+// |from, to| for so many parts of `n` at once.
+_spread(n: int, part: fn) {
+    parts = 32
+    if n < parts { parts = n }
+    worker.shares(parts, |k: int| { from = n * k / parts  to = n * (k + 1) / parts  call(part, from, to) })
+}
+
+// Numbers two by two turned by how far along they are, each two slower than the last: so that
+// how alike two moments are has in it how far apart they are.
+_turned(x: f32[], at: int, where: int, co: f32[], si: f32[]) {
+    k = where * (HEAD / 2)
+    for (i = 0; i < HEAD; i += 2) {
+        a = x[at + i]
+        b = x[at + i + 1]
+        x[at + i] = a * co[k] - b * si[k]
+        x[at + i + 1] = b * co[k] + a * si[k]
+        k = k + 1
+    }
+}
+
+// `many` times `n` moments of `d` numbers, one after another in `x`, each looking about among
+// its own `n` and then thinking; what comes of either is added to what was there.
+_layer(h: *Hearing, l: Layer, x: f32[], many: int, n: int) {
+    d = l.d
+    heads = d / HEAD
+    full = (n + 7) / 8 * 8
+    v = h.v
+    look = l.look
+    all = many * n
+    f32[] co = make([]f32, n * HEAD / 2)
+    f32[] si = make([]f32, n * HEAD / 2)
+    for (i = 0; i < n; i++) { for (k = 0; k < HEAD / 2; k++) {
+        a = i * math.pow(10000.0, k * -2.0 / HEAD)
+        co[i * HEAD / 2 + k] = math.cos(a) as f32
+        si[i * HEAD / 2 + k] = math.sin(a) as f32
+    } }
+    f32[] asked = make([]f32, all * d)
+    f32[] keys = make([]f32, many * full * d)
+    f32[] values = make([]f32, all * d)
+    f32[] gates = make([]f32, all * heads)
+    _spread(all) callback |from: int, to: int| {
+        f32[] even = make([]f32, d)
+        f32[] three = make([]f32, d * 3)
+        f32[] gate = make([]f32, heads)
+        for (i = from; i < to; i++) {
+            _evened(x[i * d..] as ptr, v[look.even..] as ptr, d, even as ptr)
+            _dense(even as ptr, v[look.ask..] as ptr, null, d, d * 3, three as ptr)
+            _dense(even as ptr, v[look.gate..] as ptr, v[look.gate_plus..] as ptr, d, heads, gate as ptr)
+            one = i / n
+            where = i - one * n
+            for (k = 0; k < heads; k++) {
+                _turned(three, k * HEAD, where, co, si)
+                _turned(three, d + k * HEAD, where, co, si)
+                gates[i * heads + k] = (1.0 / (1.0 + math.exp(-(gate[k] as float)))) as f32
+            }
+            for (k = 0; k < d; k++) {
+                asked[i * d + k] = three[k]
+                keys[(one * d + k) * full + where] = three[d + k]
+                values[i * d + k] = three[d * 2 + k]
+            }
+        }
+    }
+    by = 1.0 / math.sqrt(HEAD * 1.0)
+    think = l.think
+    _spread(all) callback |from: int, to: int| {
+        f32[] parts = make([]f32, full)
+        f32[] got = make([]f32, d)
+        f32[] out = make([]f32, d)
+        f32[] up = make([]f32, d * 4)
+        f32[] half = make([]f32, d * 4)
+        for (i = from; i < to; i++) {
+            one = i / n
+            for (k = 0; k < heads; k++) {
+                _taken(asked[i * d + k * HEAD..] as ptr, keys[(one * d + k * HEAD) * full..] as ptr, values[one * n * d + k * HEAD..] as ptr, n, full, d, by, gates[i * heads + k] as float, parts as ptr, got[k * HEAD..] as ptr)
+            }
+            _dense(got as ptr, v[look.out..] as ptr, null, d, d, out as ptr)
+            for (k = 0; k < d; k++) { x[i * d + k] = x[i * d + k] + out[k] }
+            _evened(x[i * d..] as ptr, v[think.even..] as ptr, d, got as ptr)
+            _dense(got as ptr, v[think.up..] as ptr, v[think.up_plus..] as ptr, d, d * 4, up as ptr)
+            _bend(up as ptr, d * 4, half as ptr)
+            _dense(up as ptr, v[think.down..] as ptr, v[think.down_plus..] as ptr, d * 4, d, out as ptr)
+            for (k = 0; k < d; k++) { x[i * d + k] = x[i * d + k] + out[k] }
+        }
+    }
+}
+
+// From `a` times `b` of `d` numbers to `b` times `a`.
+_crossed(x: f32[], a: int, b: int, d: int) -> f32[] {
+    f32[] out = make([]f32, a * b * d)
+    for (i = 0; i < a; i++) { for (k = 0; k < b; k++) { for (c = 0; c < d; c++) { out[(k * a + i) * d + c] = x[(i * b + k) * d + c] } } }
+    return out
+}
+
+// So many rows of `n` moments to fewer, with more numbers to each.
+_folded(h: *Hearing, f: Fold, x: f32[], rows: int, n: int) -> f32[] {
+    fewer = rows / f.rows
+    f32[] out = make([]f32, fewer * n * f.to)
+    v = h.v
+    _spread(fewer * n) callback |from: int, to: int| {
+        f32[] near = make([]f32, f.rows * 3 * f.from)
+        f32[] half = make([]f32, f.to)
+        for (i = from; i < to; i++) {
+            r = i / n
+            t = i - r * n
+            o = 0
+            for (a = 0; a < f.rows; a++) { for (b = t - 1; b <= t + 1; b++) { for (c = 0; c < f.from; c++) {
+                near[o] = 0.0
+                if b >= 0 && b < n { near[o] = x[((r * f.rows + a) * n + b) * f.from + c] }
+                o = o + 1
+            } } }
+            _dense(near as ptr, f.w as ptr, v[f.plus..] as ptr, near.len, f.to, out[i * f.to..] as ptr)
+            _bend(out[i * f.to..] as ptr, f.to, half as ptr)
+        }
+    }
+    return out
+}
+
+// `n` moments of BANDS numbers, one moment after another: how sure it is of a beat at each, and of
+// one that begins a bar, both from below zero for no to above it for yes.
+listen(h: *Hearing, heard: f32[], n: int, beat: f32[], bar: f32[]) {
+    v = h.v
+    f32[] x = make([]f32, n * BANDS)
+    for (i = 0; i < n; i++) { for (b = 0; b < BANDS; b++) { x[b * n + i] = heard[i * BANDS + b] * h.scale[b] + h.shift[b] } }
+    x = _folded(h, h.folds[0], x, BANDS, n)
+    rows = BANDS / 4
+    for (k = 0; k < 3; k++) {
+        d = h.over[k].d
+        y = _crossed(x, rows, n, d)
+        _layer(h, h.over[k], y, n, rows)
+        x = _crossed(y, n, rows, d)
+        _layer(h, h.along[k], x, rows, n)
+        x = _folded(h, h.folds[k + 1], x, rows, n)
+        rows = rows / 2
+    }
+    // The last four rows, number by number, into one.
+    f32[] y = make([]f32, n * BANDS)
+    _spread(n) callback |from: int, to: int| {
+        f32[] all = make([]f32, 1024)
+        for (i = from; i < to; i++) {
+            for (c = 0; c < 256; c++) { for (r = 0; r < 4; r++) { all[c * 4 + r] = x[(r * n + i) * 256 + c] } }
+            _dense(all as ptr, v[h.line..] as ptr, v[h.line_plus..] as ptr, 1024, BANDS, y[i * BANDS..] as ptr)
+        }
+    }
+    for l in h.deep { _layer(h, l, y, 1, n) }
+    f32[] even = make([]f32, BANDS)
+    f32[] said = make([]f32, 2)
+    for (i = 0; i < n; i++) {
+        _evened(y[i * BANDS..] as ptr, v[h.last..] as ptr, BANDS, even as ptr)
+        _dense(even as ptr, v[h.say..] as ptr, v[h.say_plus..] as ptr, BANDS, 2, said as ptr)
+        beat[i] = said[0] + said[1]
+        bar[i] = said[1]
+    }
+}

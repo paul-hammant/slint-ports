@@ -73,6 +73,11 @@ Back to [the README](README.md).
   and says when that is not here.
 - All 29 of its transitions, checked the same way. One lies half either side of its cut, and
   both clips run on through it, or are held at a frame where a file has no more.
+- A song's beats, and which begin a bar, heard by the neural network that the original hears them
+  by, Beat This!, which is written out here in Aether and says the same to a thousandth. They are
+  marked along its clips, edges catch on them, clips over the song are cut on them or laid one
+  after another to change on them. A minute of music takes a few seconds, out of the window's way,
+  and once.
 - Undo and redo, and the original's `.concat` project format. Opening a project
   that uses something this port lacks says so, because saving would lose it.
 - Export to MP4 in H.264, HEVC or AV1.
@@ -80,10 +85,11 @@ Back to [the README](README.md).
 ## Not ported
 
 Cutting people out by a model; effects a project carries with it, and those from the original's Hub; captions, speech, voices, transcripts and every
-AI feature; stickers and templates; beats and pauses found in a sound, and
+AI feature; stickers and templates; pauses found in what is said, and
 a choice of the sound tracks of a file that has several;
 HDR; movable panels, themes, languages and accounts.
 
-Pictures are composed on the CPU and decoded on the window's thread: 1080p previews
-well at half size, and 4K sources or many layers will drop frames. Importing reads a
+Films are decoded on the window's thread, and without a graphics card that will do pictures are
+composed by the processor: 1080p previews well at half size, and 4K sources or many layers will
+drop frames. Importing reads a
 file's whole sound into memory, so a long film takes a moment.

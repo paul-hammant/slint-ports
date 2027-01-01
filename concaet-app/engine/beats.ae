@@ -1,0 +1,289 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// beats.ae: where a sound's beats fall, which of them begin a bar, and the tempo that they make.
+// engine/hearing.ae listens; here is what it is given, in lengths that it can take, and what is
+// read from its answers.
+
+exports ( heard, slowed, features, starts, answers, peaks, read_out, to_text, of_text, RATE, FPS )
+
+import core.beat (Beat, Beats)
+import engine.hearing
+import engine.hearing (Hearing, BANDS)
+import soundkit.fft
+import soundkit.wav (Sound)
+import std.math
+import std.strbuilder
+import std.string
+import std.worker
+
+const RATE: int = 22050
+const FPS: float = 50.0
+const FFT: int = 1024
+const HOP: int = 441
+// Moments that are listened to at once, half a minute, and how many at either end are only for
+// what is beside them.
+const CHUNK: int = 1500
+const BORDER: int = 6
+
+// ── What it is given ───────────────────────────────────────────────────────
+
+// One side of both, RATE numbers to a second: what is too high for so few is taken out.
+slowed(s: Sound) -> float[] {
+    if s.frames < 1 || s.rate < 1 { float[] none_ = []  return none_ }
+    // So many frames here to so many there.
+    g = _common(s.rate, RATE)
+    down = s.rate / g
+    up = RATE / g
+    wide = down * 1.0 / up
+    if wide < 1.0 { wide = 1.0 }
+    reach = (16.0 * wide) as int + 1
+    taps = reach * 2
+    // For each place between two frames that there can be, a sinc under a Hann window.
+    by = make([]float, up * taps)
+    for (k = 0; k < up; k++) {
+        all = 0.0
+        for (i = 0; i < taps; i++) {
+            x = (i - reach + 1 - k * 1.0 / up) / wide * 0.94
+            far = (i - reach + 1 - k * 1.0 / up) / reach
+            v = 0.0
+            if far > -1.0 && far < 1.0 { v = 0.5 + 0.5 * math.cos(math.pi() * far)  if x != 0.0 { v = v * math.sin(math.pi() * x) / (math.pi() * x) } }
+            by[k * taps + i] = v
+            all = all + v
+        }
+        for (i = 0; i < taps; i++) { by[k * taps + i] = by[k * taps + i] / all }
+    }
+    long frames = s.frames
+    n = (frames * up / down) as int
+    out = make([]float, n)
+    one = make([]float, s.frames)
+    for (i = 0; i < s.frames; i++) {
+        v = 0.0
+        for (c = 0; c < s.channels; c++) { v = v + s.samples[i * s.channels + c] }
+        one[i] = v / s.channels
+    }
+    _spread(n) callback |from: int, to: int| {
+        for (i = from; i < to; i++) {
+            long at = i
+            at = at * down
+            first = (at / up) as int - reach + 1
+            k = (at % up) as int * taps
+            v = 0.0
+            for (t = 0; t < taps; t++) { j = first + t  if j >= 0 && j < one.len { v = v + one[j] * by[k + t] } }
+            out[i] = v
+        }
+    }
+    return out
+}
+_common(a: int, b: int) -> int { if b == 0 { return a } return _common(b, a % b) }
+_spread(n: int, part: fn) {
+    parts = 16
+    if n < parts { parts = n }
+    worker.shares(parts, |k: int| {
+        long all = n
+        from = (all * k / parts) as int
+        to = (all * (k + 1) / parts) as int
+        call(part, from, to)
+    })
+}
+
+// Slaney's scale of how high a sound is heard to be: even up to 1000 Hz, by its logarithm above.
+_mel(hz: float) -> float { if hz >= 1000.0 { return 15.0 + math.log(hz / 1000.0) / (math.log(6.4) / 27.0) } return 3.0 * hz / 200.0 }
+_hz(mel: float) -> float { if mel >= 15.0 { return 1000.0 * math.exp(math.log(6.4) / 27.0 * (mel - 15.0)) } return 200.0 * mel / 3.0 }
+
+// BANDS numbers to each fiftieth of a second: how loud it is at each height, by its logarithm.
+features(x: float[]) -> f32[] {
+    f32[] none_ = []
+    half = FFT / 2
+    if x.len <= half { return none_ }
+    n = 1 + x.len / HOP
+    f32[] out = make([]f32, n * BANDS)
+    bins = half + 1
+    // A triangle to a band, from the middle of the one below to that of the one above.
+    edge = make([]float, BANDS + 2)
+    for (i = 0; i < BANDS + 2; i++) { edge[i] = _hz(_mel(30.0) + (_mel(11000.0) - _mel(30.0)) * i / (BANDS + 1)) }
+    first = make([]int, BANDS)
+    past = make([]int, BANDS)
+    by = make([]float, BANDS * bins)
+    for (b = 0; b < BANDS; b++) {
+        first[b] = bins
+        for (i = 0; i < bins; i++) {
+            hz = RATE / 2.0 * i / (bins - 1)
+            k = math.min_float((hz - edge[b]) / (edge[b + 1] - edge[b]), (edge[b + 2] - hz) / (edge[b + 2] - edge[b + 1]))
+            if k > 0.0 { by[b * bins + i] = k  if i < first[b] { first[b] = i }  past[b] = i + 1 }
+        }
+    }
+    window = make([]float, FFT)
+    for (i = 0; i < FFT; i++) { window[i] = 0.5 - 0.5 * math.cos(2.0 * math.pi() * i / FFT) }
+    co = make([]float, FFT)
+    fft.turns(co, FFT)
+    _spread(n) callback |from: int, to: int| {
+        re = make([]float, FFT)
+        im = make([]float, FFT)
+        for (f = from; f < to; f++) {
+            for (i = 0; i < FFT; i++) {
+                // Past either end is what is before it, the other way round.
+                at = f * HOP - half + i
+                if at < 0 { at = -at }
+                if at >= x.len { at = 2 * (x.len - 1) - at }
+                re[i] = x[at] * window[i]
+                im[i] = 0.0
+            }
+            fft.transform(re, im, co, FFT, -1.0)
+            for (i = 0; i < bins; i++) { re[i] = math.sqrt(re[i] * re[i] + im[i] * im[i]) / 32.0 }
+            for (b = 0; b < BANDS; b++) {
+                v = 0.0
+                for (i = first[b]; i < past[b]; i++) { v = v + by[b * bins + i] * re[i] }
+                out[f * BANDS + b] = math.log(1.0 + 1000.0 * v) as f32
+            }
+        }
+    }
+    return out
+}
+
+// ── Listening ──────────────────────────────────────────────────────────────
+
+// The moment that each length of it begins at: a border before the first, and the last moved back
+// to end where the sound does.
+starts(n: int, chunk: int) -> int[] {
+    step = chunk - 2 * BORDER
+    int[] out = []
+    for (at = -BORDER; at < n - BORDER; at += step) { out.push(at) }
+    if n > step { out[out.len - 1] = n - (chunk - BORDER) }
+    return out
+}
+
+// How sure it is of a beat at each of `n` moments, and of a bar's first; of the earlier where two
+// lengths have the same one.
+answers(h: *Hearing, x: f32[], n: int, chunk: int) -> (f32[], f32[]) {
+    f32[] beat = make([]f32, n)
+    f32[] bar = make([]f32, n)
+    done = 0
+    for at in starts(n, chunk) {
+        // As much after the end as there is a border for, of nothing.
+        end = at + chunk
+        if end > n + BORDER { end = n + BORDER }
+        long_ = end - at
+        f32[] some = make([]f32, long_ * BANDS)
+        for (i = 0; i < long_; i++) { if at + i >= 0 && at + i < n { for (b = 0; b < BANDS; b++) { some[i * BANDS + b] = x[(at + i) * BANDS + b] } } }
+        f32[] up = make([]f32, long_)
+        f32[] down = make([]f32, long_)
+        hearing.listen(h, some, long_, up, down)
+        for (i = BORDER; i < long_ - BORDER; i++) { if at + i >= done && at + i < n { beat[at + i] = up[i]  bar[at + i] = down[i]  done = at + i + 1 } }
+    }
+    return beat, bar
+}
+
+// ── What they say ──────────────────────────────────────────────────────────
+
+struct Peak { at: float  worth: float }
+
+// The moments that are surest of all within three, and surer than not; those side by side are one,
+// in their middle, and one alone is put between moments by the curve through it and those beside.
+peaks(v: f32[]) -> Peak[] {
+    Peak[] out = []
+    i = 0
+    while i < v.len {
+        if !_tops(v, i) { i = i + 1  continue }
+        last = i
+        while last + 1 < v.len { if !_tops(v, last + 1) { break }  last = last + 1 }
+        many = last - i + 1
+        k = i + many / 2
+        at = (i + last) / 2.0
+        if many == 1 && k > 0 && k + 1 < v.len {
+            a = v[k - 1] as float
+            b = v[k + 1] as float
+            bend = a - 2.0 * (v[k] as float) + b
+            if bend < 0.0 { at = at + math.max_float(-0.5, math.min_float(0.5, 0.5 * (a - b) / bend)) }
+        }
+        out.push(Peak { at: at, worth: v[k] as float })
+        i = last + 1
+    }
+    return out
+}
+_tops(v: f32[], i: int) -> bool {
+    if !(v[i] > 0.0) { return false }
+    for (k = i - 3; k <= i + 3; k++) { if k >= 0 && k < v.len { if v[k] > v[i] { return false } } }
+    return true
+}
+
+read_out(beat: f32[], bar: f32[], seconds: float) -> Beats {
+    Beat[] all = []
+    for p in peaks(beat) { all.push(Beat { at: p.at / FPS, sure: 1.0 / (1.0 + math.exp(-p.worth)), bar: false }) }
+    if all.len > 0 {
+        for p in peaks(bar) {
+            near = 0
+            for (i = 1; i < all.len; i++) { if math.abs_float(all[i].at - p.at / FPS) < math.abs_float(all[near].at - p.at / FPS) { near = i } }
+            all[near].bar = true
+        }
+    }
+    gaps = make([]float, 0)
+    for (i = 1; i < all.len; i++) {
+        k = gaps.len
+        v = all[i].at - all[i - 1].at
+        gaps.push(v)
+        while k > 0 {
+            if gaps[k - 1] <= v { break }
+            gaps[k] = gaps[k - 1]
+            k = k - 1
+        }
+        gaps[k] = v
+    }
+    tempo = 0.0
+    if gaps.len > 0 { if gaps[gaps.len / 2] > 0.0 { tempo = 60.0 / gaps[gaps.len / 2] } }
+    return Beats { all: all, tempo: tempo, seconds: seconds }
+}
+
+// A sound's beats; none of one too short to have any.
+heard(h: *Hearing, s: Sound) -> Beats {
+    x = slowed(s)
+    seconds = x.len * 1.0 / RATE
+    f = features(x)
+    n = f.len / BANDS
+    Beat[] none_ = []
+    if n < 2 * BORDER + 2 { return Beats { all: none_, tempo: 0.0, seconds: seconds } }
+    beat, bar = answers(h, f, n, CHUNK)
+    return read_out(beat, bar, seconds)
+}
+
+// ── Kept ───────────────────────────────────────────────────────────────────
+
+const FIRST: string = "concaet-beats 1"
+
+// A line of how long the sound is, its tempo and how many there are, and then one to a beat.
+to_text(b: Beats) -> string {
+    t = strbuilder.new(64 + b.all.len * 24)
+    strbuilder.append(t, "${FIRST}\n")
+    strbuilder.append_format(t, "%.6f %.6f", b.seconds, b.tempo)
+    strbuilder.append(t, " ${b.all.len}\n")
+    for k in b.all { strbuilder.append_format(t, "%.6f %.4f", k.at, k.sure)  if k.bar { strbuilder.append(t, " 1\n") } else { strbuilder.append(t, " 0\n") } }
+    return strbuilder.finish(t)
+}
+// False for what that did not write, or not all of it.
+of_text(text: string) -> (Beats, bool) {
+    Beat[] none_ = []
+    out = Beats { all: none_, tempo: 0.0, seconds: 0.0 }
+    rest = text
+    n = -1
+    many = 0
+    while rest != "" {
+        cut = string.index_of(rest, "\n")
+        if cut < 0 { return out, false }
+        line = string.substring(rest, 0, cut)
+        rest = string.substring(rest, cut + 1, string.length(rest))
+        n = n + 1
+        if n == 0 { if line != FIRST { return out, false }  continue }
+        a = string.index_of(line, " ")
+        if a < 0 { return out, false }
+        tail = string.substring(line, a + 1, string.length(line))
+        b = string.index_of(tail, " ")
+        if b < 0 { return out, false }
+        x, e1 = string.to_float(string.substring(line, 0, a))
+        y, e2 = string.to_float(string.substring(tail, 0, b))
+        k, e3 = string.to_int(string.substring(tail, b + 1, string.length(tail)))
+        if e1 != "" || e2 != "" || e3 != "" { return out, false }
+        if n == 1 { out.seconds = x  out.tempo = y  many = k } else { out.all.push(Beat { at: x, sure: y, bar: k == 1 }) }
+    }
+    return out, n >= 1 && out.all.len == many
+}

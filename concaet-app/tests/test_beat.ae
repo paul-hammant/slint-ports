@@ -1,0 +1,175 @@
+// Beats on a timeline, and clips laid to them: the original's own cases, and more.
+
+import core.beat
+import core.beat (Beat, Beats, Ear, Mark, Long, Piece, Heard)
+import core.edits
+import core.model
+import core.model (Project, Timeline, Clip, Media, MediaKind, BeatMarks, Content)
+import core.project_file
+import std.spec
+import std.string
+
+const S: long = 705600000
+
+// Twenty, half a second apart from a quarter on, with a bar to each four.
+song() -> Beats {
+    Beat[] all = []
+    for (i = 0; i < 20; i++) { all.push(Beat { at: 0.25 + i * 0.5, sure: 0.9, bar: i % 4 == 0 }) }
+    return Beats { all: all, tempo: 120.0, seconds: 10.0 }
+}
+// Half a second apart from the start, as a timeline has them.
+marks(seconds: int) -> Mark[] {
+    Mark[] out = []
+    for (i = 0; i < seconds * 2; i++) { out.push(Mark { at: S / 2 * i, bar: i % 4 == 0 }) }
+    return out
+}
+only_bars(all: Mark[]) -> Mark[] { return beat.chosen(all, BeatMarks.Bar) }
+file(name: string, kind: MediaKind, secs: int, sound: bool) -> Media {
+    return Media { id: 0, path: name, name: name, kind: kind, length: S * secs, rate_num: 30, rate_den: 1, width: 64, height: 36, sound: sound, beats: BeatMarks.Off }
+}
+// The song on the lowest lane, its beats known and asked for.
+scene() -> (*Project, *Ear, int) {
+    p = model.new_project(64, 36, 30, 1)
+    m = edits.add_media(p, file("song", MediaKind.Audio, 10, true))
+    id = edits.place_media(p, m, 0, 0)
+    spec.assert_str_eq(edits.mark_beats(p, m, BeatMarks.Every), "", "asked for")
+    ear = beat.new_ear()
+    beat.asked(ear, "song")
+    beat.came(ear, "song", song(), true)
+    return p, ear, id
+}
+clip_(p: *Project, id: int) -> Clip { i, j = model.find_clip(p, id)  return p.timelines[model.current(p)].lanes[i].clips[j] }
+lengths(each: int[]) -> Long[] { Long[] out = []  for (i = 0; i < each.len; i++) { out.push(Long { id: i + 1, len: S / 10 * each[i] }) }  return out }
+// Tenths of a second to each.
+laid(each: int[], beats: Mark[], ms: Mark[], to: int) -> Piece[] {
+    p = model.new_project(64, 36, 30, 1)
+    out = beat.lay(lengths(each), beats, ms, 0, S * to, p.timelines[0])
+    for (i = 0; i < out.len; i++) {
+        k = out[i]
+        if i > 0 { spec.assert_true(out[i - 1].start + out[i - 1].len == k.start, "one after another") }
+        spec.assert_true(k.from >= 0 && k.from + k.len <= S / 10 * each[k.id - 1], "of what it has")
+    }
+    return out
+}
+of(ps: Piece[], id: int) -> int { n = 0  for k in ps { if k.id == id { n = n + 1 } }  return n }
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "the beats that a clip plays") {
+        spec.it("are those inside it, where it is") callback {
+            p, ear, id = scene()
+            edits.change_clips(p, [id][..], |c: Clip| { k = c  k.start = S * 10  k.offset = S  k.len = S * 2  return k })
+            m = beat.of_clip(ear, p, clip_(p, id))
+            spec.assert_eq(m.len, 4, "four")
+            spec.assert_true(m[0].at == S * 10 + S / 4 && m[2].at == S * 11 + S / 4, "where")
+            spec.assert_true(m[2].bar && !m[0].bar && !m[3].bar, "the bar's")
+        }
+        spec.it("are nearer each other in one that is quicker") callback {
+            p, ear, id = scene()
+            spec.assert_str_eq(edits.set_speed(p, id, 2.0), "", "twice as quick")
+            m = beat.of_clip(ear, p, clip_(p, id))
+            spec.assert_eq(m.len, 20, "all of them")
+            spec.assert_true(m[1].at - m[0].at == S / 4, "a quarter of a second")
+        }
+        spec.it("are none when they are not asked for, not known yet, or it has no sound") callback {
+            p, ear, id = scene()
+            c = clip_(p, id)
+            spec.assert_eq(beat.of_clip(beat.new_ear(), p, c).len, 0, "not known")
+            edits.mark_beats(p, c.media, BeatMarks.Off)
+            spec.assert_eq(beat.of_clip(ear, p, c).len, 0, "not asked for")
+            spec.assert_true(edits.mark_beats(p, 999, BeatMarks.Bar) != "", "no such file")
+            _b, how, any = beat.known(ear, "other")
+            spec.assert_false(any, "never asked")
+            beat.asked(ear, "other")
+            beat.came(ear, "other", beat.nothing(), false)
+            _b2, how2, any2 = beat.known(ear, "other")
+            spec.assert_true(any2 && how2 == Heard.Failed && how == Heard.Listening, "it could not be heard")
+        }
+        spec.it("are all, each second or the bars', and fewer as there is less room") callback {
+            p, ear, id = scene()
+            m = beat.of_clip(ear, p, clip_(p, id))
+            spec.assert_eq(beat.chosen(m, BeatMarks.Zoom).len, 20, "all")
+            two = beat.chosen(m, BeatMarks.Second)
+            spec.assert_true(two.len == 10 && two[1].at - two[0].at == S, "each second")
+            spec.assert_eq(only_bars(m).len, 5, "the bars'")
+            spec.assert_eq(beat.drawn(m, 20.0).len, 20, "10 pixels apart")
+            spec.assert_eq(beat.drawn(m, 5.0).len, 5, "two and a half")
+            spec.assert_eq(beat.drawn(m, 1.0).len, 2, "and a half")
+        }
+    }
+    spec.describe(fw, "clips over a song") {
+        spec.it("change on its beats and keep their order and their share") callback {
+            b = marks(12)
+            ms = beat.paced(b, 3)
+            spec.assert_eq(ms.len, 12, "each second beat of a quick song")
+            out = laid([100, 50, 50][..], b, ms, 12)
+            spec.assert_true(of(out, 1) == 6 && of(out, 2) == 3 && of(out, 3) == 3, "time by length")
+            for (i = 1; i < out.len; i++) { spec.assert_true(out[i].start % S == 0 && out[i].id >= out[i - 1].id, "on one, in order") }
+            spec.assert_true(out[0].from > 0, "from inside the clip")
+        }
+        spec.it("change on more when there are many, and what is over is kept whole") callback {
+            b = marks(4)
+            spec.assert_eq(beat.paced(b, 7).len, 8, "all of them")
+            out = laid([20, 20, 20, 20, 20, 20, 20, 20, 20, 20][..], b, beat.paced(b, 10), 4)
+            for (i = 1; i <= 10; i++) { spec.assert_true(of(out, i) > 0, "${i} is there") }
+            spec.assert_true(out[out.len - 1].len == S * 2, "the last whole")
+        }
+        spec.it("end on a beat before the mark when they are too short for it") callback {
+            b = marks(12)
+            out = laid([12, 80][..], b, only_bars(b), 12)
+            spec.assert_true(out[1].start == S && out[2].start == S * 2, "and then on the bars again")
+        }
+        spec.it("do not flash by at either end, and are not laid where there is no beat") callback {
+            Mark[] b = []
+            for (i = 0; i < 6; i++) { b.push(Mark { at: S / 2 + S * 2 * i, bar: true }) }
+            for k in laid([200, 200][..], b, b, 11) { spec.assert_true(k.len >= S, "a second or more") }
+            Mark[] none_ = []
+            spec.assert_eq(laid([30][..], none_, none_, 10).len, 0, "no beat")
+            spec.assert_eq(beat.paced(none_, 3).len, 0, "none to go by")
+        }
+    }
+    spec.describe(fw, "the edits") {
+        spec.it("cut a clip in pieces, its fades and its sound with it") callback {
+            p = model.new_project(64, 36, 30, 1)
+            a = edits.place_media(p, edits.add_media(p, file("a", MediaKind.Video, 10, true)), 1, 0)
+            edits.change_clips(p, [a][..], |c: Clip| { k = c  k.fade_in = S / 2  k.fade_out = S / 2  return k })
+            spec.assert_str_eq(edits.detach_sound(p, a), "", "its sound is apart")
+            Piece[] ps = []
+            ps.push(Piece { id: a, from: 0, start: 0, len: S * 2 })
+            ps.push(Piece { id: a, from: S * 8, start: S * 2, len: S * 2 })
+            spec.assert_str_eq(edits.lay_pieces(p, ps), "", "laid")
+            i, j = model.find_clip(p, a)
+            l = p.timelines[0].lanes[i].clips
+            spec.assert_true(l.len == 2 && j == 0 && l[1].id != a, "the first is the clip itself")
+            spec.assert_true(l[1].offset == S * 8 && l[1].start == S * 2, "the other is of its end")
+            spec.assert_true(l[0].fade_in == S / 2 && l[0].fade_out == 0 && l[1].fade_in == 0 && l[1].fade_out == S / 2, "fades only at its own ends")
+            sounds = 0
+            for q in p.timelines[0].lanes { for c in q.clips { if c.sound_only { sounds = sounds + 1  spec.assert_true(c.offset == c.start / S / 2 * S * 8, "its sound the same") } } }
+            spec.assert_eq(sounds, 2, "two of sound")
+            spec.assert_str_eq(model.check(p), "", "a sound project")
+        }
+        spec.it("refuse what is not in it, or is in the way, or is locked") callback {
+            p = model.new_project(64, 36, 30, 1)
+            m = edits.add_media(p, file("a", MediaKind.Video, 4, false))
+            a = edits.place_media(p, m, 0, 0)
+            edits.place_media(p, m, 0, S * 4)
+            q = model.copy_project(p)
+            spec.assert_contains(edits.lay_pieces(model.copy_project(p), [Piece { id: a, from: S * 3, start: 0, len: S * 2 }][..]), "what its clip shows", "")
+            spec.assert_contains(edits.lay_pieces(q, [Piece { id: a, from: 0, start: S * 3, len: S * 2 }][..]), "in the way", "")
+            spec.assert_contains(edits.lay_pieces(q, [Piece { id: 999, from: 0, start: 0, len: S }][..]), "no such clip", "")
+            p.timelines[0].lanes[0].locked = true
+            spec.assert_contains(edits.lay_pieces(p, [Piece { id: a, from: 0, start: 0, len: S }][..]), "locked", "")
+        }
+        spec.it("are in the project's file as the original has them") callback {
+            p, _ear, _id = scene()
+            t = project_file.to_text(p)
+            spec.assert_contains(t, "\"beats\"", "")
+            q, why = project_file.from_text(t)
+            spec.assert_str_eq(why, "", "read")
+            spec.assert_true(q.media[0].beats == BeatMarks.Every, "every beat")
+            edits.mark_beats(p, p.media[0].id, BeatMarks.Off)
+            spec.assert_eq(string.contains(project_file.to_text(p), "\"beats\""), 0, "nothing for none")
+        }
+    }
+    return spec.run_summary(fw)
+}

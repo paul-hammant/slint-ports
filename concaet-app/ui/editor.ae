@@ -13,7 +13,7 @@ exports (
     Drawer, drawer, use_card,
     treat, show_meters, clear_clipped, step_meters,
     Verb, minded, settle, on_frame, ask_lines, FRAME,
-    Editor, Host, Found, Page, new_editor, watch, changed, moved, now, say, notice_off,
+    Editor, Host, Found, Page, new_editor, watch, changed, moved, now, say, notice_off, within_settings,
     run, drag_run, begin_drag, end_drag, undo, redo, timeline, project, length, rate_text,
     select, select_only, select_none, is_selected, one_selected, forget_gone,
     playhead, seek, toggle_play, is_playing, tick, step_frames, to_start, to_end, frame_at, preview,
@@ -27,6 +27,8 @@ exports (
     HEAD_W, RULER_H, RATE, FRAME_COUNT, frame_size, frame_name, frame_note, RATE_COUNT, rate_of, rate_name
 )
 
+import core.beat
+import core.beat (Ear)
 import core.animate
 import core.cube
 import core.document
@@ -76,6 +78,7 @@ import soundkit.transport
 import soundkit.transport (Transport)
 import soundkit.wav (Sound)
 import std.path
+import std.math
 import std.string
 
 struct Found { media: Media  error: string }
@@ -98,6 +101,7 @@ struct Host {
     keep_pack: fn        // |file, id| -> string, the folder that one is kept in, "" when it cannot be
     shake: fn            // |path| -> string, what was measured of a file's, "" for nothing
     keep_shake: fn       // |path, text| { }
+    beats: fn            // |path, Sound, |Beats, bool| { }| { }, its beats, now or later, and whether it could be heard
     apart: fn(@keep fn, @keep fn) -> bool    // |work: || -> ptr, done: |ptr| { }|, on a thread of its own
     treat: fn            // |chain: string, s: Sound| -> Done, by FFmpeg's filters
     inputs: fn           // || -> Device[], the microphones, the computer's own choice first
@@ -184,6 +188,7 @@ struct Editor {
     // Panes
     bin_y: float
     inspect_y: float
+    inspect_room: float  // and how much of that is seen at once
     inspect_h: float
     points: int[]        // those chosen on the speed graph
     points_of: int       // and of which clip
@@ -210,6 +215,7 @@ struct Editor {
     meters: bool         // shown
     levels_at: long      // milliseconds, when they were last looked at
     treater: *Treater    // the clips that have effects on their sound
+    ear: *Ear            // and of the beats of those that they are asked for
     steadier: *Steadier  // what is known of the shake of the files that are held steady
     following: *Following    // a mask that is being made to go with something
     export_said: string
@@ -222,6 +228,7 @@ new_editor(p: @keep *Project, host: @keep Host, fonts: @keep Fonts, out: @keep O
     ed.fonts = fonts
     ed.looks = looks.new_library(host.load, host.assets)
     ed.treater = treated.new_treater(host.apart, host.treat)
+    ed.ear = beat.new_ear()
     ed.steadier = steadied.new_steadier(host.shake, host.keep_shake)
     kept = host.luts
     string[] files = call(kept)
@@ -278,6 +285,13 @@ new_editor(p: @keep *Project, host: @keep Host, fonts: @keep Fonts, out: @keep O
 watch(ed: *Editor, redraw: @keep fn, ticks: bool) { watchers.watch(ed.watchers, redraw, ticks) }
 changed(ed: *Editor) { watchers.changed(ed.watchers) }
 moved(ed: *Editor) { watchers.moved(ed.watchers) }
+// The settings are scrolled no further than there are any, which they may be once there are fewer.
+within_settings(ed: *Editor) -> bool {
+    was = ed.inspect_y
+    most = math.max_float(ed.inspect_h - ed.inspect_room, 0.0)
+    ed.inspect_y = math.max_float(math.min_float(was, most), 0.0)
+    return was == ed.inspect_y
+}
 now(ed: *Editor) -> long { f = ed.host.now  long t = call(f)  return t }
 say(ed: *Editor, what: string) { ed.notice = what  changed(ed) }
 notice_off(ed: *Editor) { say(ed, "") }
@@ -415,7 +429,7 @@ use_card(ed: *Editor, on: bool) {
     call(g, "drawing", said)
     ed.shown_mark = -1
     d = drawer(ed)
-    if !on { say(ed, "Effects are drawn by the processor.") } else if d.on { say(ed, "Effects are drawn by ${d.name}.") } else { say(ed, "Effects are drawn by the processor: ${d.why}.") }
+    if !on { say(ed, "Pictures are drawn by the processor.") } else if d.on { say(ed, "Pictures are drawn by ${d.name}.") } else { say(ed, "Pictures are drawn by the processor: ${d.why}.") }
 }
 clear_clipped(ed: *Editor) { ed.levels.clipped = false  changed(ed) }
 
@@ -582,6 +596,7 @@ snap(ed: *Editor, t: long, but: int[]) -> long {
         for (k = 0; k < l.clips.len; k++) {
             c = l.clips[k]
             if !edits.holds(but, c.id) { best = _nearer(ed, best, c.start, t)  best = _nearer(ed, best, model.clip_end(c), t) }
+            if !edits.holds(but, c.id) && !c.muted { for m in beat.of_clip(ed.ear, ed.doc.project, c) { best = _nearer(ed, best, m.at, t) } }
         }
     }
     return best

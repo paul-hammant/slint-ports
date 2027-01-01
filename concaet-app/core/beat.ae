@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// beat.ae: a sound's beats, as they are known, and what is made of them on a timeline.
+
+exports ( Beat, Beats, Heard, Ear, new_ear, nothing, known, asked, came, Mark, of_clip, chosen, drawn, paced, Long, Piece, lay )
+
+import core.model
+import core.model (Project, Timeline, Clip, Content, BeatMarks)
+import std.math
+
+// Seconds into the sound, how sure it is from a half to 1, and whether it begins a bar.
+struct Beat { at: float  sure: float  bar: bool }
+// Beats to a minute, 0 when there are too few to say.
+struct Beats { all: Beat[]  tempo: float  seconds: float }
+
+// ── What is known of a project's files ─────────────────────────────────────
+
+enum Heard { Listening, Known, Failed }
+struct Kept { path: string  state: Heard  b: Beats }
+struct Ear { all: Kept[] }
+new_ear() -> *Ear { return heap.new(Ear) }
+
+_at(ear: *Ear, path: string) -> int { for (i = 0; i < ear.all.len; i++) { if ear.all[i].path == path { return i } } return -1 }
+nothing() -> Beats { Beat[] none_ = []  return Beats { all: none_, tempo: 0.0, seconds: 0.0 } }
+// What is known of a file, and whether anything is: one that was never asked about is not.
+known(ear: *Ear, path: string) -> (Beats, Heard, bool) {
+    i = _at(ear, path)
+    if i < 0 { return nothing(), Heard.Listening, false }
+    return ear.all[i].b, ear.all[i].state, true
+}
+// From when it is asked for until it comes, and when it has.
+asked(ear: *Ear, path: string) { ear.all.push(Kept { path: path, state: Heard.Listening, b: nothing() }) }
+came(ear: *Ear, path: string, b: Beats, ok: bool) {
+    i = _at(ear, path)
+    if i < 0 { return }
+    ear.all[i].b = b
+    ear.all[i].state = Heard.Failed
+    if ok { ear.all[i].state = Heard.Known }
+}
+
+// ── On a timeline ──────────────────────────────────────────────────────────
+
+// A beat as a timeline plays it.
+struct Mark { at: long  bar: bool }
+
+// Those that a clip plays, if its file's are asked for and known. None for one whose speed
+// changes, as the original has it.
+of_clip(ear: *Ear, p: *Project, c: Clip) -> Mark[] {
+    Mark[] out = []
+    if c.content != Content.Media || model.has_ramp(c) || !model.has_sound(p, c) { return out }
+    m = p.media[model.media_index(p, c.media)]
+    if m.beats == BeatMarks.Off { return out }
+    b, _s, _k = known(ear, m.path)
+    long from = model.source_at(c, c.start)
+    long to = model.source_at(c, model.clip_end(c))
+    for k in b.all {
+        long t = model.ticks(k.at)
+        if t < from || t >= to { continue }
+        out.push(Mark { at: c.start + ((t - from) / c.speed) as long, bar: k.bar })
+    }
+    return out
+}
+
+// So many of them as are asked for: each second is counted from the bar's first.
+chosen(all: Mark[], how: BeatMarks) -> Mark[] {
+    if how == BeatMarks.Bar { return _every(all, 0) }
+    if how == BeatMarks.Second { return _every(all, 2) }
+    return _every(all, 1)
+}
+// Each `step`th from a bar's first; only those first for 0.
+_every(all: Mark[], step: int) -> Mark[] {
+    Mark[] out = []
+    since = 0
+    for k in all {
+        if k.bar { since = 0 } else { since = since + 1 }
+        if k.bar || (step > 0 && since % math.max_int(step, 1) == 0) { out.push(k) }
+    }
+    return out
+}
+
+// The middle one of the gaps between them, in seconds; 0 for fewer than two.
+_gap(at: long[]) -> float {
+    long[] g = []
+    for (i = 1; i < at.len; i++) {
+        long v = at[i] - at[i - 1]
+        k = g.len
+        g.push(v)
+        while k > 0 {
+            if g[k - 1] <= v { break }
+            g[k] = g[k - 1]
+            k = k - 1
+        }
+        g[k] = v
+    }
+    if g.len == 0 { return 0.0 }
+    return model.seconds(g[g.len / 2])
+}
+_times(all: Mark[]) -> long[] { long[] out = []  for k in all { out.push(k.at) }  return out }
+
+const LEAST_GAP: float = 6.0         // pixels between two that can be told apart
+
+// Which to draw at so many pixels to a second: all of them, or the bars' alone when those would
+// crowd, or each fourth of the bars'.
+drawn(all: Mark[], px: float) -> Mark[] {
+    g = _gap(_times(all))
+    if g == 0.0 || g * px >= LEAST_GAP { return _every(all, 1) }
+    bars = _every(all, 0)
+    g = _gap(_times(bars))
+    if g == 0.0 || g * px >= LEAST_GAP { return bars }
+    Mark[] out = []
+    for (i = 0; i < bars.len; i += 4) { out.push(bars[i]) }
+    return out
+}
+
+// ── Clips laid over a song, each change on a beat ───────────────────────────
+
+const PACE: float = 0.8              // seconds, about, that a picture is up at the least
+
+// Those to change on when nobody has said: each of a slow song's and every second or fourth of
+// a quick one's, but as many as there are clips when it has them.
+paced(all: Mark[], clips: int) -> Mark[] {
+    g = _gap(_times(all))
+    calm = 4
+    if g * 2.0 >= PACE { calm = 2 }
+    if g >= PACE { calm = 1 }
+    for step in [4, 2, 1] {
+        if step > calm { continue }
+        out = _every(all, step)
+        if out.len >= clips { return out }
+    }
+    return _every(all, 1)
+}
+
+// A clip that is to be shown, and a part of one: from so far into it, where, and for how long.
+struct Long { id: int  len: long }
+struct Piece { id: int  from: long  start: long  len: long }
+
+// `clips`, in their order, from `from` on, with a change at each of `marks` until `to`. Each is
+// up for its share by its length, in pieces from all along it. One too short to last to the next
+// mark ends on whatever of `beats` it reaches; those that there is no room for are after the
+// rest, whole. None at all when not one change would be on a beat.
+lay(clips: Long[], beats: Mark[], marks: Mark[], from: long, to: long, tl: Timeline) -> Piece[] {
+    Piece[] out = []
+    long[] at_ = _inside(marks, from, to, tl)
+    near = _inside(beats, from, to, tl)
+    if at_.len == 0 || clips.len == 0 { return out }
+    // Nothing flashes by at either end.
+    g = _gap(at_) / 2.0
+    first = 0
+    last = at_.len
+    if last > 1 && model.seconds(at_[0] - from) < g { first = 1 }
+    while last - first > 1 { if model.seconds(to - at_[last - 1]) >= g { break }  last = last - 1 }
+    long[] ends = []
+    for (i = first; i < last; i++) { ends.push(at_[i]) }
+    ends.push(to)
+    left = 0.0
+    for c in clips { left = left + model.seconds(c.len) }
+    Long[] over = []
+    long at = from
+    next = 0
+    for (n = 0; n < clips.len; n++) {
+        c = clips[n]
+        slots = ends.len - next
+        if slots == 0 { over.push(c)  continue }
+        // One is kept for each that comes after.
+        share = math.round(slots * model.seconds(c.len) / math.max_float(left, 0.000000001)) as int
+        share = math.max_int(math.min_int(share, math.max_int(slots - (clips.len - n - 1), 0)), 1)
+        left = left - model.seconds(c.len)
+        long[] mine = []
+        while mine.len < share && next < ends.len {
+            if ends[next] - at > c.len { break }
+            mine.push(ends[next])
+            next = next + 1
+        }
+        if mine.len == 0 {
+            long reached = -1
+            for b in near { if b > at && b - at <= c.len { reached = b } }
+            if reached < 0 { over.push(c)  continue }
+            mine.push(reached)
+        }
+        // What is not shown of it is left out in even parts round its pieces.
+        long spare = c.len - (mine[mine.len - 1] - at)
+        long begun = at
+        for (i = 0; i < mine.len; i++) {
+            long len = mine[i] - at
+            if len <= 0 { continue }
+            long within = model.to_frame(tl, at - begun + spare * (i + 1) / (mine.len + 1))
+            if within > c.len - len { within = c.len - len }
+            out.push(Piece { id: c.id, from: within, start: at, len: len })
+            at = mine[i]
+        }
+    }
+    if out.len == 0 { return out }
+    for c in over { out.push(Piece { id: c.id, from: 0, start: at, len: c.len })  at = at + c.len }
+    return out
+}
+// On the nearest frames, each but once.
+_inside(all: Mark[], from: long, to: long, tl: Timeline) -> long[] {
+    long[] out = []
+    for k in all {
+        long t = model.to_frame(tl, k.at)
+        if t <= from || t >= to { continue }
+        if out.len > 0 { if out[out.len - 1] == t { continue } }
+        out.push(t)
+    }
+    return out
+}

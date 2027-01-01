@@ -10,6 +10,10 @@ exports ( desktop, assets, brought_over )
 import core.cube
 import core.model (Media, Project)
 import core.project_file
+import core.beat (Beats)
+import engine.beats
+import engine.hearing
+import engine.hearing (Hearing)
 import engine.exporter
 import engine.gpu
 import engine.media
@@ -50,6 +54,7 @@ desktop() -> Host {
     list = _own("recent")
     kept = _own("luts")
     own = _own("effects")
+    ears = heap.new(Ears)
     return Host {
         now: || { return os.now_monotonic_ms() },
         choose_file: |title: string| { return ui.open_file(title, "") },
@@ -71,6 +76,7 @@ desktop() -> Host {
         keep_pack: |file: string, id: string| { return _keep_pack(own, file, id) },
         shake: |file: string| { t, _e = fs.read("${_shake_at(file)}/motion")  return t },
         keep_shake: |file: string, text: string| { _keep_shake(file, text) },
+        beats: |file: string, s: Sound, done: @keep fn| { _beats(ears, file, s, done) },
         apart: |work: @keep fn, done: @keep fn| { return worker.run(work, done) },
         treat: |chain: string, s: Sound| { return treating.by_ffmpeg(chain, s) },
         inputs: || { return microphone.inputs() },
@@ -143,8 +149,9 @@ _config(whose: string) -> string {
 }
 
 // $XDG_CACHE_HOME/concaet/stabilize has a folder to a file, by a sum of its path, as the
-// original has in its project's: it can all be thrown away, and is measured again.
-_shake_at(file: string) -> string {
+// original has in its project's, and `beats` a file to each: it can all be thrown away, and is
+// worked out again.
+_cached(what: string, file: string) -> string {
     dir = os_getenv("XDG_CACHE_HOME")
     if dir == null {
         home = os_getenv("HOME")
@@ -157,8 +164,39 @@ _shake_at(file: string) -> string {
     for (i = 0; i < string.length(file); i++) { sum = (sum ^ (by[i] as int)) * 1099511628211 }
     name = ""
     for (s = 60; s >= 0; s = s - 4) { k = ((sum >> s) & 15) as int  name = "${name}${string.substring("0123456789abcdef", k, k + 1)}" }
-    return "${dir}/concaet/stabilize/${name}-v1"
+    return "${dir}/concaet/${what}/${name}"
 }
+_shake_at(file: string) -> string { at = _cached("stabilize", file)  if at == "" { return "" } return "${at}-v1" }
+
+// The network is read when something is first to be heard. One whose file has changed since is
+// heard again.
+struct Ears { h: *Hearing }
+_beats(ears: *Ears, file: string, s: Sound, done: @keep fn) {
+    at = _cached("beats", file)
+    size, _bad = fs.size(file)
+    if at != "" { at = "${at}-${size}-${fs.file_mtime(file)}-v1" }
+    text, _e = fs.read(at)
+    b, ok = beats.of_text(text)
+    if ok { call(done, b, true)  return }
+    if ears.h == null {
+        data, n, _e2 = fs.read_binary("${assets()}/beat-this/small0.onnx")
+        h, why = hearing.hearing(string.bytes(data), n as int)
+        if why != "" { call(done, b, false)  return }
+        ears.h = h
+    }
+    h2 = ears.h
+    worker.run(|| {
+        k = heap.new(Came)
+        k.b = beats.heard(h2, s)
+        return k as ptr
+    }, |v: ptr| {
+        k = v as *Came
+        if at != "" { fs.mkdir_p(fs.path_dirname(at))  fs.write_atomic(at, string.bytes(beats.to_text(k.b))) }
+        call(done, k.b, true)
+        heap.free(k)
+    })
+}
+struct Came { b: Beats }
 _keep_shake(file: string, text: string) {
     to = _shake_at(file)
     if to == "" || fs.mkdir_p(to) != "" { return }

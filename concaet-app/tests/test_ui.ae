@@ -11,7 +11,7 @@ import core.model
 import core.retime
 import core.retime (SpeedPoint)
 import core.shaping
-import core.model (Blend, Project, Clip, Media, MediaKind, Content, ShapeKind, LaneSize, MaskShape, MaskMode)
+import core.model (Blend, Project, Clip, Media, MediaKind, Content, ShapeKind, LaneSize, MaskShape, MaskMode, BeatMarks)
 import core.project_file
 import engine.compose (Fonts)
 import engine.exporter (Encoder, Settings)
@@ -39,6 +39,9 @@ import ui.export_dialog (export_dialog)
 import ui.inspector (inspector)
 import ui.keyframes_pane (keyframes_pane)
 import ui.keying
+import core.beat
+import core.beat (Beat, Beats)
+import ui.beating
 import ui.steadying
 import ui.media_pane (media_pane)
 import ui.preview_pane (preview_pane)
@@ -51,7 +54,7 @@ import ui.title_bar (title_bar)
 const S: long = 705600000
 
 // What the mock was asked for, a word each; and what it is to answer.
-struct World { asked: string  file: string  save_to: string  text: string  refuse: string  bad: string  recent: string[]  clock: long  played: int  held: int  frames: int  pack: string  shaken: string     // The microphone and its tapes
+struct World { asked: string  file: string  save_to: string  text: string  refuse: string  bad: string  recent: string[]  clock: long  played: int  held: int  frames: int  pack: string  shaken: string  tell: fn     // The microphone and its tapes
     mic_waiting: int
     mic_given: long
     mic_open: int
@@ -80,6 +83,8 @@ world() -> *World {
     w.shaken = ""
     return w
 }
+
+keep_tell(w: *World, f: @keep fn) { w.tell = f }
 
 // A second of 48k sound at half strength to every file; ten seconds long.
 mock(w: @keep *World) -> Host {
@@ -127,6 +132,10 @@ mock(w: @keep *World) -> Host {
         },
         shake: |file: string| { w.asked = "${w.asked}shake:${file} "  return w.shaken },
         keep_shake: |file: string, text: string| { w.asked = "${w.asked}keep-shake:${file} "  w.shaken = text },
+        beats: |file: string, s: Sound, done: @keep fn| {
+            w.asked = "${w.asked}beats:${file}@${s.frames} "
+            keep_tell(w, done)
+        },
         inputs: || { Device[] ds = []  ds.push(Device { id: "a", name: "Desk" })  ds.push(Device { id: "b", name: "Headset" })  return ds },
         microphone: |id: string| {
             w.asked = "${w.asked}listen:${id} "
@@ -211,6 +220,16 @@ set_to(ed: *Editor, i: int, key: string) -> float { c, _o = editor.one_selected(
 
 // All that a surface says, line after line.
 texts(s: *Surface) -> string { out = ""  for t in s.said { out = "${out}${t} " }  return out }
+
+// And a song of as long on the lane over it, which is the one chosen.
+with_song(w: @keep *World) -> *Editor {
+    ed = with_clip(w)
+    id = editor.add_file(ed, "song.wav")
+    editor.run(ed, "Song", |p: *Project| { edits.add_lane(p)  edits.place_media(p, id, 1, 0)  return "" })
+    editor.select_only(ed, clips(ed, 1)[0].id)
+    w.asked = ""
+    return ed
+}
 
 // So many frames spoken, in as many milliseconds as they take, with the film going on.
 speak(ed: *Editor, w: *World, frames: int) {
@@ -1647,6 +1666,113 @@ main() {
             spec.assert_eq(edits.treated_by(editor.project(ed), ed.selected, "concat.denoise"), 2, "in one step")
         }
     }
+    spec.describe(fw, "a song's beats") {
+        // A film on the lowest lane, and a song on the next with a beat to each half second and
+        // a bar to each two, from half a second on.
+        found = || { Beat[] all = []  for (i = 1; i < 20; i++) { all.push(Beat { at: i * 0.5, sure: 0.9, bar: i % 4 == 1 }) }  return Beats { all: all, tempo: 120.2, seconds: 10.0 } }
+        spec.it("are listened for when they are asked for, and said") callback {
+            w = world()
+            ed = with_song(w)
+            s = side_of(ed)
+            spec.assert_contains(texts(s), "Finds the song's beats", "what it is for")
+            press(s, "Beats")
+            spec.assert_str_eq(w.asked, "beats:song.wav@48000 ", "once")
+            spec.assert_contains(texts(s), "Listening for the beat", "")
+            beating.listen(ed)
+            spec.assert_str_eq(w.asked, "beats:song.wav@48000 ", "and not again")
+            Beats b = call(found)
+            call(w.tell, b, true)
+            spec.assert_contains(texts(s), "120 BPM", "")
+            press(s, "Every bar")
+            p = editor.project(ed)
+            spec.assert_true(p.media[1].beats == BeatMarks.Bar && p.media[0].beats == BeatMarks.Off, "of that file alone")
+            editor.undo(ed)
+            editor.undo(ed)
+            spec.assert_false(beating.is_on(ed, clips(ed, 1)[0]), "two steps back")
+        }
+        spec.it("leave the settings in view when there are fewer of them") callback {
+            w = world()
+            ed = with_song(w)
+            beating.turn(ed, clips(ed, 1)[0])
+            s = live(ed, headless(300, 300) callback |root: ptr| { inspector(root, ed) })
+            ed.inspect_y = 9000.0
+            spec.assert_false(editor.within_settings(ed), "too far")
+            far = ed.inspect_y
+            editor.changed(ed)
+            spec.assert_true(far > 100.0 && editor.within_settings(ed), "to their end: ${far}")
+            beating.turn(ed, clips(ed, 1)[0])
+            spec.assert_true(!editor.within_settings(ed) && ed.inspect_y < far, "back as far as there are")
+            ed.inspect_h = 10.0
+            editor.within_settings(ed)
+            near(ed.inspect_y, 0.0, 0.001, "to the top when all are seen")
+        }
+        spec.it("may be none, which is said, and then nothing is laid to them") callback {
+            w = world()
+            ed = with_song(w)
+            s = side_of(ed)
+            press(s, "Beats")
+            press(s, "Arrange on the beat")
+            spec.assert_contains(ed.notice, "Listening", "not yet")
+            call(w.tell, beat.nothing(), false)
+            spec.assert_contains(texts(s), "No beat found in this sound.", "")
+            press(s, "Arrange on the beat")
+            spec.assert_contains(ed.notice, "No beat found", "")
+        }
+        spec.it("catch an edge that is dragged near one") callback {
+            w = world()
+            ed = with_song(w)
+            beating.turn(ed, clips(ed, 1)[0])
+            Beats b = call(found)
+            call(w.tell, b, true)
+            ed.head_snap = false
+            int[] none_ = []
+            spec.assert_true(editor.snap(ed, S * 3 / 2 + S / 50, none_) == S * 3 / 2, "caught")
+            ed.snapping = false
+            spec.assert_true(editor.snap(ed, S * 3 / 2 + S / 50, none_) == -1, "not when nothing is")
+            ed.snapping = true
+            editor.change(ed, "Mute", |c: Clip| { k = c  k.muted = true  return k })
+            spec.assert_true(editor.snap(ed, S * 3 / 2 + S / 50, none_) == -1, "nor by one that is not heard")
+        }
+        spec.it("cut what is over it, and clips are laid to change on them") callback {
+            w = world()
+            ed = with_song(w)
+            song = clips(ed, 1)[0]
+            s = side_of(ed)
+            press(s, "Beats")
+            Beats b = call(found)
+            call(w.tell, b, true)
+            press(s, "Every bar")
+            steps = ed.doc.past.len
+            press(s, "Cut on beats")
+            spec.assert_true(count(ed, 0) == 6 && ed.doc.past.len == steps + 1, "at each of five bars, in one step")
+            near(at(ed, 0, 1), 0.5, 0.001, "the first")
+            editor.undo(ed)
+            press(s, "Every 2nd")
+            editor.split_at(ed, clips(ed, 0)[0].id, S * 5)
+            editor.select_only(ed, song.id)
+            press(s, "Arrange on the beat")
+            spec.assert_true(count(ed, 0) > 4 && editor.is_selected(ed, song.id), "in pieces, and the song is still in hand")
+            for (i = 1; i < count(ed, 0); i++) { k = (at(ed, 0, i) * 2.0 + 0.0001) as int  near(at(ed, 0, i) * 2.0, k * 1.0, 0.001, "on a beat") }
+            editor.select_only(ed, clips(ed, 0)[0].id)
+            editor.delete_selected(ed)
+        }
+        spec.it("say what there is to do first when there is nothing to cut or lay") callback {
+            w = world()
+            ed = with_song(w)
+            song = clips(ed, 1)[0]
+            editor.select_only(ed, clips(ed, 0)[0].id)
+            editor.delete_selected(ed)
+            editor.select_only(ed, song.id)
+            s = side_of(ed)
+            press(s, "Beats")
+            Beats b = call(found)
+            call(w.tell, b, true)
+            press(s, "Cut on beats")
+            spec.assert_contains(ed.notice, "Put clips on a track over the song first", "")
+            press(s, "Arrange on the beat")
+            spec.assert_contains(ed.notice, "Put clips on a track of their own first", "")
+        }
+    }
     spec.describe(fw, "what effects are drawn by") {
         spec.it("is the graphics card, unless there is none or it is told otherwise") callback {
             w = world()
@@ -1656,13 +1782,13 @@ main() {
             m = menu_of(ed)
             press(t, "View")
             press(m, "Menu Draw with the graphics card")
-            spec.assert_true(w.no_card && ed.notice == "Effects are drawn by the processor." && w.kept_setting == "processor", "off, and remembered")
+            spec.assert_true(w.no_card && ed.notice == "Pictures are drawn by the processor." && w.kept_setting == "processor", "off, and remembered")
             press(t, "View")
             press(m, "Menu Draw with the graphics card")
-            spec.assert_true(!w.no_card && ed.notice == "Effects are drawn by A Card 5.", ed.notice)
+            spec.assert_true(!w.no_card && ed.notice == "Pictures are drawn by A Card 5.", ed.notice)
             w.card = ""
             editor.use_card(ed, true)
-            spec.assert_str_eq(ed.notice, "Effects are drawn by the processor: there is none.", "it says why")
+            spec.assert_str_eq(ed.notice, "Pictures are drawn by the processor: there is none.", "it says why")
             w.kept_setting = "processor"
             fresh(w)
             spec.assert_true(w.no_card, "and is so the next time")

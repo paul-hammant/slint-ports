@@ -32,6 +32,7 @@ import ui.keying
 import ui.numbers
 import ui.numbers (Number, shown, from_shown, percent, fine)
 import ui.speed_graph (speed_graph)
+import ui.beating
 import ui.steadying
 import ui.tokens
 import ui.widgets (icon, icon_button, button, choice, switch_, switch_of, rail, value_box, segments, swatch, key_cluster, unit, near, KEY_W)
@@ -68,9 +69,7 @@ inspector(_ctx: ptr, ed: @keep *Editor) {
         touch_area(root, "Settings") {
             scrolled() callback |_dx: float, dy: float| {
                 ed.inspect_y = ed.inspect_y + dy
-                most = ed.inspect_h - (h - HEAD - 2.0)
-                if ed.inspect_y > most { ed.inspect_y = most }
-                if ed.inspect_y < 0.0 { ed.inspect_y = 0.0 }
+                editor.within_settings(ed)
                 editor.changed(ed)
             }
         }
@@ -80,6 +79,7 @@ inspector(_ctx: ptr, ed: @keep *Editor) {
         if kinds[on] == ADJUST { _section(col, "Adjust")  _settings(col, ed, c, effects.panel_of(c)) }
         if kinds[on] == EFFECTS { _effects(col, ed, c, false) }
         ed.inspect_h = used_by(col) + 16.0
+        ed.inspect_room = h - HEAD - 2.0
         if ed.inspect_h > h - HEAD {
             tall = (h - HEAD) * (h - HEAD) / ed.inspect_h
             wash(root, w - 5.0, ed.inspect_y * (h - HEAD - tall) / (ed.inspect_h - h + HEAD) + 2.0, 3.0, tall - 6.0, 1.5, tokens.FIELD_ACTIVE, 1.0)
@@ -495,6 +495,7 @@ _sound(_ctx: ptr, ed: *Editor, c: Clip) {
     }, || { keying.set_number(ed, "Level", animate.of_clip("volume"), 1.0) })
     _toggle(_ctx, "Mute", c.muted) callback { editor.change(ed, "Mute", |k: Clip| { n = k  n.muted = !k.muted  return n }) }
     _treatments(_ctx, ed, [c.id][..], [c][..])
+    if beating.has_any(ed, c) { _beats(_ctx, ed, c) }
     _section(_ctx, "Fades")
     secs = Number { scale: 1.0, step: 0.02, lo: 0.0, hi: model.seconds(c.len), places: 2, mark: "s" }
     _number(_ctx, ed, "Fade in", model.seconds(c.fade_in), secs) callback |v: float| { editor.set_fade(ed, c.id, false, model.ticks(v)) }
@@ -524,6 +525,28 @@ _treatments(_ctx: ptr, ed: *Editor, ids: int[], one: Clip[]) {
         _said(_ctx, TREATED_NOTES[i])
         for c in one { for e in c.effects { if e.package == package { _settings(_ctx, ed, c, e) } } }
     }
+}
+
+// Its file's beats, for that file alone.
+const BEATS[] = ["Fit the zoom", "Every beat", "Every 2nd", "Every bar"]
+_beats(_ctx: ptr, ed: *Editor, c: Clip) {
+    _section(_ctx, "Beats")
+    _toggle(_ctx, "Beats", beating.is_on(ed, c)) callback { beating.turn(ed, c) }
+    if !beating.is_on(ed, c) { _said(_ctx, "Finds the song's beats, marks them on its clip, and lets cuts snap to them.")  return }
+    tempo = beating.tempo(ed, c)
+    if tempo != "" {
+        r = _row(_ctx, "Tempo")
+        element(r, width_of(r) - 90.0, 0.0, 90.0, ROW) { text_in(tempo, tokens.FS, paint.REGULAR, paint.RIGHT, tokens.FG) }
+    } else { _said(_ctx, beating.note(ed, c)) }
+    gap(_ctx, 4.0)
+    r = stacked(_ctx, 30.0)
+    segments(r, 0.0, 0.0, width_of(r), BEATS, beating.marks(ed, c)) callback |i: int| { beating.set_marks(ed, c, i) }
+    gap(_ctx, 8.0)
+    button(stacked(_ctx, 32.0), 0.0, 0.0, 130.0, 28.0, "Cut on beats", icons.RAZOR, false, "Cut on beats") callback { beating.cut(ed, c) }
+    _said(_ctx, "Splits the clips over this song at each mark, in one step you can undo.")
+    gap(_ctx, 6.0)
+    button(stacked(_ctx, 32.0), 0.0, 0.0, 170.0, 28.0, "Arrange on the beat", icons.WAVEFORM, false, "Arrange on the beat") callback { beating.arrange(ed, c) }
+    _said(_ctx, "Lays the clips one after another over this song, so every change lands on a beat.")
 }
 
 // What has its effects done to all that is heard.

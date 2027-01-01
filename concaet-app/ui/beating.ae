@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// beating.ae: what can be asked of the beats of the selected clip's file, what is said of them, and
+// what is done by them: clips cut where they fall, or laid one after another to change on them.
+
+exports ( has_any, is_on, turn, marks, set_marks, tempo, note, cut, arrange, listen )
+
+import core.beat
+import core.beat (Beats, Heard, Mark, Long)
+import core.edits
+import core.model
+import core.model (Project, Clip, Content, BeatMarks, MediaKind)
+import soundkit.wav (Sound)
+import std.math
+import ui.editor
+import ui.editor (Editor)
+
+const LISTENING: string = "Listening for the beat…"
+const NONE: string = "No beat found in this sound."
+
+// Whether it is of a file with sound to listen to.
+has_any(ed: *Editor, c: Clip) -> bool { return c.content == Content.Media && model.has_sound(editor.project(ed), c) }
+_how(ed: *Editor, c: Clip) -> BeatMarks { p = editor.project(ed)  return p.media[model.media_index(p, c.media)].beats }
+is_on(ed: *Editor, c: Clip) -> bool { return _how(ed, c) != BeatMarks.Off }
+turn(ed: *Editor, c: Clip) { if is_on(ed, c) { _mark(ed, c, BeatMarks.Off) } else { _mark(ed, c, BeatMarks.Zoom) } }
+_mark(ed: *Editor, c: Clip, how: BeatMarks) { editor.run(ed, "Mark beats", |p: *Project| { return edits.mark_beats(p, c.media, how) })  listen(ed) }
+
+// Which of them, as the four that there are to choose among: as many as fit, all, each second one
+// and the bars'.
+marks(ed: *Editor, c: Clip) -> int { return math.max_int((_how(ed, c) as int) - 1, 0) }
+set_marks(ed: *Editor, c: Clip, i: int) { _mark(ed, c, (i + 1) as BeatMarks) }
+
+// "120 BPM", or "" and then what there is to say instead.
+tempo(ed: *Editor, c: Clip) -> string {
+    b, _how2, _any = beat.known(ed.ear, editor.path_of(ed, c))
+    if b.tempo <= 0.0 { return "" }
+    return "${math.round(b.tempo) as int} BPM"
+}
+note(ed: *Editor, c: Clip) -> string {
+    if tempo(ed, c) != "" { return "" }
+    _b, how, any = beat.known(ed.ear, editor.path_of(ed, c))
+    if !any || how == Heard.Listening { return LISTENING }
+    return NONE
+}
+
+// Every clip on another lane that is over this one, cut at each of its marks: all of them when
+// those are as many as fit.
+cut(ed: *Editor, c: Clip) {
+    p = editor.project(ed)
+    tl = editor.timeline(ed)
+    here, _j = model.find_clip(p, c.id)
+    int[] ids = []
+    for (l = 0; l < tl.lanes.len; l++) {
+        if l == here || tl.lanes[l].locked { continue }
+        for k in tl.lanes[l].clips { if k.start < model.clip_end(c) && model.clip_end(k) > c.start { ids.push(k.id) } }
+    }
+    long[] at = []
+    for m in beat.chosen(beat.of_clip(ed.ear, p, c), _how(ed, c)) {
+        long t = model.to_frame(tl, m.at)
+        for id in ids {
+            i, j = model.find_clip(p, id)
+            k = tl.lanes[i].clips[j]
+            if t - k.start >= model.MIN_LEN && model.clip_end(k) - t >= model.MIN_LEN { at.push(t)  break }
+        }
+    }
+    if at.len == 0 { editor.say(ed, "Put clips on a track over the song first: Cut on beats splits them.")  return }
+    // The latest first: the clip itself is what is before a cut, so it is still there for the next.
+    editor.run(ed, "Cut on beats", |q: *Project| {
+        for (i = at.len - 1; i >= 0; i--) { why = edits.split_clips(q, ids, at[i])  if why != "" { return why } }
+        return ""
+    })
+}
+
+// The pictures of the lane that has the most of them, one after another from where this clip
+// starts, each change on one of its marks.
+arrange(ed: *Editor, c: Clip) {
+    p = editor.project(ed)
+    tl = editor.timeline(ed)
+    all = beat.of_clip(ed.ear, p, c)
+    if all.len == 0 { said = note(ed, c)  if said == "" { said = NONE }  editor.say(ed, said)  return }
+    here, _j = model.find_clip(p, c.id)
+    Long[] film = []
+    long most = 0
+    for (l = 0; l < tl.lanes.len; l++) {
+        if l == here || tl.lanes[l].locked { continue }
+        Long[] some = []
+        long len = 0
+        for k in tl.lanes[l].clips { if k.content == Content.Media && model.has_picture(p, k) { some.push(Long { id: k.id, len: k.len })  len = len + k.len } }
+        if len > most { most = len  film = some }
+    }
+    if film.len == 0 { editor.say(ed, "Put clips on a track of their own first.")  return }
+    how = _how(ed, c)
+    by = beat.chosen(all, how)
+    if how == BeatMarks.Zoom { by = beat.paced(all, film.len) }
+    pieces = beat.lay(film, all, by, c.start, model.clip_end(c), tl)
+    if pieces.len == 0 { editor.say(ed, NONE)  return }
+    editor.run(ed, "Arrange on the beat", |q: *Project| { return edits.lay_pieces(q, pieces) })
+    // The song stays the one in hand: undo, another pace, again.
+    editor.select_only(ed, c.id)
+}
+
+// Each file whose beats are asked for and not known is listened to, out of the window's way.
+listen(ed: *Editor) {
+    p = editor.project(ed)
+    for m in p.media {
+        if m.beats == BeatMarks.Off || !m.sound { continue }
+        string path = m.path
+        _b, _how2, any = beat.known(ed.ear, path)
+        if any { continue }
+        beat.asked(ed.ear, path)
+        s = ed.host.sound
+        Sound heard = call(s, path)
+        f = ed.host.beats
+        call(f, path, heard, |b: Beats, ok: bool| { beat.came(ed.ear, path, b, ok)  editor.changed(ed) })
+    }
+}
