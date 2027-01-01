@@ -13,7 +13,7 @@ exports (
     Drawer, drawer, use_card,
     treat, show_meters, clear_clipped, step_meters,
     Verb, minded, settle, on_frame, ask_lines, FRAME,
-    Editor, Host, Found, Page, new_editor, watch, changed, moved, now, say, notice_off, within_settings,
+    Editor, Host, Found, Page, new_editor, watch, changed, moved, now, say, notice_off, within_settings, wear,
     run, drag_run, begin_drag, end_drag, undo, redo, timeline, project, length, rate_text,
     select, select_only, select_none, is_selected, one_selected, forget_gone,
     playhead, seek, toggle_play, is_playing, tick, step_frames, to_start, to_end, frame_at, preview,
@@ -82,6 +82,8 @@ import soundkit.wav (Sound)
 import std.path
 import std.math
 import std.string
+import ui.colours
+import ui.colours (Look)
 
 // An effect, the folder it is in, and whether it is the project's that is open and nobody's here.
 struct Home { id: string  dir: string  lent: bool }
@@ -225,6 +227,7 @@ struct Editor {
     lent_for: string     // the project whose own effects are here
     unread: string[]     // and those of them that this could not read, which are kept for who can
     homes: Home[]        // of the effects that are not the app's own
+    look: Look           // the window's colours
     pausing: *Pausing    // where somebody speaks in them, and the pauses that leaves
     ear: *Ear            // and of the beats of those that they are asked for
     steadier: *Steadier  // what is known of the shake of the files that are held steady
@@ -251,6 +254,8 @@ new_editor(p: @keep *Project, host: @keep Host, fonts: @keep Fonts, out: @keep O
     ed.voice = voice.new_voiceover(RATE, voice.manners_of(manners))
     string processor = call(remembered, "drawing")
     if processor == "processor" { off = host.use_card  call(off, false) }
+    string coloured = call(remembered, "colours")
+    ed.look = colours.of_text(coloured)
     ed.levels = levels.new_levels()
     string put_away = call(remembered, "meters")
     ed.meters = put_away != "hidden"
@@ -472,6 +477,13 @@ use_card(ed: *Editor, on: bool) {
     ed.shown_mark = -1
     d = drawer(ed)
     if !on { say(ed, "Pictures are drawn by the processor.") } else if d.on { say(ed, "Pictures are drawn by ${d.name}.") } else { say(ed, "Pictures are drawn by the processor: ${d.why}.") }
+}
+// The window in those colours from now on.
+wear(ed: *Editor, k: Look) {
+    ed.look = k
+    f = ed.host.keep_setting
+    call(f, "colours", colours.to_text(k))
+    changed(ed)
 }
 clear_clipped(ed: *Editor) { ed.levels.clipped = false  changed(ed) }
 

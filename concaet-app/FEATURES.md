@@ -80,6 +80,9 @@ Back to [the README](README.md).
   both clips run on through it, or are held at a frame where a file has no more.
 - Which of a film's sounds a clip plays, when it has several: a language, a commentary, a
   microphone each. What there are is asked of `ffprobe`, which comes with FFmpeg.
+- The dark theme and the light one, in the original's own colours, with its six accents or one of
+  your own, from the View menu; remembered. The playhead stays lime, where the original lets that
+  be chosen as well, and the size of everything is the display's.
 - The pauses in a talk, found and cut out with the timeline closed up over them, by the button with
   two bars or the Edit menu. Silero's small neural network says where somebody speaks, as it does
   for the original, and how loud it is beside the voice what else is heard: applause stays, a fan
@@ -98,7 +101,7 @@ Back to [the README](README.md).
 
 Cutting people out by a model; effects from the original's Hub; captions, speech, voices, transcripts and every
 AI feature; stickers and templates;
-HDR; movable panels, themes, languages and accounts.
+HDR; movable panels, languages and accounts.
 
 Films are decoded on the window's thread, and without a graphics card that will do pictures are
 composed by the processor: 1080p previews well at half size, and 4K sources or many layers will

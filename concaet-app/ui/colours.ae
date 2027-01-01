@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// colours.ae: what the window is coloured by. Everything is written in the dark theme's colours,
+// ui/tokens.ae, with the accent lime; here is what each is in the light one, by the original's
+// own two lists, and what the accent is when it is another.
+
+exports ( Look, ACCENTS, CUSTOM, plain, accent_of, pairs, key, to_text, of_text )
+
+import scenekit.paint
+import std.string
+import ui.tokens
+
+// `accent` is one of ACCENTS, or CUSTOM for `own`.
+struct Look { light: bool  accent: int  own: int }
+const ACCENTS[] = ["Lime", "Sky", "Violet", "Rose", "Amber", "Mint"]
+const CUSTOM: int = 6
+
+plain() -> Look { return Look { light: false, accent: 0, own: 0x808080 } }
+
+// Itself, itself under a pointer, and what is written on it.
+const DARK[] = [0xcbf53f, 0xd9ff63, 0x15220a, 0x5fb8ff, 0x82c9ff, 0x061c33, 0xb394ff, 0xc6b0ff, 0x1d0f3d, 0xff6fa3, 0xff8fb8, 0x38091c, 0xffb340, 0xffc46a, 0x2d1a00, 0x3fdcc4, 0x6ae7d4, 0x05261f]
+const LIGHT[] = [0x4d7c0f, 0x3f680b, 0xffffff, 0x1f66d1, 0x1a55b0, 0xffffff, 0x7239e6, 0x6030c8, 0xffffff, 0xcf2468, 0xb01d58, 0xffffff, 0xb4530a, 0x98450a, 0xffffff, 0x0f7a6e, 0x0c665c, 0xffffff]
+
+accent_of(k: Look) -> int {
+    if k.accent >= CUSTOM { return k.own }
+    if k.light { return LIGHT[k.accent * 3] }
+    return DARK[k.accent * 3]
+}
+
+// So much of the way from a colour to `to` in each of its three.
+_towards(hex: int, to: int, much: float) -> int {
+    out = 0
+    for (s = 16; s >= 0; s -= 8) { v = (hex >> s) & 255  out = (out << 8) | ((v + (to - v) * much + 0.5) as int) }
+    return out
+}
+
+// What is written, and what it is drawn as, for all that is to be another colour.
+pairs(k: Look) -> int[] {
+    int[] out = []
+    here = accent_of(k)
+    over = _towards(here, 255, 0.15)
+    if k.light { over = _towards(here, 0, 0.15) }
+    on = 0x16161a
+    if k.accent < CUSTOM {
+        if k.light { over = LIGHT[k.accent * 3 + 1]  on = LIGHT[k.accent * 3 + 2] } else { over = DARK[k.accent * 3 + 1]  on = DARK[k.accent * 3 + 2] }
+    } else if (here >> 16 & 255) * 0.299 + (here >> 8 & 255) * 0.587 + (here & 255) * 0.114 <= 140.25 { on = 0xffffff }
+    for v in [tokens.ACCENT, here, tokens.ACCENT_HOVER, over, tokens.ON_ACCENT, on] { out.push(v) }
+    if !k.light { return out }
+    for v in [
+        tokens.PAGE, 0xd2d2d9, tokens.PANEL, 0xf7f7f8, tokens.RAISED, 0xffffff, tokens.WELL, 0xdfdfe4, tokens.FIELD, 0xf0f0f2, tokens.FIELD_HOVER, 0xe8e8ec, tokens.FIELD_ACTIVE, 0xd6d6dd,
+        tokens.LAUNCH_PAGE, 0xc4c4cd, tokens.LAUNCH_PANEL, 0xededf1, tokens.LAUNCH_WELL, 0xd6d6dd, tokens.LAUNCH_FIELD, 0xe2e2e8,
+        tokens.WHITE, 0x000000, tokens.FG, 0x16161a, tokens.MUTED, 0x56565e, tokens.DIM, 0x86868c, tokens.DANGER, 0xd70015, tokens.GRIP, 0xffffff, tokens.KNOB, 0xffffff,
+        tokens.LANE, 0xe9e9ed, tokens.RULER, 0xf7f7f8, tokens.PLAYHEAD, 0x4d7c0f, tokens.STAGE, 0x000000, tokens.WAVE, 0x16703b, tokens.WAVE_VIDEO, 0x255a9e,
+        tokens.BEAT_BAR, 0xb7791f, tokens.BEAT_GROUND, 0xffffff, tokens.METER_LOW, 0x2a9648, tokens.METER_MID, 0xc08a00,
+        tokens.VIDEO, 0x306cc1, tokens.VIDEO_WELL, 0xdeebfe, tokens.AUDIO, 0x1f8a4b, tokens.AUDIO_WELL, 0xe0f5e8, tokens.STILL, 0x8a58b3, tokens.STILL_WELL, 0xf4e8fe,
+        tokens.TEXT, 0xbb538c, tokens.TEXT_WELL, 0xfce6f2, tokens.LAYER, 0xb63cc7, tokens.LAYER_WELL, 0xf8e3fb, tokens.SHAPE, 0xb8862e, tokens.SHAPE_WELL, 0xfbefd6, tokens.SEAM, 0x6e9f1f
+    ] { out.push(v) }
+    return out
+}
+
+// One number for each look there is: 0 for the one that all is written in.
+key(k: Look) -> int {
+    n = k.accent
+    if k.accent >= CUSTOM { n = CUSTOM + k.own }
+    n = n * 2
+    if k.light { n = n + 1 }
+    return n
+}
+
+// "light sky", or "dark #a0b0c0".
+to_text(k: Look) -> string {
+    theme = "dark"
+    if k.light { theme = "light" }
+    if k.accent < CUSTOM { return "${theme} ${string.to_lower(ACCENTS[k.accent])}" }
+    return "${theme} #${paint.hex_text(k.own)}"
+}
+// What cannot be read is as it is when nothing is said.
+of_text(text: string) -> Look {
+    k = plain()
+    cut = string.index_of(text, " ")
+    if cut < 0 { return k }
+    k.light = string.substring(text, 0, cut) == "light"
+    name = string.trim(string.substring(text, cut + 1, string.length(text)))
+    for (i = 0; i < ACCENTS.len; i++) { if string.to_lower(ACCENTS[i]) == name { k.accent = i  return k } }
+    if string.starts_with(name, "#") == 0 || string.length(name) != 7 { return k }
+    v, bad = string.to_int_radix(string.substring(name, 1, 7), 16)
+    if bad == "" { k.accent = CUSTOM  k.own = v }
+    return k
+}

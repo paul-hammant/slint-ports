@@ -21,6 +21,9 @@ and so Concat with an *ae* in it.
 [`FEATURES.md`](FEATURES.md) goes through what it does and what is not ported, and
 [`EFFECTS.md`](EFFECTS.md) how to make an effect of your own.
 
+![The same demo in the light theme](screenshots/light.png)
+*The light theme, with the accent sky.*
+
 ![The Filters page, each filter on a small view](screenshots/filters.png)
 *The filters on the Retro shelf, and Vintage laid over the demo film.*
 

@@ -7,7 +7,7 @@
 // Ported to Aether from github.com/devicedaw/device at 2988be7, crates/dstudio-app/src/theme.rs,
 // copyright 2026 Chris Laupama and the Device DAW contributors.
 
-exports ( Turned, turned, inked, inked_text, KEEP )
+exports ( Turned, turned, coloured, inked, inked_text, KEEP )
 
 import std.math
 
@@ -64,9 +64,16 @@ _words(hex: int) -> int {
 
 // Those worked out already, for there are few and each is drawn many times.
 const ROOM: int = 512
-struct Turned { of: int[]  to: int[] }
-turned() -> *Turned {
+// `own` has a colour and what it is to be, and so on; the rest are turned if `all`, and else stay.
+// `key` is for whoever made it to know it by.
+struct Turned { of: int[]  to: int[]  own: int[]  all: bool  key: int }
+turned() -> *Turned { int[] none_ = []  return coloured(none_, true, 0) }
+// By somebody's own list of colours.
+coloured(own: int[], all: bool, key: int) -> *Turned {
     t = heap.new(Turned)
+    t.own = own
+    t.all = all
+    t.key = key
     t.of = make([]int, ROOM)
     t.to = make([]int, ROOM)
     for (i = 0; i < ROOM; i++) { t.of[i] = -1 }
@@ -77,8 +84,9 @@ _once(t: *Turned, hex: int, how: int, a: float) -> int {
     key = hex | (how << 25)
     at = ((hex * 31 + (hex >> 9) + how * 157) & 0x7fffffff) % ROOM
     if t.of[at] == key { return t.to[at] }
-    out = 0
-    if how == 2 { out = _words(hex) } else { out = _plain(hex, a) }
+    out = hex
+    if t.all { if how == 2 { out = _words(hex) } else { out = _plain(hex, a) } }
+    for (i = 0; i + 1 < t.own.len; i += 2) { if t.own[i] == hex { out = t.own[i + 1]  break } }
     t.of[at] = key
     t.to[at] = out
     return out

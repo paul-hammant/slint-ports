@@ -35,6 +35,7 @@ import ui.keying
 import ui.media_pane (media_pane)
 import ui.preview_pane (preview_pane)
 import ui.beating
+import ui.colours
 import ui.steadying
 import ui.start_screen (start_screen)
 import ui.timeline_pane (timeline_pane)
@@ -59,9 +60,8 @@ main() {
     pane = null as *Surface
     window("Concaet, a video editor", 1500, 920) {
         whole = zstack() {
-            bg_color(0.082, 0.082, 0.09, 1.0)
             vstack(0) {
-                top = surface(1200, tokens.TITLE_H as int) callback |root: ptr| { title_bar(root, ed) }
+                top = surface(1200, tokens.TITLE_H as int) callback |root: ptr| { _wear(root, ed)  title_bar(root, ed) }
                 ui.style_height(surface_widget(top), tokens.TITLE_H as int)
                 ui.fill_width(surface_widget(top))
                 watchers.live(ed.watchers, top, 1.0, false)
@@ -70,34 +70,41 @@ main() {
                     weight(1)
                     hstack(5) {
                         weight(1)
-                        bin = surface(BIN_W, 380) callback |root: ptr| { if ed.voice.open { voiceover_pane(root, ed) } else if ed.keys_open { keyframes_pane(root, ed) } else { media_pane(root, ed) } }
+                        bin = surface(BIN_W, 380) callback |root: ptr| { _wear(root, ed)  if ed.voice.open { voiceover_pane(root, ed) } else if ed.keys_open { keyframes_pane(root, ed) } else { media_pane(root, ed) } }
                         ui.set_width(surface_widget(bin), BIN_W)
                         pane = bin
                         editor.watch(ed, || { ui.set_width(surface_widget(bin), _bin_width(ed)) }, false)
                         watchers.live(ed.watchers, bin, 1.0, false)
                         watchers.watch_time(ed.watchers, || { if ed.keys_open { scene.refresh(bin) } })
-                        stage = surface(600, 380) callback |root: ptr| { preview_pane(root, ed) }
+                        stage = surface(600, 380) callback |root: ptr| { _wear(root, ed)  preview_pane(root, ed) }
                         ui.style_weight(surface_widget(stage), 1)
                         watchers.live(ed.watchers, stage, 1.0, true)
-                        side = surface(INSPECTOR_W, 380) callback |root: ptr| { inspector(root, ed) }
+                        side = surface(INSPECTOR_W, 380) callback |root: ptr| { _wear(root, ed)  inspector(root, ed) }
                         ui.set_width(surface_widget(side), INSPECTOR_W)
                         watchers.live(ed.watchers, side, 1.0, false)
                         watchers.watch_time(ed.watchers, || { if keying.moves(ed) { scene.refresh(side) } })
                     }
-                    lanes = surface(1200, TIMELINE_H) callback |root: ptr| { timeline_pane(root, ed) }
+                    lanes = surface(1200, TIMELINE_H) callback |root: ptr| { _wear(root, ed)  timeline_pane(root, ed) }
                     ui.style_height(surface_widget(lanes), TIMELINE_H)
                     ui.fill_width(surface_widget(lanes))
                     ed.lanes = lanes
                     watchers.live(ed.watchers, lanes, 1.0, true)
                 }
             }
-            over = surface(1200, 800) callback |root: ptr| { _over(root, ed) }
+            over = surface(1200, 800) callback |root: ptr| { _wear(root, ed)  _over(root, ed) }
             watchers.live(ed.watchers, over, 1.0, false)
             shown = surface_widget(over)
             ui.set_hidden(shown, _is(ed.started))
             editor.watch(ed, || { ui.set_hidden(shown, _is(ed.started && !ed.export_open && !menu.is_shown(ed.menu))) }, false)
         }
         ed.menu.window = whole
+        behind = || {
+            hex = tokens.PAGE
+            if ed.look.light { hex = 0xd2d2d9 }
+            ui.style_bg_color(whole, ((hex >> 16) & 255) / 255.0, ((hex >> 8) & 255) / 255.0, (hex & 255) / 255.0, 1.0)
+        }
+        call(behind)
+        editor.watch(ed, behind, false)
         editor.watch(ed, || { question.show_asked(ed.asking, |s: string| { editor.answer(ed, s) }, || { editor.cancel_ask(ed) }, |i: int| { editor.pick(ed, i) }) }, false)
         // Asked first where there is anything to lose, and closed from here once that is settled.
         ui.window_may_close(0, || {
@@ -140,6 +147,9 @@ _thumbs(ed: *Editor) {
     while thumbs.wanting(ed.thumbs) && editor.now(ed) < until { thumbs.work(ed.thumbs) }
     editor.changed(ed)
 }
+
+// Whatever is drawn is by the colours that are chosen.
+_wear(_ctx: ptr, ed: *Editor) { scene.set_colours(scene.surface_of(_ctx), colours.key(ed.look), || { return colours.pairs(ed.look) }, ed.look.light) }
 
 _bin_width(ed: *Editor) -> int { if ed.keys_open && !ed.voice.open { return KEYS_W } return BIN_W }
 

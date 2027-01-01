@@ -1,0 +1,77 @@
+// The window's colours: the original's two lists, and its accents.
+import scenekit.light
+import scenekit.light (Turned, coloured, inked, inked_text)
+import std.math
+import std.spec
+import ui.colours
+import ui.colours (Look)
+import ui.tokens
+
+worn(k: Look) -> *Turned { return coloured(colours.pairs(k), k.light, colours.key(k)) }
+
+// How light it is to the eye, as WCAG has it, and how far one is from another.
+_part(v: int) -> float { x = v / 255.0  if x <= 0.03928 { return x / 12.92 } return math.pow((x + 0.055) / 1.055, 2.4) }
+_light(hex: int) -> float { return 0.2126 * _part((hex >> 16) & 255) + 0.7152 * _part((hex >> 8) & 255) + 0.0722 * _part(hex & 255) }
+apart(a: int, b: int) -> float {
+    x = _light(a) + 0.05
+    y = _light(b) + 0.05
+    if x > y { return x / y }
+    return y / x
+}
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "the window's colours") {
+        spec.it("are as they are written, in the dark with the first accent") callback {
+            t = worn(colours.plain())
+            for c in [tokens.PANEL, tokens.FG, tokens.WHITE, tokens.VIDEO, tokens.ACCENT, tokens.ON_ACCENT] { spec.assert_eq(inked(t, c, 1.0), c, "as it is") }
+            spec.assert_eq(colours.key(colours.plain()), 0, "known by nothing")
+        }
+        spec.it("are the original's in the light, and what is on a picture or a clip stays") callback {
+            k = colours.plain()
+            k.light = true
+            t = worn(k)
+            spec.assert_eq(inked(t, tokens.PANEL, 1.0), 0xf7f7f8, "a panel")
+            spec.assert_eq(inked_text(t, tokens.FG), 0x16161a, "words")
+            spec.assert_eq(inked(t, tokens.VIDEO_WELL, 1.0), 0xdeebfe, "a film")
+            spec.assert_eq(inked(t, tokens.WHITE, tokens.LINE), 0x000000, "a rule")
+            spec.assert_eq(inked(t, tokens.STAGE, 1.0), 0x000000, "the stage")
+            spec.assert_eq(inked_text(t, tokens.ON_CLIP) & 0xffffff, 0xffffff, "a clip's name")
+            spec.assert_true(apart(inked(t, 0x1c1c20, 1.0), tokens.FG) < 2.0, "one that is in no list is turned")
+        }
+        spec.it("can be read with every accent, in either theme") callback {
+            for (i = 0; i < colours.ACCENTS.len; i++) { for light_ in [false, true] {
+                t = worn(Look { light: light_, accent: i, own: 0 })
+                a = inked(t, tokens.ACCENT, 1.0)
+                spec.assert_true(apart(a, inked_text(t, tokens.ON_ACCENT)) >= 4.5, "what is on ${colours.ACCENTS[i]}")
+                spec.assert_true(apart(a, inked(t, tokens.PANEL, 1.0)) >= 3.0, "and it on a panel")
+                spec.assert_true(a != inked(t, tokens.ACCENT_HOVER, 1.0), "another under a pointer")
+            } }
+            for light_ in [false, true] {
+                t = worn(Look { light: light_, accent: 0, own: 0 })
+                for g in [tokens.PAGE, tokens.PANEL, tokens.FIELD, tokens.WELL, tokens.LAUNCH_PANEL] { spec.assert_true(apart(inked(t, g, 1.0), inked_text(t, tokens.FG)) >= 7.0, "words on a ground") }
+            }
+        }
+        spec.it("have an accent of anybody's own, with what can be read on it") callback {
+            for c in [0x000080, 0xffffaa, 0x00ff00, 0x0000ff, 0x808080] {
+                t = worn(Look { light: false, accent: colours.CUSTOM, own: c })
+                spec.assert_eq(inked(t, tokens.ACCENT, 1.0), c, "that")
+                spec.assert_true(apart(c, inked_text(t, tokens.ON_ACCENT)) >= 3.5, "${c}: ${apart(c, inked_text(t, tokens.ON_ACCENT))}")
+            }
+        }
+        spec.it("are remembered by name, and each look is another") callback {
+            for (i = 0; i <= colours.CUSTOM; i++) { for light_ in [false, true] {
+                k = colours.of_text(colours.to_text(Look { light: light_, accent: i, own: 0x0a0b0c }))
+                spec.assert_true(k.light == light_ && k.accent == i, colours.to_text(k))
+            } }
+            spec.assert_str_eq(colours.to_text(Look { light: true, accent: 1, own: 0 }), "light sky", "")
+            spec.assert_eq(colours.of_text("dark #a0b0c0").own, 0xa0b0c0, "one's own")
+            for bad in ["", "dark", "light chartreuse", "dark #12", "dark #zzzzzz"] { spec.assert_eq(colours.of_text(bad).accent, 0, "the first for “${bad}”") }
+            a = colours.key(Look { light: false, accent: colours.CUSTOM, own: 1 })
+            b = colours.key(Look { light: true, accent: colours.CUSTOM, own: 1 })
+            c = colours.key(Look { light: false, accent: colours.CUSTOM, own: 2 })
+            spec.assert_true(a != b && b != c && a != c, "each its own")
+        }
+    }
+    return spec.run_summary(fw)
+}
