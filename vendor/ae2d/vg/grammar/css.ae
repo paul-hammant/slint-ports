@@ -5,6 +5,10 @@
 // implementation that style.ae's get_css_props stub
 // currently returns an empty map for.
 //
+// A rule about where an element is ("g.k > rect") is not looked up here:
+// vg.svg.select finds those, with the document's tree, and leaves what they
+// say with the element's attributes, under CSS_SAID.
+//
 // CSS support is intentionally minimal — the TS source's parser
 // matches "selector { prop: value; … }" blocks via one regex, with
 // comma-separated selectors. No specificity computation, no media
@@ -27,21 +31,26 @@
 // where css is layer 3 of 4 (attrs > style > css > parent).
 
 exports (
-    register_css_style, get_css_props, get_css_props_id
+    register_css_style, get_css_props, get_css_props_id,
+    declarations_plain, CSS_SAID, parse_decl_block, merge_into, without_comments
 )
 
 import std.regex
 import std.string
 import std.map
+import std.strbuilder
 import vg.grammar.context
+
+const CSS_SAID = "-css"
 
 // ─── register_css_style ──────────────────────────────────────────
 //
 // Parse a CSS text blob (typically the contents of <style>) and
 // register every rule in ctx.css_rules. Multiple calls accumulate.
 
-register_css_style(ctx: ptr, css_text: string) {
-    if string.length(css_text) == 0 { return }
+register_css_style(ctx: ptr, css_source: string) {
+    if string.length(css_source) == 0 { return }
+    css_text = without_comments(css_source)
 
     // Match "selector { body }" blocks. The body is everything
     // between { and }; we re-parse it for "prop: val;" pairs.
@@ -75,6 +84,51 @@ register_css_style(ctx: ptr, css_text: string) {
     }
     regex.find_all_free(fa)
     regex.free(rule_re)
+}
+
+// A colour's name, or a word like "none", is one in any case of its letters.
+_plain_value(prop: string, val: string) -> string {
+    if string.contains(" fill stroke color stop-color display visibility ", " ${prop} ") == 0 { return val }
+    for (i = 0; i < string.length(val); i++) {
+        c = string_char_at(val, i)
+        if c < 65 || c > 122 || (c > 90 && c < 97) { return val }
+    }
+    return string.to_lower(val)
+}
+
+// A style attribute's text with its names in small letters, as those who read
+// it at every paint look for them.
+declarations_plain(s: string) -> string {
+    if string.equals(s, string.to_lower(s)) == 1 { return s }
+    arr = string_split(s, ";")
+    sb = strbuilder.new(string.length(s) + 1)
+    for (i = 0; i < string_array_size(arr); i++) {
+        one = string_array_get(arr, i)
+        colon = string.index_of(one, ":")
+        if colon < 0 { continue }
+        prop = string.to_lower(string.trim(string.substring(one, 0, colon)))
+        val = string.trim(string.substring(one, colon + 1, string.length(one)))
+        _ = strbuilder.append(sb, "${prop}:${_plain_value(prop, val)};")
+    }
+    string_array_free(arr)
+    return strbuilder.finish(sb)
+}
+
+// The text with its /* comments */ taken out.
+without_comments(s: string) -> string {
+    if string.contains(s, "/*") == 0 { return s }
+    sb = strbuilder.new(string.length(s))
+    rest = s
+    while string.length(rest) > 0 {
+        at = string.index_of(rest, "/*")
+        if at < 0 { _ = strbuilder.append(sb, rest); break }
+        _ = strbuilder.append(sb, string.substring(rest, 0, at))
+        rest = string.substring(rest, at + 2, string.length(rest))
+        end = string.index_of(rest, "*/")
+        if end < 0 { break }
+        rest = string.substring(rest, end + 2, string.length(rest))
+    }
+    return strbuilder.finish(sb)
 }
 
 // Process a single "sel1, sel2 { prop: val; ... }" rule:
@@ -113,8 +167,9 @@ process_rule(ctx: ptr, selectors_str: string, body_str: string) {
 }
 
 // Parse a CSS declaration block body: "prop1: val1; prop2: val2; …"
-// into a fresh std.map.
-parse_decl_block(body: string) -> ptr {
+// into a fresh std.map. `firm`: 0 those that are not !important, 1 those that
+// are, -1 both.
+parse_decl_block(body: string, firm: int = -1) -> ptr {
     out = map.new()
     arr = string_split(body, ";")
     n = string_array_size(arr)
@@ -124,9 +179,16 @@ parse_decl_block(body: string) -> ptr {
         decl = string.trim(decl_raw)
         colon = string.index_of(decl, ":")
         if colon >= 0 {
-            prop = string.trim(string.substring(decl, 0, colon))
+            prop = string.to_lower(string.trim(string.substring(decl, 0, colon)))
             val = string.trim(string.substring(decl, colon + 1, string.length(decl)))
-            if string.length(prop) > 0 {
+            is_firm = 0
+            bang = string.index_of(val, "!")
+            if bang >= 0 {
+                is_firm = 1
+                val = string.trim(string.substring(val, 0, bang))
+            }
+            val = _plain_value(prop, val)
+            if string.length(prop) > 0 && (firm < 0 || firm == is_firm) {
                 if string.length(val) > 0 {
                     e = map.put(out, prop, val)
                     if string.length(e) > 0 { } // ignore

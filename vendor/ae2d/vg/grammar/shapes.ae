@@ -54,6 +54,7 @@ import vg.backend.dispatch
 import vg.host
 import vg.faces
 import vg.font
+import vg.geom.polypath
 import vg.grammar.flatpath
 import std.strbuilder
 import vg.raster.render_as_raster
@@ -363,12 +364,37 @@ emit_gradient_opts(ctx: ptr, style: ptr, opts: ptr, box: ptr) -> int {
     return emit_gradient_for(ctx, style, opts, "fill", "grad", box)
 }
 
+// vector-effect="non-scaling-stroke": its stroke, and the dashes of it, are so
+// many pixels of the canvas whatever the shape is scaled by. Said in the
+// shape's own units, which is what all that follows takes them for.
+_steady_stroke(ctx: ptr, st: ptr) {
+    v, _ = map.get_string(st, "vector-effect")
+    if v == null { return }
+    if string.contains(v, "non-scaling-stroke") == 0 { return }
+    unit = rendering.map_length(ctx, 1.0) * transform.affine_average_scale_p(rendering.current_transform(ctx))
+    if unit <= 0.0 { return }
+    _w = map.put(st, "stroke-width", string.from_float(utils.style_num_default(st, "stroke-width", 1.0) / unit))
+    if string.length(style.style_get(st, "stroke-dashoffset")) > 0 {
+        _o = map.put(st, "stroke-dashoffset", string.from_float(utils.style_num_default(st, "stroke-dashoffset", 0.0) / unit))
+    }
+    if style_dashed(st) == 0 { return }
+    parts = string_split(string.replace_all(style.style_get(st, "stroke-dasharray"), ",", " "), " ")
+    sb = strbuilder.new(32)
+    for (i = 0; i < string_array_size(parts); i++) {
+        p = string.trim(string_array_get(parts, i))
+        if string.length(p) > 0 { _ = strbuilder.append(sb, "${utils.parse_length_to_px(p) / unit} ") }
+    }
+    string_array_free(parts)
+    _d = map.put(st, "stroke-dasharray", string.trim(strbuilder.finish(sb)))
+}
+
 // ─── shape_circle ────────────────────────────────────────────────
 
 shape_circle(ctx: ptr, backend: ptr, attrs: ptr) -> ptr {
     did_push = maybe_push_transform(ctx, attrs)
     style = style.resolve_style(ctx, attrs, "circle",
                                         attr_str_or(attrs, "class", ""))
+    _steady_stroke(ctx, style)
 
     cx_raw = rendering.parse_len_x(ctx, attr_str_or(attrs, "cx", "0"))
     cy_raw = rendering.parse_len_y(ctx, attr_str_or(attrs, "cy", "0"))
@@ -465,6 +491,7 @@ shape_rectangle(ctx: ptr, backend: ptr, attrs: ptr) -> ptr {
     did_push = maybe_push_transform(ctx, attrs)
     style = style.resolve_style(ctx, attrs, "rect",
                                         attr_str_or(attrs, "class", ""))
+    _steady_stroke(ctx, style)
 
     px = rendering.parse_len_x(ctx, attr_str_or(attrs, "x", "0"))
     py = rendering.parse_len_y(ctx, attr_str_or(attrs, "y", "0"))
@@ -720,6 +747,7 @@ shape_line(ctx: ptr, backend: ptr, attrs: ptr) -> ptr {
     did_push = maybe_push_transform(ctx, attrs)
     style = style.resolve_style(ctx, attrs, "line",
                                         attr_str_or(attrs, "class", ""))
+    _steady_stroke(ctx, style)
 
     x1_raw = rendering.parse_len_x(ctx, attr_str_or(attrs, "x1", "0"))
     y1_raw = rendering.parse_len_y(ctx, attr_str_or(attrs, "y1", "0"))
@@ -804,6 +832,7 @@ shape_path(ctx: ptr, backend: ptr, attrs: ptr) -> ptr {
     did_push = maybe_push_transform(ctx, attrs)
     style = style.resolve_style(ctx, attrs, "path",
                                         attr_str_or(attrs, "class", ""))
+    _steady_stroke(ctx, style)
 
     // The mapped points and their bounds (in canvas space, so hit-testing
     // matches the drawn pixels), from the last paint when nothing changed.
@@ -1014,6 +1043,8 @@ struct TextLook {
     italic: int
     mono: int
     family: string
+    under: int      // paint-order: the outline first, and the words over it
+    down: int       // writing-mode: from the top down, x being its middle
 }
 
 _look(ctx: ptr, style: ptr) -> *TextLook {
@@ -1049,6 +1080,16 @@ _look(ctx: ptr, style: ptr) -> *TextLook {
     if string.length(ff) == 0 { ff = "serif" }
     l.mono = is_monospace(ff)
     l.family = string.copy(ff)
+    l.under = 0
+    order = string.trim(style.style_get(style, "paint-order"))
+    if string.starts_with(order, "stroke") == 1 { l.under = 1 }
+    if string.starts_with(order, "markers") == 1 && string.index_of(order, "stroke") >= 0 {
+        f = string.index_of(order, "fill")
+        if f < 0 || f > string.index_of(order, "stroke") { l.under = 1 }
+    }
+    l.down = 0
+    mode = string.trim(style.style_get(style, "writing-mode"))
+    if string.starts_with(mode, "vertical") == 1 || string.starts_with(mode, "tb") == 1 || string.starts_with(mode, "sideways-rl") == 1 { l.down = 1 }
 
     // Resolved fill (with effective alpha baked in), black with none.
     fill_color = utils.resolve_fill_color(style)
@@ -1081,6 +1122,7 @@ _look_free(l: *TextLook) {
 // The run's width in canvas units, by the host's measure; by a guess from its
 // length where there is none (headless).
 _run_width(l: *TextLook, content: string) -> float {
+    if l.down == 1 { return _run_wide(l, content) }
     adv = host.text_width(l.size, content, font_flags(l.bold, l.italic, l.mono), l.family)
     if adv <= 0.0 { adv = string.length(content) * l.size * 0.6 }
     return adv
@@ -1089,6 +1131,7 @@ _run_width(l: *TextLook, content: string) -> float {
 // The same for a run that another follows, where a guess would show: with no
 // host's measure, the width in the face an offscreen picture draws it in.
 _run_wide(l: *TextLook, content: string) -> float {
+    if l.down == 1 { return _down(null, l, content, 0.0, 0.0) }
     adv = host.text_width(l.size, content, font_flags(l.bold, l.italic, l.mono), l.family)
     if adv > 0.0 { return adv }
     ptr face = null
@@ -1101,6 +1144,25 @@ _run_wide(l: *TextLook, content: string) -> float {
 // One run at (x, y), its left end on the canvas. `k` goes with it for a
 // backend that measures by a font of its own and places it again by that.
 _run_draw(backend: ptr, l: *TextLook, content: string, x: float, y: float, k: float) -> ptr {
+    if l.down == 1 {
+        _run_down(backend, l, content, x, y)
+        return null
+    }
+    if l.under == 1 && l.sw > 0.0 {
+        // The outline, and then the words over the half of it that is inside.
+        color = l.color
+        sw = l.sw
+        l.under = 0
+        l.color = "none"
+        _ = _run_draw(backend, l, content, x, y, k)
+        l.color = color
+        l.sw = 0.0
+        drawn = null
+        if string.equals(color, "none") == 0 { drawn = _run_draw(backend, l, content, x, y, k) }
+        l.sw = sw
+        l.under = 1
+        return drawn
+    }
     alignment = "leading"
     if k == 0.5 { alignment = "center" }
     if k == 1.0 { alignment = "trailing" }
@@ -1112,16 +1174,93 @@ _run_draw(backend: ptr, l: *TextLook, content: string, x: float, y: float, k: fl
     return underlying
 }
 
+// ─── From the top down ───────────────────────────────────────────
+//
+// writing-mode="vertical-rl": the ideographs, kana and hangul stand one under
+// another, each in an em of its own; all else lies on its side, its top to the
+// right. x is the middle of the line.
+
+_run_down(backend: ptr, l: *TextLook, content: string, x: float, y: float) { _ = _down(backend, l, content, x, y) }
+
+// Draws it (or not, with no backend) and says how long it is.
+_down(backend: ptr, l: *TextLook, content: string, x: float, y: float) -> float {
+    turn = l.turn
+    t = turn * math.deg_to_rad()
+    c = math.cos(t)
+    s = math.sin(t)
+    // How far the middle of the line is over the baseline of what lies.
+    rise = (host.font_ascent(l.size) - host.font_descent(l.size)) / 2.0
+    if rise <= 0.0 { rise = l.size * 0.34 }
+    l.down = 0
+    at = 0.0
+    n = string.length(content)
+    i = 0
+    while i < n {
+        stands = _stands(content, i)
+        end = _past(content, i)
+        if stands == 0 {
+            while end < n && _stands(content, end) == 0 { end = _past(content, end) }
+        }
+        run = string.substring(content, i, end)
+        if stands == 1 {
+            if backend != null {
+                w = _run_wide(l, run)
+                // (an em's baseline is 0.88 down it)
+                u = 0.0 - w / 2.0
+                v = at + l.size * 0.88
+                _ = _run_draw(backend, l, run, x + u * c - v * s, y + u * s + v * c, 0.0)
+            }
+            at = at + l.size
+        } else {
+            w = _run_wide(l, run)
+            if backend != null {
+                u = 0.0 - rise
+                l.turn = turn + 90.0
+                _ = _run_draw(backend, l, run, x + u * c - at * s, y + u * s + at * c, 0.0)
+                l.turn = turn
+            }
+            at = at + w
+        }
+        i = end
+    }
+    l.down = 1
+    return at
+}
+
+// Where the character that is at byte i ends.
+_past(s: string, i: int) -> int {
+    _cp, next = font.utf8_at(s, string.length(s), i)
+    return next
+}
+
+// The character there is one that stands.
+_stands(s: string, i: int) -> int {
+    cp, _next = font.utf8_at(s, string.length(s), i)
+    if cp >= 0x3008 && cp <= 0x3011 { return 0 }       // brackets, and the long mark
+    if cp >= 0x3014 && cp <= 0x301F { return 0 }
+    if cp == 0x30FC || cp == 0xFF08 || cp == 0xFF09 { return 0 }
+    if cp >= 0x1100 && cp <= 0x11FF { return 1 }
+    if cp >= 0x2E80 && cp <= 0xD7FF { return 1 }
+    if cp >= 0xF900 && cp <= 0xFAFF { return 1 }
+    if cp >= 0xFE30 && cp <= 0xFE4F { return 1 }
+    if cp >= 0xFF01 && cp <= 0xFF60 { return 1 }
+    if cp >= 0xFFE0 && cp <= 0xFFE6 { return 1 }
+    if cp >= 0x1F300 && cp <= 0x1FAFF { return 1 }
+    if cp >= 0x20000 && cp <= 0x3FFFF { return 1 }
+    return 0
+}
+
 // How far along the line a turned run's start is from its anchor, as (x, y).
 _along(l: *TextLook, by: float) -> (float, float) {
-    if l.turn == 0.0 { return by, 0.0 }
-    t = l.turn * math.deg_to_rad()
+    if l.turn == 0.0 && l.down == 0 { return by, 0.0 }
+    t = (l.turn + l.down * 90.0) * math.deg_to_rad()
     return by * math.cos(t), by * math.sin(t)
 }
 
 // The box round a run drawn at (x, y): level, its em above the baseline;
 // turned, the box round that one's corners.
 _run_box(l: *TextLook, x: float, y: float, w: float) -> (float, float, float, float) {
+    if l.down == 1 && l.turn == 0.0 { return x - l.size / 2.0, y, x + l.size / 2.0, y + w }
     if l.turn == 0.0 { return x, y - l.size, x + w, y }
     ax, ay = _along(l, w)
     t = l.turn * math.deg_to_rad()
@@ -1151,6 +1290,20 @@ _text_plain(ctx: ptr, backend: ptr, node_h: ptr, attrs: ptr) -> ptr {
     // text-anchor: the DRAWN origin is left of x by the real advance width
     // (half for middle, full for end), along the line the text is on.
     adv = _run_width(l, content)
+    want = rendering.parse_len_x(ctx, attr_str_or(attrs, "textLength", "0")) * l.size / math.max_float(l.base, 0.0001)
+    if want > 0.0 && l.down == 0 && math.abs_float(want - adv) > 0.01 {
+        bx, by = _along(l, want * l.k)
+        x0, y0, x1, y1 = _run_box(l, mx - bx, my - by, want)
+        outlines = 0
+        if string.equals(attr_str_or(attrs, "lengthAdjust", ""), "spacingAndGlyphs") == 1 {
+            outlines = _run_stretched(ctx, backend, l, content, x_raw, y_raw, want * l.base / l.size)
+        }
+        if outlines == 0 { _run_spaced(backend, l, content, mx - bx, my - by, want) }
+        el = element.element_new(null)
+        element.element_set_bounds(el, x0, y0, x1 - x0, y1 - y0)
+        _look_free(l)
+        return el
+    }
     bx, by = _along(l, adv * l.k)
     dx = mx - bx
     dy = my - by
@@ -1161,6 +1314,75 @@ _text_plain(ctx: ptr, backend: ptr, node_h: ptr, attrs: ptr) -> ptr {
     element.element_set_bounds(el, x0, y0, x1 - x0, y1 - y0)
     _look_free(l)
     return el
+}
+
+// textLength: the words as wide as it says. lengthAdjust="spacingAndGlyphs"
+// stretches the letters, which are drawn as their outlines, and its default
+// moves them apart, or together.
+
+_run_spaced(backend: ptr, l: *TextLook, content: string, x: float, y: float, want: float) {
+    chars = 0
+    n = string.length(content)
+    i = 0
+    while i < n { chars = chars + 1; i = _past(content, i) }
+    more = 0.0
+    if chars > 1 { more = (want - _run_wide(l, content)) / (chars - 1) }
+    i = 0
+    k = 0
+    while i < n {
+        end = _past(content, i)
+        ch = string.substring(content, i, end)
+        if string.equals(ch, " ") == 0 {
+            dx, dy = _along(l, _run_wide(l, string.substring(content, 0, end)) - _run_wide(l, ch) + more * k)
+            _ = _run_draw(backend, l, ch, x + dx, y + dy, 0.0)
+        }
+        i = end
+        k = k + 1
+    }
+}
+
+// x, y and `wide` in the drawing's units. 0: there is no face to take them from.
+_run_stretched(ctx: ptr, backend: ptr, l: *TextLook, content: string, x: float, y: float, wide: float) -> int {
+    ptr face = null
+    if faces.font_chosen() == 0 { face = faces.text_face(l.family, l.bold, l.italic, l.mono) }
+    if face == null { face = faces.outline_font() }
+    if face == null { return 0 }
+    own = font.font_text_width(face, content) * l.base / (font.font_upem(face) * 1.0)
+    if own <= 0.0 { return 0 }
+    pp = faces.face_polypath(face, content, 0.0, 0.0, l.base, 8)
+    pa = map.new()
+    _d = map.put(pa, "d", polypath.pp_to_path(pp))
+    polypath.pp_free(pp)
+    rendering.push_transform_str(ctx, "translate(${x - wide * l.k} ${y}) scale(${wide / own} 1)")
+    _f = map.put(pa, "fill", l.color)
+    _r = map.put(pa, "fill-rule", "nonzero")
+    _s = map.put(pa, "stroke", "none")
+    _o = map.put(pa, "fill-opacity", "1")
+    _p = map.put(pa, "opacity", "1")
+    outlined = 0
+    if l.sw > 0.0 { outlined = 1 }
+    if outlined == 1 && l.under == 1 { _stretched_outline(ctx, backend, l, pa) }
+    _map_path(ctx, backend, pa)
+    if outlined == 1 && l.under == 0 { _stretched_outline(ctx, backend, l, pa) }
+    rendering.pop_transform(ctx)
+    map.free(pa)
+    return 1
+}
+
+_map_path(ctx: ptr, backend: ptr, pa: ptr) {
+    el = shape_path(ctx, backend, pa)
+    if el != null { element.element_release(el) }
+}
+
+_stretched_outline(ctx: ptr, backend: ptr, l: *TextLook, pa: ptr) {
+    _f = map.put(pa, "fill", "none")
+    _s = map.put(pa, "stroke", l.stroke)
+    _w = map.put(pa, "stroke-width", string.from_float(l.sw))
+    _v = map.put(pa, "vector-effect", "non-scaling-stroke")
+    _o = map.put(pa, "stroke-opacity", "1")
+    _map_path(ctx, backend, pa)
+    _g = map.put(pa, "fill", l.color)
+    _t = map.put(pa, "stroke", "none")
 }
 
 // ─── A <text> with <tspan>s ──────────────────────────────────────
@@ -1249,14 +1471,16 @@ _text_of_runs(ctx: ptr, backend: ptr, node_h: ptr, attrs: ptr) -> ptr {
         for (j = i; j < end; j++) {
             it, _i = list.get(st.runs, j)
             r = it as *TextRun
-            if j > i { wide = wide + r.dx }
+            lj = r.look as *TextLook
+            if j > i { if lj.down == 1 { wide = wide + r.dy } else { wide = wide + r.dx } }
             wide = wide + _run_units(r, drawn == 1)
         }
         first, _f = list.get(st.runs, i)
         f = first as *TextRun
         fl = f.look as *TextLook
-        cx = f.x + f.dx - wide * fl.k
+        cx = f.x + f.dx
         cy = f.y + f.dy
+        if fl.down == 1 { cy = cy - wide * fl.k } else { cx = cx - wide * fl.k }
         for (j = i; j < end; j++) {
             it, _i = list.get(st.runs, j)
             r = it as *TextRun
@@ -1274,7 +1498,7 @@ _text_of_runs(ctx: ptr, backend: ptr, node_h: ptr, attrs: ptr) -> ptr {
                 _ = _run_draw(backend, l, r.content, px, py, k)
                 bx0, by0, bx1, by1 = _run_box(l, px, py, _run_wide(l, r.content))
                 _box_with(box, bx0, by0, bx1, by1)
-                cx = cx + _run_units(r, drawn == 1)
+                if l.down == 1 { cy = cy + _run_units(r, drawn == 1) } else { cx = cx + _run_units(r, drawn == 1) }
             }
         }
         i = end

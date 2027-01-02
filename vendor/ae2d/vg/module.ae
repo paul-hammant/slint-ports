@@ -978,7 +978,7 @@ text_polypath(txt: string, x: float, y: float, size: float) -> ptr {
 }
 
 text_polypath_in(fh: ptr, txt: string, x: float, y: float, size: float) -> ptr {
-    return _text_polypath(fh, txt, x, y, size, 4)
+    return faces.face_polypath(fh, txt, x, y, size, 4)
 }
 
 // The same in the process's outline font with each glyph curve cut into
@@ -989,31 +989,7 @@ text_polypath_chords(txt: string, x: float, y: float, size: float, chords: int) 
 }
 text_polypath_chords_in(fh: ptr, txt: string, x: float, y: float, size: float, chords: int) -> ptr {
     if chords < 1 { chords = 1 }
-    return _text_polypath(fh, txt, x, y, size, chords)
-}
-
-_text_polypath(fh: ptr, txt: string, x: float, y: float, size: float, chords: int) -> ptr {
-    pp = polypath.pp_new()
-    if fh == null { return pp }
-    sc = size / (font.font_upem(fh) * 1.0)
-    ow = font.font_text_outlines(fh, txt, chords)
-    start = 0
-    ci = 0
-    while ci < font.outl_nctrs(ow) {
-        last = font.outl_ctr_end(ow, ci)
-        polypath.pp_begin(pp, 1)
-        j = start
-        while j <= last {
-            px = x + font.outl_px(ow, j) * sc
-            py = y - font.outl_py(ow, j) * sc   // font y-up → screen y-down
-            polypath.pp_push(pp, px, py)
-            j = j + 1
-        }
-        start = last + 1
-        ci = ci + 1
-    }
-    font.outl_free(ow)
-    return pp
+    return faces.face_polypath(fh, txt, x, y, size, chords)
 }
 
 // Advance width of txt at `size` (viewBox units), kerning included — the
@@ -3619,6 +3595,7 @@ _svg_defs_in(s: *VgScene, root: ptr, node: ptr, top: int) {
         c = parser.node_child_at(node, i)
         tag = parser.node_tag(c)
         if string.equals(tag, "style") == 1 {
+            if loader.is_sheet(c) == 0 { continue }
             if s.css_text == null { s.css_text = list.new() }
             _keep_text(s.css_text, string.trim(parser.node_text(c)))
             continue
@@ -3695,7 +3672,8 @@ _svg_node_in(at: ptr, doc: @keep ptr, node: @keep ptr, marked: int) {
         }
         made = null
         sh, sc, sx, sy, sb = _svg_shadow(f)
-        if string.length(f) == 0 || sh == 1 { made = _svg_shape_in(at, node, tag, a, arrows) }
+        steady = string.contains(loader.drawing_property(doc, node, "vector-effect"), "non-scaling")
+        if (string.length(f) == 0 || sh == 1) && steady == 0 { made = _svg_shape_in(at, node, tag, a, arrows) }
         if made != null {
             _svg_style_in(made, doc, node, 0)
             if sh == 1 { shadow(made, sx, sy, sb, sc) }
@@ -3860,8 +3838,8 @@ _svg_style_in(at: ptr, doc: ptr, node: ptr, group: int) {
     mix = loader.drawing_property(doc, node, "mix-blend-mode")
     if string.length(mix) > 0 { blend(at, mix) }
 
-    keys = ["fill-opacity", "stroke-opacity", "stroke-miterlimit", "font-size", "text-anchor", "font-family", "font-weight", "font-style", "marker", "marker-start", "marker-mid", "marker-end", "color"]
-    for (i = 0; i < 13; i++) {
+    keys = ["fill-opacity", "stroke-opacity", "stroke-miterlimit", "font-size", "text-anchor", "font-family", "font-weight", "font-style", "marker", "marker-start", "marker-mid", "marker-end", "color", "paint-order", "writing-mode"]
+    for (i = 0; i < 15; i++) {
         from = a
         if i == 8 { from = own }    // (marker="" says nothing, style="marker:" does)
         v = _svg_says(from, own, keys[i])
@@ -3869,6 +3847,22 @@ _svg_style_in(at: ptr, doc: ptr, node: ptr, group: int) {
         // (a text's own size and anchor, as attributes, went with the verb)
         if group == 0 && (i == 3 || i == 4) && map.has(a, keys[i]) == 1 { continue }
         rest = "${rest};${keys[i]}:${v}"
+    }
+    // What a sheet says of it for where it is: the scene keeps no selector
+    // like that, so the shape says it itself.
+    by_place, _b = map.get_string(a, vgcss.CSS_SAID)
+    if by_place != null {
+        said = vgcss.parse_decl_block(by_place)
+        ks, _k = map.keys(said)
+        for (i = 0; i < map.keys_size(ks); i++) {
+            k = map.keys_get(ks, i)
+            if map.has(a, k) == 1 || map.has(own, k) == 1 { continue }
+            if string.contains(" clip-path mix-blend-mode mask filter display visibility ", " ${k} ") == 1 { continue }
+            v, _v = map.get_string(said, k)
+            rest = "${rest};${k}:${v}"
+        }
+        map.keys_free(ks)
+        map.free(said)
     }
     if string.length(rest) > 0 { css_style(at, string.substring(rest, 1, string.length(rest))) }
     map.free(own)

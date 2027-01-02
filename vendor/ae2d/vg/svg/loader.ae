@@ -22,13 +22,19 @@
 //   - computeContentBounds-driven viewBox fallback (uses bbox.ae;
 //     wired here once we exercise it on a real SVG).
 //
+// Of SVG 2 and CSS, in part: vector-effect="non-scaling-stroke" (so many
+// pixels of the canvas, whatever the scale; a marker still grows by the width
+// it says), fill="context-stroke" and context-fill in a marker, paint-order on
+// a <text> (shapes have the usual order), textLength on a <text> of words alone
+// (not one with <tspan>s), writing-mode vertical-rl.
+//
 // API:
 //   load_svg(backend, svg_string, canvas_width, canvas_height)
 //     -> *AevgContext
 //   load_svg_default(backend, svg_string) -> *AevgContext
 //     (canvas defaults: 400×400)
 
-exports ( load_svg, load_svg_default, register_defs_into,
+exports ( is_sheet, load_svg, load_svg_default, register_defs_into,
     drawing_open, drawing_free, ctx_free_defs, drawing_paint, drawing_w, drawing_h, drawing_x, drawing_y, drawing_spills,
     drawing_root, drawing_define_into, drawing_node_paint, drawing_property, drawing_has_markers,
           svg_aspect_ratio )
@@ -38,6 +44,7 @@ import std.map
 import std.list
 import vg.svg.parser
 import vg.svg.markers
+import vg.svg.select
 import vg.grammar.context
 import vg.grammar.factories
 import vg.grammar.shapes
@@ -556,6 +563,7 @@ _walk_plain(ctx: ptr, backend: ptr, node_h: ptr, tag: string, attrs: ptr) {
     }
 
     if string.equals(tag, "style") == 1 {
+        if is_sheet(node_h) == 0 { return }
         // <style> body is the CSS rule text (often wrapped in CDATA,
         // unwrapped by parser.ae's tokenizer into node.text).
         css_text = parser.node_text(node_h)
@@ -809,6 +817,10 @@ _markers(ctx: ptr, backend: ptr, attrs: ptr, tag: string, d: string) {
     mid = _marker_named(ctx, st, "marker-mid")
     last = _marker_named(ctx, st, "marker-end")
     width = utils.style_num_default(st, "stroke-width", 1.0)
+    fill = string.copy(style.style_get(st, "fill"))
+    if string.length(fill) == 0 { fill = "black" }
+    stroke = string.copy(style.style_get(st, "stroke"))
+    if string.length(stroke) == 0 { stroke = "none" }
     map.free(st)
     if first == null && mid == null && last == null { return }
     g_in_marker = 1
@@ -817,9 +829,9 @@ _markers(ctx: ptr, backend: ptr, attrs: ptr, tag: string, d: string) {
     n = markers.marks_count(marks)
     for (i = 0; i < n; i++) {
         // (a path of one vertex has both its first and its last there)
-        if i == 0 { _marker_at(ctx, backend, first, marks, i, width, 1) }
-        if i > 0 && i < n - 1 { _marker_at(ctx, backend, mid, marks, i, width, 0) }
-        if i == n - 1 { _marker_at(ctx, backend, last, marks, i, width, 0) }
+        if i == 0 { _marker_at(ctx, backend, first, marks, i, width, 1, fill, stroke) }
+        if i > 0 && i < n - 1 { _marker_at(ctx, backend, mid, marks, i, width, 0, fill, stroke) }
+        if i == n - 1 { _marker_at(ctx, backend, last, marks, i, width, 0, fill, stroke) }
     }
     markers.marks_free(marks)
     shapes.maybe_pop_transform(ctx, pushed)
@@ -838,7 +850,7 @@ _marker_named(ctx: ptr, st: ptr, which: string) -> ptr {
     return node
 }
 
-_marker_at(ctx: ptr, backend: ptr, node: ptr, marks: ptr, i: int, width: float, is_start: int) {
+_marker_at(ctx: ptr, backend: ptr, node: ptr, marks: ptr, i: int, width: float, is_start: int, fill: string, stroke: string) {
     if node == null { return }
     a = parser.node_attrs(node)
     mw = utils.parse_length_to_px(_attr_or(a, "markerWidth", "3"))
@@ -877,7 +889,12 @@ _marker_at(ctx: ptr, backend: ptr, node: ptr, marks: ptr, i: int, width: float, 
     if k <= 0.0 { return }
     rendering.push_transform_str(ctx, "translate(${markers.mark_x(marks, i)} ${markers.mark_y(marks, i)}) rotate(${turn}) scale(${k * s}) translate(${0.0 - rx} ${0.0 - ry})")
     // What is in it takes nothing from the shape: its own look, and the root's.
-    context.style_push(ctx, context.style_bottom(ctx))
+    // But for what it names: context-stroke, context-fill.
+    below = map.new()
+    css.merge_into(below, context.style_bottom(ctx), 1)
+    _f = map.put(below, "-context-fill", string.copy(fill))
+    _s = map.put(below, "-context-stroke", string.copy(stroke))
+    context.style_push(ctx, below)
     style.push_style(ctx, a, "marker", _attr_or(a, "class", ""))
     clip = 1
     flow = style.own_property(ctx, a, "marker", _attr_or(a, "class", ""), "overflow")
@@ -891,6 +908,7 @@ _marker_at(ctx: ptr, backend: ptr, node: ptr, marks: ptr, i: int, width: float, 
     if clip == 1 { _layer_op(backend, 0, 1.0) }
     style.pop_style(ctx)
     context.style_pop(ctx)
+    map.free(below)
     rendering.pop_transform(ctx)
 }
 
@@ -1112,6 +1130,8 @@ clone_attrs_replacing_points(attrs: ptr, d: string) -> ptr {
     copy_if_present(out, attrs, "style")
     copy_if_present(out, attrs, "transform")
     copy_if_present(out, attrs, "class")
+    copy_if_present(out, attrs, "vector-effect")
+    copy_if_present(out, attrs, css.CSS_SAID)
     _ = map.put(out, "d", d)
     return out
 }
@@ -1274,6 +1294,7 @@ load_svg(backend: ptr, svg_string: string, canvas_w: float, canvas_h: float) -> 
     // <use> elements look here for their href target.
     index_nodes(ctx, root)
     // And what it defines, which may come after what uses it.
+    _style_by_place(root)
     _define(ctx, root)
     context.ctx_set_defined(ctx, 1)
     context.ctx_set_effects(ctx, 1)
@@ -1371,6 +1392,8 @@ seed_root_style(ctx: ptr, root: ptr) {
     seed_one(base, root, "opacity")
     seed_one(base, root, "font-size")
     seed_one(base, root, "font-family")
+    seed_one(base, root, "paint-order")
+    seed_one(base, root, "writing-mode")
 }
 
 seed_one(base: ptr, root: ptr, key: string) {
@@ -1438,6 +1461,7 @@ drawing_open(svg: string) -> ptr {
     d.ctx = context.new_context(null)
     seed_root_style(d.ctx, root)
     index_nodes(d.ctx, root)
+    _style_by_place(root)
     _define(d.ctx, root)
     context.ctx_set_defined(d.ctx, 1)
     context.ctx_set_effects(d.ctx, 1)
@@ -1511,11 +1535,39 @@ drawing_node_paint(p: ptr, ctx: ptr, backend: ptr, node: ptr) {
 }
 drawing_spills(p: ptr) -> int { d = p as *Drawing; return d.spills }
 
+// A <style> in CSS, and not in some other language its type names.
+is_sheet(node: ptr) -> int {
+    t = string.to_lower(string.trim(_attr_or(parser.node_attrs(node), "type", "")))
+    if string.length(t) == 0 { return 1 }
+    return string.starts_with(t, "text/css")
+}
+
+// What its sheets say of an element for where it is (vg.svg.select).
+_style_by_place(root: @keep ptr) {
+    sheet = select.sheet_new()
+    _sheets_in(sheet, root)
+    select.sheet_apply(sheet, root)
+    select.sheet_free(sheet)
+}
+
+_sheets_in(sheet: ptr, node: ptr) {
+    if string.equals(parser.node_tag(node), "style") == 1 {
+        if is_sheet(node) == 1 { select.sheet_add(sheet, parser.node_text(node)) }
+        return
+    }
+    if parser.node_has_attr(node, "style") == 1 {
+        was = parser.node_attr(node, "style")
+        now = css.declarations_plain(was)
+        if string.equals(was, now) == 0 { _ = map.put(parser.node_attrs(node), "style", string.copy(now)) }
+    }
+    for (i = 0; i < parser.node_child_count(node); i++) { _sheets_in(sheet, parser.node_child_at(node, i)) }
+}
+
 // Its <style> rules and definitions, once: painting walks past them.
 _define(ctx: ptr, node_h: ptr) {
     if string.equals(parser.node_tag(node_h), "style") == 1 {
         text = parser.node_text(node_h)
-        if string.length(text) > 0 { css.register_css_style(ctx, text) }
+        if string.length(text) > 0 && is_sheet(node_h) == 1 { css.register_css_style(ctx, text) }
         return
     }
     if _is_definition(parser.node_tag(node_h)) == 1 {

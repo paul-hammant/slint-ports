@@ -116,8 +116,16 @@ get_css_props(ctx: ptr, tag: string, class_name: string) -> ptr {
 // specific selector, so it merges last).
 css_props_for(ctx: ptr, attrs: ptr, tag: string, class_name: string) -> ptr {
     idv, _ = map.get_string(attrs, "id")
-    if idv == null { return css.get_css_props(ctx, tag, class_name) }
-    return css.get_css_props_id(ctx, tag, class_name, idv)
+    found = null
+    if idv == null { found = css.get_css_props(ctx, tag, class_name) } else { found = css.get_css_props_id(ctx, tag, class_name, idv) }
+    // (what the document's own sheet says of it, all its rules together)
+    said, _s = map.get_string(attrs, css.CSS_SAID)
+    if said != null {
+        all = css.parse_decl_block(said)
+        css.merge_into(found, all, 1)
+        map.free(all)
+    }
+    return found
 }
 
 // ─── push_style + pop_style + current_style ──────────────────────
@@ -160,7 +168,11 @@ push_style(ctx: ptr, attrs: ptr, tag: string, class_name: string) {
     cascade_one(merged, "font-weight",    attrs, inline_style, css, parent)
     cascade_one(merged, "font-style",     attrs, inline_style, css, parent)
     cascade_one(merged, "text-anchor",    attrs, inline_style, css, parent)
+    _cascade_text(merged, ctx, attrs, inline_style, css, parent, tag)
     if context.ctx_has_markers(ctx) == 1 {
+        // (what a marker's shapes call context-stroke and context-fill)
+        _from_parent(merged, parent, "-context-stroke")
+        _from_parent(merged, parent, "-context-fill")
         // (the short word is CSS's alone: as an attribute it says nothing)
         cascade_one(merged, "marker", inline_style, inline_style, css, parent)
         cascade_one(merged, "marker-start", attrs, inline_style, css, parent)
@@ -224,7 +236,11 @@ resolve_style(ctx: ptr, attrs: ptr, tag: string, class_name: string) -> ptr {
     cascade_one(merged, "font-weight",    attrs, inline_style, css, parent)
     cascade_one(merged, "font-style",     attrs, inline_style, css, parent)
     cascade_one(merged, "text-anchor",    attrs, inline_style, css, parent)
+    _cascade_text(merged, ctx, attrs, inline_style, css, parent, tag)
     if context.ctx_has_markers(ctx) == 1 {
+        // (what a marker's shapes call context-stroke and context-fill)
+        _from_parent(merged, parent, "-context-stroke")
+        _from_parent(merged, parent, "-context-fill")
         // (the short word is CSS's alone: as an attribute it says nothing)
         cascade_one(merged, "marker", inline_style, inline_style, css, parent)
         cascade_one(merged, "marker-start", attrs, inline_style, css, parent)
@@ -243,9 +259,38 @@ resolve_style(ctx: ptr, attrs: ptr, tag: string, class_name: string) -> ptr {
     map.free(inline_style)
     map.free(css)
 
+    _context_paint(merged, "fill")
+    _context_paint(merged, "stroke")
     _one_colour(merged, "fill", context.ctx_one_colour(ctx))
     _one_colour(merged, "stroke", context.ctx_one_colour(ctx))
     return merged
+}
+
+// What only a text asks, and what a shape says of its stroke for itself alone.
+_cascade_text(merged: ptr, ctx: ptr, attrs: ptr, inline_style: ptr, css: ptr, parent: ptr, tag: string) {
+    // (a <g>, a <text>, a <tspan>, a <textPath>, a <use>, an <svg>, a <marker>)
+    if string.contains(" g text tspan textPath use svg marker mask symbol ", " ${tag} ") == 1 {
+        cascade_one(merged, "paint-order", attrs, inline_style, css, parent)
+        cascade_one(merged, "writing-mode", attrs, inline_style, css, parent)
+        return
+    }
+    cascade_one(merged, "vector-effect", attrs, inline_style, css, null)
+}
+
+_from_parent(merged: ptr, parent: ptr, key: string) {
+    if parent == null { return }
+    v, _ = map.get_string(parent, key)
+    if v != null { _ = map.put(merged, key, string.copy(v)) }
+}
+
+// fill="context-stroke", in a marker: the stroke of the line it is on.
+_context_paint(style: ptr, key: string) {
+    v, _ = map.get_string(style, key)
+    if v == null { return }
+    if string.starts_with(v, "context-") == 0 { return }
+    own = style_get(style, "-${v}")
+    if string.length(own) == 0 { own = "none" }
+    _ = map.put(style, key, string.copy(own))
 }
 
 // A drawing in one colour (vg.icon): whatever is painted is painted in it,
