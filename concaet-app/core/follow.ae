@@ -1,0 +1,201 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// follow.ae: captions stay with the moments that they were heard at. After every edit each is put
+// where its clip now plays them: with the clip as it is moved, with the half that plays it when that
+// is split, at its pace when that changes, and gone when they are. One that the edit itself moved
+// was placed by hand, and is heard in nothing from then on.
+
+exports ( follow, hearing, keep_words, taken, Mended, put_back )
+
+import core.letters
+import core.model
+import core.model (Project, Timeline, Clip, Content, Title, Timed, Hearing)
+import core.pauses
+import core.pauses (Stretch)
+import std.string
+
+// Where in its file a clip plays from `start` to `end`: of no clip when it does not play all of it.
+hearing(c: Clip, start: long, end: long) -> Hearing {
+    if c.content != Content.Media || start < c.start || end > model.clip_end(c) || end <= start { return Hearing { clip: 0, from: 0, to: 0 } }
+    return Hearing { clip: c.id, from: model.source_at(c, start), to: model.source_at(c, end) }
+}
+
+struct At { lane: int  clip: int }
+_find(t: Timeline, id: int) -> At {
+    for (i = 0; i < t.lanes.len; i++) { for (j = 0; j < t.lanes[i].clips.len; j++) { if t.lanes[i].clips[j].id == id { return At { lane: i, clip: j } } } }
+    return At { lane: -1, clip: -1 }
+}
+_moved(a: Clip, b: Clip) -> bool {
+    return a.start != b.start || a.len != b.len || a.offset != b.offset || a.speed != b.speed || model.has_ramp(a) != model.has_ramp(b) || (model.has_ramp(a) && model.source_at(a, model.clip_end(a)) != model.source_at(b, model.clip_end(b)))
+}
+_plays(c: Clip, at: long) -> bool {
+    long a = model.source_at(c, c.start)
+    long b = model.source_at(c, model.clip_end(c))
+    if a > b { long k = a  a = b  b = k }
+    return at >= a && at < b
+}
+
+// Timeline by timeline, `was` being how it all was.
+follow(was: *Project, p: *Project) {
+    for (n = 0; n < p.timelines.len; n++) {
+        o = model.timeline_index(was, p.timelines[n].id)
+        if o >= 0 { _follow(was, o, p, n) }
+    }
+}
+_follow(was: *Project, o: int, p: *Project, n: int) {
+    for (l = 0; l < p.timelines[n].lanes.len; l++) {
+        if !p.timelines[n].lanes[l].captions { continue }
+        Clip[] out = []
+        changed = false
+        for (j = 0; j < p.timelines[n].lanes[l].clips.len; j++) {
+            k = p.timelines[n].lanes[l].clips[j]
+            if k.heard.clip == 0 { out.push(k)  continue }
+            a = _find(was.timelines[o], k.id)
+            h = _find(was.timelines[o], k.heard.clip)
+            if a.lane < 0 || h.lane < 0 { out.push(k)  continue }
+            before = was.timelines[o].lanes[a.lane].clips[a.clip]
+            held = was.timelines[o].lanes[h.lane].clips[h.clip]
+            if before.heard.clip != k.heard.clip || before.heard.from != k.heard.from { out.push(k)  continue }
+            now_ = _find(p.timelines[n], k.heard.clip)
+            same = now_.lane >= 0
+            if same { same = !_moved(held, p.timelines[n].lanes[now_.lane].clips[now_.clip]) }
+            if same {
+                if k.start != before.start || k.len != before.len { k.heard.clip = 0  changed = true }
+                out.push(k)
+                continue
+            }
+            changed = true
+            long middle = k.heard.from + (k.heard.to - k.heard.from) / 2
+            found = false
+            for m in p.timelines[n].lanes {
+                for c in m.clips {
+                    if found || c.content != Content.Media || c.media != held.media || c.stream != held.stream { continue }
+                    if c.id != held.id { if _find(was.timelines[o], c.id).lane >= 0 { continue } }
+                    if !_plays(c, middle) { continue }
+                    q, ok = _on(k, held, c)
+                    if ok { out.push(q)  found = true }
+                }
+            }
+        }
+        if changed { p.timelines[n].lanes[l].clips = out }
+    }
+}
+// That caption of `was` where `c` plays what it says. False when that is next to nothing.
+_on(k: Clip, was: Clip, c: Clip) -> (Clip, bool) {
+    out = k
+    long a = pauses.when_(c, k.heard.from)
+    long b = pauses.when_(c, k.heard.to)
+    if a > b { long h = a  a = b  b = h }
+    if b - a < model.MIN_LEN { return out, false }
+    pace = model.mean_speed(c)
+    by = model.mean_speed(was) / pace
+    if by < 0.999 || by > 1.001 {
+        for (i = 0; i < out.title.words.len; i++) { out.title.words[i].start = out.title.words[i].start * by  out.title.words[i].end = out.title.words[i].end * by }
+    }
+    out.start = a
+    out.len = b - a
+    // As much of its beginning as the clip does not play.
+    long first = model.source_at(c, c.start)
+    out.offset = 0
+    if first > k.heard.from && k.heard.to > k.heard.from { out.offset = ((first - k.heard.from) * 1.0 / pace) as long }
+    out.heard.clip = c.id
+    return out, true
+}
+
+// ── Cut ────────────────────────────────────────────────────────────────────
+
+// A title without those of its words that are not to stay: with one space or the end of a line where
+// they were. It may have none left.
+keep_words(t: Title, stay: bool[]) -> Title {
+    out = t
+    Timed[] words = []
+    text = ""
+    at = 0
+    gap = ""
+    past = 0
+    for (i = 0; i < t.words.len; i++) {
+        w = t.words[i]
+        between = letters.part(t.text, past, w.from)
+        past = w.to
+        if text != "" && (gap == "" || string.contains(between, "\n") == 1) { gap = between }
+        if !stay[i] { continue }
+        if text == "" { gap = "" }
+        text = "${text}${gap}"
+        at = at + letters.count(gap)
+        gap = ""
+        one = letters.part(t.text, w.from, w.to)
+        n = w.to - w.from
+        words.push(Timed { start: w.start, end: w.end, from: at, to: at + n, key: w.key })
+        text = "${text}${one}"
+        at = at + n
+    }
+    out.text = text
+    out.words = words
+    return out
+}
+
+// A caption on its way to where it will be, and the file that it was heard in.
+struct Mended { lane: int  c: Clip  media: int }
+
+// Taken off their lanes: the captions that were heard in clips that are to be cut, or that are on a
+// lane that closes up, `on`, each without the words that are said in what goes. `cut` is |id| -> bool.
+taken(p: *Project, t: int, cut: fn, on: bool[], gone: Stretch[]) -> Mended[] {
+    Mended[] out = []
+    for (l = 0; l < p.timelines[t].lanes.len; l++) {
+        if !p.timelines[t].lanes[l].captions { continue }
+        Clip[] stay = []
+        for c in p.timelines[t].lanes[l].clips {
+            tied = false
+            if c.heard.clip > 0 { tied = call(cut, c.heard.clip) as bool }
+            if c.content != Content.Title || !(tied || (c.heard.clip == 0 && on[l])) { stay.push(c)  continue }
+            k = model.copy_clip(c)
+            long from = pauses.closed(gone, c.start)
+            long to = pauses.closed(gone, model.clip_end(c))
+            long zero = c.start - c.offset
+            if c.title.words.len > 0 {
+                keep = make([]bool, c.title.words.len)
+                for (i = 0; i < keep.len; i++) {
+                    w = c.title.words[i]
+                    long middle = zero + model.ticks((w.start + w.end) / 2.0)
+                    keep[i] = true
+                    for g in gone { if middle >= g.from && middle < g.to { keep[i] = false } }
+                }
+                k.title = keep_words(k.title, keep)
+                for (i = 0; i < k.title.words.len; i++) {
+                    w = k.title.words[i]
+                    a = model.seconds(pauses.closed(gone, zero + model.ticks(w.start)) - from)
+                    b = model.seconds(pauses.closed(gone, zero + model.ticks(w.end)) - from)
+                    if a < 0.0 { a = 0.0 }
+                    if b < a { b = a }
+                    k.title.words[i].start = a
+                    k.title.words[i].end = b
+                }
+                k.offset = 0
+                k.name = k.title.text
+            }
+            if k.title.text == "" || to - from < model.MIN_LEN { continue }
+            k.start = from
+            k.len = to - from
+            media = 0
+            if tied { h = _find(p.timelines[t], c.heard.clip)  media = p.timelines[t].lanes[h.lane].clips[h.clip].media }
+            out.push(Mended { lane: l, c: k, media: media })
+        }
+        p.timelines[t].lanes[l].clips = stay
+    }
+    return out
+}
+// And on them again, each heard in the piece that plays all of it, if one does.
+put_back(p: *Project, t: int, all: Mended[]) {
+    for m in all {
+        k = m.c
+        k.heard = Hearing { clip: 0, from: 0, to: 0 }
+        if m.media > 0 { for l in p.timelines[t].lanes { for c in l.clips { if k.heard.clip == 0 && c.media == m.media { k.heard = hearing(c, k.start, model.clip_end(k)) } } } }
+        Clip[] out = []
+        placed = false
+        for c in p.timelines[t].lanes[m.lane].clips { if !placed && k.start < c.start { out.push(k)  placed = true }  out.push(c) }
+        if !placed { out.push(k) }
+        p.timelines[t].lanes[m.lane].clips = out
+    }
+}

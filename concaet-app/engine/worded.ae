@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// worded.ae: a title that is said, as it looks at a moment of it: word by word, by which is being
+// said, and how that comes in.
+
+exports ( Bit, bits, cased, turn_of )
+
+import core.animate
+import core.letters
+import core.model (Title, Timed, WordLook, WordLooks, Entrance, Key)
+import std.string
+import std.unicode
+
+// Some of a line, `before` being what is before it there. It is `up` higher, in heights of a
+// capital; `plate` and `stroke` are -1 for none of its own.
+struct Bit { line: int  before: string  text: string  color: int  opacity: float  scale: float  up: float  plate: int  stroke: int }
+
+cased(t: Title, s: string) -> string {
+    if t.letters == "upper" { return unicode.upper(s) }
+    if t.letters == "lower" { return unicode.lower(s) }
+    return s
+}
+
+_under(a: WordLook, b: WordLook) -> WordLook {
+    o = a
+    if b.color >= 0 { o.color = b.color }
+    if b.plate >= 0 { o.plate = b.plate }
+    if b.scale >= 0.0 { o.scale = b.scale }
+    if b.opacity >= 0.0 { o.opacity = b.opacity }
+    if b.stroke >= 0 { o.stroke = b.stroke }
+    return o
+}
+
+// Stirred: what comes of one number is always the same, and far from what comes of the next.
+_stirred(n: long) -> long {
+    long z = n - 7046029254386353131
+    z = (z ^ ((z >> 30) & 17179869183)) * -4658895280553007687
+    z = (z ^ ((z >> 27) & 137438953471)) * -7723592293110705685
+    return (z ^ ((z >> 31) & 8589934591)) & 9223372036854775807
+}
+// Which of the colours the caption that comes `index` on its lane has: each in turn, or shuffled
+// with no two alike together.
+turn_of(l: WordLooks, index: int) -> int {
+    n = l.colours.len
+    if n < 2 { return 0 }
+    if !l.shuffled { return index % n }
+    out = (_stirred(0) % n) as int
+    for (i = 1; i <= index; i++) { out = (out + 1 + (_stirred(i) % (n - 1)) as int) % n }
+    return out
+}
+
+_between(a: float, b: float, by: float) -> float { return a + (b - a) * by }
+_soft_end(f: float) -> float { return animate.ease(Key { at: 0, value: 0.0, x1: 0.0, y1: 0.0, x2: 0.58, y2: 1.0 }, f) }
+_soft_start(f: float) -> float { return animate.ease(Key { at: 0, value: 0.0, x1: 0.42, y1: 0.0, x2: 1.0, y2: 1.0 }, f) }
+_soft(f: float) -> float { return animate.ease(Key { at: 0, value: 0.0, x1: 0.42, y1: 0.0, x2: 0.58, y2: 1.0 }, f) }
+
+// The title `at` seconds into its own time. `turn` is which of its colours it has.
+bits(t: Title, at: float, turn: int) -> Bit[] {
+    Bit[] out = []
+    now_ = 0
+    for (i = 1; i < t.words.len; i++) { if t.words[i].start <= at { now_ = i } }
+    lines = make([]string, 0)
+    b = t.text
+    // Each line, and the letters before it.
+    int[] first = []
+    k = 0
+    while true {
+        cut = string.index_of(b, "\n")
+        first.push(k)
+        if cut < 0 { lines.push(b)  break }
+        one = string.substring(b, 0, cut)
+        lines.push(one)
+        k = k + letters.count(one) + 1
+        b = string.substring(b, cut + 1, string.length(b))
+    }
+    said = 0
+    for (i = 0; i < first.len; i++) { if t.words[now_].from >= first[i] { said = i } }
+    for (n = 0; n < lines.len; n++) {
+        end = first[n] + letters.count(lines[n])
+        past = first[n]
+        for (i = 0; i <= t.words.len; i++) {
+            from = end
+            to = end
+            if i < t.words.len {
+                if t.words[i].from < first[n] { continue }
+                if t.words[i].from >= end { continue }
+                from = t.words[i].from
+                to = t.words[i].to
+                if to > end { to = end }
+            }
+            // What no word is, a comma by itself, looks as the title does.
+            if from > past {
+                s = letters.part(lines[n], past - first[n], from - first[n])
+                if string.trim(s) != "" { out.push(Bit { line: n, before: cased(t, letters.part(lines[n], 0, past - first[n])), text: cased(t, s), color: t.color, opacity: 1.0, scale: 1.0, up: 0.0, plate: -1, stroke: -1 }) }
+            }
+            if to <= from { continue }
+            past = to
+            look = WordLook { color: -1, plate: -1, scale: -1.0, opacity: -1.0, stroke: -1, weight: -1.0 }
+            if n != said { look = _under(look, t.looks.other_line) }
+            if t.words[i].key { look = _under(look, t.looks.key) }
+            if i < now_ { look = _under(look, t.looks.said) } else if i > now_ { look = _under(look, t.looks.upcoming) } else { look = _under(look, t.looks.spoken) }
+            if i == now_ && t.looks.colours.len > 0 { look.color = t.looks.colours[turn % t.looks.colours.len] }
+            o = Bit { line: n, before: cased(t, letters.part(lines[n], 0, from - first[n])), text: cased(t, letters.part(lines[n], from - first[n], to - first[n])), color: t.color, opacity: 1.0, scale: 1.0, up: 0.0, plate: look.plate, stroke: look.stroke }
+            if look.color >= 0 { o.color = look.color }
+            if look.opacity >= 0.0 { o.opacity = look.opacity }
+            if look.scale >= 0.0 { o.scale = look.scale }
+            f = 1.0
+            if i == now_ && t.looks.seconds > 0.0 { f = (at - t.words[i].start) / t.looks.seconds }
+            if f < 0.0 { f = 0.0 }
+            if f < 1.0 {
+                m = t.looks.motion
+                if m == Entrance.Pop { if f < 0.6 { o.scale = o.scale * _between(0.7, 1.08, _soft_end(f / 0.6)) } else { o.scale = o.scale * _between(1.08, 1.0, _soft((f - 0.6) / 0.4)) } }
+                if m == Entrance.Bounce { if f < 0.5 { o.up = _between(0.45, 0.0, _soft_start(f / 0.5)) } else if f < 0.75 { o.up = _between(0.0, 0.135, _soft_end((f - 0.5) / 0.25)) } else { o.up = _between(0.135, 0.0, _soft_start((f - 0.75) / 0.25)) } }
+                if m == Entrance.Rise { o.up = _between(-0.35, 0.0, _soft_end(f)) }
+                if m == Entrance.Rise || m == Entrance.Fade { o.opacity = o.opacity * _soft_end(f) }
+            }
+            out.push(o)
+        }
+    }
+    return out
+}

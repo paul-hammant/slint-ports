@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// srt.ae: subtitles as a SubRip file has them. It reads what players do: one without its number, a
+// full stop for the comma, and the end of a line as Windows has it. The marks for italics and the
+// like are not words, and are left out.
+
+exports ( Sub, read, write )
+
+import core.letters
+import core.model
+import std.string
+
+struct Sub { from: long  to: long  text: string }
+
+const MILLI: long = 705600           // ticks
+
+_lines(s: string) -> string[] {
+    string[] out = []
+    b = string.bytes(s)
+    n = string.length(s)
+    from = 0
+    for (i = 0; i <= n; i++) {
+        if i < n { if b[i] as int != 10 { continue } }
+        to = i
+        if to > from { if b[to - 1] as int == 13 { to = to - 1 } }
+        out.push(string.substring(s, from, to))
+        from = i + 1
+    }
+    return out
+}
+read(text_: string) -> Sub[] {
+    Sub[] out = []
+    text = text_
+    if string.starts_with(text, "\u{feff}") == 1 { text = string.substring(text, 3, string.length(text)) }
+    lines = _lines(text)
+    i = 0
+    while i < lines.len {
+        // A block is up to the next empty line, and nothing until its times.
+        timed = false
+        s = Sub { from: 0, to: 0, text: "" }
+        while i < lines.len {
+            l = lines[i]
+            i = i + 1
+            if string.trim(l) == "" { break }
+            if !timed { a, b, ok = _times(l)  if ok { timed = true  s.from = a  s.to = b }  continue }
+            l = string.trim(_plain(l))
+            if string.trim(l) == "" { continue }
+            if s.text != "" { s.text = "${s.text}\n" }
+            s.text = "${s.text}${l}"
+        }
+        if timed { out.push(s) }
+    }
+    return out
+}
+_times(l: string) -> (long, long, bool) {
+    k = string.index_of(l, "-->")
+    if k < 0 { return 0, 0, false }
+    rest = letters.split(string.substring(l, k + 3, string.length(l)))
+    if rest.len == 0 { return 0, 0, false }
+    a, ok = _time(string.trim(string.substring(l, 0, k)))
+    b, ok2 = _time(rest[0])
+    return a, b, ok && ok2
+}
+_number(s: string) -> (long, bool) {
+    b = string.bytes(s)
+    n = string.length(s)
+    if n == 0 || n > 9 { return 0, false }
+    long out = 0
+    for (i = 0; i < n; i++) { d = (b[i] as int) - 48  if d < 0 || d > 9 { return 0, false }  out = out * 10 + d }
+    return out, true
+}
+// Hours, minutes, seconds and thousandths, of which there may be fewer figures.
+_time(s: string) -> (long, bool) {
+    clock = s
+    long milli = 0
+    k = string.index_of(s, ",")
+    if k < 0 { k = string.index_of(s, ".") }
+    if k >= 0 {
+        clock = string.substring(s, 0, k)
+        tail = string.substring(s, k + 1, string.length(s))
+        if string.length(tail) > 3 { tail = string.substring(tail, 0, 3) }
+        v, ok = _number(tail)
+        if !ok { return 0, false }
+        milli = v
+        for (i = string.length(tail); i < 3; i++) { milli = milli * 10 }
+    }
+    long out = 0
+    for (part = 0; part < 3; part++) {
+        c = string.index_of(clock, ":")
+        one = clock
+        if part < 2 { if c < 0 { return 0, false }  one = string.substring(clock, 0, c)  clock = string.substring(clock, c + 1, string.length(clock)) }
+        v, ok = _number(one)
+        if !ok { return 0, false }
+        out = out * 60 + v
+    }
+    return (out * 1000 + milli) * MILLI, true
+}
+const TAGS: string = " i b u s font "
+// "<i>", "</FONT>" and "{\an8}" are marks; "a < b" and "<3" are words.
+_plain(l: string) -> string {
+    out = ""
+    rest = l
+    while rest != "" {
+        a = string.index_of(rest, "<")
+        b = string.index_of(rest, "{\\")
+        mark = a
+        if a < 0 || (b >= 0 && b < a) { mark = b }
+        if mark < 0 { break }
+        out = "${out}${string.substring(rest, 0, mark)}"
+        rest = string.substring(rest, mark, string.length(rest))
+        end = -1
+        if mark == b { end = string.index_of(rest, "}") } else {
+            k = string.index_of(rest, ">")
+            inside = ""
+            if k > 0 { inside = string.to_lower(string.substring(rest, 1, k)) }
+            if string.starts_with(inside, "/") == 1 { inside = string.substring(inside, 1, string.length(inside)) }
+            if string.starts_with(inside, "font ") == 1 { inside = "font" }
+            if inside != "" && string.contains(TAGS, " ${inside} ") == 1 { end = k }
+        }
+        if end < 0 { out = "${out}${string.substring(rest, 0, 1)}"  rest = string.substring(rest, 1, string.length(rest)) } else { rest = string.substring(rest, end + 1, string.length(rest)) }
+    }
+    return "${out}${rest}"
+}
+
+_two(n: long) -> string { if n < 10 { return "0${n}" } return "${n}" }
+_clock(t: long) -> string {
+    long m = 0
+    if t > 0 { m = (t + MILLI / 2) / MILLI }
+    k = m % 1000
+    tail = "${k}"
+    if k < 10 { tail = "00${k}" } else if k < 100 { tail = "0${k}" }
+    long s = m / 1000
+    return "${_two(s / 3600)}:${_two(s / 60 % 60)}:${_two(s % 60)},${tail}"
+}
+// An empty line in one would end it, and is left out.
+write(all: Sub[]) -> string {
+    out = ""
+    for (i = 0; i < all.len; i++) {
+        text = ""
+        for l in _lines(all[i].text) { if string.trim(l) != "" { text = "${text}${l}\n" } }
+        out = "${out}${i + 1}\n${_clock(all[i].from)} --> ${_clock(all[i].to)}\n${text}\n"
+    }
+    return out
+}

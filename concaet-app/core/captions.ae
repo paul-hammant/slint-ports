@@ -1,0 +1,320 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// captions.ae: captions, which are titles on a lane of their own: putting them there, the styles that
+// there are, and what can be done to each.
+
+exports ( Style, STYLES, style, SIZES, PLACES, Caption, place, all_of, restyle, set_text, split, merge, shift, turn_key, word_at, replace_all )
+
+import core.cues (Layout)
+import core.edits
+import core.follow
+import core.letters
+import core.model
+import core.model (Project, Timeline, Lane, Clip, Content, Title, Timed, WordLook, Entrance, Hearing)
+import std.math
+import std.string
+import std.unicode
+
+// How high a capital is, and how far down from the middle they are: shares of the frame's height.
+const SIZES[] = [0.04, 0.05, 0.065]
+const PLACES[] = [0.35, 0.0, -0.35]
+const STYLES[] = ["Classic", "Highlight", "Box", "Karaoke", "Pop", "Flash", "Subtle"]
+
+struct Style { look: Title  size: float  layout: Layout }
+_colour(hex: int) -> WordLook { l = model.no_look()  l.color = hex  return l }
+// The original's own.
+style(i: int) -> Style {
+    t = model.new_title()
+    t.text = ""
+    t.stroke_width = 0.005
+    l = Layout { letters: 32, lines: 1, words: 0, seconds: 3.0 }
+    size = 1.0
+    if i == 1 { l.letters = 28  t.looks.spoken = _colour(0xffd60a)  t.looks.key = _colour(0xffd60a) }
+    if i == 2 { l.letters = 28  l.words = 4  t.stroke_width = 0.003  t.shadow = false  t.looks.spoken.plate = 0x8b5cf6  t.looks.motion = Entrance.Rise  t.looks.seconds = 0.12 }
+    if i == 3 { l.seconds = 4.0  t.stroke_width = 0.004  t.looks.upcoming.opacity = 0.45 }
+    if i == 4 {
+        l.letters = 24
+        l.words = 3
+        l.seconds = 2.5
+        size = 1.15
+        t.letters = "upper"
+        t.stroke_width = 0.007
+        t.looks.spoken = _colour(0x36e26b)
+        t.looks.key = _colour(0xffd60a)
+        t.looks.motion = Entrance.Pop
+        t.looks.seconds = 0.18
+        for c in [0x36e26b, 0xffd60a, 0x5ee0ff, 0xff5ca8] { t.looks.colours.push(c) }
+        t.looks.shuffled = true
+    }
+    if i == 5 { l.letters = 16  l.words = 1  l.seconds = 1.0  size = 1.4  t.letters = "upper"  t.stroke_width = 0.008  t.looks.motion = Entrance.Pop  t.looks.seconds = 0.12 }
+    if i == 6 { l.letters = 38  l.lines = 2  l.seconds = 6.0  size = 0.85  t.bold = false  t.shadow = false  t.stroke_width = 0.0  t.plate = 0x000000  t.plate_opacity = 0.6  t.looks.other_line.opacity = 0.55 }
+    return Style { look: t, size: size, layout: l }
+}
+
+// One to be placed: its words, each from its start, and the clip it was heard in, 0 for none.
+struct Caption { from: long  to: long  text: string  words: Timed[]  clip: int }
+
+_dressed(look: Title, text: string, words: Timed[]) -> Title {
+    t = model.copy_title(look)
+    t.text = text
+    Timed[] ws = []
+    for w in words { ws.push(w) }
+    t.words = ws
+    return t
+}
+
+_bare(look: Title) -> Title { Timed[] none_ = []  return _dressed(look, "", none_) }
+
+// On the top lane when that is empty, or a new one over it.
+place(p: *Project, all: Caption[], look: Title, y: float) -> string {
+    if all.len == 0 { return "there is nothing to put there" }
+    t = model.current(p)
+    l = model.lanes_of(p) - 1
+    if p.timelines[t].lanes[l].clips.len > 0 || p.timelines[t].lanes[l].locked || !p.timelines[t].lanes[l].visible { edits.add_lane(p)  l = l + 1 }
+    p.timelines[t].lanes[l].captions = true
+    p.timelines[t].lanes[l].look = _bare(look)
+    p.timelines[t].lanes[l].look_y = y
+    Caption[] by = []
+    for c in all {
+        if string.trim(c.text) == "" { continue }
+        k = by.len
+        by.push(c)
+        while k > 0 { if by[k - 1].from <= c.from { break }  by[k] = by[k - 1]  k = k - 1 }
+        by[k] = c
+    }
+    long free = 0
+    for (i = 0; i < by.len; i++) {
+        c = by[i]
+        long from = c.from
+        if from < free { from = free }
+        long to = c.to
+        if i + 1 < by.len { if by[i + 1].from > from && by[i + 1].from < to { to = by[i + 1].from } }
+        if to - from < model.MIN_LEN { continue }
+        k = model.new_clip(model.mint(p), Content.Title, from, to - from)
+        k.title = _dressed(look, c.text, c.words)
+        k.name = c.text
+        k.y = y
+        if c.clip > 0 {
+            a, b = model.find_clip(p, c.clip)
+            if a >= 0 { k.heard = follow.hearing(p.timelines[t].lanes[a].clips[b], from, to) }
+        }
+        p.timelines[t].lanes[l].clips.push(k)
+        free = to
+    }
+    return ""
+}
+
+// Those of the timeline that shows, in order.
+all_of(p: *Project) -> Clip[] {
+    Clip[] out = []
+    for l in p.timelines[model.current(p)].lanes {
+        if !l.captions { continue }
+        for c in l.clips {
+            if c.content != Content.Title { continue }
+            k = out.len
+            out.push(c)
+            while k > 0 { if out[k - 1].start <= c.start { break }  out[k] = out[k - 1]  k = k - 1 }
+            out[k] = c
+        }
+    }
+    return out
+}
+
+// Every caption looks like that, and is there.
+restyle(p: *Project, look: Title, y: float) -> string {
+    t = model.current(p)
+    for (l = 0; l < p.timelines[t].lanes.len; l++) {
+        if !p.timelines[t].lanes[l].captions { continue }
+        p.timelines[t].lanes[l].look = _bare(look)
+        p.timelines[t].lanes[l].look_y = y
+        for (j = 0; j < p.timelines[t].lanes[l].clips.len; j++) {
+            c = p.timelines[t].lanes[l].clips[j]
+            if c.content != Content.Title { continue }
+            p.timelines[t].lanes[l].clips[j].title = _dressed(look, c.title.text, c.title.words)
+            p.timelines[t].lanes[l].clips[j].y = y
+        }
+    }
+    return ""
+}
+
+// ── One of them ────────────────────────────────────────────────────────────
+
+const GONE: string = "that is not a caption"
+_is(p: *Project, i: int, j: int) -> bool { if i < 0 { return false }  t = model.current(p)  return p.timelines[t].lanes[i].captions && p.timelines[t].lanes[i].clips[j].content == Content.Title }
+
+// The times of the words of one text on another: one for one when they are as many, and otherwise
+// each that is still there has its own.
+_realigned(old: Title, text: string) -> Timed[] {
+    Timed[] out = []
+    now_ = letters.words_of(text)
+    was = letters.words_of(old.text)
+    Timed[] of = []              // in the order of `was`; `to` is 0 for one with no time
+    for w in was { k = Timed { start: 0.0, end: 0.0, from: 0, to: 0, key: false }  for o in old.words { if o.from == w.from { k = o } }  of.push(k) }
+    n = was.len
+    m = now_.len
+    if n == m {
+        for (i = 0; i < n; i++) { if of[i].to > 0 { k = of[i]  k.from = now_[i].from  k.to = now_[i].to  out.push(k) } }
+        return out
+    }
+    most = make([]int, (n + 1) * (m + 1))
+    for (i = n - 1; i >= 0; i--) { for (j = m - 1; j >= 0; j--) {
+        v = math.max_int(most[(i + 1) * (m + 1) + j], most[i * (m + 1) + j + 1])
+        if was[i].text == now_[j].text { v = most[(i + 1) * (m + 1) + j + 1] + 1 }
+        most[i * (m + 1) + j] = v
+    } }
+    i = 0
+    j = 0
+    while i < n && j < m {
+        if was[i].text == now_[j].text { if of[i].to > 0 { k = of[i]  k.from = now_[j].from  k.to = now_[j].to  out.push(k) }  i = i + 1  j = j + 1 } else if most[(i + 1) * (m + 1) + j] >= most[i * (m + 1) + j + 1] { i = i + 1 } else { j = j + 1 }
+    }
+    return out
+}
+set_text(p: *Project, id: int, text: string) -> string {
+    i, j = model.find_clip(p, id)
+    if !_is(p, i, j) { return GONE }
+    if string.trim(text) == "" { return "a caption needs words: delete it instead" }
+    t = model.current(p)
+    words = _realigned(p.timelines[t].lanes[i].clips[j].title, text)
+    p.timelines[t].lanes[i].clips[j].title.words = words
+    p.timelines[t].lanes[i].clips[j].title.text = text
+    p.timelines[t].lanes[i].clips[j].name = text
+    return ""
+}
+
+// When a word of it is said on the timeline: as far in as it is in the text, when nobody knows.
+_said(c: Clip, w: letters.Word) -> long {
+    for k in c.title.words { if k.from == w.from { return c.start - c.offset + model.ticks(k.start) } }
+    return c.start + c.len * w.from / math.max_int(letters.count(c.title.text), 1)
+}
+// The one that is being said then, of those that it may be split before; 0 for none.
+word_at(c: Clip, at: long) -> int {
+    ws = letters.words_of(c.title.text)
+    out = 0
+    for (k = 1; k < ws.len; k++) { if _said(c, ws[k]) <= at { out = k } }
+    return out
+}
+_part(c: Clip, from: int, to: int, shift_: float) -> Title {
+    t = model.copy_title(c.title)
+    t.text = string.trim(letters.part(c.title.text, from, to))
+    Timed[] words = []
+    for w in c.title.words { if w.from >= from && w.to <= to { k = w  k.from = w.from - from  k.to = w.to - from  k.start = math.max_float(w.start - shift_, 0.0)  k.end = math.max_float(w.end - shift_, k.start)  words.push(k) } }
+    t.words = words
+    return t
+}
+split(p: *Project, id: int, word: int) -> string {
+    i, j = model.find_clip(p, id)
+    if !_is(p, i, j) { return GONE }
+    t = model.current(p)
+    c = p.timelines[t].lanes[i].clips[j]
+    ws = letters.words_of(c.title.text)
+    if word < 1 || word >= ws.len { return "a caption is split before one of its words after the first" }
+    long at = _said(c, ws[word])
+    if at - c.start < model.MIN_LEN || model.clip_end(c) - at < model.MIN_LEN { return "that word is said outside the caption" }
+    b = model.copy_clip(c)
+    b.id = model.mint(p)
+    b.title = _part(c, ws[word].from, letters.count(c.title.text), model.seconds(at - (c.start - c.offset)))
+    b.name = b.title.text
+    b.start = at
+    b.offset = 0
+    b.len = model.clip_end(c) - at
+    a = model.copy_clip(c)
+    a.title = _part(c, 0, ws[word - 1].to, 0.0)
+    a.name = a.title.text
+    a.len = at - c.start
+    if c.heard.clip > 0 {
+        x, y = model.find_clip(p, c.heard.clip)
+        if x >= 0 { a.heard = follow.hearing(p.timelines[t].lanes[x].clips[y], a.start, at)  b.heard = follow.hearing(p.timelines[t].lanes[x].clips[y], at, model.clip_end(b)) }
+    }
+    Clip[] out = []
+    for k in p.timelines[t].lanes[i].clips { if k.id == id { out.push(a)  out.push(b) } else { out.push(k) } }
+    p.timelines[t].lanes[i].clips = out
+    return ""
+}
+// With the next on its lane.
+merge(p: *Project, id: int) -> string {
+    i, j = model.find_clip(p, id)
+    if !_is(p, i, j) { return GONE }
+    t = model.current(p)
+    if j + 1 >= p.timelines[t].lanes[i].clips.len { return "there is no caption after it" }
+    a = model.copy_clip(p.timelines[t].lanes[i].clips[j])
+    b = p.timelines[t].lanes[i].clips[j + 1]
+    gap = ""
+    if letters.spaced(a.title.text, b.title.text) { gap = " " }
+    n = letters.count(a.title.text) + string.length(gap)
+    later = model.seconds((b.start - b.offset) - (a.start - a.offset))
+    for w in b.title.words { k = w  k.from = w.from + n  k.to = w.to + n  k.start = w.start + later  k.end = w.end + later  a.title.words.push(k) }
+    a.title.text = "${a.title.text}${gap}${b.title.text}"
+    a.name = a.title.text
+    a.len = model.clip_end(b) - a.start
+    if a.heard.clip > 0 && a.heard.clip == b.heard.clip { a.heard.to = b.heard.to } else { a.heard.clip = 0 }
+    Clip[] out = []
+    for k in p.timelines[t].lanes[i].clips { if k.id == id { out.push(a) } else if k.id != b.id { out.push(k) } }
+    p.timelines[t].lanes[i].clips = out
+    return ""
+}
+// Sooner or later, up to those on either side of it.
+shift(p: *Project, id: int, by: long) -> string {
+    i, j = model.find_clip(p, id)
+    if !_is(p, i, j) { return GONE }
+    t = model.current(p)
+    c = p.timelines[t].lanes[i].clips[j]
+    long least = 0
+    long most = c.start + c.len + model.SECOND * 86400
+    if j > 0 { least = model.clip_end(p.timelines[t].lanes[i].clips[j - 1]) }
+    if j + 1 < p.timelines[t].lanes[i].clips.len { most = p.timelines[t].lanes[i].clips[j + 1].start }
+    long at = c.start + by
+    if at + c.len > most { at = most - c.len }
+    if at < least { at = least }
+    if at == c.start { return "there is another caption in the way" }
+    p.timelines[t].lanes[i].clips[j].start = at
+    p.timelines[t].lanes[i].clips[j].heard.clip = 0
+    return ""
+}
+// A word that matters, or not.
+turn_key(p: *Project, id: int, word: int) -> string {
+    i, j = model.find_clip(p, id)
+    if !_is(p, i, j) { return GONE }
+    t = model.current(p)
+    c = p.timelines[t].lanes[i].clips[j]
+    ws = letters.words_of(c.title.text)
+    if word < 0 || word >= ws.len { return GONE }
+    for (k = 0; k < c.title.words.len; k++) { if c.title.words[k].from == ws[word].from { p.timelines[t].lanes[i].clips[j].title.words[k].key = !c.title.words[k].key  return "" } }
+    return "nobody knows when that word is said"
+}
+
+_word(l: int) -> bool { return (l >= 48 && l <= 57) || ((l | 32) >= 97 && (l | 32) <= 122) || l >= 192 }
+// Each caption with the one instead of the other, and how many there were.
+replace_all(p: *Project, what: string, with: string, cased: bool, whole: bool) -> int {
+    n = 0
+    if what == "" { return 0 }
+    want = what
+    if !cased { want = unicode.lower(what) }
+    size = string.length(want)
+    for c in all_of(p) {
+        text = c.title.text
+        low = text
+        if !cased { low = unicode.lower(text) }
+        // A letter that is longer when it is small would put the places out.
+        if string.length(low) != string.length(text) { low = text }
+        b = string.bytes(low)
+        long_ = string.length(low)
+        out = ""
+        from = 0
+        i = 0
+        while i + size <= long_ {
+            hit = string.substring(low, i, i + size) == want
+            if hit && whole { if i > 0 { hit = !_word(b[i - 1] as int) }  if hit && i + size < long_ { hit = !_word(b[i + size] as int) } }
+            if !hit { i = i + 1  continue }
+            out = "${out}${string.substring(text, from, i)}${with}"
+            i = i + size
+            from = i
+            n = n + 1
+        }
+        if from == 0 { continue }
+        out = "${out}${string.substring(text, from, long_)}"
+        if string.trim(out) == "" { edits.remove_clips(p, [c.id][..]) } else { set_text(p, c.id, out) }
+    }
+    return n
+}

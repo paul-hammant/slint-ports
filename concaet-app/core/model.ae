@@ -9,8 +9,8 @@
 // sample rate divides it, so a cut on a frame is exactly on it.
 
 exports (
-    SECOND, MediaKind, Content, ShapeKind, Align, LaneSize, Media, Stream, stream_of, BeatMarks, Title, Shape, Effect, Param, Key, Track, Mask, MaskShape, MaskMode, Blend, Crop, Steady, Clip, Lane, Timeline, Project,
-    new_project, new_clip, new_steady, new_title, new_shape, new_mask, new_lane, new_timeline, mint, copy_project, copy_lane, copy_clip, copy_tracks, current,
+    SECOND, MediaKind, Content, ShapeKind, Align, LaneSize, Media, Stream, stream_of, BeatMarks, Title, Timed, WordLook, WordLooks, Entrance, Hearing, Shape, Effect, Param, Key, Track, Mask, MaskShape, MaskMode, Blend, Crop, Steady, Clip, Lane, Timeline, Project,
+    new_project, new_clip, new_steady, new_title, copy_title, no_look, no_looks, is_plain, is_worded, new_shape, new_mask, new_lane, new_timeline, mint, copy_project, copy_lane, copy_clip, copy_tracks, current,
     is_stretched, nested, reached, has_within, is_framed, frame_of, media_index, timeline_index, find_clip, clip_end, lane_end, timeline_end, overlaps, source_at, has_ramp, mean_speed, first_free, before_of, cut_at, cut_id, CUT_IDS,
     seconds, ticks, frame_len, to_frame, timecode, from_timecode, has_picture, has_sound, clip_name, check, lanes_of, MIN_LEN, MAX_SPEED, MIN_SPEED
 )
@@ -55,6 +55,17 @@ struct Media {
     streams: Stream[]        // of its sound, as they come in the file
 }
 
+// When one word of a title is said: seconds into its own time, and the characters that it is, `to`
+// being one past the last. `key` for one that matters more than the rest.
+struct Timed { start: float  end: float  from: int  to: int  key: bool }
+// Some of how a word looks, over how its title does: -1 for what it does not say.
+struct WordLook { color: int  plate: int  scale: float  opacity: float  stroke: int  weight: float }
+enum Entrance { None, Pop, Bounce, Rise, Fade }
+// How each word looks by where it stands against the one being said: first that it is on another
+// line, then that it matters, and then whether it is still to be said, is, or was. `colours` are
+// those that the one being said takes in turn, a title at a time.
+struct WordLooks { upcoming: WordLook  spoken: WordLook  said: WordLook  key: WordLook  other_line: WordLook  motion: Entrance  seconds: float  colours: int[]  shuffled: bool }
+
 struct Title {
     text: string
     family: string
@@ -72,6 +83,10 @@ struct Title {
     plate_x: float
     plate_y: float
     plate_radius: float
+    plate_opacity: float
+    letters: string          // "upper", "lower", or as they are written
+    words: Timed[]           // none for one that nobody says
+    looks: WordLooks
 }
 
 struct Shape {
@@ -136,6 +151,9 @@ struct Crop { left: float  top: float  right: float  bottom: float }
 // a tripod. `keep_rotation` leaves its roll as shot.
 struct Steady { on: bool  smoothness: float  max_zoom: float  tripod: bool  keep_rotation: bool }
 
+// Where a caption was heard: in which clip, 0 for none, and from and to where in its file.
+struct Hearing { clip: int  from: long  to: long }
+
 struct Clip {
     id: int
     name: string
@@ -173,19 +191,41 @@ struct Clip {
     tracks: Track[]
     cut: Effect              // the transition into it from the clip before it,
     cut_len: long            // and how long that takes, half of it either side; 0 for none
+    heard: Hearing           // for a caption
 }
 
-struct Lane { id: int  visible: bool  muted: bool  locked: bool  size: LaneSize  clips: Clip[] }
+// A lane of captions has how they look, and how far down from the middle they are.
+struct Lane { id: int  visible: bool  muted: bool  locked: bool  size: LaneSize  clips: Clip[]  captions: bool  look: Title  look_y: float }
 
 struct Timeline { id: int  name: string  width: int  height: int  rate_num: int  rate_den: int  ground: int  lanes: Lane[] }
 
 struct Project { media: Media[]  timelines: Timeline[]  showing: int  next: int }
 
+no_look() -> WordLook { return WordLook { color: -1, plate: -1, scale: -1.0, opacity: -1.0, stroke: -1, weight: -1.0 } }
+no_looks() -> WordLooks { int[] none_ = []  return WordLooks { upcoming: no_look(), spoken: no_look(), said: no_look(), key: no_look(), other_line: no_look(), motion: Entrance.None, seconds: 0.0, colours: none_, shuffled: false } }
+is_plain(l: WordLook) -> bool { return l.color < 0 && l.plate < 0 && l.scale < 0.0 && l.opacity < 0.0 && l.stroke < 0 && l.weight < 0.0 }
+// Whether it is drawn a word at a time.
+is_worded(t: Title) -> bool {
+    l = t.looks
+    return t.words.len > 0 && !(is_plain(l.upcoming) && is_plain(l.spoken) && is_plain(l.said) && is_plain(l.key) && is_plain(l.other_line) && l.motion == Entrance.None && l.colours.len == 0)
+}
+copy_title(t: Title) -> Title {
+    k = t
+    Timed[] ws = []
+    for w in t.words { ws.push(w) }
+    k.words = ws
+    int[] cs = []
+    for c in t.looks.colours { cs.push(c) }
+    k.looks.colours = cs
+    return k
+}
+
 new_title() -> Title {
+    Timed[] none_ = []
     return Title {
         text: "Your text", family: "Hanken Grotesk", size: 0.09, bold: true, italic: false, color: 0xffffff, opacity: 1.0,
-        align: Align.Center, line_height: 1.2, stroke: 0x000000, stroke_width: 0.0, shadow: false,
-        plate: -1, plate_x: 0.02, plate_y: 0.012, plate_radius: 0.0
+        align: Align.Center, line_height: 1.2, stroke: 0x000000, stroke_width: 0.0, shadow: true,
+        plate: -1, plate_x: 0.0315, plate_y: 0.018, plate_radius: 0.0135, plate_opacity: 1.0, letters: "original", words: none_, looks: no_looks()
     }
 }
 
@@ -203,7 +243,7 @@ new_clip(id: int, content: Content, start: long, len: long) -> Clip {
         id: id, name: "", start: start, len: len, offset: 0, content: content, media: 0, nest: 0, sound_only: false, stream: -1, speed: 1.0, ramp: retime.no_ramp(),
         title: new_title(), shape: new_shape(ShapeKind.Square), x: 0.0, y: 0.0, scale: 1.0, stretch_x: 1.0, stretch_y: 1.0, rotation: 0.0, opacity: 1.0,
         blend: Blend.Normal, crop: Crop { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 }, steady: new_steady(),
-        flip_h: false, flip_v: false, volume: 1.0, fade_in: 0, fade_out: 0, keep_pitch: true, muted: false, effects: none_, masks: no_masks, tracks: no_keys, cut: Effect { id: 0, package: "concat.dissolve", on: true, params: no_params, tracks: no_keys, mask: 0 }, cut_len: 0
+        flip_h: false, flip_v: false, volume: 1.0, fade_in: 0, fade_out: 0, keep_pitch: true, muted: false, effects: none_, masks: no_masks, tracks: no_keys, cut: Effect { id: 0, package: "concat.dissolve", on: true, params: no_params, tracks: no_keys, mask: 0 }, cut_len: 0, heard: Hearing { clip: 0, from: 0, to: 0 }
     }
 }
 
@@ -222,7 +262,7 @@ new_mask(id: int, shape: MaskShape) -> Mask {
 
 new_lane(id: int) -> Lane {
     Clip[] none_ = []
-    return Lane { id: id, visible: true, muted: false, locked: false, size: LaneSize.Auto, clips: none_ }
+    return Lane { id: id, visible: true, muted: false, locked: false, size: LaneSize.Auto, clips: none_, captions: false, look: new_title(), look_y: 0.0 }
 }
 
 new_timeline(id: int, name: string, width: int, height: int, num: int, den: int) -> Timeline {
@@ -259,6 +299,7 @@ copy_clip(c: Clip) -> Clip {
     k = c
     k.tracks = copy_tracks(c.tracks)
     k.ramp = retime.copy_ramp(c.ramp)
+    k.title = copy_title(c.title)
     Mask[] ms = []
     for m in c.masks { n = m  n.tracks = copy_tracks(m.tracks)  ms.push(n) }
     k.masks = ms
@@ -277,7 +318,7 @@ _copy_effect(e: Effect) -> Effect {
 copy_lane(l: Lane) -> Lane {
     Clip[] cs = []
     for c in l.clips { cs.push(copy_clip(c)) }
-    return Lane { id: l.id, visible: l.visible, muted: l.muted, locked: l.locked, size: l.size, clips: cs }
+    return Lane { id: l.id, visible: l.visible, muted: l.muted, locked: l.locked, size: l.size, clips: cs, captions: l.captions, look: copy_title(l.look), look_y: l.look_y }
 }
 
 copy_project(p: *Project) -> *Project {

@@ -1,0 +1,255 @@
+// Captions: words laid out, subtitle files, and the lane that they are on.
+import core.captions
+import core.captions (Caption)
+import core.cues
+import core.cues (Cue, Layout)
+import core.letters
+import core.document
+import core.document (Document)
+import core.edits
+import core.model
+import core.model (Project, Timeline, Lane, Clip, Media, MediaKind, Timed, Title)
+import core.pauses (Stretch)
+import core.project_file
+import core.said (Word)
+import core.srt
+import engine.compose
+import engine.picture
+import engine.worded
+import std.math
+import std.spec
+import std.string
+
+// A word every 0.3 seconds, each 0.2 long.
+said(text: string) -> Word[] {
+    Word[] out = []
+    all = letters.split(text)
+    for (i = 0; i < all.len; i++) { if all[i] != "_" { out.push(Word { from: i * 0.3, to: i * 0.3 + 0.2, sure: 1.0, text: all[i] }) } }
+    return out
+}
+read_(all: Cue[]) -> string { out = ""  for c in all { out = "${out}[${string.replace_all(c.text, "\n", "/")}]" }  return out }
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "words laid out") {
+        spec.it("end with a sentence and at a pause") callback {
+            spec.assert_str_eq(read_(cues.cues(said("We went home. Then we _ _ slept."), cues.SHORT())), "[We went home.][Then we][slept.]", "")
+        }
+        spec.it("are cut evenly, at a comma when there is one, and not after one that leans on the next") callback {
+            spec.assert_str_eq(read_(cues.cues(said("when the rain came down, everybody ran for the old barn"), cues.SHORT())), "[when the rain came down,][everybody ran for the old barn]", "")
+            l = cues.SHORT()
+            l.letters = 16
+            for c in cues.cues(said("he gave it to the man in the hat"), l) { spec.assert_true(!(string.ends_with(c.text, " the") == 1) && letters.count(c.text) <= 16, c.text) }
+        }
+        spec.it("are in two lines, or a word at a time") callback {
+            c = cues.cues(said("one two three four five six seven eight nine ten eleven twelve"), cues.TWO_LINES())
+            spec.assert_true(c.len == 1 && string.contains(c[0].text, "\n") == 1, read_(c))
+            spec.assert_eq(cues.cues(said("one two three"), cues.ONE_WORD()).len, 3, "")
+        }
+        spec.it("have each word timed where its letters are, and go without a gap") callback {
+            c = cues.cues(said("élan is good. yes"), cues.SHORT())
+            spec.assert_true(c[0].words.len == 3 && c[0].words[1].from == 5 && c[0].words[1].to == 7, "${c[0].words[1].from}")
+            spec.assert_true(math.abs_float(c[0].words[1].start - 0.3) < 0.001 && math.abs_float(c[0].to - c[1].from) < 0.001, "")
+            k = cues.cues([Word { from: 0.0, to: 0.2, sure: 1.0, text: "你" }, Word { from: 0.2, to: 0.4, sure: 1.0, text: "好。" }][..], cues.SHORT())
+            spec.assert_true(k[0].text == "你好。" && k[0].words[1].from == 1, "no space where there is none")
+        }
+    }
+    spec.describe(fw, "words of a text") {
+        spec.it("are between its spaces, or its letters where it has none") callback {
+            out = ""
+            for w in letters.words_of("Hé, you\n(two)  你好。ok") { out = "${out}${w.text}:${w.from}-${w.to} " }
+            spec.assert_str_eq(out, "Hé,:0-3 you:4-7 (two):8-13 你:15-16 好。:16-18 ok:18-20 ", "")
+            spec.assert_str_eq(letters.part("añb…c", 1, 4), "ñb…", "")
+        }
+    }
+    spec.describe(fw, "a subtitle file") {
+        spec.it("is read as players do") callback {
+            s = srt.read("\u{feff}1\r\n00:00:01,500 --> 00:00:02,000 X1:5\r\n<i>Hello</i> <FONT color=\"red\">there</font>\r\n{\\an8}a < b <3\r\n\r\nno times here\r\n\r\n01:00:00.5 --> 01:00:01.25\nBye")
+            spec.assert_eq(s.len, 2, "")
+            spec.assert_true(s[0].from == model.SECOND * 3 / 2 && s[0].to == model.SECOND * 2, "")
+            spec.assert_str_eq(s[0].text, "Hello there\na < b <3", "")
+            spec.assert_true(s[1].from == model.SECOND * 3600 + model.SECOND / 2 && s[1].text == "Bye", "")
+        }
+        spec.it("is written so that it is read again the same") callback {
+            t = srt.write(srt.read("1\n00:01:02,345 --> 00:01:04,007\nOne\ntwo\n\n2\n00:02:00,000 --> 00:02:01,000\nThree\n"))
+            spec.assert_str_eq(t, "1\n00:01:02,345 --> 00:01:04,007\nOne\ntwo\n\n2\n00:02:00,000 --> 00:02:01,000\nThree\n\n", "")
+            spec.assert_eq(srt.read("just words").len, 0, "")
+        }
+    }
+    spec.describe(fw, "a lane of captions") {
+        // Ten seconds of talk, and a caption at two seconds and at five, a word every half second.
+        film = || {
+            p = model.new_project(1920, 1080, 30, 1)
+            p.media.push(Media { id: 1, path: "talk.mp4", name: "talk.mp4", kind: MediaKind.Video, length: 10 * model.SECOND, width: 1920, height: 1080, sound: true })
+            d = document.new_document(p)
+            document.edit(d, "a", "", 0, |q: *Project| { _id = edits.place_media(q, 1, 0, 0)  return "" })
+            _w = document.edit(d, "b", "", 0, |q: *Project| {
+                id = q.timelines[0].lanes[0].clips[0].id
+                Caption[] all = []
+                for (k = 0; k < 2; k++) {
+                    Timed[] ws = []
+                    for (i = 0; i < 3; i++) { ws.push(Timed { start: i * 0.5, end: i * 0.5 + 0.4, from: i * 4, to: i * 4 + 3, key: false }) }
+                    text = "one two six"
+                    if k == 1 { text = "Red tan Red" }
+                    all.push(Caption { from: (2 + k * 3) * model.SECOND, to: (2 + k * 3) * model.SECOND + model.SECOND * 3 / 2, text: text, words: ws, clip: id })
+                }
+                return captions.place(q, all, captions.style(1).look, 0.35)
+            })
+            return d
+        }
+        say = |d: *Document| { out = ""  for c in captions.all_of(d.project) { at = math.round(model.seconds(c.start) * 100.0) / 100.0  long_ = math.round(model.seconds(c.len) * 100.0) / 100.0  out = "${out}[${c.title.text} ${at} ${long_}]" }  return out }
+        first = |d: *Document| { return d.project.timelines[0].lanes[0].clips[0].id }
+        spec.it("is the top one, in the look that was chosen, and is kept in the file") callback {
+            *Document d = call(film)
+            p = d.project
+            top = model.lanes_of(p) - 1
+            spec.assert_true(p.timelines[0].lanes[top].captions && p.timelines[0].lanes[top].clips.len == 2, "")
+            string a = call(say, d)
+            spec.assert_str_eq(a, "[one two six 2 1.5][Red tan Red 5 1.5]", "")
+            text = project_file.to_text(p)
+            spec.assert_str_eq(project_file.left_out(text), "", "all of it is known")
+            q, _why = project_file.from_text(text)
+            c = q.timelines[0].lanes[top].clips[0]
+            spec.assert_true(q.timelines[0].lanes[top].captions && c.title.words.len == 3 && c.title.looks.spoken.color == 0xffd60a && c.heard.clip == p.timelines[0].lanes[0].clips[0].id && c.heard.from == 2 * model.SECOND, "")
+            spec.assert_str_eq(project_file.to_text(q), text, "and is written the same")
+        }
+        spec.it("keeps its looks of every sort") callback {
+            for (i = 0; i < captions.STYLES.len; i++) {
+                *Document d = call(film)
+                look = captions.style(i).look
+                why = document.edit(d, "c", "", 0, |q: *Project| { return captions.restyle(q, look, 0.0) })
+                spec.assert_str_eq(why, "", "")
+                text = project_file.to_text(d.project)
+                q, _why = project_file.from_text(text)
+                spec.assert_str_eq(project_file.to_text(q), text, captions.STYLES[i])
+            }
+        }
+        spec.it("goes with the clip that it was heard in: moved, split, trimmed, faster and gone") callback {
+            *Document d = call(film)
+            int id = call(first, d)
+            document.edit(d, "m", "", 0, |q: *Project| { return edits.move_clips(q, [id][..], model.SECOND, 0) })
+            string a = call(say, d)
+            spec.assert_str_eq(a, "[one two six 3 1.5][Red tan Red 6 1.5]", "moved")
+            document.edit(d, "s", "", 0, |q: *Project| { return edits.split_clips(q, [id][..], 5 * model.SECOND) })
+            all = captions.all_of(d.project)
+            spec.assert_true(all[0].heard.clip == id && all[1].heard.clip != id && all[1].heard.clip > 0, "each with its half")
+            document.edit(d, "r", "", 0, |q: *Project| { edits.remove_clips(q, [id][..])  return "" })
+            a = call(say, d)
+            spec.assert_str_eq(a, "[Red tan Red 6 1.5]", "gone with it")
+            document.undo(d)
+            document.edit(d, "f", "", 0, |q: *Project| { return edits.set_speed(q, id, 2.0) })
+            all = captions.all_of(d.project)
+            spec.assert_true(math.abs_float(model.seconds(all[0].len) - 0.75) < 0.02 && math.abs_float(all[0].title.words[1].start - 0.25) < 0.01, "twice as fast, and its words: ${model.seconds(all[0].len)}")
+        }
+        spec.it("loses the words that are cut out of the film") callback {
+            *Document d = call(film)
+            int id = call(first, d)
+            // From the middle of the first "two" on to the end of it.
+            why = document.edit(d, "x", "", 0, |q: *Project| { return edits.cut_out(q, [id][..], [Stretch { from: model.SECOND * 5 / 2, to: model.SECOND * 3 }][..]) })
+            spec.assert_str_eq(why, "", "")
+            string a = call(say, d)
+            spec.assert_str_eq(a, "[one six 2 1][Red tan Red 4.5 1.5]", "")
+            all = captions.all_of(d.project)
+            spec.assert_true(math.abs_float(all[0].title.words[1].start - 0.5) < 0.01 && all[0].title.words[1].from == 4, "its words where they now are")
+            spec.assert_true(all[1].heard.clip > 0 && all[1].heard.from == 5 * model.SECOND, "and the other with the piece that says it")
+        }
+        spec.it("is heard in nothing once it is moved by hand") callback {
+            *Document d = call(film)
+            all = captions.all_of(d.project)
+            document.edit(d, "m", "", 0, |q: *Project| { return captions.shift(q, all[0].id, model.SECOND / 10) })
+            int id = call(first, d)
+            document.edit(d, "m", "", 0, |q: *Project| { return edits.move_clips(q, [id][..], model.SECOND, 0) })
+            string a = call(say, d)
+            spec.assert_str_eq(a, "[one two six 2.1 1.5][Red tan Red 6 1.5]", "")
+        }
+        spec.it("has its captions split, merged and written anew, their words with their times") callback {
+            *Document d = call(film)
+            all = captions.all_of(d.project)
+            spec.assert_eq(captions.word_at(all[0], model.ticks(2.7)), 1, "")
+            document.edit(d, "s", "", 0, |q: *Project| { return captions.split(q, all[0].id, 1) })
+            string a = call(say, d)
+            spec.assert_str_eq(a, "[one 2 0.5][two six 2.5 1][Red tan Red 5 1.5]", "")
+            two = captions.all_of(d.project)
+            spec.assert_true(two[1].title.words[1].from == 4 && math.abs_float(two[1].title.words[1].start - 0.5) < 0.001, "")
+            document.edit(d, "j", "", 0, |q: *Project| { return captions.merge(q, two[0].id) })
+            a = call(say, d)
+            spec.assert_str_eq(a, "[one two six 2 1.5][Red tan Red 5 1.5]", "")
+            document.edit(d, "t", "", 0, |q: *Project| { return captions.set_text(q, all[0].id, "one and six") })
+            all = captions.all_of(d.project)
+            spec.assert_true(all[0].title.words.len == 3 && all[0].title.words[1].start == 0.5, "one for one")
+            document.edit(d, "t", "", 0, |q: *Project| { return captions.set_text(q, all[0].id, "one and a six") })
+            all = captions.all_of(d.project)
+            spec.assert_true(all[0].title.words.len == 3 && all[0].title.words[2].from == 10 && all[0].title.words[2].start == 1.0, "those that are still there")
+        }
+        spec.it("is looked through for words to change") callback {
+            *Document d = call(film)
+            n = 0
+            document.edit(d, "r", "", 0, |q: *Project| { n = captions.replace_all(q, "red", "blue", false, true)  return "" })
+            string a = call(say, d)
+            spec.assert_true(n == 2, "${n}")
+            spec.assert_str_eq(a, "[one two six 2 1.5][blue tan blue 5 1.5]", "")
+            document.edit(d, "r", "", 0, |q: *Project| { n = captions.replace_all(q, "Blue", "x", true, true)  return "" })
+            spec.assert_eq(n, 0, "as it is written")
+            document.edit(d, "r", "", 0, |q: *Project| { n = captions.replace_all(q, "lu", "x", true, true)  return "" })
+            spec.assert_eq(n, 0, "no whole word")
+        }
+    }
+    spec.describe(fw, "a caption as it is said") {
+        line = |i: int, text: string| {
+            t = captions.style(i).look
+            t.text = text
+            ws = letters.words_of(text)
+            for (k = 0; k < ws.len; k++) { t.words.push(Timed { start: k * 1.0, end: k + 0.8, from: ws[k].from, to: ws[k].to, key: false }) }
+            return t
+        }
+        spec.it("has the word that is being said in its own colour") callback {
+            Title t = call(line, 1, "one two six")
+            b = worded.bits(t, 1.5, 0)
+            spec.assert_true(b.len == 3 && b[0].color == 0xffffff && b[1].color == 0xffd60a && b[2].color == 0xffffff, "")
+            spec.assert_str_eq("${b[1].before}|${b[1].text}", "one |two", "")
+            spec.assert_true(worded.bits(t, 1.9, 0)[1].color == 0xffd60a, "until the next is")
+        }
+        spec.it("is filled as it is sung, boxed, or has its other line dim") callback {
+            Title t = call(line, 3, "one two six")
+            b = worded.bits(t, 1.5, 0)
+            spec.assert_true(b[0].opacity == 1.0 && b[1].opacity == 1.0 && b[2].opacity == 0.45, "")
+            Title u = call(line, 2, "one two")
+            c = worded.bits(u, 1.06, 0)
+            spec.assert_true(c[0].plate < 0 && c[1].plate == 0x8b5cf6 && c[1].up < 0.0 && c[1].opacity < 1.0, "on its way up")
+            c = worded.bits(u, 1.5, 0)
+            spec.assert_true(c[1].up == 0.0 && c[1].opacity == 1.0, "and there")
+            Title v = call(line, 6, "one two\nsix ten")
+            d = worded.bits(v, 2.5, 0)
+            spec.assert_true(d.len == 4 && d[0].opacity == 0.55 && d[2].opacity == 1.0 && d[3].line == 1 && d[3].before == "six ", "")
+        }
+        spec.it("pops in, in capitals, in one of its colours, which no two together have") callback {
+            Title t = call(line, 4, "straße no")
+            b = worded.bits(t, 0.05, 2)
+            spec.assert_true(b[0].text == "STRASSE" && b[0].scale > 0.7 && b[0].scale < 1.0 && b[0].color == 0x5ee0ff && b[1].scale == 1.0, "${b[0].scale}")
+            spec.assert_true(worded.bits(t, 0.108, 0)[0].scale > 1.05, "past its size, and back")
+            last = -1
+            for (i = 0; i < 40; i++) { k = worded.turn_of(t.looks, i)  spec.assert_true(k != last && k >= 0 && k < 4, "${i}")  last = k }
+        }
+        spec.it("is drawn so") callback {
+            p = model.new_project(320, 180, 30, 1)
+            Timed[] ws = []
+            ws.push(Timed { start: 0.0, end: 0.9, from: 0, to: 2, key: false })
+            ws.push(Timed { start: 1.0, end: 1.9, from: 3, to: 5, key: false })
+            look = captions.style(1).look
+            look.size = 0.3
+            captions.place(p, [Caption { from: 0, to: 2 * model.SECOND, text: "HH MM", words: ws, clip: 0 }][..], look, 0.0)
+            fonts = compose.open_fonts("assets/fonts")
+            yellow = |at: long| {
+                f = compose.frame(p, p.timelines[0], at, 320, 180, fonts, null, |_c: Clip, _a: long, _w: int, _h: int| { return picture.new_picture(0, 0) })
+                left = 0
+                right = 0
+                for (y = 0; y < 180; y++) { for (x = 0; x < 320; x++) { i = (y * f.w + x) * 4  if (f.px[i] as int) > 200 && (f.px[i + 1] as int) > 150 && (f.px[i + 2] as int) < 90 { if x < 160 { left = left + 1 } else { right = right + 1 } } } }
+                return left > 300 && right < 60 || (right > 300 && left < 60 && at > model.SECOND)
+            }
+            bool a = call(yellow, model.SECOND / 2)
+            bool b = call(yellow, model.SECOND * 3 / 2)
+            spec.assert_true(a && b, "first the one, then the other")
+        }
+    }
+    return spec.run_summary(fw)
+}

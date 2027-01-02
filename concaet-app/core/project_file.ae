@@ -14,7 +14,7 @@ exports ( to_text, from_text, left_out, save, EXTENSION )
 import core.model
 import core.retime
 import core.retime (Ramp, TimeKey, SpeedPoint)
-import core.model (Steady, Blend, Crop, Project, Media, MediaKind, Content, ShapeKind, Align, Clip, Lane, Timeline, Title, Shape, Effect, Param, Key, Track, Mask, MaskShape, MaskMode, BeatMarks, Stream)
+import core.model (Steady, Blend, Crop, Project, Media, MediaKind, Content, ShapeKind, Align, Clip, Lane, Timeline, Title, Shape, Effect, Param, Key, Track, Mask, MaskShape, MaskMode, BeatMarks, Stream, Timed, WordLook, WordLooks, Entrance, Hearing)
 import core.animate
 import core.curve
 import core.effect_table (Knob)
@@ -22,6 +22,7 @@ import core.effects
 import scenekit.paint
 import std.fs
 import std.json
+import std.math
 import std.string
 import std.strbuilder
 
@@ -132,6 +133,33 @@ _media(m: Media) -> ptr {
     return o
 }
 
+_word_look(l: WordLook) -> ptr {
+    o = json.obj()
+    if l.color >= 0 { json.set(o, "color", _color(l.color)) }
+    if l.plate >= 0 { json.set(o, "plate", _color(l.plate)) }
+    if l.scale >= 0.0 { json.set(o, "scale", json.num(l.scale)) }
+    if l.opacity >= 0.0 { json.set(o, "opacity", json.num(l.opacity)) }
+    if l.stroke >= 0 { json.set(o, "stroke_color", _color(l.stroke)) }
+    if l.weight >= 0.0 { json.set(o, "font_weight", json.num(l.weight)) }
+    return o
+}
+const WHENS[] = ["upcoming", "spoken", "said", "keyword", "other_line"]
+const ENTRANCES[] = ["none", "pop", "bounce", "rise", "fade"]
+_word_looks(l: WordLooks) -> ptr {
+    o = json.obj()
+    all = [l.upcoming, l.spoken, l.said, l.key, l.other_line]
+    for (i = 0; i < WHENS.len; i++) { if !model.is_plain(all[i]) { json.set(o, WHENS[i], _word_look(all[i])) } }
+    if l.motion != Entrance.None { m = json.obj()  json.set(m, "kind", json.str(ENTRANCES[l.motion as int]))  json.set(m, "seconds", json.num(l.seconds))  json.set(o, "motion", m) }
+    if l.colours.len > 0 {
+        v = json.obj()
+        a = json.arr()
+        for c in l.colours { json.push(a, _color(c)) }
+        json.set(v, "colors", a)
+        if l.shuffled { json.set(v, "order", json.str("shuffle")) }
+        json.set(o, "variety", v)
+    }
+    return o
+}
 _title(t: Title) -> ptr {
     d = model.new_title()
     o = json.obj()
@@ -146,11 +174,31 @@ _title(t: Title) -> ptr {
     _num(o, "line_height", t.line_height, d.line_height)
     if t.stroke != d.stroke { json.set(o, "stroke_color", _color(t.stroke)) }
     _num(o, "stroke_width", t.stroke_width, 0.0)
-    _bool(o, "shadow", t.shadow, false)
-    if t.plate >= 0 { json.set(o, "plate", _color(t.plate)) }
+    _bool(o, "shadow", t.shadow, true)
+    if t.plate >= 0 {
+        see = ""
+        if t.plate_opacity < 1.0 { k = math.round(t.plate_opacity * 255.0) as int  see = string.substring(paint.hex_text(k), 4, 6) }
+        json.set(o, "plate", json.str("#${paint.hex_text(t.plate)}${see}"))
+    }
     _num(o, "plate_padding_x", t.plate_x, d.plate_x)
     _num(o, "plate_padding_y", t.plate_y, d.plate_y)
     _num(o, "plate_radius", t.plate_radius, d.plate_radius)
+    if t.letters != "original" { json.set(o, "case", json.str(t.letters)) }
+    if t.words.len > 0 {
+        a = json.arr()
+        for w in t.words {
+            q = json.obj()
+            json.set(q, "start", json.num(w.start))
+            json.set(q, "end", json.num(w.end))
+            json.set(q, "from", json.from_int(w.from))
+            json.set(q, "to", json.from_int(w.to))
+            _bool(q, "keyword", w.key, false)
+            json.push(a, q)
+        }
+        json.set(o, "words", a)
+    }
+    looks = _word_looks(t.looks)
+    if json.object_size(looks) > 0 { json.set(o, "word_looks", looks) } else { json.free(looks) }
     return o
 }
 
@@ -243,6 +291,13 @@ _clip(lane: int, c: Clip) -> ptr {
     json.set(o, "len", json.from_int(c.len))
     _whole(o, "offset", c.offset, 0)
     if c.name != "" { json.set(o, "name", json.str(c.name)) }
+    if c.heard.clip > 0 {
+        h = json.obj()
+        json.set(h, "clip", json.str("c${c.heard.clip}"))
+        json.set(h, "from", json.from_int(c.heard.from))
+        json.set(h, "to", json.from_int(c.heard.to))
+        json.set(o, "heard", h)
+    }
     if model.is_framed(c) {
         kind = "media"
         if c.content == Content.Nest { kind = "nest" }
@@ -367,6 +422,12 @@ to_text(p: *Project) -> string {
             json.set(o, "order", json.str(_order(i)))
             _bool(o, "visible", t.lanes[i].visible, true)
             _bool(o, "muted", t.lanes[i].muted, false)
+            if t.lanes[i].captions {
+                look = json.obj()
+                json.set(look, "title", _title(t.lanes[i].look))
+                _num(look, "offset_y", t.lanes[i].look_y, 0.0)
+                json.set(o, "captions", look)
+            }
             lanes = lanes - 1
             _line(sb, "t${t.lanes[i].id}", o, lanes > 0)
         }
@@ -481,6 +542,17 @@ _id(s: string) -> int {
 
 _index(names: string[], s: string, d: int) -> int { for (i = 0; i < names.len; i++) { if names[i] == s { return i } } return d }
 
+_read_look(o: ptr) -> WordLook {
+    l = model.no_look()
+    if o == null { return l }
+    l.color = _hex(_str(o, "color", ""), -1)
+    l.plate = _hex(_str(o, "plate", ""), -1)
+    l.scale = _float(o, "scale", -1.0)
+    l.opacity = _float(o, "opacity", -1.0)
+    l.stroke = _hex(_str(o, "stroke_color", ""), -1)
+    l.weight = _float(o, "font_weight", -1.0)
+    return l
+}
 _read_title(o: ptr) -> Title {
     t = model.new_title()
     t.text = _str(o, "content", t.text)
@@ -494,11 +566,40 @@ _read_title(o: ptr) -> Title {
     t.line_height = _float(o, "line_height", t.line_height)
     t.stroke = _hex(_str(o, "stroke_color", ""), t.stroke)
     t.stroke_width = _float(o, "stroke_width", 0.0)
-    t.shadow = _true(o, "shadow", false)
-    t.plate = _hex(_str(o, "plate", ""), -1)
+    t.shadow = _true(o, "shadow", true)
+    ground = _str(o, "plate", "")
+    if string.length(ground) == 9 {
+        k = _hex(string.concat("0000", string.substring(ground, 7, 9)), 255)
+        t.plate_opacity = k / 255.0
+        ground = string.substring(ground, 0, 7)
+    }
+    t.plate = _hex(ground, -1)
     t.plate_x = _float(o, "plate_padding_x", t.plate_x)
     t.plate_y = _float(o, "plate_padding_y", t.plate_y)
     t.plate_radius = _float(o, "plate_radius", t.plate_radius)
+    t.letters = _str(o, "case", "original")
+    ws = _get(o, "words")
+    if ws != null {
+        for (i = 0; i < json.array_size(ws); i++) {
+            w, _e = json.array_get(ws, i)
+            t.words.push(Timed { start: _float(w, "start", 0.0), end: _float(w, "end", 0.0), from: _long(w, "from", 0) as int, to: _long(w, "to", 0) as int, key: _true(w, "keyword", false) })
+        }
+    }
+    l = _get(o, "word_looks")
+    if l != null {
+        t.looks.upcoming = _read_look(_get(l, WHENS[0]))
+        t.looks.spoken = _read_look(_get(l, WHENS[1]))
+        t.looks.said = _read_look(_get(l, WHENS[2]))
+        t.looks.key = _read_look(_get(l, WHENS[3]))
+        t.looks.other_line = _read_look(_get(l, WHENS[4]))
+        m = _get(l, "motion")
+        t.looks.motion = _index(ENTRANCES, _str(m, "kind", "none"), 0) as Entrance
+        t.looks.seconds = _float(m, "seconds", 0.0)
+        v = _get(l, "variety")
+        t.looks.shuffled = _str(v, "order", "") == "shuffle"
+        cs = _get(v, "colors")
+        if cs != null { for (i = 0; i < json.array_size(cs); i++) { c, _e = json.array_get(cs, i)  t.looks.colours.push(_hex(json.get_string(c) or "", 0xffffff)) } }
+    }
     return t
 }
 
@@ -579,6 +680,8 @@ _read_clip(id: int, o: ptr) -> Clip! {
     c = model.new_clip(id, Content.Layer, _long(o, "start", 0), _long(o, "len", 0))
     c.offset = _long(o, "offset", 0)
     c.name = _str(o, "name", "")
+    h = _get(o, "heard")
+    if h != null { c.heard = Hearing { clip: _id(_str(h, "clip", "")), from: _long(h, "from", 0), to: _long(h, "to", 0) } }
     long shift = 0               // the keys are on the content axis, which moves with src_in
     known = json.type(body) == json.JSON_STRING
     if known { if _str(o, "content", "") == "sound_layer" { c.content = Content.SoundLayer } }
@@ -738,6 +841,13 @@ _read_lanes(env: ptr, seq: string) -> Lane[] {
         l = model.new_lane(_id(names[pick]))
         l.visible = _true(o, "visible", true)
         l.muted = _true(o, "muted", false)
+        look = _get(o, "captions")
+        if look != null {
+            l.captions = true
+            if _get(look, "title") != null { l.look = _read_title(_get(look, "title")) }
+            l.look.text = ""
+            l.look_y = _float(look, "offset_y", 0.0)
+        }
         for (i = 0; i < json.object_size(cs); i++) {
             k, c, _e = json.object_entry(cs, i)
             if _str(c, "lane", "") == names[pick] {
@@ -808,8 +918,9 @@ const BLEND_OF[] = [Blend.Normal, Blend.Multiply, Blend.Screen, Blend.Add, Blend
 const TOP: string = " concat-project mint view media sequences lanes items "
 const MEDIA: string = " beats path name kind length rate size has_sound streams video_codec audio_codec color range origin "
 const SEQUENCE: string = " name frame linkage "
-const LANE: string = " sequence order visible muted "
-const ITEM: string = " lane start len offset name content picture sound effects masks cut_in link "
+const LANE: string = " sequence order visible muted captions "
+const ITEM: string = " lane start len offset name content picture sound effects masks cut_in link heard "
+const TITLE: string = " content font_family font_size font_weight italic color opacity align line_height stroke_color stroke_width shadow plate plate_padding_x plate_padding_y plate_radius case words word_looks "
 const PICTURE: string = " offset_x offset_y scale rotation stretch_x stretch_y opacity flip_h flip_v blend crop stabilize "
 const EFFECT: string = " id package enabled params mask "
 const MASK: string = " id name mode invert source x y scale rotation feather expand opacity "
@@ -879,6 +990,8 @@ left_out(text: string) -> string {
         known_ = false
         for one in BLENDS { if one == b_ { known_ = true } }
         if !known_ { out = _note(out, "the blend ${b_}") }
+        out = _strangers(_get(_get(o, "content"), "title"), TITLE, out)
+        out = _strangers(_get(_get(_get(o, "content"), "title"), "word_looks"), " upcoming spoken said keyword other_line motion variety ", out)
         _c, why = _read_clip(_id(k), o)
         if why != "" && _get(_get(o, "content"), "transition") == null { b, _x, _y = json.object_entry(_get(o, "content"), 0)  out = _note(out, "a ${b} clip") }
         ramp = _get(_get(_get(o, "content"), "media"), "time")

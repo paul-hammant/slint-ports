@@ -4,7 +4,7 @@
 //
 // letters.ae: what of a text is letters, in any script, and where there are spaces between words.
 
-exports ( Letter, letter_at, plain, has_any, tight, spaced, ends_with, begins, split )
+exports ( Letter, letter_at, plain, has_any, tight, spaced, ends_with, begins, split, Word, words_of, count, part, upto )
 
 import std.string
 import std.unicode
@@ -81,3 +81,37 @@ split(s: string) -> string[] {
     }
     return out
 }
+
+// Each word of a text, and the letters that it is from and to, marks and all.
+struct Word { text: string  from: int  to: int }
+// Parted by spaces and the ends of lines; and in a script that has none a letter each, a mark with
+// the one before it. The original has a dictionary for those.
+words_of(s: string) -> Word[] {
+    Word[] out = []
+    b = string.bytes(s)
+    n = string.length(s)
+    i = 0
+    at = 0
+    from = -1
+    begun = 0
+    any = false                  // whether the word has a letter yet
+    close = false                // and whether another begins at the next letter
+    while i < n {
+        l = letter_at(b, i, n)
+        gap = l.code == 32 || (l.code >= 9 && l.code <= 13) || l.code == 0x3000
+        own = tight(l.code) && _counts(l.code)
+        if from >= 0 && (gap || (any && (own || close) && _counts(l.code))) { out.push(Word { text: string.substring(s, begun, i), from: from, to: at })  from = -1 }
+        if !gap {
+            if from < 0 { from = at  begun = i  any = false }
+            if _counts(l.code) { any = true  close = own }
+        }
+        i = i + l.size
+        at = at + 1
+    }
+    if from >= 0 { out.push(Word { text: string.substring(s, begun, n), from: from, to: at }) }
+    return out
+}
+count(s: string) -> int { b = string.bytes(s)  n = string.length(s)  i = 0  k = 0  while i < n { i = i + letter_at(b, i, n).size  k = k + 1 }  return k }
+// The bytes before so many letters; and those letters from one to before another.
+upto(s: string, letters_: int) -> int { b = string.bytes(s)  n = string.length(s)  i = 0  for (k = 0; k < letters_ && i < n; k++) { i = i + letter_at(b, i, n).size }  return i }
+part(s: string, from: int, to: int) -> string { a = upto(s, from)  return string.substring(s, a, a + upto(string.substring(s, a, string.length(s)), to - from)) }
