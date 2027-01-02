@@ -51,6 +51,7 @@ typedef enum {
     AETHER_WARN_SENT_FRAME_SLICE = 1011, // a send gives a slice of storage that may end first (#4294)
     AETHER_WARN_IDLE_ACTOR_CODE = 1012,  // a statement in an actor's body, which nothing runs
     AETHER_WARN_ARM_NO_VALUE_CODE = 1013,  // an arm that gives the name its `match` first binds none
+    AETHER_WARN_LOST_PUSH = 1901,        // slint-ports' own, clear of the next ones here: a push into a struct parameter's slice that the caller does not see
 } AetherErrorCode;
 
 // Error reporting with source context

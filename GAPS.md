@@ -1,6 +1,6 @@
 # Gaps met in Aether and aether-ui
 
-One in Aether 0.1060.0, none in aether-ui at `4dc8144`.
+One in Aether 0.1061.0, none in aether-ui at `4dc8144`.
 
 **A closure cannot keep a function it is given**, in something that it captured, when it is in a
 struct that is returned:
