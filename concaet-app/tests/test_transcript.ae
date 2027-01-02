@@ -1,0 +1,171 @@
+// What is said, as text that a film is cut by: words and their times, fillers, lines, and the cuts.
+import core.edits
+import core.fillers
+import core.fillers (Kind)
+import core.letters
+import core.model
+import core.model (Project, Clip, Media, MediaKind)
+import core.pauses
+import core.pauses (Talk, Span, Stretch, Plan)
+import core.said
+import core.said (Said, Word)
+import core.transcript
+import core.transcript (Heard, Piece, Row)
+import std.math
+import std.spec
+import std.string
+
+// A word every half second from the first second on, "_" for none; as loud as talking where one is,
+// and a quiet room between.
+said_(text: string) -> Said {
+    s = said.nothing()
+    all = letters.split(text)
+    for (i = 0; i < all.len; i++) { if all[i] != "_" { s.words.push(Word { from: 1.0 + i * 0.5, to: 1.4 + i * 0.5, sure: 1.0, text: all[i] }) } }
+    s.heard.push(Span { from: 0.0, to: 10.0 })
+    return s
+}
+talk(s: Said) -> Talk {
+    levels = make([]int, 1000)
+    for (i = 0; i < 1000; i++) { levels[i] = -60 }
+    Span[] speech = []
+    for w in s.words {
+        for (i = math.round(w.from * 100.0) as int; i < math.round(w.to * 100.0) as int; i++) { levels[i] = -20 }
+        speech.push(Span { from: w.from, to: w.to })
+    }
+    return Talk { seconds: 10.0, levels: levels, speech: speech }
+}
+heard(text: string) -> Heard { s = said_(text)  t = talk(s)  all = fillers.find(s)  return Heard { ok: true, t: t, s: s, all: all } }
+film() -> *Project {
+    p = model.new_project(1920, 1080, 30, 1)
+    p.media.push(Media { id: 1, path: "talk.mp4", name: "talk.mp4", kind: MediaKind.Video, length: 10 * model.SECOND, width: 1920, height: 1080, sound: true })
+    _id = edits.place_media(p, 1, 0, 0)
+    return p
+}
+read_(all: Row[]) -> string {
+    out = ""
+    for r in all { for q in r.pieces { t = q.text  if q.clip == transcript.PAUSED { t = "~" }  out = "${out}${t} " }  out = "${out}| " }
+    return out
+}
+lines(p: *Project, h: Heard) -> Row[] { Stretch[] none_ = []  return transcript.rows(p, p.timelines[0], |_c: Clip| { return h }, none_) }
+any_(_w: int) -> bool { return true }
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "letters") {
+        spec.it("are all that is left of a text to compare it, in any script") callback {
+            spec.assert_str_eq(letters.plain("“Don't, ÄHM…”"), "dontähm", "")
+            spec.assert_str_eq(letters.plain("你好，世界。"), "你好世界", "")
+            spec.assert_true(!letters.has_any("♪ … !") && letters.has_any("é"), "marks are none")
+        }
+        spec.it("have a space between words where their script does") callback {
+            spec.assert_true(letters.spaced("a", "b") && !letters.spaced("你", "好") && !letters.spaced("a", "好"), "")
+        }
+    }
+    spec.describe(fw, "what is said in a file") {
+        spec.it("is kept as text, and read again") callback {
+            s = said_("one two, three")
+            s.tongue = "en"
+            b, ok = said.of_text(said.to_text(s))
+            spec.assert_true(ok && b.words.len == 3 && b.heard.len == 1 && b.tongue == "en", "")
+            spec.assert_str_eq(b.words[1].text, "two,", "")
+            spec.assert_true(math.abs_float(b.words[2].from - 2.0) < 0.001, "${b.words[2].from}")
+            t = said.to_text(s)
+            _c, whole = said.of_text(string.substring(t, 0, string.length(t) - 3))
+            spec.assert_true(!whole, "one cut short is none")
+            _d, other = said.of_text("something else\n")
+            spec.assert_true(!other, "")
+        }
+        spec.it("is listened to only where it was not, and from a quiet moment to one") callback {
+            s = said.nothing()
+            t = Talk { seconds: 60.0, levels: make([]int, 0), speech: [Span { from: 1.0, to: 4.0 }, Span { from: 20.0, to: 24.0 }, Span { from: 40.0, to: 45.0 }][..] }
+            m = said.missing(s, [Span { from: 2.0, to: 22.0 }][..], t)
+            spec.assert_true(m.len == 1 && math.abs_float(m[0].from - 0.95) < 0.001 && math.abs_float(m[0].to - 24.0) < 0.06, "${m[0].from} ${m[0].to}")
+            Word[] none_ = []
+            s = said.add(s, m[0], none_, "de")
+            n = said.missing(s, [Span { from: 0.0, to: 60.0 }][..], t)
+            spec.assert_true(n.len == 1 && n[0].from >= m[0].to, "the rest: ${n.len}")
+            spec.assert_true(said.left(s, [Span { from: 5.0, to: 19.0 }][..], t) == 0.0, "nobody speaks there")
+            spec.assert_str_eq(s.tongue, "de", "")
+        }
+        spec.it("is heard again instead of what there was") callback {
+            s = said.add(said_("one two three"), Span { from: 1.5, to: 2.0 }, [Word { from: 1.6, to: 1.9, sure: 1.0, text: "TWO" }][..], "")
+            spec.assert_true(s.words.len == 3 && s.words[1].text == "TWO" && s.heard.len == 1, "${s.words.len}")
+        }
+        spec.it("has its words where there is speech") callback {
+            t = talk(said_("one two"))
+            // "two" is from 1.5 to 1.9; this one is timed after the voice has stopped.
+            w = said.settled(t, [Word { from: 1.0, to: 1.4, sure: 1.0, text: "one" }, Word { from: 2.0, to: 2.3, sure: 1.0, text: "two" }][..])
+            spec.assert_true(w[1].from < 1.9 && math.abs_float(w[1].to - 1.9) < 0.001, "${w[1].from} ${w[1].to}")
+            far = said.settled(t, [Word { from: 5.0, to: 5.3, sure: 1.0, text: "two" }][..])
+            spec.assert_true(far[0].from == 5.0, "too far to be that")
+        }
+        spec.it("loses a word with one pause left in its place, no longer than a breath") callback {
+            s = said_("one um two")
+            c = said.without(s, [1][..], talk(s))
+            spec.assert_true(c.len == 1 && c[0].from >= 1.4 && c[0].from <= 1.5 && c[0].to >= 1.9 && c[0].to <= 2.0, "${c[0].from} ${c[0].to}")
+            spec.assert_true(math.abs_float((c[0].from - 1.4) + (2.0 - c[0].to) - 0.1) < 0.05, "what is left between")
+        }
+    }
+    spec.describe(fw, "fillers") {
+        spec.it("are sounds of thinking, and words said again at once but not on purpose") callback {
+            f = fillers.find(said_("the um the Uhm, I think I think very very good, good no"))
+            out = ""
+            for k in f { out = "${out}${k.kind as int}:${k.from}-${k.to} " }
+            spec.assert_str_eq(out, "1:0-1 0:1-2 0:3-4 1:4-6 ", "")
+        }
+        spec.it("are phrases that stand by themselves, in the language that is spoken") callback {
+            f = fillers.find(said_("it is, like, big and I like it you know"))
+            spec.assert_true(f.len == 1 && f[0].from == 2 && f[0].kind == Kind.Phrase, "${f.len}")
+            s = said_("das ist, halt, so")
+            s.tongue = "de"
+            g = fillers.find(s)
+            spec.assert_true(g.len == 1 && g[0].from == 2, "${g.len}")
+        }
+    }
+    spec.describe(fw, "a timeline's text") {
+        spec.it("reads on once a word is struck, and the film is that much shorter") callback {
+            p = film()
+            h = heard("we um should go home now")
+            spec.assert_str_eq(read_(lines(p, h)), "we um should go home now | ", "")
+            gone = transcript.of_kind(lines(p, h), any_)
+            spec.assert_eq(gone.len, 1, "")
+            pl = transcript.strike(p, p.timelines[0], |_c: Clip| { return h }, gone)
+            spec.assert_true(math.abs_float(pauses.saved(pl) - 0.5) < 0.1, "${pauses.saved(pl)}")
+            spec.assert_str_eq(edits.cut_out(p, pl.clips, pl.gone), "", "")
+            after_ = lines(p, h)
+            spec.assert_str_eq(read_(after_), "we should go home now | ", "")
+            Piece[] tail = []
+            for (i = 3; i < 5; i++) { tail.push(after_[0].pieces[i]) }
+            pl = transcript.strike(p, p.timelines[0], |_c: Clip| { return h }, tail)
+            spec.assert_str_eq(edits.cut_out(p, pl.clips, pl.gone), "", "")
+            spec.assert_str_eq(read_(lines(p, h)), "we should go | ", "the second piece's, by where they are now")
+        }
+        spec.it("begins a line after a long pause, and shows those there are") callback {
+            p = film()
+            h = heard("one two _ _ _ _ three four")
+            spec.assert_str_eq(read_(lines(p, h)), "one two | three four | ", "")
+            pl = pauses.plan(p, p.timelines[0], 0.5, |_c: Clip| { return pauses.Known { ok: true, t: h.t } })
+            all = transcript.rows(p, p.timelines[0], |_c: Clip| { return h }, pl.gone)
+            spec.assert_str_eq(read_(all), "~ one two ~ | three four ~ | ", "")
+            // A pause is struck as a word is.
+            Piece[] one = []
+            one.push(all[0].pieces[3])
+            pl = transcript.strike(p, p.timelines[0], |_c: Clip| { return h }, one)
+            spec.assert_true(pl.gone.len == 1 && pl.clips.len == 1, "")
+        }
+        spec.it("says which word is being said, and where one is") callback {
+            p = film()
+            all = lines(p, heard("One two, _ _ _ _ three two thirty"))
+            at = |s: float| { q = transcript.spoken_at(all, model.ticks(s))  return "${q.row}.${q.piece}" }
+            string a = call(at, 0.5)
+            string b = call(at, 1.6)
+            string c = call(at, 3.0)
+            string d = call(at, 4.1)
+            spec.assert_str_eq("${a} ${b} ${c} ${d}", "-1.-1 0.1 -1.-1 1.0", "")
+            f = transcript.found(all, "TWO th")
+            spec.assert_true(f.len == 4 && f[0].row == 0 && f[0].piece == 1 && f[1].row == 1 && f[3].piece == 2, "over lines, and as far as it is typed: ${f.len}")
+            spec.assert_eq(transcript.found(all, " , ").len, 0, "")
+        }
+    }
+    return spec.run_summary(fw)
+}

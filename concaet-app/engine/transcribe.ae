@@ -1,0 +1,287 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// transcribe.ae: the words of a sound, by Whisper. It hears only the speech in it, laid end to end:
+// the silence and the music between are where it makes words up. What it heard but did not mean is
+// left out: a line that it was not sure of over what it took for silence, and a phrase that it goes
+// round and round in.
+
+exports ( TONGUES, words, reel, Reel, in_doubt, worded, unlooped, Token, tokened )
+
+import core.letters
+import core.pauses (Span)
+import core.said (Word)
+import engine.saying
+import engine.saying (Line, Job)
+import engine.whisper
+import engine.whisper (Whisper)
+import std.math
+import std.string
+
+const RATE: float = 16000.0
+
+// The languages that it knows, in its order.
+const TONGUES[] = [
+    "en", "zh", "de", "es", "ru", "ko", "fr", "ja", "pt", "tr", "pl", "ca", "nl", "ar", "sv", "it", "id", "hi", "fi", "vi", "he", "uk", "el", "ms", "cs", "ro", "da", "hu", "ta", "no",
+    "th", "ur", "hr", "bg", "lt", "la", "mi", "ml", "cy", "sk", "te", "fa", "lv", "bn", "sr", "az", "sl", "kn", "et", "mk", "br", "eu", "is", "hy", "ne", "mn", "bs", "kk", "sq", "sw",
+    "gl", "mr", "pa", "si", "km", "sn", "yo", "so", "af", "oc", "ka", "be", "tg", "sd", "gu", "am", "yi", "lo", "uz", "fo", "ht", "ps", "tk", "nn", "mt", "sa", "lb", "my", "bo", "tl",
+    "mg", "as", "tt", "haw", "ln", "ha", "ba", "jw", "su", "yue"
+]
+
+// ── What it hears ──────────────────────────────────────────────────────────
+
+// Stretches of a sound laid end to end: each is `n` long, `at` in the one and `from` in the other.
+struct Part { at: int  from: int  n: int }
+struct Reel { x: float[]  parts: Part[] }
+const LEAD_IN: float = 1.5           // kept before what is said: a quiet beginning is often missed
+const TAIL: float = 0.5
+
+_whole(x: float[]) -> Reel { Part[] one = []  one.push(Part { at: 0, from: 0, n: x.len })  out = make([]float, x.len)  for (i = 0; i < x.len; i++) { out[i] = x[i] }  return Reel { x: out, parts: one } }
+reel(x: float[], speech: Span[]) -> Reel {
+    Part[] parts = []
+    n = 0
+    for s in speech {
+        from = math.min_int((math.max_float(s.from - LEAD_IN, 0.0) * RATE) as int, x.len)
+        to = math.min_int((math.max_float(s.to + TAIL, 0.0) * RATE) as int, x.len)
+        if to <= from { continue }
+        k = parts.len
+        if k > 0 { if from <= parts[k - 1].from + parts[k - 1].n { parts[k - 1].n = math.max_int(parts[k - 1].n, to - parts[k - 1].from)  continue } }
+        parts.push(Part { at: 0, from: from, n: to - from })
+    }
+    for (i = 0; i < parts.len; i++) { parts[i].at = n  n = n + parts[i].n }
+    out = make([]float, n)
+    for p in parts { for (i = 0; i < p.n; i++) { out[p.at + i] = x[p.from + i] } }
+    return Reel { x: out, parts: parts }
+}
+// A second of the one in the other.
+_source(r: Reel, seconds: float) -> float {
+    at = math.round(math.max_float(seconds, 0.0) * RATE) as int
+    for (i = 0; i < r.parts.len; i++) {
+        p = r.parts[i]
+        if at <= p.at + p.n || i == r.parts.len - 1 { return (p.from + math.max_int(p.at, math.min_int(at, p.at + p.n)) - p.at) / RATE }
+    }
+    return seconds
+}
+
+const FRAME: int = 320
+const UNDER: float = 10.0            // as loud as speech, in decibels under the middle of it
+const QUIET: float = -55.0           // of its loudest tenth: nobody speaks in such a sound
+const LEAST: float = 0.5
+
+_middle(v: float[], share: float) -> float {
+    out = make([]float, v.len)
+    for (i = 0; i < v.len; i++) { out[i] = v[i] }
+    _sort(out, 0, out.len - 1)
+    return out[((v.len - 1) * share) as int]
+}
+_sort(v: float[], a: int, z: int) {
+    if a >= z { return }
+    p = v[(a + z) / 2]
+    i = a
+    j = z
+    while i <= j {
+        while v[i] < p { i = i + 1 }
+        while v[j] > p { j = j - 1 }
+        if i <= j { h = v[i]  v[i] = v[j]  v[j] = h  i = i + 1  j = j - 1 }
+    }
+    _sort(v, a, j)
+    _sort(v, i, z)
+}
+// Whether more that is as loud as speech would be left out than is kept: then whoever told speech
+// from the rest was wrong, and all of it is to be heard.
+in_doubt(x: float[], speech: Span[], r: Reel) -> bool {
+    n = (x.len + FRAME - 1) / FRAME
+    if n == 0 { return false }
+    levels = make([]float, n)
+    float[] said = []
+    for (i = 0; i < n; i++) {
+        sum = 0.0
+        last = math.min_int((i + 1) * FRAME, x.len)
+        for (k = i * FRAME; k < last; k++) { sum = sum + x[k] * x[k] }
+        levels[i] = 10.0 * math.log(math.max_float(sum / (last - i * FRAME), 0.000000000001)) / math.log(10.0)
+        at = (i * FRAME + FRAME / 2) / RATE
+        for s in speech { if s.from <= at && at < s.to { said.push(levels[i])  break } }
+    }
+    voice = 0.0
+    if said.len == 0 { voice = _middle(levels, 0.9)  if voice < QUIET { return false } } else { voice = _middle(said, 0.5) }
+    kept = 0
+    thrown = 0
+    for (i = 0; i < n; i++) {
+        if levels[i] < voice - UNDER { continue }
+        at = i * FRAME + FRAME / 2
+        any = false
+        for p in r.parts { if p.from <= at && at < p.from + p.n { any = true } }
+        if any { kept = kept + 1 } else { thrown = thrown + 1 }
+    }
+    return thrown > kept && thrown * FRAME / RATE >= LEAST
+}
+
+// ── What it says ───────────────────────────────────────────────────────────
+
+struct Token { text: string  from: int  to: int  sure: float }
+
+_space(s: string) -> bool { return string.starts_with(s, " ") == 1 }
+// Its pieces as words: one that begins with a space begins a word, and the others go on with it.
+// In a script without spaces each that ends a letter is a word. What has no letter in it, as "-",
+// goes with the word before. Seconds, of hundredths.
+worded(all: Token[]) -> Word[] {
+    Word[] out = []
+    Word w = Word { from: 0.0, to: 0.0, sure: 0.0, text: "" }
+    n = 0
+    for (i = 0; i <= all.len; i++) {
+        new_ = i == all.len
+        if !new_ { new_ = n == 0 || _space(all[i].text) || _ended(w.text) }
+        if new_ && n > 0 {
+            w.sure = w.sure / n
+            text = string.trim(w.text)
+            k = out.len
+            if k > 0 && !letters.has_any(text) {
+                if _space(w.text) && letters.spaced(out[k - 1].text, text) { out[k - 1].text = "${out[k - 1].text} ${text}" } else { out[k - 1].text = "${out[k - 1].text}${text}" }
+                out[k - 1].to = math.max_float(out[k - 1].to, w.to)
+            } else if text != "" { w.text = text  out.push(w) }
+            n = 0
+        }
+        if i == all.len { break }
+        t = all[i]
+        if n == 0 { w = Word { from: t.from / 100.0, to: t.to / 100.0, sure: 0.0, text: "" } }
+        w.from = math.min_float(w.from, t.from / 100.0)
+        w.to = math.max_float(w.to, math.max_int(t.from, t.to) / 100.0)
+        w.sure = w.sure + t.sure
+        w.text = "${w.text}${t.text}"
+        n = n + 1
+    }
+    return out
+}
+// Whether that is whole letters, the last of them of a script without spaces.
+_ended(s: string) -> bool {
+    b = string.bytes(s)
+    n = string.length(s)
+    i = 0
+    last = 0
+    while i < n {
+        c = b[i] as int
+        size = 1
+        if c >= 240 { size = 4 } else if c >= 224 { size = 3 } else if c >= 192 { size = 2 }
+        if i + size > n { return false }
+        last = letters.letter_at(b, i, n).code
+        i = i + size
+    }
+    return letters.tight(last)
+}
+
+// The text without what it goes round in: a phrase said three times or more on end, and six words
+// of it in all, is said once. "No, no, no" is said.
+unlooped(text: string) -> string {
+    all = letters.split(text)
+    string[] plain = []
+    for w in all { plain.push(letters.plain(w)) }
+    out = ""
+    kept = 0
+    at = 0
+    while at < all.len {
+        unit = 0
+        times = 0
+        for (u = 1; u <= math.min_int(8, all.len - at); u++) {
+            t = 1
+            while at + (t + 1) * u <= all.len {
+                same = true
+                for (k = 0; k < u; k++) { if plain[at + k] != plain[at + t * u + k] { same = false } }
+                if !same { break }
+                t = t + 1
+            }
+            if t >= 3 && t * u >= 6 && t * u > unit * times { unit = u  times = t }
+        }
+        from = at
+        many = 1
+        // The last time, so that it has its stop.
+        if unit > 0 { from = at + (times - 1) * unit  many = unit }
+        for (k = 0; k < many; k++) { if out != "" { out = "${out} " }  out = "${out}${all[from + k]}"  kept = kept + 1 }
+        if unit > 0 { at = at + times * unit } else { at = at + 1 }
+    }
+    if kept == all.len { return text }
+    return out
+}
+
+// Shared out by how long they are, when nobody knows better.
+_spread(from: float, to: float, text: string) -> Word[] {
+    Word[] out = []
+    all = letters.split(text)
+    sum = 0
+    for w in all { sum = sum + string.length(w) }
+    at = from
+    for w in all { k = (to - from) * string.length(w) / math.max_int(sum, 1)  out.push(Word { from: at, to: at + k, sure: 0.5, text: w })  at = at + k }
+    return out
+}
+_dense(s: string) -> string { out = ""  for w in letters.split(s) { out = "${out}${w}" }  return out }
+// Whether those are the words of the text, in order and not all at once.
+_well(all: Word[], text: string) -> bool {
+    if all.len == 0 { return false }
+    s = ""
+    for (i = 0; i < all.len; i++) { s = "${s}${_dense(all[i].text)}"  if i > 0 { if all[i].from < all[i - 1].from { return false } } }
+    return s == _dense(text) && all[all.len - 1].to > all[0].from
+}
+
+tokened(w: *Whisper, l: Line) -> Token[] {
+    Token[] out = []
+    for p in l.pieces { if p.id < whisper.special(w, whisper.END) { out.push(Token { text: whisper.spelt(w, p.id), from: p.from, to: p.to, sure: p.sure }) } }
+    return out
+}
+// Said over what it took for silence, and not sure of it.
+_made_up(w: *Whisper, l: Line) -> bool {
+    if l.nobody <= 0.6 { return false }
+    sum = 0.0
+    n = 0
+    for p in l.pieces { if p.id < whisper.special(w, whisper.END) { sum = sum + p.log  n = n + 1 } }
+    if n == 0 { return true }
+    return sum / n < -1.0
+}
+struct Kept { plain: string  words: Word[] }
+
+// The words in `x`, 16000 to a second, where somebody speaks at `speech`; and the language, by its
+// code. `tongue` is that, or "" for it to hear which. What there is so far, when it is told to stop.
+words(w: *Whisper, x: float[], speech: Span[], tongue: string, j: *Job) -> (Word[], string) {
+    Word[] out = []
+    spans = speech[..]
+    r = reel(x, speech)
+    if in_doubt(x, speech, r) { r = _whole(x)  Span[] no_speech = []  spans = no_speech }
+    if r.x.len == 0 { j.done = 1.0  return out, tongue }
+    which = -1
+    for (i = 0; i < TONGUES.len; i++) { if TONGUES[i] == tongue { which = i } }
+    if which < 0 { which = saying.spoken_in(w, r.x, j) }
+    Kept[] kept = []
+    same = 0
+    for l in saying.lines(w, r.x, which, j) {
+        if _made_up(w, l) { continue }
+        from = _source(r, l.from / 100.0)
+        to = _source(r, l.to / 100.0)
+        // A line begins where the last ended, which was before the silence between them.
+        first = -1.0
+        last = 0.0
+        for s in spans { if s.from < to && s.to > from { if first < 0.0 { first = s.from }  last = s.to } }
+        if first >= 0.0 { from = math.max_float(from, first)  to = math.min_float(to, last) }
+        tokens = tokened(w, l)
+        said = ""
+        for t in tokens { said = "${said}${t.text}" }
+        said = string.trim(said)
+        text = unlooped(said)
+        // "[Music]" and "(applause)" are how it says that nobody speaks.
+        if (string.starts_with(text, "[") == 1 && string.ends_with(text, "]") == 1) || (string.starts_with(text, "(") == 1 && string.ends_with(text, ")") == 1) || !letters.has_any(text) || to <= from { continue }
+        Word[] these = []
+        for k in worded(tokens) {
+            a = math.max_float(from, math.min_float(_source(r, k.from), to))
+            b = math.max_float(a, math.min_float(_source(r, k.to), to))
+            these.push(Word { from: a, to: b, sure: k.sure, text: k.text })
+        }
+        if text != said || !_well(these, text) { these = _spread(from, to, text) }
+        // The same three times running is once.
+        p = letters.plain(text)
+        n = kept.len
+        same = same + 1
+        if n == 0 { same = 1 } else if kept[n - 1].plain != p { same = 1 }
+        if same == 3 { Word[] none_ = []  kept[n - 1].words = none_ }
+        if same < 3 { kept.push(Kept { plain: p, words: these }) }
+    }
+    for k in kept { for q in k.words { out.push(q) } }
+    return out, TONGUES[which]
+}

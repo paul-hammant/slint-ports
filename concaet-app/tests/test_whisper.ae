@@ -3,6 +3,9 @@
 // And by the real one, where there is one, on a real recording.
 import engine.mel
 import engine.saying
+import engine.transcribe
+import engine.transcribe (Token)
+import core.pauses (Span)
 import engine.whisper
 import engine.whisper (Whisper)
 import soundkit.wav
@@ -155,8 +158,52 @@ main() {
             f.b[12] = D as byte
         }
     }
+    spec.describe(fw, "words") {
+        spec.it("are its pieces, from one with a space before it to the next") callback {
+            out = ""
+            for k in transcribe.worded([Token { text: " un", from: 10, to: 20, sure: 1.0 }, Token { text: "believ", from: 20, to: 30, sure: 0.5 }, Token { text: "able", from: 30, to: 40, sure: 0.9 }, Token { text: ",", from: 40, to: 42, sure: 0.8 }, Token { text: " -", from: 43, to: 44, sure: 1.0 }, Token { text: " yes", from: 50, to: 60, sure: 1.0 }][..]) { out = "${out}[${k.text} ${k.from} ${k.to} ${k.sure}]" }
+            spec.assert_str_eq(out, "[unbelievable, - 0.1 0.44 0.8][yes 0.5 0.6 1]", "")
+        }
+        spec.it("are letters of a script without spaces, those in two pieces too") callback {
+            all = "你好。"
+            out = ""
+            for k in transcribe.worded([Token { text: string.substring(all, 0, 2), from: 0, to: 5, sure: 1.0 }, Token { text: string.substring(all, 2, 3), from: 5, to: 10, sure: 1.0 }, Token { text: string.substring(all, 3, 9), from: 10, to: 20, sure: 1.0 }][..]) { out = "${out}[${k.text}]" }
+            spec.assert_str_eq(out, "[你][好。]", "")
+        }
+        spec.it("are not said round and round") callback {
+            spec.assert_str_eq(transcribe.unlooped("So thank you, thank you, thank you, thank you. Bye"), "So thank you. Bye", "")
+            spec.assert_str_eq(transcribe.unlooped("no, no, no  more"), "no, no, no  more", "said")
+        }
+    }
+    spec.describe(fw, "what Whisper is given") {
+        long_ = make([]float, 160000)
+        for (i = 0; i < 160000; i++) { if (i >= 32000 && i < 48000) || i >= 128000 { long_[i] = math.sin(i * 0.1) * 0.3 } }
+        spec.it("is the speech end to end, with what is before it and after") callback {
+            k = transcribe.reel(long_, [Span { from: 2.0, to: 3.0 }, Span { from: 8.0, to: 10.0 }][..])
+            spec.assert_eq(k.x.len, 48000 + 56000, "a second and a half before, half a one after")
+            spec.assert_true(k.parts[1].from == 104000 && k.parts[1].at == 48000, "")
+            spec.assert_true(!transcribe.in_doubt(long_, [Span { from: 2.0, to: 3.0 }, Span { from: 8.0, to: 10.0 }][..], k), "")
+        }
+        spec.it("is all of it when more that is as loud would be left out") callback {
+            one = [Span { from: 2.0, to: 2.5 }][..]
+            spec.assert_true(transcribe.in_doubt(long_, one, transcribe.reel(long_, one)), "")
+            none_ = make([]float, 32000)
+            Span[] no_speech = []
+            spec.assert_true(!transcribe.in_doubt(none_, no_speech, transcribe.reel(none_, no_speech)), "silence has none to lose")
+        }
+    }
     if fs.exists(real()) == 0 { println("nothing tried of Whisper's own Tiny: there is no ${real()}")  return spec.run_summary(fw) }
     spec.describe(fw, "Whisper's own Tiny") {
+        spec.it("says words in the sound's own time, silence and all") callback {
+            t, n, _e = fs.read_binary(real())
+            tiny, _bad = whisper.whisper(string.bytes(t), n as int)
+            far = make([]float, 20 * 16000 + x.len)
+            for (i = 0; i < x.len; i++) { far[i + 20 * 16000] = x[i] }
+            w2, tongue = transcribe.words(tiny, far, [Span { from: 20.3, to: 30.6 }][..], "", saying.job())
+            spec.assert_str_eq(tongue, "en", "")
+            spec.assert_eq(w2.len, 22, "words")
+            spec.assert_true(w2[0].text == "And" && math.abs_float(w2[0].from - 20.32) < 0.2 && w2[21].text == "country." && w2[21].to < 30.7, "${w2[0].from} ${w2[21].text} ${w2[21].to}")
+        }
         spec.it("hears what was said, when and in which language, as whisper.cpp does") callback {
             t, n, _e = fs.read_binary(real())
             tiny, bad = whisper.whisper(string.bytes(t), n as int)

@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// fillers.ae: what somebody said and did not mean to: "um", a word said twice, "you know".
+
+exports ( Kind, Filler, find )
+
+import core.letters
+import core.said (Said)
+import std.string
+
+// "um" is never meant. The same word said again at once. And a phrase that is a habit, but has a
+// meaning too: it is for somebody to say.
+enum Kind { Hesitation, Repeat, Phrase }
+// Words `from` to before `to`.
+struct Filler { kind: Kind  from: int  to: int }
+
+// As they are spelt, whatever the language: only what is no word in any. "er" is German for "he".
+const HESITATIONS[] = ["um", "umm", "ummm", "uh", "uhh", "uhhh", "uhm", "uhmm", "erm", "ehm", "ähm", "äh", "öhm", "euh", "hm", "hmm", "hmmm", "mm", "mmm", "mhm", "ээ", "эм"]
+const PHRASES[] = [
+    "en you know", "en i mean", "en kind of", "en sort of", "en basically", "en literally", "en like",
+    "es o sea", "es es decir", "es bueno", "es pues", "es este",
+    "fr du coup", "fr en fait", "fr genre", "fr voilà", "fr quoi",
+    "de sozusagen", "de halt", "de quasi", "de irgendwie",
+    "pt tipo", "pt né", "pt quer dizer",
+    "it cioè", "it praticamente", "it diciamo"
+]
+// These are said twice on purpose.
+const DOUBLED[] = ["very", "really", "no", "yes", "so", "ha", "bye", "now", "many", "much", "had", "that"]
+const STOPS[] = [",", ".", "!", "?", ";", ":", "…"]
+const AT_ONCE: float = 0.8           // after as long a pause it is meant
+const APART: float = 0.25
+
+_among(s: string, all: string[]) -> bool { for a in all { if a == s { return true } } return false }
+
+// Those of what was said, in order. English when nobody knows the language.
+find(s: Said) -> Filler[] {
+    n = s.words.len
+    string[] plain = []
+    taken = make([]bool, n)
+    Filler[] out = []
+    int[] spoken = []
+    for (i = 0; i < n; i++) {
+        p = letters.plain(s.words[i].text)
+        if _among(p, HESITATIONS[..]) { taken[i] = true  out.push(Filler { kind: Kind.Hesitation, from: i, to: i + 1 }) } else { spoken.push(i) }
+        plain.push(p)
+    }
+    // What is left, as if those were not there: "the um the".
+    at = 0
+    while at < spoken.len {
+        long_ = 0
+        for (k = 3; k > 0 && long_ == 0; k--) { if _again(s, plain, spoken, at, k) { long_ = k } }
+        if long_ == 0 { at = at + 1  continue }
+        // The first goes: the second is the one that is carried on from.
+        a = spoken[at]
+        z = spoken[at + long_ - 1]
+        for (i = a; i <= z; i++) { taken[i] = true }
+        out.push(Filler { kind: Kind.Repeat, from: a, to: z + 1 })
+        at = at + long_
+    }
+    tongue = s.tongue
+    if tongue == "" { tongue = "en" }
+    at = 0
+    while at < n {
+        end = 0
+        for p in PHRASES {
+            if string.starts_with(p, "${tongue} ") == 0 { continue }
+            parts = letters.split(p)
+            z = at + parts.len - 1
+            here = z <= n
+            for (i = at; i < z && here; i++) { if taken[i] || plain[i] != parts[i - at + 1] { here = false } }
+            if here && _apart(s, at - 1) && _apart(s, z - 1) { end = z  break }
+        }
+        if end == 0 { at = at + 1  continue }
+        out.push(Filler { kind: Kind.Phrase, from: at, to: end })
+        at = end
+    }
+    for (i = 1; i < out.len; i++) { for (k = i; k > 0; k--) { if out[k - 1].from <= out[k].from { break }  Filler h = out[k]  out[k] = out[k - 1]  out[k - 1] = h } }
+    return out
+}
+
+// Whether those `long_` are said again by the next, and not on purpose: a comma between says so.
+_again(s: Said, plain: string[], spoken: int[], at: int, long_: int) -> bool {
+    if at + long_ * 2 > spoken.len { return false }
+    for (i = 0; i < long_; i++) { a = plain[spoken[at + i]]  if a == "" || a != plain[spoken[at + long_ + i]] { return false } }
+    last = s.words[spoken[at + long_ - 1]]
+    if letters.ends_with(last.text, STOPS[..]) { return false }
+    if s.words[spoken[at + long_]].from - last.to >= AT_ONCE { return false }
+    return !(long_ == 1 && _among(plain[spoken[at]], DOUBLED[..]))
+}
+// Whether there is a comma or a pause after the word `i`. "It is, like, big", but "I like it".
+_apart(s: Said, i: int) -> bool {
+    if i < 0 || i + 1 >= s.words.len { return true }
+    return letters.ends_with(s.words[i].text, [",", ".", "!", "?", ";"]) || s.words[i + 1].from - s.words[i].to > APART
+}

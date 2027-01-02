@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// letters.ae: what of a text is letters, in any script, and where there are spaces between words.
+
+exports ( Letter, letter_at, plain, has_any, tight, spaced, ends_with, begins, split )
+
+import std.string
+import std.unicode
+
+// One of a text: which, and how many bytes it is written in.
+struct Letter { code: int  size: int }
+letter_at(b: byte[], i: int, n: int) -> Letter {
+    c = b[i] as int
+    size = 1
+    code = c
+    if c >= 240 { size = 4  code = c & 7 } else if c >= 224 { size = 3  code = c & 15 } else if c >= 192 { size = 2  code = c & 31 }
+    if i + size > n { return Letter { code: 0xfffd, size: 1 } }
+    for (k = 1; k < size; k++) { code = (code << 6) | ((b[i + k] as int) & 63) }
+    return Letter { code: code, size: size }
+}
+// A letter or a digit, and no mark.
+_counts(c: int) -> bool {
+    if c < 128 { return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
+    if c < 0xc0 { return c == 0xaa || c == 0xb5 || c == 0xba }
+    if c == 0xd7 || c == 0xf7 || c == 0x60c || c == 0x61b || c == 0x61f || c == 0x6d4 || c == 0x964 || c == 0x965 { return false }
+    return !((c >= 0x2000 && c <= 0x2bff) || (c >= 0x3000 && c <= 0x3004) || (c >= 0x3008 && c <= 0x3020) || c == 0x30fb || (c >= 0xfe10 && c <= 0xfe6f) || (c >= 0xff00 && c <= 0xff0f) || (c >= 0xff1a && c <= 0xff20) || (c >= 0xff3b && c <= 0xff40) || (c >= 0xff5b && c <= 0xff65) || c >= 0x1f000 && c < 0x20000 || c == 0xfffd)
+}
+// Its letters and digits, all small: what a search goes by.
+plain(s: string) -> string {
+    b = string.bytes(s)
+    n = string.length(s)
+    out = ""
+    i = 0
+    from = 0
+    while i < n {
+        l = letter_at(b, i, n)
+        if !_counts(l.code) { out = "${out}${string.substring(s, from, i)}"  from = i + l.size }
+        i = i + l.size
+    }
+    return unicode.lower("${out}${string.substring(s, from, n)}")
+}
+has_any(s: string) -> bool {
+    b = string.bytes(s)
+    n = string.length(s)
+    i = 0
+    while i < n { l = letter_at(b, i, n)  if _counts(l.code) { return true }  i = i + l.size }
+    return false
+}
+
+// Of a script that is written without spaces: Chinese, Japanese, Thai, Lao, Khmer, Burmese.
+tight(c: int) -> bool { return (c >= 0x0e00 && c <= 0x0eff) || (c >= 0x1000 && c <= 0x109f) || (c >= 0x1780 && c <= 0x17ff) || (c >= 0x2e80 && c <= 0x9fff) || (c >= 0xf900 && c <= 0xfaff) || (c >= 0xff00 && c <= 0xffef) || (c >= 0x20000 && c <= 0x3ffff) }
+_last(s: string) -> int {
+    b = string.bytes(s)
+    n = string.length(s)
+    i = n - 1
+    while i > 0 && ((b[i] as int) & 192) == 128 { i = i - 1 }
+    if i < 0 { return 0 }
+    return letter_at(b, i, n).code
+}
+// Whether there is a space between two that follow each other.
+spaced(a: string, b: string) -> bool {
+    if a == "" || b == "" { return false }
+    return !tight(_last(a)) && !tight(letter_at(string.bytes(b), 0, string.length(b)).code)
+}
+ends_with(s: string, any: string[]) -> bool { for e in any { if string.ends_with(s, e) == 1 { return true } } return false }
+begins(s: string, with: string) -> bool { return string.starts_with(s, with) == 1 }
+// What there is between its spaces.
+split(s: string) -> string[] {
+    string[] out = []
+    b = string.bytes(s)
+    n = string.length(s)
+    from = -1
+    for (i = 0; i <= n; i++) {
+        gap = i == n
+        if !gap { c = b[i] as int  gap = c == 32 || (c >= 9 && c <= 13) }
+        if !gap { if from < 0 { from = i }  continue }
+        if from >= 0 { out.push(string.substring(s, from, i)) }
+        from = -1
+    }
+    return out
+}

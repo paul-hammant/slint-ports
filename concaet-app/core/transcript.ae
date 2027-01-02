@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// transcript.ae: a timeline as it is read: every word that is said on it in order, in lines that a
+// person can follow, and the cut that taking some of them out is. It is the timeline's and not a
+// file's: a sentence that was cut away is not in it, and editing the text is editing the film.
+
+exports ( Heard, Piece, Row, Place, NOWHERE, PAUSED, rows, of_kind, strike, spoken_at, found, before, within )
+
+import core.fillers (Filler)
+import core.letters
+import core.model
+import core.model (Project, Timeline, Clip)
+import core.pauses
+import core.pauses (Talk, Span, Stretch, Plan, Cut)
+import core.said
+import core.said (Said)
+
+// What is known of a clip's file, and `all` its fillers.
+struct Heard { ok: bool  t: Talk  s: Said  all: Filler[] }
+
+// A word, `index` of those of its clip's file, where the timeline plays it; or a pause, which is of
+// the clip PAUSED. `why` it might go, a fillers.Kind, is -1 for a word that has no cause to.
+struct Piece { clip: int  index: int  text: string  from: long  to: long  why: int }
+struct Row { at: long  pieces: Piece[] }
+const PAUSED: int = 0
+
+const PAUSE: float = 1.0             // ends a line
+const FULL: int = 18                 // words, after which a line ends where a sentence does
+const MOST: int = 60                 // and wherever it is
+const ENDS[] = [".", "!", "?", "…", "。", "？", "！"]
+
+_row(p: Piece) -> Row { Piece[] one = []  one.push(p)  return Row { at: p.from, pieces: one } }
+
+// Line by line, with those pauses. `known` is |c: Clip| -> Heard.
+rows(p: *Project, tl: Timeline, known: fn, quiet: Stretch[]) -> Row[] {
+    Row[] out = []
+    for l in tl.lanes {
+        mine = out.len               // the first of this lane's
+        for c in l.clips {
+            if !pauses.sounds(p, c) { continue }
+            Heard h = call(known, c)
+            if !h.ok { continue }
+            x = model.seconds(model.source_at(c, c.start))
+            y = model.seconds(model.source_at(c, model.clip_end(c)))
+            f = 0
+            // Backwards there is nothing to read. A word is of the clip that plays the middle of it.
+            for (i = 0; i < h.s.words.len; i++) {
+                w = h.s.words[i]
+                while f < h.all.len { if h.all[f].to > i { break }  f = f + 1 }
+                middle = (w.from + w.to) / 2.0
+                if middle < x || middle >= y { continue }
+                why = -1
+                if f < h.all.len { if h.all[f].from <= i { why = h.all[f].kind as int } }
+                one = Piece { clip: c.id, index: i, text: w.text, from: pauses.when_(c, model.ticks(w.from)), to: pauses.when_(c, model.ticks(said.until(h.s, i))), why: why }
+                n = out.len
+                if n > mine {
+                    m = out[n - 1].pieces.len
+                    last = out[n - 1].pieces[m - 1]
+                    if model.seconds(one.from - last.to) < PAUSE && m < MOST && !(m >= FULL && letters.ends_with(last.text, ENDS[..])) { out[n - 1].pieces.push(one)  continue }
+                }
+                out.push(_row(one))
+            }
+        }
+    }
+    for (i = 1; i < out.len; i++) { for (k = i; k > 0; k--) { if out[k - 1].at <= out[k].at { break }  Row r = out[k]  out[k] = out[k - 1]  out[k - 1] = r } }
+    if out.len == 0 { return out }
+    for q in quiet {
+        // After what was said last before it; one before anything is said begins the first line.
+        r = 0
+        while r + 1 < out.len { if out[r + 1].at > q.from { break }  r = r + 1 }
+        k = out[r].pieces.len
+        out[r].pieces.push(Piece { clip: PAUSED, index: 0, text: "", from: q.from, to: q.to, why: -1 })
+        while k > 0 { if out[r].pieces[k - 1].from <= q.from { break }  Piece one_ = out[r].pieces[k]  out[r].pieces[k] = out[r].pieces[k - 1]  out[r].pieces[k - 1] = one_  k = k - 1 }
+        if q.from < out[r].at { out[r].at = q.from }
+    }
+    return out
+}
+
+// Those that might go for one of those causes: |why: int| -> bool.
+of_kind(all: Row[], wanted: fn) -> Piece[] {
+    Piece[] out = []
+    for r in all { for p in r.pieces { if p.why >= 0 { if call(wanted, p.why) as bool { out.push(p) } } } }
+    return out
+}
+
+// The cut that takes those out, pauses among them.
+strike(p: *Project, tl: Timeline, known: fn, gone: Piece[]) -> Plan {
+    Cut[] cuts = []
+    Stretch[] quiet = []
+    for q in gone { if q.clip == PAUSED { quiet.push(Stretch { from: q.from, to: q.to }) } }
+    for l in tl.lanes { for c in l.clips {
+        int[] which = []
+        for q in gone {
+            if q.clip != c.id { continue }
+            k = which.len
+            which.push(q.index)
+            while k > 0 { if which[k - 1] <= q.index { break }  which[k] = which[k - 1]  k = k - 1 }
+            which[k] = q.index
+        }
+        if which.len == 0 { continue }
+        Heard h = call(known, c)
+        if h.ok { cuts.push(Cut { c: c, gone: said.without(h.s, which, h.t) }) }
+    } }
+    pl = pauses.cut_plan(p, tl, cuts)
+    if quiet.len == 0 { return pl }
+    for c in pauses.sounding(p, tl) {
+        any = false
+        for id in pl.clips { if id == c.id { any = true } }
+        for q in quiet { if !any && q.from < model.clip_end(c) && q.to > c.start { pl.clips.push(c.id)  any = true } }
+    }
+    for q in quiet { pl.gone.push(q) }
+    pl.gone = pauses.joined(pl.gone)
+    return pl
+}
+
+// ── Places in it ───────────────────────────────────────────────────────────
+
+// A piece of a row; NOWHERE is -1 for both.
+struct Place { row: int  piece: int }
+NOWHERE() -> Place { return Place { row: -1, piece: -1 } }
+before(a: Place, b: Place) -> bool { return a.row < b.row || (a.row == b.row && a.piece < b.piece) }
+// Whether it is from the one to the other, whichever is the first.
+within(at: Place, a: Place, b: Place) -> bool {
+    if a.row < 0 || b.row < 0 { return false }
+    if before(b, a) { return !before(at, b) && !before(a, at) }
+    return !before(at, a) && !before(b, at)
+}
+
+const LINGERS: float = 0.4
+
+// The word that is being said then: the last that was begun, until well after it ended.
+spoken_at(all: Row[], t: long) -> Place {
+    r = -1
+    for (i = 0; i < all.len; i++) { if all[i].at <= t { r = i } }
+    if r < 0 { return NOWHERE() }
+    k = -1
+    for (i = 0; i < all[r].pieces.len; i++) { if all[r].pieces[i].from <= t && all[r].pieces[i].clip != PAUSED { k = i } }
+    if k < 0 { return NOWHERE() }
+    if model.seconds(t - all[r].pieces[k].to) >= LINGERS { return NOWHERE() }
+    return Place { row: r, piece: k }
+}
+
+// Where that is said: its words one after another, over lines too, the last as far as it is typed.
+// Two to each time: its first and its last.
+found(all: Row[], query: string) -> Place[] {
+    Place[] out = []
+    string[] wanted = []
+    for w in letters.split(query) { p = letters.plain(w)  if p != "" { wanted.push(p) } }
+    if wanted.len == 0 { return out }
+    Place[] at = []
+    string[] plain = []
+    for (r = 0; r < all.len; r++) { for (k = 0; k < all[r].pieces.len; k++) { if all[r].pieces[k].clip != PAUSED { at.push(Place { row: r, piece: k })  plain.push(letters.plain(all[r].pieces[k].text)) } } }
+    n = wanted.len
+    i = 0
+    while i + n <= plain.len {
+        same = letters.begins(plain[i + n - 1], wanted[n - 1])
+        for (k = 0; k < n - 1 && same; k++) { same = plain[i + k] == wanted[k] }
+        if !same { i = i + 1  continue }
+        out.push(at[i])
+        out.push(at[i + n - 1])
+        i = i + n
+    }
+    return out
+}
