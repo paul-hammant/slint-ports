@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+//
+// more_faces.ae: a face of this computer's for a letter that the app's own have not, as Hanken
+// Grotesk has no Russian, Greek or Japanese. Each is looked for once. Its letters are set one after
+// another as they come: what joins or runs from the right is not set as it should be.
+
+exports ( face_with )
+
+import std.list
+import std.math
+import std.os
+import std.string
+import vg.faces
+import vg.font
+
+struct Kept { bold: bool  f: ptr }
+var kept: Kept[] = []
+struct Asked { code: int  bold: bool  f: ptr }
+var asked: Asked[] = []
+
+const TRIES: int = 12
+const HEX: string = "0123456789abcdef"
+_hex(v: int) -> string { out = ""  for (i = 5; i >= 0; i--) { d = (v >> (i * 4)) & 15  out = "${out}${string.substring(HEX, d, d + 1)}" }  return out }
+
+// Null when there is none.
+face_with(code: int, bold: bool) -> ptr {
+    for a in asked { if a.code == code && a.bold == bold { return a.f } }
+    f = null as ptr
+    for k in kept { if k.bold == bold && font.font_glyph_index(k.f, code) != 0 { f = k.f  break } }
+    if f == null {
+        f = _found(code, bold)
+        if f != null { kept.push(Kept { bold: bold, f: f }) }
+    }
+    asked.push(Asked { code: code, bold: bold, f: f })
+    return f
+}
+// By fontconfig, where there is that; and where there is not, the usual face of the computer.
+_found(code: int, bold: bool) -> ptr {
+    want = ":charset=${_hex(code)}"
+    heavy = 0
+    if bold { want = "${want}:bold"  heavy = 1 }
+    argv = list.new()
+    for a in ["-s", "-f", "%{index}:%{file}\n", want] { _a = list.add(argv, a) }
+    out, _status, _err = os.run_capture("fc-match", argv, null)
+    list.free(argv)
+    rest = out
+    // The nearest first. Not every sort of file can be read.
+    for (k = 0; k < TRIES && rest != ""; k++) {
+        end = string.index_of(rest, "\n")
+        if end < 0 { end = string.length(rest) }
+        line = string.substring(rest, 0, end)
+        rest = string.substring(rest, math.min_int(end + 1, string.length(rest)), string.length(rest))
+        cut = string.index_of(line, ":")
+        if cut <= 0 { continue }
+        i, _bad = string.to_int(string.substring(line, 0, cut))
+        // What is over its lower half says how it is varied.
+        f = font.font_load_face(string.substring(line, cut + 1, string.length(line)), i & 65535)
+        if f != null { if font.font_ok(f) == 1 && font.font_glyph_index(f, code) != 0 { return f } }
+    }
+    f = faces.system_face(heavy, 0, 0)
+    if f != null { if font.font_glyph_index(f, code) != 0 { return f } }
+    return null
+}

@@ -14,8 +14,10 @@ import core.project_file
 import core.said (Word)
 import core.srt
 import engine.compose
+import engine.more_faces
 import engine.picture
 import engine.worded
+import std.bytes
 import std.math
 import std.spec
 import std.string
@@ -69,6 +71,17 @@ main() {
             spec.assert_true(s[0].from == model.SECOND * 3 / 2 && s[0].to == model.SECOND * 2, "")
             spec.assert_str_eq(s[0].text, "Hello there\na < b <3", "")
             spec.assert_true(s[1].from == model.SECOND * 3600 + model.SECOND / 2 && s[1].text == "Bye", "")
+        }
+        spec.it("may be in Windows' letters, or UTF-16") callback {
+            byte[] old = make([]byte, 5)
+            o = [0x63, 0x61, 0x66, 0xe9, 0x85]
+            for (i = 0; i < 5; i++) { old[i] = o[i] as byte }
+            spec.assert_str_eq(srt.decoded(bytes.string_from_ptr(old as ptr, 5)), "café…", "")
+            byte[] wide = make([]byte, 8)
+            u = [0xff, 0xfe, 0xe9, 0x00, 0x3d, 0xd8, 0x00, 0xde]
+            for (i = 0; i < 8; i++) { wide[i] = u[i] as byte }
+            spec.assert_str_eq(srt.decoded(bytes.string_from_ptr(wide as ptr, 8)), "é😀", "")
+            spec.assert_str_eq(srt.decoded("é你"), "é你", "as it is")
         }
         spec.it("is written so that it is read again the same") callback {
             t = srt.write(srt.read("1\n00:01:02,345 --> 00:01:04,007\nOne\ntwo\n\n2\n00:02:00,000 --> 00:02:01,000\nThree\n"))
@@ -246,6 +259,13 @@ main() {
                 for (y = 0; y < 180; y++) { for (x = 0; x < 320; x++) { i = (y * f.w + x) * 4  if (f.px[i] as int) > 200 && (f.px[i + 1] as int) > 150 && (f.px[i + 2] as int) < 90 { if x < 160 { left = left + 1 } else { right = right + 1 } } } }
                 return left > 300 && right < 60 || (right > 300 && left < 60 && at > model.SECOND)
             }
+            // In letters that the app's own face has not, when this computer has a face with them.
+            if more_faces.face_with(0x0416, true) != null {
+                wide = |text: string| { t = model.new_title()  t.text = text  return compose.text_width(fonts, t, text, 1000.0) }
+                float i_ = call(wide, "І")
+                float w_ = call(wide, "Ж")
+                spec.assert_true(w_ > i_ * 1.5, "Russian letters, and not a box for each: ${i_} ${w_}")
+            } else { println("nothing tried in Russian: no face here has it") }
             bool a = call(yellow, model.SECOND / 2)
             bool b = call(yellow, model.SECOND * 3 / 2)
             spec.assert_true(a && b, "first the one, then the other")

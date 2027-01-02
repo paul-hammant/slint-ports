@@ -27,6 +27,9 @@ and so Concat with an *ae* in it.
 ![What is said in a speech, as text](screenshots/transcript.png)
 *Kennedy's words as Whisper hears them, one chosen to be cut. The recording is in the public domain.*
 
+![Captions over a film, the word that is being said in yellow](screenshots/captions.png)
+*Captions in the style Highlight, made of the same speech.*
+
 ![The window in Japanese, its Edit menu open](screenshots/languages.png)
 *In Japanese, one of 27 languages.*
 

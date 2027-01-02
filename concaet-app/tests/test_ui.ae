@@ -51,6 +51,7 @@ import engine.speech
 import ui.transcribing
 import ui.beating
 import ui.dress (dress)
+import ui.captioning
 import ui.pausing
 import ui.steadying
 import ui.media_pane (media_pane)
@@ -81,6 +82,7 @@ struct World { asked: string  file: string  save_to: string  text: string  refus
     talk: string
     said: string
     job: *job.Job
+    written: string
 }
 
 world() -> *World {
@@ -90,6 +92,7 @@ world() -> *World {
     w.card = ""
     w.kept_setting = ""
     w.model = ""
+    w.written = ""
     w.talk = ""
     w.said = ""
     w.file = ""
@@ -136,6 +139,7 @@ mock(w: @keep *World) -> Host {
             return w.text
         },
         save: |_p: ptr, file: string| { w.asked = "${w.asked}save:${file} "  return w.refuse },
+        write: |file: string, text: string| { w.asked = "${w.asked}write:${file} "  w.written = text  return w.bad },
         recent: || { return w.recent },
         remember: |file: string| { w.asked = "${w.asked}remember:${file} " },
         luts: || { string[] files = []  files.push("/kept/Old Film.cube")  return files },
@@ -2025,6 +2029,125 @@ main() {
             press(s, "Model")
             press(m, "Menu Base (Multilingual)")
             spec.assert_contains(texts(s), "We um should", "and is there again")
+        }
+    }
+    spec.describe(fw, "captions") {
+        // Nine words, a sentence of six and one of three, from the first second on.
+        known = |w: *World| {
+            s = said.nothing()
+            s.tongue = "en"
+            s.heard.push(Span { from: 0.0, to: 10.0 })
+            text = ["We", "should", "all", "go", "home", "now.", "Not", "too", "late."]
+            levels = make([]int, 1000)
+            Span[] spans = []
+            for (i = 0; i < text.len; i++) { s.words.push(Word { from: 1.0 + i * 0.5, to: 1.4 + i * 0.5, sure: 1.0, text: text[i] })  spans.push(Span { from: 1.0 + i * 0.5, to: 1.4 + i * 0.5 }) }
+            w.model = "*"
+            w.talk = speech.to_text(Talk { seconds: 10.0, levels: levels, speech: spans })
+            w.said = said.to_text(s)
+        }
+        say = |ed: *Editor| { out = ""  for c in captioning.all(ed) { out = "${out}[${c.title.text} ${math.round(model.seconds(c.start) * 10.0) / 10.0}]" }  return out }
+        spec.it("are made of what is said, in the style that is chosen, in one step") callback {
+            w = world()
+            call(known, w)
+            ed = with_clip(w)
+            press(timeline_of(ed), "Captions")
+            s = bin_of(ed)
+            spec.assert_contains(texts(s), "No captions yet", "")
+            press(s, "Style Box")
+            steps = ed.doc.past.len
+            press(s, "Generate captions")
+            spec.assert_eq(ed.doc.past.len, steps + 1, "one step")
+            string a = call(say, ed)
+            spec.assert_str_eq(a, "[We should all 1][go home now. 2.5][Not too late. 4]", "four words at the most, and evenly")
+            spec.assert_true(captioning.all(ed)[0].title.looks.spoken.plate == 0x8b5cf6 && captioning.all(ed)[0].heard.clip > 0, "")
+            press(s, "Style Classic")
+            spec.assert_true(captioning.all(ed)[1].title.looks.spoken.plate < 0 && ed.doc.past.len == steps + 2, "those that there are too")
+            press(s, "Top")
+            near(captioning.all(ed)[2].y, -0.35, 0.001, "")
+            editor.undo(ed)
+            editor.undo(ed)
+            editor.undo(ed)
+            spec.assert_eq(captioning.all(ed).len, 0, "and back")
+        }
+        spec.it("wait until what is said is known, or are given up") callback {
+            w = world()
+            call(known, w)
+            string had = w.said
+            w.said = ""
+            ed = with_clip(w)
+            press(timeline_of(ed), "Captions")
+            s = bin_of(ed)
+            press(s, "Generate captions")
+            transcribing.step(ed)
+            captioning.step(ed)
+            spec.assert_true(captioning.is_waiting(ed) && captioning.all(ed).len == 0, "")
+            spec.assert_contains(texts(s), "Transcribing 0%", "")
+            heard, _ok = said.of_text(had)
+            call(w.tell, heard, "")
+            transcribing.step(ed)
+            captioning.step(ed)
+            spec.assert_true(!captioning.is_waiting(ed) && captioning.all(ed).len > 0, "")
+            w2 = world()
+            call(known, w2)
+            w2.said = ""
+            e2 = with_clip(w2)
+            captioning.generate(e2)
+            transcribing.step(e2)
+            transcribing.stop(e2)
+            call(w2.tell, said.nothing(), "")
+            captioning.step(e2)
+            spec.assert_true(!captioning.is_waiting(e2) && captioning.all(e2).len == 0, "stopped")
+        }
+        spec.it("are put right in their list") callback {
+            w = world()
+            call(known, w)
+            ed = with_clip(w)
+            press(timeline_of(ed), "Captions")
+            s = live(ed, headless(440, 900) callback |root: ptr| { media_pane(root, ed) })
+            press(s, "Style Box")
+            press(s, "Generate captions")
+            press(s, "Caption go home now.")
+            near(model.seconds(editor.playhead(ed)), 2.5, 0.05, "the playhead is there")
+            spec.assert_false(has_touch(s, "Split at cursor"), "not before its first word")
+            editor.seek(ed, model.ticks(3.2))
+            editor.changed(ed)
+            press(s, "Split at cursor")
+            string a = call(say, ed)
+            spec.assert_str_eq(a, "[We should all 1][go 2.5][home now. 3][Not too late. 4]", "")
+            press(s, "Caption go")
+            press(s, "Merge with next")
+            press(s, "Caption go home now.")
+            press(s, "Caption text")
+            editor.answer(ed, "go home then.")
+            press(s, "Caption go home then.")
+            press(s, "0.1 s later")
+            a = call(say, ed)
+            spec.assert_str_eq(a, "[We should all 1][go home then. 2.5][Not too late. 4]", "no further than the next lets it")
+            press(s, "Delete caption")
+            press(s, "Find in captions")
+            editor.answer(ed, "SHOULD")
+            press(s, "Replace in captions")
+            editor.answer(ed, "must")
+            a = call(say, ed)
+            spec.assert_str_eq(a, "[We must all 1][Not too late. 4]", "")
+        }
+        spec.it("come out of a subtitle file, and go into one") callback {
+            w = world()
+            ed = with_clip(w)
+            press(timeline_of(ed), "Captions")
+            s = bin_of(ed)
+            w.file = "words.srt"
+            w.text = "1\n00:00:01,000 --> 00:00:02,500\nHello\nthere\n\n2\n00:00:03,000 --> 00:00:04,000\n<i>Bye</i>\n"
+            press(s, "Import SRT")
+            string a = call(say, ed)
+            spec.assert_str_eq(a, "[Hello\nthere 1][Bye 3]", "")
+            w.save_to = "out"
+            press(s, "Export SRT")
+            spec.assert_contains(w.asked, "write:out.srt", "")
+            spec.assert_str_eq(w.written, "1\n00:00:01,000 --> 00:00:02,500\nHello\nthere\n\n2\n00:00:03,000 --> 00:00:04,000\nBye\n\n", "")
+            w.text = "nothing of the sort"
+            press(s, "Import SRT")
+            spec.assert_str_eq(ed.notice, "The file has no subtitles", "")
         }
     }
     spec.describe(fw, "a film with several sounds") {

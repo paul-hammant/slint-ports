@@ -104,13 +104,20 @@ Back to [the README](README.md).
   in the text are cut out of the film, as are "um", a word said twice, and phrases like "you know";
   what is heard is found again by its words, and is kept for the next time. Base takes some 5
   seconds to a minute of talk on four cores.
+- Captions of what is said, each word lit, boxed or popping in as it is said, in the original's seven
+  styles, three sizes and three places; or out of a SubRip file, and into one. They stay with the
+  words they were heard as: cut, move, split or speed up the film and they go with it. Each can be
+  written anew, split, merged, moved and given a word that matters. They are titles on a lane of
+  their own, in the project as the original has them. A title in letters that the app's typeface has
+  not, Russian, Greek, Japanese or Korean, is in one of this computer's. Arabic, Hebrew, Hindi and
+  other scripts that run from the right or join their letters are not set as they should be yet.
 - Undo and redo, and the original's `.concat` project format. Opening a project
   that uses something this port lacks says so, because saving would lose it.
 - Export to MP4 in H.264, HEVC or AV1.
 
 ## Not ported
 
-Cutting people out by a model; effects from the original's Hub; captions, shorts out of a talk, the original's faster
+Cutting people out by a model; effects from the original's Hub; shorts out of a talk, the original's faster
 model for some languages (Parakeet), speech, voices and every other AI feature; stickers and templates;
 HDR; movable panels and accounts.
 

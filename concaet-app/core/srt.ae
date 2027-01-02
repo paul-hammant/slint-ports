@@ -6,15 +6,61 @@
 // full stop for the comma, and the end of a line as Windows has it. The marks for italics and the
 // like are not words, and are left out.
 
-exports ( Sub, read, write )
+exports ( Sub, decoded, read, write )
 
 import core.letters
 import core.model
+import std.bytes
+import std.strbuilder
 import std.string
 
 struct Sub { from: long  to: long  text: string }
 
 const MILLI: long = 705600           // ticks
+
+// A file's bytes as UTF-8: many an old one is in Windows' letters for Western Europe, and some are
+// in UTF-16, which says so itself.
+decoded(s: string) -> string {
+    b = string.bytes(s)
+    n = string.length(s)
+    if n >= 2 {
+        low = b[0] as int == 0xff && b[1] as int == 0xfe
+        if low || (b[0] as int == 0xfe && b[1] as int == 0xff) {
+            sb = strbuilder.new(n)
+            i = 2
+            while i + 1 < n {
+                c = _unit(b, i, low)
+                i = i + 2
+                if c >= 0xd800 && c < 0xdc00 && i + 1 < n { c = 0x10000 + ((c - 0xd800) << 10) + (_unit(b, i, low) - 0xdc00)  i = i + 2 }
+                strbuilder.append(sb, _letter(c))
+            }
+            return strbuilder.finish(sb)
+        }
+    }
+    i = 0
+    good = true
+    while i < n && good {
+        c = b[i] as int
+        size = 1
+        if c >= 0xf0 { size = 4 } else if c >= 0xe0 { size = 3 } else if c >= 0xc0 { size = 2 } else if c >= 0x80 { good = false }
+        if i + size > n { good = false }
+        for (k = 1; k < size && good; k++) { if ((b[i + k] as int) & 192) != 128 { good = false } }
+        i = i + size
+    }
+    if good { return s }
+    sb = strbuilder.new(n * 2)
+    for (i = 0; i < n; i++) { c = b[i] as int  if c >= 0x80 && c < 0xa0 { c = HIGH[c - 0x80] }  strbuilder.append(sb, _letter(c)) }
+    return strbuilder.finish(sb)
+}
+const HIGH[] = [0x20ac, 0x81, 0x201a, 0x192, 0x201e, 0x2026, 0x2020, 0x2021, 0x2c6, 0x2030, 0x160, 0x2039, 0x152, 0x8d, 0x17d, 0x8f, 0x90, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x2dc, 0x2122, 0x161, 0x203a, 0x153, 0x9d, 0x17e, 0x178]
+_unit(b: byte[], i: int, low: bool) -> int { if low { return (b[i] as int) | ((b[i + 1] as int) << 8) } return ((b[i] as int) << 8) | (b[i + 1] as int) }
+_letter(c: int) -> string {
+    byte[] o = make([]byte, 4)
+    n = 1
+    if c < 0x80 { o[0] = c as byte } else if c < 0x800 { n = 2  o[0] = (0xc0 | (c >> 6)) as byte } else if c < 0x10000 { n = 3  o[0] = (0xe0 | (c >> 12)) as byte } else { n = 4  o[0] = (0xf0 | (c >> 18)) as byte }
+    for (k = 1; k < n; k++) { o[k] = (0x80 | ((c >> ((n - 1 - k) * 6)) & 63)) as byte }
+    return bytes.string_from_ptr(o as ptr, n)
+}
 
 _lines(s: string) -> string[] {
     string[] out = []

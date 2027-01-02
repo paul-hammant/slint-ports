@@ -1,0 +1,179 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// captioning.ae: making captions of what is said on the timeline that shows, or of a subtitle file,
+// and what can be done to those that there are.
+
+exports ( is_shown, show, SPLITS, choose_style, choose_size, choose_place, choose_split, choose_clip, sources, generate, is_waiting, step, all, go_to, edit_text, split, merge, sooner, turn_key, remove, look_for, replace, read_file, write_file )
+
+import core.captions
+import core.captions (Caption, Sheet)
+import core.cues
+import core.cues (Cue, Layout)
+import core.edits
+import core.model
+import core.model (Project, Clip, Content, Title, Timed)
+import core.pauses
+import core.said (Word)
+import core.script
+import core.script (Work)
+import core.srt
+import core.srt (Sub)
+import core.transcript (Heard)
+import std.math
+import std.string
+import ui.editor
+import ui.editor (Editor, Page)
+import ui.pausing
+import ui.transcribing
+
+is_shown(ed: *Editor) -> bool { return ed.page == Page.Captions && !ed.voice.open && !ed.keys_open }
+show(ed: *Editor) {
+    if is_shown(ed) { ed.page = Page.Media } else { ed.page = Page.Captions  ed.keys_open = false }
+    ed.bin_y = 0.0
+    editor.changed(ed)
+}
+
+// ── How they are to look ───────────────────────────────────────────────────
+
+const SPLITS[] = ["As the style", "One word", "Short line", "Two lines"]
+
+_look(s: *Sheet) -> Title { k = captions.style(s.style)  t = k.look  t.size = captions.SIZES[s.size] * k.size  return t }
+// Those that there are already are to look so too.
+_restyle(ed: *Editor) {
+    s = ed.sheet
+    if all(ed).len == 0 { editor.changed(ed)  return }
+    look = _look(s)
+    editor.run(ed, "Caption style", |p: *Project| { return captions.restyle(p, look, captions.PLACES[s.place]) })
+}
+choose_style(ed: *Editor, i: int) { ed.sheet.style = i  _restyle(ed) }
+choose_size(ed: *Editor, i: int) { ed.sheet.size = i  _restyle(ed) }
+choose_place(ed: *Editor, i: int) { ed.sheet.place = i  _restyle(ed) }
+choose_split(ed: *Editor, i: int) { ed.sheet.split = i  editor.changed(ed) }
+
+// ── Of what is said ────────────────────────────────────────────────────────
+
+sources(ed: *Editor) -> Clip[] { return pausing.clips(ed) }
+choose_clip(ed: *Editor, id: int) { ed.sheet.clip = id  editor.changed(ed) }
+is_waiting(ed: *Editor) -> bool { return ed.sheet.wanted }
+
+// Listened to first, where it was not.
+generate(ed: *Editor) {
+    s = ed.sheet
+    if sources(ed).len == 0 { editor.say(ed, "No clip on the timeline has sound")  return }
+    transcribing.recall(ed)
+    if !transcribing.is_to_do(ed) { _make(ed)  return }
+    s.wanted = true
+    transcribing.transcribe(ed)
+    editor.changed(ed)
+}
+// Once all of it is known; or not at all, when that was stopped or could not be.
+step(ed: *Editor) {
+    s = ed.sheet
+    if !s.wanted || ed.script.work != Work.Idle || ed.script.wanted { return }
+    s.wanted = false
+    if transcribing.is_to_do(ed) { if ed.script.trouble != "" { editor.say(ed, ed.script.trouble) }  editor.changed(ed)  return }
+    _make(ed)
+}
+
+_layout(s: *Sheet) -> Layout {
+    if s.split == 1 { return cues.ONE_WORD() }
+    if s.split == 2 { return cues.SHORT() }
+    if s.split == 3 { return cues.TWO_LINES() }
+    return captions.style(s.style).layout
+}
+_make(ed: *Editor) {
+    s = ed.sheet
+    Caption[] out = []
+    for c in sources(ed) {
+        if s.clip > 0 && c.id != s.clip { continue }
+        Heard h = script.heard_of(ed.script, ed.pausing, pausing.key_of(ed, c))
+        if !h.ok { continue }
+        a = model.seconds(model.source_at(c, c.start))
+        b = model.seconds(model.source_at(c, model.clip_end(c)))
+        // Only what it plays; and backwards there is nothing to read.
+        Word[] words = []
+        for w in h.s.words { middle = (w.from + w.to) / 2.0  if middle >= a && middle < b { words.push(w) } }
+        for q in cues.cues(words, _layout(s)) {
+            long from = pauses.when_(c, model.ticks(q.from))
+            long to = pauses.when_(c, model.ticks(q.to))
+            Timed[] timed = []
+            for w in q.words {
+                k = w
+                k.start = model.seconds(pauses.when_(c, model.ticks(q.from + w.start)) - from)
+                k.end = math.max_float(k.start, model.seconds(pauses.when_(c, model.ticks(q.from + w.end)) - from))
+                timed.push(k)
+            }
+            out.push(Caption { from: from, to: to, text: q.text, words: timed, clip: c.id })
+        }
+    }
+    if out.len == 0 { editor.say(ed, "Nobody speaks on this timeline")  return }
+    _place(ed, out)
+}
+_place(ed: *Editor, some: Caption[]) {
+    s = ed.sheet
+    look = _look(s)
+    if editor.run(ed, "Add captions", |p: *Project| { return captions.place(p, some, look, captions.PLACES[s.place]) }) { editor.say(ed, "Added ${some.len} captions") }
+}
+
+// ── Those that there are ───────────────────────────────────────────────────
+
+all(ed: *Editor) -> Clip[] { return captions.all_of(editor.project(ed)) }
+go_to(ed: *Editor, c: Clip) { editor.select_only(ed, c.id)  editor.seek(ed, c.start)  editor.changed(ed) }
+edit_text(ed: *Editor, c: Clip) { editor.ask_lines(ed, "Caption", c.title.text) callback |text: string| { editor.run(ed, "Text", |p: *Project| { return captions.set_text(p, c.id, text) }) } }
+// Before the word that is being said where the playhead is.
+split(ed: *Editor, c: Clip) { k = captions.word_at(c, editor.playhead(ed))  editor.run(ed, "Split caption", |p: *Project| { return captions.split(p, c.id, k) }) }
+merge(ed: *Editor, c: Clip) { editor.run(ed, "Merge captions", |p: *Project| { return captions.merge(p, c.id) }) }
+sooner(ed: *Editor, c: Clip, tenths: int) { editor.run(ed, "Move caption", |p: *Project| { return captions.shift(p, c.id, -tenths * (model.SECOND / 10)) }) }
+turn_key(ed: *Editor, c: Clip) { k = captions.word_at(c, editor.playhead(ed))  editor.run(ed, "Keyword", |p: *Project| { return captions.turn_key(p, c.id, k) }) }
+remove(ed: *Editor, c: Clip) { editor.run(ed, "Delete caption", |p: *Project| { return edits.remove_clips(p, [c.id][..]) }) }
+
+look_for(ed: *Editor) { editor.ask(ed, "Find", ed.sheet.find) callback |what: string| { ed.sheet.find = string.copy(what)  editor.changed(ed) } }
+replace(ed: *Editor) {
+    s = ed.sheet
+    editor.ask(ed, "Replace with", s.with) callback |with: string| {
+        s.with = string.copy(with)
+        n = 0
+        editor.run(ed, "Replace in captions", |p: *Project| { n = captions.replace_all(p, s.find, s.with, s.cased, s.whole)  if n == 0 { return "Nothing matched" }  return "" })
+        if n > 0 { editor.say(ed, "Replaced ${n}") }
+    }
+}
+
+// ── Subtitle files ─────────────────────────────────────────────────────────
+
+read_file(ed: *Editor) {
+    f = ed.host.choose_file
+    string path = call(f, "Choose subtitle files")
+    if path == "" { return }
+    g = ed.host.load
+    string text = call(g, path)
+    Caption[] out = []
+    for s in srt.read(srt.decoded(text)) { if string.trim(s.text) != "" && s.to > s.from { Timed[] none_ = []  out.push(Caption { from: s.from, to: s.to, text: s.text, words: none_, clip: 0 }) } }
+    if out.len == 0 { editor.say(ed, "The file has no subtitles")  return }
+    _place(ed, out)
+}
+// The captions; or when there are none the titles of the lane that has the most.
+write_file(ed: *Editor) {
+    Clip[] from = []
+    for c in all(ed) { from.push(c) }
+    if from.len == 0 {
+        for l in editor.timeline(ed).lanes {
+            Clip[] some = []
+            for c in l.clips { if c.content == Content.Title { some.push(c) } }
+            if some.len > 0 && some.len >= from.len { from = some }
+        }
+    }
+    if from.len == 0 { editor.say(ed, "No captions on the timeline to export")  return }
+    name = "captions.srt"
+    f = ed.host.choose_save
+    string path = call(f, "Save the captions as", name)
+    if path == "" { return }
+    if string.ends_with(string.to_lower(path), ".srt") == 0 { path = "${path}.srt" }
+    Sub[] out = []
+    for c in from { out.push(Sub { from: c.start, to: model.clip_end(c), text: c.title.text }) }
+    g = ed.host.write
+    string why = call(g, path, srt.write(out))
+    if why != "" { editor.say(ed, "Could not write the subtitles: ${why}")  return }
+    editor.say(ed, "Wrote ${out.len} captions to ${path}")
+}

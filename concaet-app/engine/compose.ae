@@ -9,11 +9,13 @@ exports ( Fonts, open_fonts, frame, title_box, clip_box, text_width )
 
 import core.animate
 import core.effects
+import core.letters
 import core.model
 import core.model (Effect, Blend, Project, Timeline, Lane, Clip, Content, MediaKind, ShapeKind, Align, Title, Shape)
 import engine.gpu
 import engine.looks (Library)
 import engine.mask
+import engine.more_faces
 import engine.picture
 import engine.picture (Picture, Path)
 import engine.plate
@@ -54,6 +56,22 @@ _outlines(face: ptr, s: string, x: float, y: float, size: float) -> ptr {
 }
 
 _face(f: Fonts, t: Title) -> ptr {
+    own = _own_face(f, t)
+    if own == null { return null }
+    // One that has the first of its letters that this has not, if there is one, for all of it.
+    b = string.bytes(t.text)
+    n = string.length(t.text)
+    i = 0
+    while i < n {
+        l = letters.letter_at(b, i, n)
+        i = i + l.size
+        if l.code <= 32 || font.font_glyph_index(own, l.code) != 0 { continue }
+        other = more_faces.face_with(l.code, t.bold)
+        if other != null { return other }
+    }
+    return own
+}
+_own_face(f: Fonts, t: Title) -> ptr {
     if t.italic { return f.italic }
     if t.bold { return f.bold }
     return f.regular

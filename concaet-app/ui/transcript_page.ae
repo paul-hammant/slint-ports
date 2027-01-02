@@ -5,7 +5,7 @@
 // transcript_page.ae: the Media pane's page of what is said on the timeline, as text that the film is
 // cut by. What goes a kind at a time, the pauses and the fillers, is above it.
 
-exports ( transcript_page, transcript_foot, FOOT )
+exports ( progress, transcript_page, transcript_foot, FOOT )
 
 import core.fillers (Kind)
 import core.pauses
@@ -93,18 +93,23 @@ _ears(_ctx: ptr, ed: @keep *Editor, y_: float, w: float) -> float {
         choice(_ctx, w - 190.0, at, 190.0, 26.0, m.label, "Model") callback |x: float, down: float| { _models(ed, x, down) }
         if transcribing.is_to_do(ed) { y = _said(_ctx, y, w, m.blurb) }
     } else {
-        what = "Transcribing"
-        if s.work == Work.Fetching { what = "Downloading" } else if s.work == Work.Idle { what = "Finding the pauses…" }
-        text_at(_ctx, 0.0, y + 8.0, what, tokens.FS, paint.REGULAR, tokens.FG)
-        done = transcribing.share(ed)
-        element(_ctx, 0.0, y, w - 28.0, 16.0) { text_in("${math.floor(done * 100.0 + 0.5) as int}%", tokens.FS, paint.REGULAR, paint.RIGHT, tokens.MUTED) }
-        wash(_ctx, 0.0, y + 20.0, w - 28.0, 4.0, 2.0, tokens.WELL, 1.0)
-        wash(_ctx, 0.0, y + 20.0, math.max_float(4.0, (w - 28.0) * done), 4.0, 2.0, tokens.ACCENT, 1.0)
-        icon_button(_ctx, w - 22.0, y + 2.0, 22.0, 22.0, icons.CLOSE, 11.0, false, true, "Stop transcribing") callback { transcribing.stop(ed) }
-        y = y + 28.0
+        y = progress(_ctx, ed, y, w)
     }
     if s.trouble != "" { y = _said(_ctx, y + 4.0, w, scene.as_is(s.trouble)) }
     return y + 12.0
+}
+// How far getting the network is, or listening by it.
+progress(_ctx: ptr, ed: @keep *Editor, y: float, w: float) -> float {
+    s = ed.script
+    what = "Transcribing"
+    if s.work == Work.Fetching { what = "Downloading" } else if s.work == Work.Idle { what = "Finding the pauses…" }
+    text_at(_ctx, 0.0, y + 8.0, what, tokens.FS, paint.REGULAR, tokens.FG)
+    done = transcribing.share(ed)
+    element(_ctx, 0.0, y, w - 28.0, 16.0) { text_in("${math.floor(done * 100.0 + 0.5) as int}%", tokens.FS, paint.REGULAR, paint.RIGHT, tokens.MUTED) }
+    wash(_ctx, 0.0, y + 20.0, w - 28.0, 4.0, 2.0, tokens.WELL, 1.0)
+    wash(_ctx, 0.0, y + 20.0, math.max_float(4.0, (w - 28.0) * done), 4.0, 2.0, tokens.ACCENT, 1.0)
+    icon_button(_ctx, w - 22.0, y + 2.0, 22.0, 22.0, icons.CLOSE, 11.0, false, true, "Stop transcribing") callback { transcribing.stop(ed) }
+    return y + 28.0
 }
 _models(ed: @keep *Editor, x: float, y: float) {
     MenuItem[] m = []

@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// captions_page.ae: the Media pane's page of captions: how they are to look and what they are made
+// of, and a list of those that there are, to be put right.
+
+exports ( captions_page )
+
+import core.captions
+import core.model
+import core.model (Clip)
+import scenekit.menu
+import scenekit.menu (MenuItem)
+import scenekit.paint
+import scenekit.scene
+import scenekit.scene (element, bordered, tint, wash, text_at, text_in, text_elided, touch_area, clicked, double_clicked, hovering)
+import std.math
+import std.string
+import ui.captioning
+import ui.editor
+import ui.editor (Editor)
+import ui.icons
+import ui.tokens
+import ui.transcript_page (progress)
+import ui.transcribing
+import ui.widgets (icon, icon_button, button, choice, segments, switch_)
+
+const TILE: float = 42.0
+const ROW: float = 30.0
+
+_row(_ctx: ptr, y: float, name: string) { text_at(_ctx, 0.0, y + 13.0, name, tokens.FS, paint.REGULAR, tokens.MUTED) }
+
+// How tall it all is.
+captions_page(_ctx: ptr, ed: @keep *Editor, w: float, seen: float) -> float {
+    s = ed.sheet
+    text_at(_ctx, 0.0, 12.0, "Captions", tokens.FS_LG, paint.BOLD, tokens.FG)
+    y = 32.0
+    across = 4
+    each = (w + 6.0) / across
+    for (i = 0; i < captions.STYLES.len; i++) { _style(_ctx, ed, (i % across) * each, y + (i / across) * (TILE + 6.0), each - 6.0, i) }
+    y = y + 2.0 * (TILE + 6.0) + 8.0
+    side = w - 250.0
+    _row(_ctx, y, "Size")
+    segments(_ctx, side, y, 250.0, ["Small", "Medium", "Large"], s.size) callback |i: int| { captioning.choose_size(ed, i) }
+    y = y + 34.0
+    _row(_ctx, y, "Position")
+    segments(_ctx, side, y, 250.0, ["Bottom", "Center", "Top"], s.place) callback |i: int| { captioning.choose_place(ed, i) }
+    y = y + 34.0
+    _row(_ctx, y, "Words on screen")
+    choice(_ctx, side, y, 250.0, 26.0, captioning.SPLITS[s.split], "Words on screen") callback |x: float, at: float| { _splits(ed, x, at) }
+    y = y + 34.0
+    all = captioning.sources(ed)
+    _row(_ctx, y, "Audio")
+    from = "Every clip with sound"
+    for c in all { if c.id == s.clip { from = scene.as_is(model.clip_name(editor.project(ed), c)) } }
+    choice(_ctx, side, y, 250.0, 26.0, from, "Captions of") callback |x: float, at: float| { _sources(ed, x, at) }
+    y = y + 40.0
+    if captioning.is_waiting(ed) { y = progress(_ctx, ed, y, w) + 10.0 } else {
+        name = "Generate captions"
+        long_ = 160.0
+        if all.len > 0 && !transcribing.is_ready(ed) && transcribing.is_to_do(ed) { name = "Download to transcribe, ${transcribing.size_of(transcribing.model_of(ed))} MB"  long_ = 234.0 }
+        button(_ctx, 0.0, y, long_, 28.0, name, icons.CAPTIONS, true, "Generate captions") callback { captioning.generate(ed) }
+        y = y + 36.0
+    }
+    button(_ctx, 0.0, y, 118.0, 28.0, "Import SRT…", icons.IMPORT, false, "Import SRT") callback { captioning.read_file(ed) }
+    button(_ctx, 126.0, y, 118.0, 28.0, "Export SRT…", icons.EXPORT, false, "Export SRT") callback { captioning.write_file(ed) }
+    y = y + 42.0
+    tint(_ctx, 0.0, y, w, 1.0, tokens.WHITE, tokens.LINE)
+    return _list(_ctx, ed, y + 14.0, w, seen)
+}
+
+// Each by its name, as its words are drawn.
+_style(_ctx: ptr, ed: @keep *Editor, x: float, y: float, w: float, i: int) {
+    k = captions.style(i).look
+    name = captions.STYLES[i]
+    element(_ctx, x, y, w, TILE) {
+        wash(0.0, 0.0, w, TILE, tokens.R_SM, 0x1b1b1d | tokens.KEEP, 1.0)
+        if ed.sheet.style == i { bordered(0.0, 0.0, w, TILE, tokens.R_SM, 1.5, tokens.ACCENT, 1.0) } else if hovering("Style ${name}") { bordered(0.0, 0.0, w, TILE, tokens.R_SM, 1.0, tokens.WHITE, tokens.STRONG) }
+        ink = 0xffffff
+        if k.looks.spoken.color >= 0 { ink = k.looks.spoken.color }
+        if k.looks.upcoming.opacity >= 0.0 { ink = 0xb0b0b0 }
+        if k.looks.spoken.plate >= 0 { wash(w / 2.0 - 24.0, 10.0, 48.0, 22.0, tokens.R_XS, k.looks.spoken.plate | tokens.KEEP, 1.0) }
+        if k.plate >= 0 { wash(w / 2.0 - 28.0, 11.0, 56.0, 20.0, tokens.R_XS, 0x000000 | tokens.KEEP, 1.0) }
+        weight = paint.REGULAR
+        if k.bold { weight = paint.BOLD }
+        text_in(name, 12.5, weight, paint.CENTER, ink | tokens.KEEP)
+        touch_area("Style ${name}") { clicked() callback { captioning.choose_style(ed, i) } }
+    }
+}
+_splits(ed: @keep *Editor, x: float, y: float) {
+    MenuItem[] m = []
+    for (i = 0; i < captioning.SPLITS.len; i++) { m.push(menu.item(i, captioning.SPLITS[i], "", i == ed.sheet.split)) }
+    editor.open_menu(ed, m, x, y) callback |i: int| { captioning.choose_split(ed, i) }
+}
+_sources(ed: @keep *Editor, x: float, y: float) {
+    MenuItem[] m = []
+    m.push(menu.item(0, "Every clip with sound", "", ed.sheet.clip == 0))
+    for c in captioning.sources(ed) { m.push(menu.item(c.id, scene.as_is(model.clip_name(editor.project(ed), c)), "", ed.sheet.clip == c.id)) }
+    editor.open_menu(ed, m, x, y) callback |i: int| { captioning.choose_clip(ed, i) }
+}
+
+// ── Those that there are ───────────────────────────────────────────────────
+
+_list(_ctx: ptr, ed: @keep *Editor, y_: float, w: float, seen: float) -> float {
+    s = ed.sheet
+    y = y_
+    all = captioning.all(ed)
+    text_at(_ctx, 0.0, y + 2.0, "Caption list", tokens.FS, paint.BOLD, tokens.FG)
+    if all.len == 0 {
+        text_at(_ctx, 0.0, y + 26.0, "No captions yet", tokens.FS, paint.REGULAR, tokens.DIM)
+        return y + 44.0
+    }
+    element(_ctx, 0.0, y - 6.0, w, 16.0) { text_in("${all.len}", tokens.FS, paint.REGULAR, paint.RIGHT, tokens.DIM) }
+    y = y + 18.0
+    element(_ctx, 0.0, y, w - 110.0, 28.0) {
+        fill = tokens.FIELD
+        if hovering("Find in captions") { fill = tokens.FIELD_HOVER }
+        wash(0.0, 0.0, w - 110.0, 28.0, tokens.R_SM, fill, 1.0)
+        icon(icons.SEARCH, 9.0, 8.0, 12.0, tokens.DIM)
+        if s.find == "" { text_at(28.0, 14.0, "Find", tokens.FS, paint.REGULAR, tokens.DIM) } else { text_elided(28.0, 14.0, w - 145.0, scene.as_is(s.find), tokens.FS, paint.REGULAR, tokens.FG) }
+        touch_area("Find in captions") { clicked() callback { captioning.look_for(ed) } }
+    }
+    button(_ctx, w - 102.0, y, 102.0, 28.0, "Replace all", "", false, "Replace in captions") callback { if s.find == "" { captioning.look_for(ed) } else { captioning.replace(ed) } }
+    y = y + 36.0
+    if s.find != "" {
+        text_at(_ctx, 0.0, y + 9.0, "Match case", tokens.FS, paint.REGULAR, tokens.MUTED)
+        switch_(_ctx, 84.0, y, s.cased, "Match case") callback { s.cased = !s.cased  editor.changed(ed) }
+        text_at(_ctx, 140.0, y + 9.0, "Whole word", tokens.FS, paint.REGULAR, tokens.MUTED)
+        switch_(_ctx, 224.0, y, s.whole, "Whole word") callback { s.whole = !s.whole  editor.changed(ed) }
+        y = y + 28.0
+    }
+    for c in all {
+        if s.find != "" { if string.contains(string.to_lower(c.title.text), string.to_lower(s.find)) == 0 { continue } }
+        tall = ROW
+        on = editor.is_selected(ed, c.id)
+        if on { tall = ROW + 32.0 }
+        // Only those that are seen are drawn.
+        if y + tall >= ed.bin_y - 10.0 && y <= ed.bin_y + seen { _caption(_ctx, ed, y, w, c, on, tall) }
+        y = y + tall + 4.0
+    }
+    return y + 8.0
+}
+_caption(_ctx: ptr, ed: @keep *Editor, y: float, w: float, c: Clip, on: bool, tall: float) {
+    name = string.replace_all(c.title.text, "\n", " ")
+    element(_ctx, 0.0, y, w, tall) {
+        if on { wash(0.0, 0.0, w, tall, tokens.R_SM, tokens.FIELD_ACTIVE, 1.0) } else if hovering("Caption ${name}") { wash(0.0, 0.0, w, tall, tokens.R_SM, tokens.FIELD, 1.0) }
+        at = math.floor(model.seconds(c.start)) as int
+        two = "${at % 60}"
+        if at % 60 < 10 { two = "0${two}" }
+        text_at(8.0, ROW / 2.0, scene.as_is("${at / 60}:${two}"), tokens.FS_XS, paint.REGULAR, tokens.DIM)
+        text_elided(44.0, ROW / 2.0, w - 52.0, scene.as_is(name), tokens.FS, paint.REGULAR, tokens.FG)
+        element(0.0, 0.0, w, ROW) {
+            touch_area("Caption ${name}") {
+                clicked() callback { captioning.go_to(ed, c) }
+                double_clicked() callback { captioning.edit_text(ed, c) }
+            }
+        }
+        if on {
+            icon_button(8.0, ROW, 26.0, 26.0, icons.TEXT_MARK, 13.0, false, true, "Caption text") callback { captioning.edit_text(ed, c) }
+            icon_button(38.0, ROW, 26.0, 26.0, icons.SPLIT, 13.0, false, captions.word_at(c, editor.playhead(ed)) > 0, "Split at cursor") callback { captioning.split(ed, c) }
+            icon_button(68.0, ROW, 26.0, 26.0, icons.MERGE, 13.0, false, true, "Merge with next") callback { captioning.merge(ed, c) }
+            icon_button(98.0, ROW, 26.0, 26.0, icons.SPARKLE, 13.0, _is_key(c, captions.word_at(c, editor.playhead(ed))), c.title.words.len > 0, "Keyword") callback { captioning.turn_key(ed, c) }
+            icon_button(w - 94.0, ROW, 26.0, 26.0, icons.CHEVRON_LEFT, 13.0, false, true, "0.1 s earlier") callback { captioning.sooner(ed, c, 1) }
+            icon_button(w - 64.0, ROW, 26.0, 26.0, icons.CHEVRON_RIGHT, 13.0, false, true, "0.1 s later") callback { captioning.sooner(ed, c, -1) }
+            icon_button(w - 34.0, ROW, 26.0, 26.0, icons.TRASH, 13.0, false, true, "Delete caption") callback { captioning.remove(ed, c) }
+        }
+    }
+}
+_is_key(c: Clip, i: int) -> bool { if i >= c.title.words.len { return false } return c.title.words[i].key }
