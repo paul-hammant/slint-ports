@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+//
+// mel.ae: a sound as Whisper is given it: how loud each of 80 bands of pitch is at each hundredth
+// of a second, as OpenAI's has it and whisper.cpp after it.
+
+exports ( Mel, BANDS, AHEAD, mel )
+
+import engine.strips
+import engine.strips (Strips)
+import std.math
+import std.worker
+
+const BANDS: int = 80
+const TAPS: int = 400
+const STEP: int = 160
+const PITCHES: int = 201
+const AHEAD: int = 3000              // hundredths that are heard at once; as many of silence go after
+
+// BANDS to each of `n` hundredths, of which `sound` have any.
+struct Mel { v: f32[]  n: int  sound: int }
+
+// `filters` has what of each pitch there is in each band.
+mel(x: float[], filters: f32[]) -> Mel {
+    n = x.len
+    f32[] waves = make([]f32, TAPS * PITCHES * 2)
+    for (o = 0; o < PITCHES; o++) { for (i = 0; i < TAPS; i++) {
+        under = 0.5 - 0.5 * math.cos(2.0 * math.pi() * i / TAPS)
+        turn = 2.0 * math.pi() * (o * i % TAPS) / TAPS
+        waves[o * TAPS + i] = (under * math.cos(turn)) as f32
+        waves[(PITCHES + o) * TAPS + i] = (under * math.sin(turn)) as f32
+    } }
+    f32[] none_ = []
+    wave = strips.strips(waves, TAPS, PITCHES * 2, none_)
+    bands = strips.strips(filters, PITCHES, BANDS, none_)
+    many = n / STEP + AHEAD
+    f32[] v = make([]f32, many * BANDS)
+    heard = math.min_int((n + TAPS / 2) / STEP + 1, many)
+    for (i = heard * BANDS; i < v.len; i++) { v[i] = -10.0 }
+    part = 500
+    worker.shares((heard + part - 1) / part, |k: int| {
+        from = k * part
+        rows = math.min_int(part, heard - from)
+        on = strips.up16(PITCHES * 2)
+        f32[] near = make([]f32, TAPS)
+        f32[] both = make([]f32, on)
+        f32[] power = make([]f32, PITCHES)
+        for (r = 0; r < rows; r++) {
+            // What is before the first is what is after it, turned about.
+            at = (from + r) * STEP - TAPS / 2
+            for (i = 0; i < TAPS; i++) { j = math.abs_int(at + i)  near[i] = 0.0  if j < n { near[i] = x[j] as f32 } }
+            strips.by(wave, near, 1, both)
+            for (i = 0; i < PITCHES; i++) { power[i] = both[i] * both[i] + both[PITCHES + i] * both[PITCHES + i] }
+            out = v[(from + r) * BANDS..(from + r + 1) * BANDS]
+            strips.by(bands, power, 1, out)
+            for (i = 0; i < BANDS; i++) { out[i] = (math.log(math.max_float(out[i] as float, 0.0000000001)) / math.log(10.0)) as f32 }
+        }
+    })
+    f32 most = -100.0
+    for (i = 0; i < v.len; i++) { if v[i] > most { most = v[i] } }
+    f32 least = most - 8.0
+    for (i = 0; i < v.len; i++) { k = v[i]  if k < least { k = least }  v[i] = (k + 4.0) / 4.0 }
+    return Mel { v: v, n: many, sound: 1 + (n - TAPS / 2) / STEP }
+}

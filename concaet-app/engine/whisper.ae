@@ -1,0 +1,341 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+//
+// whisper.ae: OpenAI's Whisper, the neural network that hears what is said, out of whisper.cpp's
+// files for it. The original has whisper.cpp run it: here it is written out. `hear` takes in half
+// a minute of a sound, and `next` says of each of its 51865 pieces of words how much it would be
+// the next after those that there are. engine/saying.ae has which to take.
+
+exports ( Whisper, Mind, whisper, mind, hear, next, forget, END, START, many_languages, language, special, spelt, TRANSCRIBE, BEFORE, NOBODY, TIMES, UNTIMED )
+
+import engine.mel
+import engine.mel (Mel, BANDS, AHEAD)
+import engine.strips
+import engine.strips (Strips)
+import engine.weights
+import engine.weights (List)
+import std.bytes
+import std.math
+import std.worker
+
+const HEAD: int = 64                 // numbers to each of the looks that are taken at once
+
+struct Even { by: f32[]  plus: f32[] }
+struct Look { even: Even  ask: Strips  key: Strips  value: Strips  out: Strips }
+struct Think { even: Even  up: Strips  down: Strips }
+// `heard` is what was heard, which only what says has.
+struct Layer { own: Look  heard: Look  think: Think }
+
+struct Whisper {
+    d: int                   // numbers to each thing that it has in mind
+    heads: int
+    moments: int             // to half a minute
+    room: int                // pieces of words that it can look back on
+    pieces: int
+    said: string[]           // what each of them is
+    filters: f32[]
+    near: Strips             // three moments made one, and again at every second one
+    nearer: Strips
+    when_: f32[]             // where each moment is
+    ears: Layer[]
+    eared: Even
+    words: f32[]             // each piece, by rows
+    say: Strips              // and the same, for how much it would be each
+    where_: f32[]
+    mouth: Layer[]
+    mouthed: Even
+}
+
+const END: int = 0
+const START: int = 1
+const BEFORE: int = 2
+const NOBODY: int = 3
+const UNTIMED: int = 4
+const TRANSCRIBE: int = 5
+const TIMES: int = 6                 // the first of 1501, two hundredths apart
+
+many_languages(w: *Whisper) -> bool { return w.pieces >= 51865 }
+// Which piece is that.
+special(w: *Whisper, what: int) -> int {
+    more = 0
+    if many_languages(w) { more = w.pieces - 51766 - 98 }
+    first = 0
+    if many_languages(w) { first = 1 }
+    if what == END { return 50256 + first }
+    if what == START { return 50257 + first }
+    if what == TRANSCRIBE { return 50358 + more }
+    if what == BEFORE { return 50360 + more }
+    if what == NOBODY { return 50361 + more }
+    if what == UNTIMED { return 50362 + more }
+    return 50363 + more
+}
+// What a piece is written as: "" for one that is no word, a time or a mark.
+spelt(w: *Whisper, id: int) -> string { if id < special(w, END) && id < w.said.len { return w.said[id] } return "" }
+language(w: *Whisper, i: int) -> int { return special(w, START) + 1 + i }
+
+// ── Out of a file ──────────────────────────────────────────────────────────
+
+// What is there is asked for by name, and as many as it is to have: what is not is in `gone`.
+struct File { b: byte[]  all: List[]  gone: string }
+_take(f: *File, name: string, n: int) -> f32[] {
+    for l in f.all { if l.name == name && l.n == n { return weights.taken(f.b, l) } }
+    f.gone = name
+    return make([]f32, n)
+}
+_line(f: *File, name: string, from: int, to: int, plus: bool) -> Strips {
+    v = _take(f, "${name}.weight", from * to)
+    f32[] p = []
+    if plus { p = _take(f, "${name}.bias", to) }
+    return strips.strips(v, from, to, p)
+}
+_even(f: *File, name: string, d: int) -> Even { return Even { by: _take(f, "${name}.weight", d), plus: _take(f, "${name}.bias", d) } }
+_look(f: *File, name: string, d: int) -> Look {
+    return Look { even: _even(f, "${name}_ln", d), ask: _line(f, "${name}.query", d, d, true), key: _line(f, "${name}.key", d, d, false), value: _line(f, "${name}.value", d, d, true), out: _line(f, "${name}.out", d, d, true) }
+}
+_think(f: *File, name: string, d: int) -> Think { return Think { even: _even(f, "${name}mlp_ln", d), up: _line(f, "${name}mlp.0", d, d * 4, true), down: _line(f, "${name}mlp.2", d * 4, d, true) } }
+// By what comes out, what goes in and moment, made by what comes out, moment and what goes in.
+_fold(f: *File, name: string, from: int, to: int) -> Strips {
+    v = _take(f, "${name}.weight", from * to * 3)
+    f32[] w = make([]f32, v.len)
+    for (o = 0; o < to; o++) { for (i = 0; i < from; i++) { for (t = 0; t < 3; t++) { w[(o * 3 + t) * from + i] = v[(o * from + i) * 3 + t] } } }
+    return strips.strips(w, from * 3, to, _take(f, "${name}.bias", to))
+}
+
+const SHORT: string = "the file is cut short"
+// "" or why not.
+whisper(b: byte[], n: int) -> (*Whisper, string) {
+    if n < 60 { return null, SHORT }
+    if weights.whole(b, 0) != 0x67676d6c { return null, "it is another sort of file" }
+    int[] is = make([]int, 14)
+    for (i = 1; i < 14; i++) { is[i] = weights.whole(b, i * 4) }
+    d = is[3]
+    if is[1] < 51864 || is[1] > 51866 || d < HEAD || d > 1280 || d != is[7] || is[4] * HEAD != d || is[8] != is[4] || is[2] < 1 || is[2] > 1500 || is[6] < 16 || is[6] > 448 || is[5] < 1 || is[5] > 32 || is[9] < 1 || is[9] > 32 || is[10] != BANDS || is[12] != BANDS || is[13] != 201 { return null, "it is another network" }
+    at = 56 + is[12] * is[13] * 4
+    if at + 4 > n { return null, SHORT }
+    w = heap.new(Whisper)
+    w.pieces = is[1]
+    w.moments = is[2]
+    w.d = d
+    w.heads = is[4]
+    w.room = is[6]
+    w.filters = weights.taken(b, List { name: "", at: 56, n: BANDS * 201, half: false })
+    many = weights.whole(b, at)
+    at = at + 4
+    string[] said = []
+    for (i = 0; i < many; i++) {
+        if at + 4 > n { heap.free(w)  return null, SHORT }
+        long_ = weights.whole(b, at)
+        at = at + 4
+        if long_ < 0 || long_ > n - at { heap.free(w)  return null, SHORT }
+        s = ""
+        if long_ > 0 { s = bytes.string_from_ptr(b[at..] as ptr, long_) }
+        said.push(s)
+        at = at + long_
+    }
+    w.said = said
+    all, why = weights.lists(b, at, n)
+    if why != "" { heap.free(w)  return null, why }
+    f = heap.new(File)
+    f.b = b
+    f.all = all
+    w.near = _fold(f, "encoder.conv1", BANDS, d)
+    w.nearer = _fold(f, "encoder.conv2", d, d)
+    w.when_ = _take(f, "encoder.positional_embedding", w.moments * d)
+    for (k = 0; k < is[5]; k++) {
+        name = "encoder.blocks.${k}."
+        w.ears.push(Layer { own: _look(f, "${name}attn", d), think: _think(f, name, d) })
+    }
+    w.eared = _even(f, "encoder.ln_post", d)
+    w.words = _take(f, "decoder.token_embedding.weight", w.pieces * d)
+    f32[] none_ = []
+    w.say = strips.strips(w.words, d, w.pieces, none_)
+    w.where_ = _take(f, "decoder.positional_embedding", w.room * d)
+    for (k = 0; k < is[9]; k++) {
+        name = "decoder.blocks.${k}."
+        w.mouth.push(Layer { own: _look(f, "${name}attn", d), heard: _look(f, "${name}cross_attn", d), think: _think(f, name, d) })
+    }
+    w.mouthed = _even(f, "decoder.ln", d)
+    gone = f.gone
+    heap.free(f)
+    if gone != "" { heap.free(w)  return null, "it has no ${gone}" }
+    return w, ""
+}
+
+// ── Hearing ────────────────────────────────────────────────────────────────
+
+_evened(e: Even, x: f32[], n: int, d: int, to: f32[]) { for (i = 0; i < n; i++) { strips.normal(x[i * d..] as ptr, d, e.by as ptr, e.plus as ptr, to[i * d..] as ptr) } }
+_add(x: f32[], y: f32[], n: int) { for (i = 0; i < n; i++) { x[i] = x[i] + y[i] } }
+
+_thought(t: Think, x: f32[], n: int, d: int) {
+    f32[] a = make([]f32, n * d)
+    f32[] b = make([]f32, n * d * 4)
+    f32[] half = make([]f32, d * 4)
+    _evened(t.even, x, n, d, a)
+    strips.by(t.up, a, n, b)
+    for (i = 0; i < n; i++) { strips.bend(b[i * d * 4..] as ptr, d * 4, half as ptr, b[i * d * 4..] as ptr) }
+    strips.by(t.down, b, n, a)
+    _add(x, a, n * d)
+}
+
+// What one look's part of each of `many` has to go by, in strips by which they are what comes out,
+// and what it has to give, in strips by which they are what goes in.
+_keys(x: f32[], many: int, d: int, at: int) -> Strips {
+    f32[] v = make([]f32, many * HEAD)
+    for (i = 0; i < many; i++) { for (k = 0; k < HEAD; k++) { v[i * HEAD + k] = x[i * d + at + k] } }
+    f32[] none_ = []
+    return strips.strips(v, HEAD, many, none_)
+}
+_values(x: f32[], many: int, d: int, at: int) -> Strips {
+    f32[] v = make([]f32, many * HEAD)
+    for (i = 0; i < many; i++) { for (k = 0; k < HEAD; k++) { v[i * HEAD + k] = x[i * d + at + k] } }
+    return strips.turned(v, many, HEAD)
+}
+
+// What each of `many` takes from `n` others, by how like each's what it asks for is: one look.
+// `asks` and `to` are of all looks, `d` apart.
+_takes(asks: ptr, d: int, many: int, keys: ptr, key_strip: int, values: ptr, value_strip: int, n: int, to: ptr) {
+    wide = strips.up16(n)
+    part = 32
+    f32[] how = make([]f32, math.min_int(part, many) * wide)
+    f32[] like_ = make([]f32, wide)
+    f32[] scaled = make([]f32, math.min_int(part, many) * HEAD)
+    a = asks as f32[]
+    out = to as f32[]
+    for (r = 0; r < many; r += part) {
+        some = math.min_int(part, many - r)
+        for (i = 0; i < some; i++) { for (k = 0; k < HEAD; k++) { scaled[i * HEAD + k] = a[(r + i) * d + k] * 0.125 } }
+        strips.over(scaled as ptr, HEAD, some, keys, key_strip, HEAD, n, null, how as ptr, wide)
+        for (i = 0; i < some; i++) {
+            strips.likely(how[i * wide..(i + 1) * wide], n, like_)
+            for (k = 0; k < n; k++) { how[i * wide + k] = like_[k] }
+        }
+        strips.over(how as ptr, wide, some, values, value_strip, n, HEAD, null, out[r * d..] as ptr, d)
+    }
+}
+
+const PART: int = 256
+
+// What it makes of the half minute from a hundredth of a sound on.
+hear(w: *Whisper, m: Mel, from: int) -> f32[] {
+    d = w.d
+    n = w.moments
+    long_ = n * 2
+    f32[] near = make([]f32, long_ * BANDS * 3)
+    for (i = 0; i < long_; i++) { for (t = 0; t < 3; t++) {
+        at = i + t - 1
+        if at < 0 || at >= long_ || from + at >= m.n { continue }
+        for (k = 0; k < BANDS; k++) { near[(i * 3 + t) * BANDS + k] = m.v[(from + at) * BANDS + k] }
+    } }
+    f32[] x = make([]f32, long_ * d)
+    half = make([]f32, d)
+    strips.by(w.near, near, long_, x)
+    for (i = 0; i < long_; i++) { strips.bend(x[i * d..] as ptr, d, half as ptr, x[i * d..] as ptr) }
+    f32[] two = make([]f32, n * d * 3)
+    for (i = 0; i < n; i++) { for (t = 0; t < 3; t++) {
+        at = i * 2 + t - 1
+        if at < 0 || at >= long_ { continue }
+        for (k = 0; k < d; k++) { two[(i * 3 + t) * d + k] = x[at * d + k] }
+    } }
+    f32[] y = make([]f32, n * d)
+    strips.by(w.nearer, two, n, y)
+    for (i = 0; i < n; i++) { strips.bend(y[i * d..] as ptr, d, half as ptr, y[i * d..] as ptr) }
+    _add(y, w.when_, n * d)
+    f32[] a = make([]f32, n * d)
+    f32[] q = make([]f32, n * d)
+    f32[] k = make([]f32, n * d)
+    f32[] v = make([]f32, n * d)
+    for l in w.ears {
+        _evened(l.own.even, y, n, d, a)
+        strips.by(l.own.ask, a, n, q)
+        strips.by(l.own.key, a, n, k)
+        strips.by(l.own.value, a, n, v)
+        Strips[] keys = []
+        Strips[] values = []
+        for (h = 0; h < w.heads; h++) { keys.push(_keys(k, n, d, h * HEAD))  values.push(_values(v, n, d, h * HEAD)) }
+        parts = (n + PART - 1) / PART
+        worker.shares(w.heads * parts, |i: int| {
+            h = i / parts
+            r = i % parts * PART
+            at = r * d + h * HEAD
+            _takes(q[at..] as ptr, d, math.min_int(PART, n - r), keys[h].w as ptr, HEAD * 16, values[h].w as ptr, n * 16, n, a[at..] as ptr)
+        })
+        strips.by(l.own.out, a, n, v)
+        _add(y, v, n * d)
+        _thought(l.think, y, n, d)
+    }
+    _evened(w.eared, y, n, d, a)
+    return a
+}
+
+// ── Saying ─────────────────────────────────────────────────────────────────
+
+// What it has in mind as it says something: of what it hears, and of each piece that it has said.
+struct Mind { keys: f32[][]  values: f32[][]  heard_keys: Strips[]  heard_values: Strips[]  n: int  likes: f32[] }
+
+// Of what `hear` made.
+mind(w: *Whisper, heard: f32[]) -> *Mind {
+    m = heap.new(Mind)
+    d = w.d
+    f32[] k = make([]f32, w.moments * d)
+    f32[] v = make([]f32, w.moments * d)
+    for l in w.mouth {
+        strips.by(l.heard.key, heard, w.moments, k)
+        strips.by(l.heard.value, heard, w.moments, v)
+        for (h = 0; h < w.heads; h++) { m.heard_keys.push(_keys(k, w.moments, d, h * HEAD))  m.heard_values.push(_values(v, w.moments, d, h * HEAD)) }
+        m.keys.push(make([]f32, strips.up16(w.room) * d))
+        m.values.push(make([]f32, w.room * d))
+    }
+    m.likes = make([]f32, strips.up16(w.pieces))
+    return m
+}
+// All but the first so many that it has said.
+forget(m: *Mind, n: int) { m.n = n }
+
+// Those pieces too are said: how much each would be the next is then in `likes`.
+next(w: *Whisper, m: *Mind, ids: int[]) {
+    d = w.d
+    n = ids.len
+    f32[] x = make([]f32, n * d)
+    for (i = 0; i < n; i++) { for (k = 0; k < d; k++) { x[i * d + k] = w.words[ids[i] * d + k] + w.where_[(m.n + i) * d + k] } }
+    f32[] a = make([]f32, n * d)
+    f32[] q = make([]f32, n * d)
+    f32[] key = make([]f32, n * d)
+    f32[] v = make([]f32, n * d)
+    full = strips.up16(w.room) * HEAD
+    for (j = 0; j < w.mouth.len; j++) {
+        l = w.mouth[j]
+        _evened(l.own.even, x, n, d, a)
+        strips.by(l.own.ask, a, n, q)
+        strips.by(l.own.key, a, n, key)
+        strips.by(l.own.value, a, n, v)
+        ks = m.keys[j][..]
+        vs = m.values[j][..]
+        for (i = 0; i < n; i++) {
+            at = m.n + i
+            for (h = 0; h < w.heads; h++) { for (k = 0; k < HEAD; k++) {
+                ks[h * full + at / 16 * 16 * HEAD + k * 16 + at % 16] = key[i * d + h * HEAD + k]
+                vs[h * w.room * HEAD + k / 16 * 16 * w.room + at * 16 + k % 16] = v[i * d + h * HEAD + k]
+            } }
+        }
+        // Each of those that are before it, and of itself.
+        for (i = 0; i < n; i++) { for (h = 0; h < w.heads; h++) {
+            at = i * d + h * HEAD
+            _takes(q[at..] as ptr, d, 1, ks[h * full..] as ptr, HEAD * 16, vs[h * w.room * HEAD..] as ptr, w.room * 16, m.n + i + 1, a[at..] as ptr)
+        } }
+        strips.by(l.own.out, a, n, v)
+        _add(x, v, n * d)
+        _evened(l.heard.even, x, n, d, a)
+        strips.by(l.heard.ask, a, n, q)
+        for (h = 0; h < w.heads; h++) {
+            i = j * w.heads + h
+            _takes(q[h * HEAD..] as ptr, d, n, m.heard_keys[i].w as ptr, HEAD * 16, m.heard_values[i].w as ptr, w.moments * 16, w.moments, a[h * HEAD..] as ptr)
+        }
+        strips.by(l.heard.out, a, n, v)
+        _add(x, v, n * d)
+        _thought(l.think, x, n, d)
+    }
+    m.n = m.n + n
+    f32[] last = make([]f32, d)
+    _evened(w.mouthed, x[(n - 1) * d..], 1, d, last)
+    strips.by(w.say, last, 1, m.likes)
+}

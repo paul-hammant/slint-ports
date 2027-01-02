@@ -11,6 +11,7 @@ the rest of what it wrote is in `build/tests/`.
 | `tests/test_*.ae`, but for `test_ui` | documents, edits, undo and files; the sound of each instrument and effect, measured; pictures, masks and keyframes; decoding | nothing; Concaet's `test_media` the `ffmpeg` program |
 | `tests/test_ui.ae` | every pane pressed, dragged and typed into, against a mock of all that is outside the window | no display |
 | Concaet's `test_card` | each effect by OpenGL, held to the processor's and to the original's own numbers | EGL with OpenGL 4.1, or it says that nothing was tried; Mesa's, with no card, will do |
+| Concaet's `test_whisper` | what is heard and said, by a small made-up network, held to NumPy's sums and to whisper.cpp's choices; and by Whisper's own Tiny on a real recording | for the last, `ggml-tiny.bin` in `~/.config/concaet/models` or `CONCAET_MODELS`, or it says that nothing was tried |
 | `tests/spec_app.ae` | a few journeys through the real window: play, edit, record, export, save | Xvfb; PulseAudio, for recording, or that part is left out |
 | `daw-app/tests/test_desk.ae` and `test_errand.ae`, again | that the window, the engine's thread and the assistant's never touch the same thing at once | ThreadSanitizer, or it is skipped |
 | Concaet's `test_chain`, `test_steady` and `test_packs`, again | the same of its workers; and, of the first, that nothing is used once it has been given back | ThreadSanitizer and AddressSanitizer, or they are skipped |

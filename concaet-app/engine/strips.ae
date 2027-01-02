@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+//
+// strips.ae: a table of weights as engine/mats.ae wants it, and that by whichever processor there
+// is, on all of it.
+
+exports ( Strips, strips, turned, up16, by, over, normal, bend, likely )
+
+import engine.mats
+@target("avx2") import engine.mats as mats8
+import engine.wide
+@target("avx2") import engine.wide as wide8
+import std.lanes
+import std.math
+import std.worker
+
+// What goes in, and what comes out; `plus` is empty when there is none.
+struct Strips { from: int  to: int  w: f32[]  plus: f32[] }
+
+up16(n: int) -> int { return (n + 15) / 16 * 16 }
+
+// From by what comes out, as files have them, and from by what goes in.
+strips(v: f32[], from: int, to: int, plus: f32[]) -> Strips {
+    f32[] w = make([]f32, from * up16(to))
+    for (o = 0; o < to; o++) { at = o / 16 * 16 * from + o % 16  for (i = 0; i < from; i++) { w[at + i * 16] = v[o * from + i] } }
+    return Strips { from: from, to: to, w: w, plus: _round(plus) }
+}
+turned(v: f32[], from: int, to: int) -> Strips {
+    f32[] w = make([]f32, from * up16(to))
+    for (i = 0; i < from; i++) { for (o = 0; o < to; o++) { w[o / 16 * 16 * from + i * 16 + o % 16] = v[i * to + o] } }
+    f32[] none_ = []
+    return Strips { from: from, to: to, w: w, plus: none_ }
+}
+_round(v: f32[]) -> f32[] { f32[] out = make([]f32, up16(v.len))  for (i = 0; i < v.len; i++) { out[i] = v[i] }  return out }
+
+// As mats.rows has it.
+over(x: ptr, apart: int, many: int, w: ptr, strip: int, m: int, n: int, plus: ptr, to: ptr, on: int) {
+    if lanes.cpu_has_avx2() { mats8.rows(x, apart, many, w, strip, m, n, plus, to, on) } else { mats.rows(x, apart, many, w, strip, m, n, plus, to, on) }
+}
+
+const PART: int = 48                 // rows to a share
+const WIDE: int = 4096               // and sums, of one row
+
+// `many` rows, all of them one after another, as are theirs: each as many as `to` rounded up.
+by(s: Strips, x: f32[], many: int, to: f32[]) {
+    ptr plus = null
+    if s.plus.len > 0 { plus = s.plus as ptr }
+    on = up16(s.to)
+    strip = s.from * 16
+    if many < 8 && s.to > WIDE {
+        worker.shares((s.to + WIDE - 1) / WIDE, |k: int| {
+            j = k * WIDE
+            n = math.min_int(WIDE, s.to - j)
+            over(x as ptr, s.from, many, s.w[j / 16 * strip..] as ptr, strip, s.from, n, null, to[j..] as ptr, on)
+        })
+        return
+    }
+    if many <= PART { over(x as ptr, s.from, many, s.w as ptr, strip, s.from, s.to, plus, to as ptr, on)  return }
+    worker.shares((many + PART - 1) / PART, |k: int| {
+        r = k * PART
+        over(x[r * s.from..] as ptr, s.from, math.min_int(PART, many - r), s.w as ptr, strip, s.from, s.to, plus, to[r * on..] as ptr, on)
+    })
+}
+
+normal(x: ptr, n: int, k: ptr, plus: ptr, to: ptr) { if lanes.cpu_has_avx2() { mats8.normal(x, n, k, plus, to) } else { mats.normal(x, n, k, plus, to) } }
+bend(x: ptr, n: int, half: ptr, to: ptr) {
+    if lanes.cpu_has_avx2() { mats8.curved(x, n, half)  wide8.exps(half, n)  mats8.uncurved(x, n, half, to)  return }
+    mats.curved(x, n, half)
+    wide.exps(half, n)
+    mats.uncurved(x, n, half, to)
+}
+// Of `n` numbers, of which there is room for a whole number of eights, how likely each is; and
+// the logarithm of what they came to.
+likely(x: f32[], n: int, to: f32[]) -> float {
+    f32 most = x[0]
+    for (i = 1; i < n; i++) { if x[i] > most { most = x[i] } }
+    all = (n + 7) / 8 * 8
+    for (i = n; i < all; i++) { x[i] = -1000000.0 }
+    if lanes.cpu_has_avx2() { mats8.above(x as ptr, all, most as float, to as ptr)  wide8.exps(to as ptr, all) } else { mats.above(x as ptr, all, most as float, to as ptr)  wide.exps(to as ptr, all) }
+    sum = 0.0
+    for (i = 0; i < n; i++) { sum = sum + to[i] }
+    f32 k = (1.0 / sum) as f32
+    for (i = 0; i < n; i++) { to[i] = to[i] * k }
+    return (most as float) + math.log(sum)
+}

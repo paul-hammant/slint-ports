@@ -6,7 +6,7 @@
 // by where they come. What is to be done with them is not read: engine/hearing.ae and
 // engine/speech.ae have that.
 
-exports ( Weights, Found, read, read_ggml, named, nameless )
+exports ( Weights, Found, read, read_ggml, List, lists, taken, whole, named, nameless )
 
 import std.bytes
 import std.math
@@ -89,48 +89,67 @@ read(b: byte[], n: int) -> (*Weights, string) {
 read_ggml(b: byte[], n: int, mark: string, wholes: int) -> (*Weights, string) {
     size = string.length(mark)
     if n < 8 + size + wholes * 4 { return null, "the file is cut short" }
-    if _whole(b, 0) != 0x67676d6c || _whole(b, 4) != size { return null, "it is another sort of file" }
+    if whole(b, 0) != 0x67676d6c || whole(b, 4) != size { return null, "it is another sort of file" }
     if bytes.string_from_ptr(b[8..] as ptr, size) != mark { return null, "it is another network" }
+    all, why = lists(b, 8 + size + wholes * 4, n)
+    if why != "" { return null, why }
+    many = 0
+    for l in all { many = many + l.n }
     w = heap.new(Weights)
-    f32[] v = make([]f32, n / 2 + 1)
+    f32[] v = make([]f32, many)
     used = 0
-    at = 8 + size + wholes * 4
+    for l in all {
+        _into(b, l, v, used)
+        w.all.push(Found { name: l.name, at: used, n: l.n })
+        used = used + l.n
+    }
+    w.v = v
+    return w, ""
+}
+// Where its lists are from `from` on, in bytes, each still as the file has it: of a large one
+// there is not to be room for all at once.
+struct List { name: string  at: int  n: int  half: bool }
+lists(b: byte[], from: int, n: int) -> (List[], string) {
+    List[] out = []
+    at = from
     while at < n {
-        if at + 12 > n { heap.free(w)  return null, "the file is cut short" }
-        ways = _whole(b, at)
-        long_ = _whole(b, at + 4)
-        half = _whole(b, at + 8) == 1
+        if at + 12 > n { return out, "the file is cut short" }
+        ways = whole(b, at)
+        long_ = whole(b, at + 4)
+        kind = whole(b, at + 8)
         at = at + 12
-        if ways < 0 || ways > 4 || long_ < 0 || long_ > 256 || at + ways * 4 + long_ > n { heap.free(w)  return null, "the file is cut short" }
+        if ways < 0 || ways > 4 || long_ < 0 || long_ > 256 || at + ways * 4 + long_ > n { return out, "the file is cut short" }
+        if kind != 0 && kind != 1 { return out, "its numbers are of another sort" }
         long many = 1
-        for (i = 0; i < ways; i++) { many = many * _whole(b, at + i * 4) }
+        for (i = 0; i < ways; i++) { many = many * whole(b, at + i * 4) }
         at = at + ways * 4
         name = ""
         if long_ > 0 { name = bytes.string_from_ptr(b[at..] as ptr, long_) }
         at = at + long_
         long takes = many * 4
-        if half { takes = many * 2 }
-        if many < 1 || takes > n - at { heap.free(w)  return null, "the file is cut short" }
-        count = many as int
-        if half { for (i = 0; i < count; i++) { v[used + i] = _of_half((b[at + i * 2] as int) | ((b[at + i * 2 + 1] as int) << 8)) as f32 } } else { memcpy(v[used..] as ptr, b[at..] as ptr, takes) }
-        w.all.push(Found { name: name, at: used, n: count })
-        used = used + count
+        if kind == 1 { takes = many * 2 }
+        if many < 1 || takes > n - at { return out, "the file is cut short" }
+        out.push(List { name: name, at: at, n: many as int, half: kind == 1 })
         at = at + (takes as int)
     }
-    w.v = v
-    return w, ""
+    return out, ""
 }
-_whole(b: byte[], i: int) -> int { return (b[i] as int) | ((b[i + 1] as int) << 8) | ((b[i + 2] as int) << 16) | ((b[i + 3] as int) << 24) }
-// A number of 16 bits: a sign, five for its power of two and ten for the rest.
-_of_half(h: int) -> float {
-    power = (h >> 10) & 31
-    rest = (h & 1023) / 1024.0
-    v = rest * math.pow(2.0, -14.0)
-    if power > 0 { v = (1.0 + rest) * math.pow(2.0, power - 15.0) }
-    if (h & 0x8000) != 0 { return -v }
-    return v
+_into(b: byte[], l: List, v: f32[], to: int) {
+    if !l.half { memcpy(v[to..] as ptr, b[l.at..] as ptr, l.n * 4)  return }
+    // One of 16 bits has five for its power of two and ten for the rest: in one of 32 the same are
+    // higher up, and the power is 112 more. One of no power is so many of the least there is.
+    bits = v[to..] as ptr as int[]
+    for (i = 0; i < l.n; i++) {
+        h = (b[l.at + i * 2] as int) | ((b[l.at + i * 2 + 1] as int) << 8)
+        if (h & 0x7c00) != 0 { bits[i] = ((h & 0x7fff) << 13) + 0x38000000 + ((h & 0x8000) << 16)  continue }
+        k = (h & 1023) * 0.000000059604644775390625
+        if (h & 0x8000) != 0 { k = -k }
+        v[to + i] = k as f32
+    }
 }
+taken(b: byte[], l: List) -> f32[] { f32[] v = make([]f32, l.n)  _into(b, l, v, 0)  return v }
 
+whole(b: byte[], i: int) -> int { return (b[i] as int) | ((b[i + 1] as int) << 8) | ((b[i + 2] as int) << 16) | ((b[i + 3] as int) << 24) }
 named(w: *Weights, name: string) -> Found {
     for f in w.all { if f.name == name { return f } }
     return Found { name: name, at: 0, n: 0 }

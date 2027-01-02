@@ -1,0 +1,470 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+//
+// saying.ae: what Whisper says of a sound, half a minute at a time, as whisper.cpp takes it: the
+// likeliest piece after each, by rules of when a time may be said; and when that is unsure or goes
+// round in circles, the best of five that are drawn by lot, more loosely each time. Then when each
+// piece is said, by the times that it was nearly going to say and by how loud the sound is.
+
+exports ( Piece, Line, Job, job, lines, spoken_in, Lots, lots, lot )
+
+import engine.mel
+import engine.mel (Mel, AHEAD)
+import engine.strips
+import engine.whisper
+import engine.whisper (Whisper, Mind, END, START, BEFORE, NOBODY, TIMES, TRANSCRIBE)
+import std.math
+import std.string
+
+// `sure` of it from 0 to 1, and `log` of that. `time` is the likeliest to be said there, `timely`
+// how much likelier than the others, and `times` how likely any is. Hundredths of a second.
+struct Piece { id: int  sure: float  log: float  time: int  timely: float  times: float  from: int  to: int }
+// `nobody`: how likely it is that nobody speaks.
+struct Line { from: int  to: int  pieces: Piece[]  nobody: float }
+
+// Shared with whoever waits for it.
+struct Job { stop: bool  done: float }
+job() -> *Job { return heap.new(Job) }
+
+const LEAST: int = 10                // hundredths that are worth listening to
+const UNSURE: float = -1.0           // as a rule, by the logarithm
+const SILENT: float = 0.6
+const CIRCLES: float = 2.4           // the last pieces are fewer kinds than this
+const TRIES: int = 5
+const NEVER: float = -1000000.0
+const FIRST_BY: int = 50             // the first time that is said is in the first second
+
+// ── By lot ─────────────────────────────────────────────────────────────────
+
+// The Mersenne twister, as whisper.cpp draws from it.
+struct Lots { v: long[]  at: int }
+struct Draw { r: *Lots }
+const MANY: int = 624
+lots(seed: int) -> *Lots {
+    r = heap.new(Lots)
+    long[] v = make([]long, MANY)
+    v[0] = seed
+    for (i = 1; i < MANY; i++) { long k = v[i - 1] ^ (v[i - 1] >> 30)  v[i] = (k * 1812433253 + i) & 0xffffffff }
+    r.v = v
+    r.at = MANY
+    return r
+}
+_drawn(r: *Lots) -> long {
+    if r.at == MANY {
+        for (i = 0; i < MANY; i++) {
+            long y = (r.v[i] & 0x80000000) | (r.v[(i + 1) % MANY] & 0x7fffffff)
+            long k = r.v[(i + 397) % MANY] ^ (y >> 1)
+            if (y & 1) == 1 { k = k ^ 0x9908b0df }
+            r.v[i] = k
+        }
+        r.at = 0
+    }
+    long y = r.v[r.at]
+    r.at = r.at + 1
+    y = y ^ (y >> 11)
+    y = y ^ ((y << 7) & 0x9d2c5680)
+    y = y ^ ((y << 15) & 0xefc60000)
+    return y ^ (y >> 18)
+}
+// From 0 to 1.
+lot(r: *Lots) -> float { a = _drawn(r) as float  b = _drawn(r) as float  return (a + b * 4294967296.0) / 18446744073709551616.0 }
+
+// ── One after another ──────────────────────────────────────────────────────
+
+// A half minute as it is being said: `ahead` is how much of it was, `kept` how many of the pieces
+// that goes for. What is likely next is in `chance`, and its logarithm less `all` in `likes`.
+struct Try { pieces: Piece[]  ahead: int  kept: int  timed: bool  failed: bool  over_: bool  log: float  score: float  likes: f32[]  chance: f32[]  all: float }
+
+_never(v: f32[], from: int, to: int) { for (i = from; i < to; i++) { v[i] = NEVER } }
+
+// What may not be said is not likely at all; and when a time is likelier than any word, it is a
+// time.
+_ruled(w: *Whisper, m: *Mind, t: *Try, loose: float) {
+    v = t.likes
+    k = 1.0
+    if loose > 0.0 { k = 1.0 / loose }
+    f32 by = k as f32
+    for (i = 0; i < w.pieces; i++) { v[i] = m.likes[i] * by }
+    end = whisper.special(w, END)
+    times = whisper.special(w, TIMES)
+    n = t.pieces.len
+    if n == 0 { v[end] = NEVER  v[BLANK] = NEVER }
+    _never(v, whisper.special(w, START), times)
+    if n > 0 { if t.pieces[n - 1].id >= times {
+        // Times come in twos, but for the last.
+        two = n < 2
+        if !two { two = t.pieces[n - 2].id >= times }
+        if two { _never(v, times, w.pieces) } else { _never(v, 0, end) }
+    } } else { _never(v, times + FIRST_BY + 1, w.pieces) }
+    if t.timed { _never(v, times, times + t.ahead / 2) }
+    t.all = strips.likely(v, w.pieces, t.chance)
+    some = 0.0
+    f32 most = 0.0
+    for (i = times; i < w.pieces; i++) { some = some + t.chance[i] }
+    for (i = 0; i < times; i++) { if t.chance[i] > most { most = t.chance[i] } }
+    if some > (most as float) { for (i = 0; i < times; i++) { t.chance[i] = 0.0 } }
+}
+const BLANK: int = 220
+
+_chosen(w: *Whisper, t: *Try, by: *Lots, likeliest: bool) -> Piece {
+    times = whisper.special(w, TIMES)
+    sum = 0.0
+    most = 0.0
+    p = Piece { from: -1, to: -1 }
+    for (i = times; i < w.pieces; i++) { k = t.chance[i] as float  sum = sum + k  if k > most { most = k  p.time = i } }
+    p.timely = most / (sum + 0.0000000001)
+    p.times = sum
+    if likeliest {
+        for (i = 0; i < w.pieces; i++) { if (t.chance[i] as float) > p.sure { p.id = i  p.sure = t.chance[i] as float } }
+    } else {
+        all = 0.0
+        for (i = 0; i < w.pieces; i++) { all = all + t.chance[i] }
+        left = lot(by) * all
+        p.id = w.pieces - 1
+        for (i = 0; i < w.pieces; i++) { left = left - t.chance[i]  if left <= 0.0 && t.chance[i] > 0.0 { p.id = i  break } }
+        p.sure = t.chance[p.id] as float
+    }
+    p.log = (t.likes[p.id] as float) - t.all
+    if p.id >= times { p.time = p.id  p.timely = p.sure }
+    return p
+}
+
+// Whether that was the last: of a time, what is before it is done with.
+_went(w: *Whisper, t: *Try, left: int, last: bool) {
+    i = t.pieces.len - 1
+    p = t.pieces[i]
+    times = whisper.special(w, TIMES)
+    if p.id > times {
+        to = 2 * (p.id - times)
+        if t.timed && t.ahead > to && t.kept < i { t.failed = true  return }
+        t.ahead = to
+        t.kept = i + 1
+        t.timed = true
+    }
+    out = t.ahead + LEAST >= left
+    if p.id == whisper.special(w, END) || (t.timed && out) {
+        if t.kept == 0 { if !out { t.failed = true  return }  t.kept = i + 1 }
+        t.over_ = true
+        return
+    }
+    if last && (t.kept == 0 || t.ahead < AHEAD / 2) { t.failed = true }
+}
+
+// How sure it is of it as a rule, and how many kinds of pieces its last are.
+_scored(t: *Try) -> (float, float) {
+    sum = 0.0
+    for (i = 0; i < t.kept; i++) { sum = sum + t.pieces[i].log }
+    from = math.max_int(0, t.kept - 32)
+    n = t.kept - from
+    kinds = 0.0
+    for (i = from; i < t.kept; i++) {
+        same = 0
+        first = true
+        for (j = from; j < t.kept; j++) { if t.pieces[j].id == t.pieces[i].id { same = same + 1  if j < i { first = false } } }
+        if first { p = same * 1.0 / n  kinds = kinds - p * math.log(p) }
+    }
+    return sum / t.kept, kinds
+}
+
+// One try at a half minute, of which `left` hundredths are any.
+_tried(w: *Whisper, m: *Mind, at: int, first: f32[], left: int, loose: float, by: *Lots, j: *Job) -> *Try {
+    t = heap.new(Try)
+    t.ahead = AHEAD
+    t.likes = make([]f32, strips.up16(w.pieces))
+    t.chance = make([]f32, strips.up16(w.pieces))
+    whisper.forget(m, at)
+    for (i = 0; i < w.pieces; i++) { m.likes[i] = first[i] }
+    most = w.room / 2 - 4
+    for (i = 0; i < most && !j.stop; i++) {
+        _ruled(w, m, t, loose)
+        p = _chosen(w, t, by, loose <= 0.0)
+        t.pieces.push(p)
+        _went(w, t, left, i == most - 1)
+        if t.failed || t.over_ { break }
+        int[] one = [p.id]
+        whisper.next(w, m, one)
+    }
+    return t
+}
+
+_freed(t: *Try) { if t != null { heap.free(t) } }
+
+// ── All of it ──────────────────────────────────────────────────────────────
+
+// Where in the languages that it knows the one that is spoken comes, by up to three half minutes.
+spoken_in(w: *Whisper, x: float[], j: *Job) -> int {
+    if !whisper.many_languages(w) { return 0 }
+    m = mel.mel(x, w.filters[..])
+    first = whisper.language(w, 0)
+    n = w.pieces - 51766
+    all = make([]float, n)
+    for (k = 0; k < 3; k++) {
+        if j.stop || (k > 0 && x.len - k * AHEAD * 160 < 160000) { break }
+        a = whisper.mind(w, whisper.hear(w, m, k * AHEAD))
+        whisper.next(w, a, [whisper.special(w, START)])
+        f32[] v = make([]f32, n + 8)
+        f32[] p = make([]f32, n + 8)
+        for (i = 0; i < n; i++) { v[i] = a.likes[first + i] }
+        strips.likely(v, n, p)
+        for (i = 0; i < n; i++) { all[i] = all[i] + p[i] }
+        heap.free(a)
+    }
+    best = 0
+    for (i = 1; i < n; i++) { if all[i] > all[best] { best = i } }
+    return best
+}
+
+// All that is said in `x`, 16000 to a second, in the language that comes `spoken` among those that
+// it knows. What there is so far, when it is told to stop.
+lines(w: *Whisper, x: float[], spoken: int, j: *Job) -> Line[] {
+    Line[] out = []
+    m = mel.mel(x, w.filters[..])
+    end = m.sound
+    if end < LEAST { return out }
+    loud = _loudness(x)
+    last = Last { from: 0, to: 0, time: 0 }
+    times = whisper.special(w, TIMES)
+    int[] begins = []
+    begins.push(whisper.special(w, START))
+    if whisper.many_languages(w) { begins.push(whisper.language(w, spoken))  begins.push(whisper.special(w, TRANSCRIBE)) }
+    Draw[] by = []
+    for (i = 0; i < TRIES; i++) { by.push(Draw { r: lots(i) }) }
+    int[] before = []
+    at = 0
+    while at + LEAST < end && !j.stop {
+        j.done = at * 1.0 / end
+        a = whisper.mind(w, whisper.hear(w, m, at))
+        if at > 0 && at + 500 >= end { int[] none_ = []  before = none_ }
+        nobody = 0.0
+        *Try best = null
+        sure = 0.0
+        int[] asked = []
+        for (round = 0; round <= 5; round++) {
+            loose = round * 0.2
+            int[] ids = []
+            if before.len > 0 && round < 3 {
+                ids.push(whisper.special(w, BEFORE))
+                for (i = math.max_int(0, before.len - (w.room / 2 - 1)); i < before.len; i++) { ids.push(before[i]) }
+            }
+            asked = ids[..]
+            for b in begins { ids.push(b) }
+            whisper.forget(a, 0)
+            whisper.next(w, a, ids)
+            f32[] first = make([]f32, a.likes.len)
+            for (i = 0; i < w.pieces; i++) { first[i] = a.likes[i] }
+            f32[] likes = make([]f32, a.likes.len)
+            for (i = 0; i < w.pieces; i++) { likes[i] = first[i] }
+            f32[] chance = make([]f32, a.likes.len)
+            strips.likely(likes, w.pieces, chance)
+            nobody = chance[whisper.special(w, NOBODY)] as float
+            tries = 1
+            if round > 0 { tries = TRIES }
+            top = NEVER
+            _freed(best)
+            best = null
+            sure = 0.0
+            for (k = 0; k < tries && !j.stop; k++) {
+                t = _tried(w, a, ids.len, first, end - at, loose, by[k].r, j)
+                if !t.failed && t.kept > 0 {
+                    s, kinds = _scored(t)
+                    if t.kept > 32 && kinds < CIRCLES { t.failed = true } else if s > top { top = s  _freed(best)  best = t  sure = s  continue }
+                }
+                // The first stands for them all when none will do.
+                if best == null && k == 0 { best = t  sure = NEVER  continue }
+                _freed(t)
+            }
+            if j.stop || best == null { break }
+            if !best.failed && !(sure < UNSURE && nobody < SILENT) { break }
+        }
+        heap.free(a)
+        if j.stop || best == null { _freed(best)  break }
+        quiet = nobody > SILENT && sure < UNSURE
+        Piece[] said = []
+        for (i = 0; i < math.min_int(best.kept, best.pieces.len); i++) { said.push(best.pieces[i]) }
+        ahead = best.ahead
+        _freed(best)
+        int[] now_ = []
+        for (i = 1; i < asked.len; i++) { now_.push(asked[i]) }
+        if !quiet { for p in said { now_.push(p.id) } }
+        before = now_
+        if !quiet { 
+            more, past = _put(w, said, at, ahead, x.len / 160, nobody, loud, last)
+            last = past
+            for l in more { out.push(l) }
+        }
+        n = said.len
+        if n > 1 { if said[n - 2].id < times && said[n - 1].id > times { ahead = math.min_int(end - at, AHEAD) } }
+        at = at + ahead
+    }
+    j.done = 1.0
+    return out
+}
+
+// What is between two times is a line.
+_put(w: *Whisper, said: Piece[], at: int, ahead: int, all: int, nobody: float, loud: f32[], last: Last) -> (Line[], Last) {
+    Line[] out = []
+    times = whisper.special(w, TIMES)
+    past = last
+    if said.len == 0 { return out, past }
+    from = at + 2 * (said[0].time - times)
+    first = 0
+    any = false
+    for (i = 0; i <= said.len; i++) {
+        if i < said.len {
+            if whisper.spelt(w, said[i].id) != "" { any = true }
+            if said[i].id <= times { continue }
+        } else if !any { break }
+        to = at + ahead
+        upto = said.len
+        if i < said.len { to = at + 2 * (said[i].time - times)  upto = i + 1 }
+        to = math.min_int(to, all)
+        if any {
+            Piece[] some = []
+            for (j = first; j < upto; j++) { some.push(said[j]) }
+            past = _timed(w, some, from, to, loud, past)
+            out.push(Line { from: from, to: to, pieces: some, nobody: nobody })
+        }
+        any = false
+        from = to
+        if i == said.len { break }
+        while i + 1 < said.len { if said[i + 1].id <= times { break }  i = i + 1  from = at + 2 * (said[i].time - times) }
+        first = i + 1
+    }
+    return out, past
+}
+
+// ── When ───────────────────────────────────────────────────────────────────
+
+const AROUND: int = 32
+
+// How far from silence it is about each of them.
+_loudness(x: float[]) -> f32[] {
+    n = x.len
+    f32[] out = make([]f32, n)
+    sum = 0.0
+    for (i = 0; i < math.min_int(AROUND, n); i++) { sum = sum + math.abs_float(x[i]) }
+    for (i = 0; i < n; i++) {
+        if i + AROUND < n { sum = sum + math.abs_float(x[i + AROUND]) }
+        out[i] = (sum / (AROUND * 2 + 1)) as f32
+        if i >= AROUND { sum = sum - math.abs_float(x[i - AROUND]) }
+    }
+    return out
+}
+
+// How long it takes to say, beside others: letters of a kind count alike, but for stops and digits.
+_length(s: string) -> float {
+    b = string.bytes(s)
+    n = string.length(s)
+    sum = 0.0
+    for (i = 0; i < n; i++) {
+        c = b[i] as int
+        // Not within a letter of several.
+        if (c & 192) == 128 { continue }
+        if c == 32 { sum = sum + 0.01 } else if c == 44 { sum = sum + 2.0 } else if c == 46 || c == 33 || c == 63 || (c >= 48 && c <= 57) { sum = sum + 3.0 } else {
+            k = 1.0
+            if c >= 224 && i + 2 < n {
+                wide = ((c & 15) << 12) | (((b[i + 1] as int) & 63) << 6) | ((b[i + 2] as int) & 63)
+                if wide == 0x3000 { k = 0.01 } else if wide == 0xff0c || wide == 0x3001 || wide == 0xff1b || wide == 0xff1a { k = 2.0 } else if wide == 0x3002 || wide == 0xff0e || wide == 0xff01 || wide == 0xff1f || wide == 0x2026 || (wide >= 0xff10 && wide <= 0xff19) { k = 3.0 }
+            }
+            sum = sum + k
+        }
+    }
+    return sum
+}
+
+// Where the last line ended, and where the last that began with a time did; and the last time.
+struct Last { from: int  to: int  time: int }
+const TELLS: float = 0.01
+
+// When each of a line's pieces is said: by a time that it had in mind, if it did; between those,
+// by how long each is to say; and then drawn out or in to where the sound is louder than half of
+// what it is thereabouts.
+_timed(w: *Whisper, p: Piece[], from: int, to: int, loud: f32[], last: Last) -> Last {
+    n = p.len
+    if n == 1 { p[0].from = from  p[0].to = to  return last }
+    now_ = last
+    times = whisper.special(w, TIMES)
+    for (j = 0; j < n; j++) {
+        if j == 0 {
+            if p[0].id == times {
+                p[0].from = from
+                p[0].to = from
+                p[1].from = from
+                now_ = Last { from: from, to: from, time: times }
+            } else { p[0].from = now_.to }
+        }
+        at = now_.from + 2 * (p[j].time - times)
+        if p[j].timely > TELLS && p[j].times > TELLS && p[j].time > now_.time && at <= to {
+            if j > 0 { p[j - 1].to = at }
+            p[j].from = at
+            now_.time = p[j].time
+        }
+    }
+    p[n - 2].to = to
+    p[n - 1].from = to
+    p[n - 1].to = to
+    now_.to = to
+    a = 0
+    while a < n {
+        z = a
+        while z < n - 1 && p[z].to < 0 { z = z + 1 }
+        if z > a {
+            sum = 0.0
+            for (j = a; j <= z; j++) { sum = sum + _length(_text(w, p[j].id)) }
+            long_ = p[z].to - p[a].from
+            for (j = a + 1; j <= z; j++) {
+                at = p[j - 1].from
+                if sum > 0.0 { at = (p[j - 1].from + long_ * _length(_text(w, p[j - 1].id)) / sum) as int }
+                p[j - 1].to = at
+                p[j].from = at
+            }
+        }
+        a = z + 1
+    }
+    for (j = 1; j < n - 1; j++) { if p[j - 1].to > p[j].from { p[j].from = p[j - 1].to  p[j].to = math.max_int(p[j].from, p[j].to) } }
+    _by_ear(w, p, loud)
+    return now_
+}
+_text(w: *Whisper, id: int) -> string {
+    times = whisper.special(w, TIMES)
+    if id < whisper.special(w, END) { return whisper.spelt(w, id) }
+    if id > times { return "[_TT_${id - times}]" }
+    if id == times { return "[_BEG_]" }
+    return "[_EOT_]"
+}
+
+const EIGHTH: int = 2000
+_sample(at: int, n: int) -> int { return math.max_int(0, math.min_int(n - 1, at * 160)) }
+_by_ear(w: *Whisper, p: Piece[], loud: f32[]) {
+    all = loud.len
+    n = p.len
+    for (j = 0; j < n; j++) {
+        if p[j].id >= whisper.special(w, END) { continue }
+        a = _sample(p[j].from, all)
+        z = _sample(p[j].to, all)
+        first = math.max_int(a - EIGHTH, 0)
+        past = math.min_int(z + EIGHTH, all)
+        sum = 0.0
+        for (k = first; k < past; k++) { sum = sum + loud[k] }
+        half = 0.5 * sum / (past - first)
+        k = a
+        if loud[k] > half && j > 0 {
+            while k > 0 && loud[k] > half { k = k - 1 }
+            p[j].from = k / 160
+            if p[j].from < p[j - 1].to { p[j].from = p[j - 1].to } else { a = k }
+        } else {
+            while loud[k] < half && k < z { k = k + 1 }
+            a = k
+            p[j].from = k / 160
+        }
+        k = z
+        if loud[k] > half {
+            while k < all - 1 && loud[k] > half { k = k + 1 }
+            p[j].to = k / 160
+            if j < n - 1 { if p[j].to > p[j + 1].from { p[j].to = p[j + 1].from } }
+        } else {
+            while loud[k] < half && k > a { k = k - 1 }
+            p[j].to = k / 160
+        }
+    }
+}

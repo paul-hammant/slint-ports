@@ -213,7 +213,8 @@ hears beats, [`assets/beat-this`](assets/beat-this), are © the Institute of Com
 Perception, JKU Linz, and [MIT](assets/beat-this/LICENSE). Those of the one that tells speech,
 [`assets/silero`](assets/silero), are © the Silero Team and [MIT](assets/silero/LICENSE); how it is
 run follows [whisper.cpp](https://github.com/ggml-org/whisper.cpp), © The ggml authors and
-[MIT](assets/silero/LICENSE-whisper.cpp) as well.
+[MIT](assets/silero/LICENSE-whisper.cpp) as well. So does how OpenAI's Whisper, which hears what is
+said, is run, in `engine/whisper.ae` and `engine/saying.ae`; its weights are not here.
 
 This is not Concat, and its author does not endorse it. Concat's name and logo are not licensed
 with its source: this port has a name of its own, Concaet, and no logo. It still opens and

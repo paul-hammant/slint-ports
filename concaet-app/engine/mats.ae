@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+//
+// mats.ae: the sums of engine/whisper.ae: many rows of numbers by one table of weights, four rows
+// and sixteen sums at a time, so that what is in the processor's registers stays there. A table
+// is in strips, each of sixteen of what comes out: all that the first number that goes in counts
+// for in each, then the second. engine/strips.ae has this twice, as engine/hearing.ae has net.ae.
+
+exports ( rows, normal, curved, uncurved, above )
+
+import std.lanes
+import std.lanes (load8, store8, splat8)
+import std.math
+
+// `many` rows of `m` numbers, each `apart` from the last, by strips that are `strip` apart: to
+// each `n` sums, rounded up to sixteens, and `plus` when there is any. They go `on` apart.
+rows(x: ptr, apart: int, many: int, w: ptr, strip: int, m: int, n: int, plus: ptr, to: ptr, on: int) {
+    xs = x as f32[]
+    for (j = 0; j < n; j += 16) {
+        from = j / 16 * strip
+        pa = splat8(0.0)
+        pb = splat8(0.0)
+        if plus != null { pa = load8(plus, j)  pb = load8(plus, j + 8) }
+        r = 0
+        while r + 4 <= many {
+            a0 = pa
+            b0 = pb
+            a1 = pa
+            b1 = pb
+            a2 = pa
+            b2 = pb
+            a3 = pa
+            b3 = pb
+            at = from
+            i0 = r * apart
+            i1 = i0 + apart
+            i2 = i1 + apart
+            i3 = i2 + apart
+            for (i = 0; i < m; i++) {
+                wa = load8(w, at)
+                wb = load8(w, at + 8)
+                k0 = splat8(xs[i0 + i])
+                a0 = a0 + k0 * wa
+                b0 = b0 + k0 * wb
+                k1 = splat8(xs[i1 + i])
+                a1 = a1 + k1 * wa
+                b1 = b1 + k1 * wb
+                k2 = splat8(xs[i2 + i])
+                a2 = a2 + k2 * wa
+                b2 = b2 + k2 * wb
+                k3 = splat8(xs[i3 + i])
+                a3 = a3 + k3 * wa
+                b3 = b3 + k3 * wb
+                at = at + 16
+            }
+            o = r * on + j
+            store8(to, o, a0)
+            store8(to, o + 8, b0)
+            store8(to, o + on, a1)
+            store8(to, o + on + 8, b1)
+            store8(to, o + on * 2, a2)
+            store8(to, o + on * 2 + 8, b2)
+            store8(to, o + on * 3, a3)
+            store8(to, o + on * 3 + 8, b3)
+            r = r + 4
+        }
+        while r < many {
+            a = pa
+            b = pb
+            at = from
+            i0 = r * apart
+            for (i = 0; i < m; i++) {
+                k = splat8(xs[i0 + i])
+                a = a + k * load8(w, at)
+                b = b + k * load8(w, at + 8)
+                at = at + 16
+            }
+            store8(to, r * on + j, a)
+            store8(to, r * on + j + 8, b)
+            r = r + 1
+        }
+    }
+}
+
+// Their mean taken off and as wide as one as a rule, each then by its own of `by`, and `plus`.
+normal(x: ptr, n: int, by: ptr, plus: ptr, to: ptr) {
+    s = splat8(0.0)
+    for (i = 0; i < n; i += 8) { s = s + load8(x, i) }
+    mean = splat8((lanes.sum8(s) / n) as f32)
+    s = splat8(0.0)
+    for (i = 0; i < n; i += 8) { v = load8(x, i) - mean  s = s + v * v }
+    k = splat8((1.0 / math.sqrt((lanes.sum8(s) as float) / n + 0.00001)) as f32)
+    for (i = 0; i < n; i += 8) { store8(to, i, (load8(x, i) - mean) * k * load8(by, i) + load8(plus, i)) }
+}
+
+// net.ae's bend, by the nearer of its two sums, which whisper.cpp takes. In two halves, as what is
+// in `half` is to have its exponential taken between them.
+curved(x: ptr, n: int, half: ptr) {
+    for (i = 0; i < n; i += 8) { v = load8(x, i)  store8(half, i, lanes.min8(v * (v * v * 0.044715 + 1.0) * -1.5957691, splat8(80.0))) }
+}
+uncurved(x: ptr, n: int, half: ptr, to: ptr) { for (i = 0; i < n; i += 8) { store8(to, i, load8(x, i) / (load8(half, i) + 1.0)) } }
+
+// How far each is above `least`, but no further below than what comes to nothing.
+above(x: ptr, n: int, least: float, to: ptr) {
+    v = splat8(least as f32)
+    for (i = 0; i < n; i += 8) { store8(to, i, lanes.max8(load8(x, i) - v, splat8(-87.0))) }
+}
