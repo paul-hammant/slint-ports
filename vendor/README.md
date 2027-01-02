@@ -2,9 +2,9 @@
 
 | Directory | From | Commit | Licence |
 |---|---|---|---|
-| `aether/` | https://github.com/aether-lang-dev/aether | `38efac3e0b944a3668d50ec113bd53091fdb1781` (0.1061.0) | MIT, `aether/LICENSE` |
-| `aether-ui/` | https://github.com/aether-lang-dev/aether-ui | `243b42a08bd7e253fd2b0b68d1bfa99e9c02da96` | MIT, stated in `aether-ui/README.md` |
-| `ae2d/`, which aether-ui draws with | https://github.com/aether-lang-dev/ae2d | `1f3ae227e839487b15e60b51aa3629e24b1184fc`, the one aether-ui names | MIT, `ae2d/LICENSE` |
+| `aether/` | https://github.com/aether-lang-dev/aether | `f2786adc2bef44418dbf77615d7eca6b2a6863f5` (0.1062.0) | MIT, `aether/LICENSE` |
+| `aether-ui/` | https://github.com/aether-lang-dev/aether-ui | `0a8574ca30aa4d70d40d844e942115de16ddb9f3` | MIT, stated in `aether-ui/README.md` |
+| `ae2d/`, which aether-ui draws with | https://github.com/aether-lang-dev/ae2d | `76e75fe7a418cba8a3a9a5a5db94d5e406222c75`, the one aether-ui names | MIT, `ae2d/LICENSE` |
 
 The first commit of each, and of each later version, is upstream's files, unchanged. What was left out is
 whole directories a build does not read: Aether's `tests`, `docs` (but for
@@ -13,19 +13,14 @@ whole directories a build does not read: Aether's `tests`, `docs` (but for
 and `tests` (but for `tests/lib`), and what it has of its own at its top; ae2d's `tests`, `vg/test`
 and `web`.
 
-A change made here is a commit of its own after that one, so `git log -p -- vendor/aether`
-back to the last "unchanged" shows what differs from upstream and can be sent back.
-
 ## Changed here
 
-- **aether, `compiler/analysis/typechecker.c`**: W1901, for a push into a struct
-  parameter's slice that nothing sees (`test_lost_push_warns.sh`).
+Nothing, now: each is upstream's files as they are. A change that has to be made here is a commit
+of its own after the one that vendors, so that it can be sent back.
 
-What else was changed here before, Aether has taken in: capture and `set_period` in `std.audio`,
-the mutex of `std.sync`, `contrib.midi`, `seek` in `contrib.avcodec`, and six fixes to the
-compiler.
-
-What was changed in aether-ui here before, it has taken in, and nothing is changed now.
+What was changed here before, Aether has taken in: capture and `set_period` in `std.audio`, the
+mutex of `std.sync`, `contrib.midi`, `seek` in `contrib.avcodec`, six fixes to the compiler, and a
+warning, W1014, for a push that is lost. So has aether-ui what was changed in it.
 
 AeVG, `vg`, is in both: its drawing layer is ae2d's, and what of it needs a window aether-ui's. The
 two folders are one package, so a build is given both, as the scripts here do.
