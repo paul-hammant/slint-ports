@@ -5,7 +5,7 @@
 // pausing.ae: the pauses of the timeline that shows: listening for them when that is asked for,
 // what there is to say of it, and cutting them out.
 
-exports ( SHORT, LONG, show, is_shown, is_to_hear, is_listening, find, plan, set_shortest, note, cut )
+exports ( key_of, clips, SHORT, LONG, show, is_shown, is_to_hear, is_listening, find, plan, set_shortest, note, cut )
 
 import core.edits
 import core.model
@@ -20,23 +20,23 @@ import ui.editor (Editor, Page)
 const SHORT: float = 0.2             // what a pause may be told to be at the least, in seconds
 const LONG: float = 2.0
 
-is_shown(ed: *Editor) -> bool { return ed.page == Page.Pauses && !ed.voice.open && !ed.keys_open }
+is_shown(ed: *Editor) -> bool { return ed.page == Page.Transcript && !ed.voice.open && !ed.keys_open }
 show(ed: *Editor) {
-    if is_shown(ed) { ed.page = Page.Media } else { ed.page = Page.Pauses  ed.keys_open = false }
+    if is_shown(ed) { ed.page = Page.Media } else { ed.page = Page.Transcript  ed.keys_open = false }
     ed.bin_y = 0.0
     editor.changed(ed)
 }
 
-_key(ed: *Editor, c: Clip) -> string { return "${editor.path_of(ed, c)}#${model.stream_of(editor.project(ed), c)}" }
-_clips(ed: *Editor) -> Clip[] { return pauses.sounding(editor.project(ed), editor.timeline(ed)) }
+key_of(ed: *Editor, c: Clip) -> string { return "${editor.path_of(ed, c)}#${model.stream_of(editor.project(ed), c)}" }
+clips(ed: *Editor) -> Clip[] { return pauses.sounding(editor.project(ed), editor.timeline(ed)) }
 
 // Whether there is sound there that nobody has listened to, and whether some is being.
-is_to_hear(ed: *Editor) -> bool { for c in _clips(ed) { _s, any = pauses.state_of(ed.pausing, _key(ed, c))  if !any { return true } } return false }
-is_listening(ed: *Editor) -> bool { for c in _clips(ed) { s, any = pauses.state_of(ed.pausing, _key(ed, c))  if any && s == State.Listening { return true } } return false }
+is_to_hear(ed: *Editor) -> bool { for c in clips(ed) { _s, any = pauses.state_of(ed.pausing, key_of(ed, c))  if !any { return true } } return false }
+is_listening(ed: *Editor) -> bool { for c in clips(ed) { s, any = pauses.state_of(ed.pausing, key_of(ed, c))  if any && s == State.Listening { return true } } return false }
 
 find(ed: *Editor) {
-    for c in _clips(ed) {
-        string key = _key(ed, c)
+    for c in clips(ed) {
+        string key = key_of(ed, c)
         _s, any = pauses.state_of(ed.pausing, key)
         if any { continue }
         pauses.asked(ed.pausing, key)
@@ -53,7 +53,7 @@ find(ed: *Editor) {
 plan(ed: *Editor) -> Plan {
     k = ed.pausing
     if k.mark == ed.doc.mark && k.by == k.shortest && k.of == k.round { return k.plan }
-    k.plan = pauses.plan(editor.project(ed), editor.timeline(ed), k.shortest, |c: Clip| { return pauses.known_of(k, _key(ed, c)) })
+    k.plan = pauses.plan(editor.project(ed), editor.timeline(ed), k.shortest, |c: Clip| { return pauses.known_of(k, key_of(ed, c)) })
     k.mark = ed.doc.mark
     k.by = k.shortest
     k.of = k.round
@@ -66,11 +66,11 @@ set_shortest(ed: *Editor, v: float) {
 
 // "" when there is something to cut.
 note(ed: *Editor) -> string {
-    if _clips(ed).len == 0 { return "No clip on the timeline has sound" }
+    if clips(ed).len == 0 { return "No clip on the timeline has sound" }
     if is_listening(ed) { return "Finding the pauses…" }
     if is_to_hear(ed) { return "" }
     if plan(ed).gone.len > 0 { return "" }
-    for c in _clips(ed) { k = pauses.known_of(ed.pausing, _key(ed, c))  if k.ok && pauses.speaks(k.t) { return "No pause is as long." } }
+    for c in clips(ed) { k = pauses.known_of(ed.pausing, key_of(ed, c))  if k.ok && pauses.speaks(k.t) { return "No pause is as long." } }
     return "Nobody speaks on this timeline."
 }
 

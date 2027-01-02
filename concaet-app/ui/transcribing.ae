@@ -1,0 +1,343 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// transcribing.ae: what is said on the timeline that shows, as text: getting the network that hears
+// it, listening to what was not listened to yet, and cutting the film by what is chosen in the text.
+// Nothing is got and nothing is listened to until a button asks for it.
+
+exports ( MODEL, SECOND, model_of, nearest, is_ready, size_of, choose_model, recall, is_to_do, transcribe, stop, step, share, rows, lay_out, choose, chosen, forget_choice, chosen_plan, cut_chosen, turn_kind, count_of, filler_plan, cut_fillers, look_for, go, light, show_at )
+
+import core.edits
+import core.fillers (Kind)
+import core.job
+import core.job (Job)
+import core.model
+import core.model (Project, Clip)
+import core.pauses
+import core.pauses (Plan, Span, State, Talk, Stretch)
+import core.said
+import core.said (Said)
+import core.script
+import core.script (Script, Work, Spot)
+import core.transcript
+import core.transcript (Heard, Piece, Row, Place, NOWHERE)
+import engine.models
+import engine.models (Model)
+import engine.speech
+import scenekit.paint
+import soundkit.wav (Sound)
+import std.math
+import std.string
+import ui.editor
+import ui.editor (Editor)
+import ui.pausing
+import ui.tokens
+
+const SECOND: long = model.SECOND
+// The setting that has which of them it is.
+const MODEL: string = "model"
+
+// ── The network ────────────────────────────────────────────────────────────
+
+model_of(ed: *Editor) -> Model {
+    k = 3
+    for (i = 0; i < models.MODELS.len; i++) { if models.MODELS[i].id == models.USUAL { k = i } }
+    for (i = 0; i < models.MODELS.len; i++) { if models.MODELS[i].id == ed.script.model { k = i } }
+    return models.MODELS[k]
+}
+is_ready(ed: *Editor) -> bool { f = ed.host.scribe.has  return call(f, model_of(ed).id) as bool }
+// In millions of bytes.
+size_of(m: Model) -> int { return (m.size + 500000) / 1000000 }
+choose_model(ed: *Editor, id: string) {
+    s = ed.script
+    if s.model == id { return }
+    s.model = id
+    f = ed.host.keep_setting
+    call(f, MODEL, id)
+    // What another heard is another's.
+    script.Spoken[] none_ = []
+    s.files = none_
+    s.round = s.round + 1
+    s.looked = -1
+    s.trouble = ""
+    forget_choice(ed)
+    recall(ed)
+    editor.changed(ed)
+}
+
+// ── What is known ──────────────────────────────────────────────────────────
+
+_spans(ed: *Editor, key: string) -> Span[] {
+    Span[] out = []
+    for c in pausing.clips(ed) {
+        if pausing.key_of(ed, c) != key { continue }
+        a = model.seconds(model.source_at(c, c.start))
+        b = model.seconds(model.source_at(c, model.clip_end(c)))
+        out.push(Span { from: math.min_float(a, b), to: math.max_float(a, b) })
+    }
+    return out
+}
+// Seconds of speech on the timeline that are still to be listened to, in files that were heard.
+_left(ed: *Editor, c: Clip) -> float {
+    key = pausing.key_of(ed, c)
+    k = pauses.known_of(ed.pausing, key)
+    if !k.ok { return 0.0 }
+    return said.left(script.known(ed.script, key), _spans(ed, key), k.t)
+}
+// Whether anything there is not known yet.
+is_to_do(ed: *Editor) -> bool {
+    if pausing.is_to_hear(ed) { return true }
+    for c in pausing.clips(ed) { if _left(ed, c) > 0.0 { return true } }
+    return false
+}
+
+// What was heard of these files another time, which is kept. It is a file or two to read.
+recall(ed: *Editor) {
+    s = ed.script
+    if s.looked == ed.doc.mark { return }
+    s.looked = ed.doc.mark
+    for c in pausing.clips(ed) {
+        string key = pausing.key_of(ed, c)
+        path = editor.path_of(ed, c)
+        index = model.stream_of(editor.project(ed), c)
+        _st, any = pauses.state_of(ed.pausing, key)
+        if !any {
+            f = ed.host.scribe.talk
+            string text = call(f, path, index)
+            t, ok = speech.of_text(text)
+            if ok { pauses.asked(ed.pausing, key)  pauses.came(ed.pausing, key, t, true) }
+        }
+        if script.place(s, key) >= 0 { continue }
+        g = ed.host.scribe.kept
+        string had = call(g, path, index, model_of(ed).id)
+        w, ok2 = said.of_text(had)
+        if ok2 { script.learn(s, key, w) }
+    }
+}
+
+// ── Listening ──────────────────────────────────────────────────────────────
+
+// Gets the network first, when it is not here.
+transcribe(ed: *Editor) {
+    s = ed.script
+    if s.work != Work.Idle { return }
+    s.trouble = ""
+    s.told = 0.0
+    if !is_ready(ed) {
+        s.work = Work.Fetching
+        s.job = job.job()
+        j = s.job
+        f = ed.host.scribe.fetch
+        call(f, model_of(ed).id, j, |why: string| {
+            s.work = Work.Idle
+            s.trouble = string.copy(why)
+            if why == "" && !j.stop { transcribe(ed) }
+            editor.changed(ed)
+        })
+        editor.changed(ed)
+        return
+    }
+    s.wanted = true
+    s.before = 0.0
+    s.whole = 0.0
+    pausing.find(ed)
+}
+stop(ed: *Editor) { s = ed.script  s.wanted = false  if s.work != Work.Idle { s.job.stop = true }  editor.changed(ed) }
+// How far it is, from 0 to 1.
+share(ed: *Editor) -> float {
+    s = ed.script
+    if s.work == Work.Fetching { return job.share(s.job) }
+    if s.work == Work.Idle || s.whole <= 0.0 { return 0.0 }
+    return math.min_float(1.0, s.before + job.share(s.job) * (1.0 - s.before))
+}
+
+// One file after another, once it is known where in each somebody speaks; and the page is told when
+// it is a hundredth further.
+step(ed: *Editor) {
+    s = ed.script
+    if s.work != Work.Idle { if share(ed) - s.told >= 0.01 { s.told = share(ed)  editor.changed(ed) }  return }
+    if !s.wanted || pausing.is_listening(ed) { return }
+    total = 0.0
+    string[] keys = []
+    next = -1
+    all = pausing.clips(ed)
+    for (i = 0; i < all.len; i++) {
+        string key = pausing.key_of(ed, all[i])
+        again = false
+        for k in keys { if k == key { again = true } }
+        if again { continue }
+        keys.push(key)
+        long_ = _left(ed, all[i])
+        if long_ > 0.0 && next < 0 { next = i }
+        total = total + long_
+    }
+    if next < 0 { s.wanted = false  editor.changed(ed)  return }
+    if s.whole <= 0.0 { s.whole = total }
+    s.before = math.max_float(0.0, 1.0 - total / s.whole)
+    _listen(ed, all[next])
+}
+_listen(ed: *Editor, c: Clip) {
+    s = ed.script
+    string key = pausing.key_of(ed, c)
+    path = editor.path_of(ed, c)
+    index = model.stream_of(editor.project(ed), c)
+    f = ed.host.sound
+    Sound heard = call(f, path, index)
+    s.work = Work.Listening
+    s.job = job.job()
+    g = ed.host.scribe.hear
+    call(g, path, index, model_of(ed).id, heard, pauses.known_of(ed.pausing, key).t, script.known(s, key), _spans(ed, key), s.job, |w: Said, why: string| {
+        s.work = Work.Idle
+        script.learn(s, key, w)
+        if why != "" { s.trouble = string.copy(why)  s.wanted = false }
+        editor.changed(ed)
+    })
+    editor.changed(ed)
+}
+
+// ── The text ───────────────────────────────────────────────────────────────
+
+// Laid out again only when something of it has changed.
+rows(ed: *Editor) -> Row[] {
+    s = ed.script
+    k = ed.pausing
+    if s.mark == ed.doc.mark && s.by == k.shortest && s.of == k.round && s.heard == s.round { return s.rows[..] }
+    s.rows = transcript.rows(editor.project(ed), editor.timeline(ed), |c: Clip| { return script.heard_of(s, k, pausing.key_of(ed, c)) }, pausing.plan(ed).gone)
+    s.mark = ed.doc.mark
+    s.by = k.shortest
+    s.of = k.round
+    s.heard = s.round
+    s.wide = 0.0
+    // The places have moved under what was chosen.
+    s.from = NOWHERE()
+    s.to = NOWHERE()
+    s.finds = transcript.found(s.rows[..], s.query)
+    if s.find >= s.finds.len / 2 { s.find = 0 }
+    return s.rows[..]
+}
+const LINE: float = 21.0
+const MARGIN: float = 44.0           // where the time of a line is
+// Where each piece is across `w`.
+lay_out(ed: *Editor, w: float) {
+    s = ed.script
+    all = rows(ed)
+    if s.wide == w { return }
+    Spot[][] out = []
+    y = 0.0
+    for r in all {
+        Spot[] line = []
+        x = MARGIN
+        for p in r.pieces {
+            long_ = 34.0
+            if p.clip != transcript.PAUSED { long_ = paint.text_width(p.text, tokens.FS) + 4.0 }
+            if x + long_ > w && x > MARGIN { x = MARGIN  y = y + LINE }
+            line.push(Spot { x: x, y: y, w: long_ })
+            x = x + long_
+        }
+        out.push(line)
+        y = y + LINE + 8.0
+    }
+    s.spots = out
+    s.wide = w
+    s.tall = y
+}
+
+// ── Choosing ───────────────────────────────────────────────────────────────
+
+_piece(ed: *Editor, at: Place) -> Piece { return ed.script.rows[at.row].pieces[at.piece] }
+// The piece that is at that place on the page, or the nearest of the line that is.
+nearest(ed: *Editor, x: float, y: float) -> Place {
+    s = ed.script
+    out = NOWHERE()
+    off = 0.0
+    for (r = 0; r < s.spots.len; r++) { for (k = 0; k < s.spots[r].len; k++) {
+        q = s.spots[r][k]
+        down = math.abs_float(q.y + LINE / 2.0 - y)
+        across = math.max_float(0.0, math.max_float(q.x - x, x - q.x - q.w))
+        far = down * 1000.0 + across
+        if out.row < 0 || far < off { out = Place { row: r, piece: k }  off = far }
+    } }
+    return out
+}
+// From the one that was first to that, or that alone, and the playhead goes there.
+choose(ed: *Editor, at: Place, on: bool) {
+    s = ed.script
+    if at.row < 0 { return }
+    if !on || s.from.row < 0 { s.from = at  editor.seek(ed, _piece(ed, at).from) }
+    s.to = at
+    editor.changed(ed)
+}
+forget_choice(ed: *Editor) { s = ed.script  s.from = NOWHERE()  s.to = NOWHERE() }
+chosen(ed: *Editor) -> Piece[] {
+    Piece[] out = []
+    s = ed.script
+    if s.from.row < 0 { return out }
+    all = rows(ed)
+    for (r = 0; r < all.len; r++) { for (k = 0; k < all[r].pieces.len; k++) { if transcript.within(Place { row: r, piece: k }, s.from, s.to) { out.push(all[r].pieces[k]) } } }
+    return out
+}
+_strike(ed: *Editor, gone: Piece[]) -> Plan {
+    s = ed.script
+    return transcript.strike(editor.project(ed), editor.timeline(ed), |c: Clip| { return script.heard_of(s, ed.pausing, pausing.key_of(ed, c)) }, gone)
+}
+chosen_plan(ed: *Editor) -> Plan { return _strike(ed, chosen(ed)) }
+_tenths(v: float) -> string { n = math.round(v * 10.0) as int  return "${n / 10}.${n % 10}" }
+_cut(ed: *Editor, pl: Plan) {
+    if pl.gone.len == 0 { editor.say(ed, "Nothing to cut there")  return }
+    forget_choice(ed)
+    editor.run(ed, "Cut out", |p: *Project| { return edits.cut_out(p, pl.clips, pl.gone) })
+    // What is left is the whole film: chosen, the next Delete would take all of it.
+    editor.select_none(ed)
+    editor.say(ed, "${_tenths(pauses.saved(pl))} s shorter")
+}
+cut_chosen(ed: *Editor) { _cut(ed, chosen_plan(ed)) }
+
+// ── Fillers ────────────────────────────────────────────────────────────────
+
+turn_kind(ed: *Editor, k: Kind) { s = ed.script  s.kinds[k as int] = !s.kinds[k as int]  editor.changed(ed) }
+count_of(ed: *Editor, k: Kind) -> int {
+    n = 0
+    for r in rows(ed) { last = -2  for (i = 0; i < r.pieces.len; i++) { if r.pieces[i].why == k as int { if last != i - 1 { n = n + 1 }  last = i } } }
+    return n
+}
+filler_plan(ed: *Editor) -> Plan { s = ed.script  return _strike(ed, transcript.of_kind(rows(ed), |why: int| { return s.kinds[why] })) }
+cut_fillers(ed: *Editor) { _cut(ed, filler_plan(ed)) }
+
+// ── Finding ────────────────────────────────────────────────────────────────
+
+look_for(ed: *Editor, what: string) {
+    s = ed.script
+    s.query = string.trim(what)
+    s.finds = transcript.found(rows(ed), s.query)
+    s.find = 0
+    forget_choice(ed)
+    if s.finds.len > 0 { go(ed, 0) } else { editor.changed(ed) }
+}
+// On by so many of them, round and round.
+go(ed: *Editor, by: int) {
+    s = ed.script
+    n = s.finds.len / 2
+    if n == 0 { return }
+    s.find = (s.find + by + n) % n
+    s.from = s.finds[s.find * 2]
+    s.to = s.finds[s.find * 2 + 1]
+    editor.seek(ed, _piece(ed, s.from).from)
+    show_at(ed, s.from)
+    editor.changed(ed)
+}
+// The page is where that can be read.
+show_at(ed: *Editor, at: Place) {
+    s = ed.script
+    if s.wide <= 0.0 { lay_out(ed, 380.0) }
+    if at.row >= 0 && at.row < s.spots.len { ed.bin_y = math.max_float(0.0, s.head + s.spots[at.row][at.piece].y - 60.0) }
+}
+
+// Which word is being said: true when it is another than it was.
+light(ed: *Editor) -> bool {
+    s = ed.script
+    at = transcript.spoken_at(rows(ed), editor.playhead(ed))
+    if at.row == s.lit.row && at.piece == s.lit.piece { return false }
+    s.lit = at
+    return true
+}

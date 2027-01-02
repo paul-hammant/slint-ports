@@ -24,6 +24,9 @@ and so Concat with an *ae* in it.
 ![The same demo in the light theme](screenshots/light.png)
 *The light theme, with the accent sky.*
 
+![What is said in a speech, as text](screenshots/transcript.png)
+*Kennedy's words as Whisper hears them, one chosen to be cut. The recording is in the public domain.*
+
 ![The window in Japanese, its Edit menu open](screenshots/languages.png)
 *In Japanese, one of 27 languages.*
 

@@ -33,6 +33,7 @@ import std.os (os_getenv)
 import std.string
 import std.worker
 import ui
+import ui.scribe (scribe)
 import ui.editor (Host, Found, Drawer)
 
 // Beside the program when it is installed; in the source tree when it is run there.
@@ -82,6 +83,7 @@ desktop() -> Host {
         shake: |file: string| { t, _e = fs.read("${_shake_at(file)}/motion")  return t },
         keep_shake: |file: string, text: string| { _keep_shake(file, text) },
         talk: |file: string, index: int, s: Sound, done: @keep fn| { _talk(ears, file, index, s, done) },
+        scribe: scribe(_models(), |what: string, file: string, index: int| { return _kept_as(what, file, index) }),
         beats: |file: string, s: Sound, done: @keep fn| { _beats(ears, file, s, done) },
         apart: |work: @keep fn, done: @keep fn| { return worker.run(work, done) },
         treat: |chain: string, s: Sound| { return treating.by_ffmpeg(chain, s) },
@@ -184,6 +186,9 @@ _cached(what: string, file: string) -> string {
     return "${dir}/concaet/${what}/${name}"
 }
 _shake_at(file: string) -> string { at = _cached("stabilize", file)  if at == "" { return "" } return "${at}-v1" }
+
+// The large ones, that are got when they are asked for.
+_models() -> string { at = os.getenv("CONCAET_MODELS")  if at == null || at == "" { return _own("models") } return at }
 
 // The networks, each read when something is first to be heard by it.
 struct Ears { h: *Hearing  d: *Detector }

@@ -36,7 +36,9 @@ import ui.media_pane (media_pane)
 import ui.preview_pane (preview_pane)
 import ui.beating
 import ui.dress (dress)
+import ui.pausing
 import ui.steadying
+import ui.transcribing
 import ui.start_screen (start_screen)
 import ui.timeline_pane (timeline_pane)
 import ui.title_bar (title_bar)
@@ -75,7 +77,7 @@ main() {
                         pane = bin
                         editor.watch(ed, || { ui.set_width(surface_widget(bin), _bin_width(ed)) }, false)
                         watchers.live(ed.watchers, bin, 1.0, false)
-                        watchers.watch_time(ed.watchers, || { if ed.keys_open { scene.refresh(bin) } })
+                        watchers.watch_time(ed.watchers, || { if ed.keys_open || (pausing.is_shown(ed) && transcribing.light(ed)) { scene.refresh(bin) } })
                         stage = surface(600, 380) callback |root: ptr| { dress(root, ed)  preview_pane(root, ed) }
                         ui.style_weight(surface_widget(stage), 1)
                         watchers.live(ed.watchers, stage, 1.0, true)
@@ -124,6 +126,7 @@ main() {
             if voiceover.step(ed) { scene.refresh(pane) }
             editor.treat_sounds(ed)
             beating.listen(ed)
+            transcribing.step(ed)
             if !editor.within_settings(ed) { editor.changed(ed) }
             steadying.step(ed, 60)
             if !steadying.is_waiting(ed) { editor.export_step(ed, 80) }
@@ -172,7 +175,7 @@ _keys(ed: *Editor) {
     ui.shortcut_when("End", free, || { editor.to_end(ed) })
     ui.shortcut_when("Left", free, || { editor.step_frames(ed, -1) })
     ui.shortcut_when("Right", free, || { editor.step_frames(ed, 1) })
-    ui.shortcut_when("Delete", free, || { editor.delete_selected(ed) })
+    ui.shortcut_when("Delete", free, || { if pausing.is_shown(ed) && transcribing.chosen(ed).len > 0 { transcribing.cut_chosen(ed) } else { editor.delete_selected(ed) } })
     ui.shortcut_when("BackSpace", free, || { editor.delete_selected(ed) })
     ui.shortcut_when("S", free, || { editor.split_at_playhead(ed) })
     ui.shortcut_when("B", free, || { ed.razor = !ed.razor  editor.changed(ed) })

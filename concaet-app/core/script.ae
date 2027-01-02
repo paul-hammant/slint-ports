@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+//
+// script.ae: what is known of what a project's files say, what is being done to know more, and where
+// somebody is in the text. ui/transcribing.ae has what is done with it.
+
+exports ( Script, Spoken, Work, Spot, new_script, place, known, learn, heard_of )
+
+import core.job (Job)
+import core.fillers
+import core.fillers (Filler)
+import core.pauses
+import core.pauses (Pausing)
+import core.said
+import core.said (Said)
+import core.transcript (Row, Place, Heard, NOWHERE)
+
+// Of one sound of a file.
+struct Spoken { key: string  s: Said  all: Filler[] }
+enum Work { Idle, Fetching, Listening }
+// Where a piece is on the page.
+struct Spot { x: float  y: float  w: float }
+
+struct Script {
+    files: Spoken[]
+    round: int               // as many times as any of it has changed
+    looked: int              // the project that was looked through for what was heard before
+    model: string
+    // What is under way, and is to be after it: `whole` seconds of it, and `before` of those done.
+    work: Work
+    job: *Job
+    wanted: bool
+    whole: float
+    before: float
+    told: float              // as much as the page was last told
+    trouble: string
+    // The text, of the project `mark` and as much as that, and its places across `wide`.
+    rows: Row[]
+    spots: Spot[][]
+    mark: int
+    by: float
+    of: int
+    heard: int
+    wide: float
+    tall: float
+    head: float              // how far down the page they begin
+    // Chosen, from the one to the other; what was looked for, each time two places, and which.
+    from: Place
+    to: Place
+    lit: Place
+    query: string
+    finds: Place[]
+    find: int
+    folds: bool[]            // whether the pauses and the fillers are unfolded, once there is a text
+    kinds: bool[]            // whether each of the fillers is to go
+}
+new_script() -> *Script {
+    s = heap.new(Script)
+    s.looked = -1
+    s.mark = -1
+    s.from = NOWHERE()
+    s.to = NOWHERE()
+    s.lit = NOWHERE()
+    bool[] kinds = []
+    kinds.push(true)
+    kinds.push(true)
+    kinds.push(false)
+    s.kinds = kinds
+    s.folds = make([]bool, 2)
+    return s
+}
+
+place(s: *Script, key: string) -> int { for (i = 0; i < s.files.len; i++) { if s.files[i].key == key { return i } } return -1 }
+// Nothing of a file that was not listened to.
+known(s: *Script, key: string) -> Said { i = place(s, key)  if i < 0 { return said.nothing() } return s.files[i].s }
+learn(s: *Script, key: string, what: Said) {
+    all = fillers.find(what)
+    i = place(s, key)
+    if i < 0 { s.files.push(Spoken { key: key, s: what, all: all }) } else { s.files[i].s = what  s.files[i].all = all }
+    s.round = s.round + 1
+}
+heard_of(s: *Script, k: *Pausing, key: string) -> Heard {
+    i = place(s, key)
+    Filler[] no_fillers = []
+    t = pauses.known_of(k, key)
+    if i < 0 { return Heard { ok: false, t: t.t, s: said.nothing(), all: no_fillers } }
+    return Heard { ok: t.ok, t: t.t, s: s.files[i].s, all: s.files[i].all }
+}

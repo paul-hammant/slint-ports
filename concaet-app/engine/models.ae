@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// models.ae: Whisper in the sizes that there are, and getting one: from where whisper.cpp's author
+// keeps them, and only when somebody asks. The original tries a mirror of its own first.
+
+exports ( Model, MODELS, USUAL, file_of, address, fetch, over_https )
+
+import core.job (Job)
+import std.cryptography
+import std.fs
+import std.http.client
+import std.os
+import std.string
+
+// `size` in bytes, and `sum` its SHA-256.
+struct Model { id: string  label: string  blurb: string  size: int  sum: string }
+const MODELS[] = [
+    Model { id: "tiny.en", label: "Tiny (English)", blurb: "Fastest draft. Rough on names and punctuation.", size: 77704715, sum: "921e4cf8686fdd993dcd081a5da5b6c365bfde1162e72b08d75ac75289920b1f" },
+    Model { id: "tiny", label: "Tiny (Multilingual)", blurb: "Fastest draft, any language.", size: 77691713, sum: "be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21" },
+    Model { id: "base.en", label: "Base (English)", blurb: "The sweet spot: solid captions at ~10x realtime.", size: 147964211, sum: "a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002" },
+    Model { id: "base", label: "Base (Multilingual)", blurb: "Solid captions, any language.", size: 147951465, sum: "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe" },
+    Model { id: "small.en", label: "Small (English)", blurb: "Noticeably better wording; a few times slower.", size: 487614201, sum: "c6138d6d58ecc8322097e0f987c32f1be8bb0a18532a3f88f734d1bbf9c41e5d" },
+    Model { id: "small", label: "Small (Multilingual)", blurb: "Best quality offered, any language.", size: 487601967, sum: "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b" }
+]
+const USUAL: string = "base"
+
+// The sums are those of this commit.
+const COMMIT: string = "5359861c739e955e79d9a303bcbc70fb988958b1"
+file_of(id: string) -> string { return "ggml-${id}.bin" }
+address(id: string) -> string { return "https://huggingface.co/ggerganov/whisper.cpp/resolve/${COMMIT}/${file_of(id)}" }
+
+// What comes of an address, as it comes, to |some: string| -> bool, which is false for no more of
+// it. "" or why not.
+over_https(url: string, take: fn) -> string {
+    req = client.request("GET", url)
+    if req == null { return "${url} is no address" }
+    bad = client.set_follow_redirects(req, 5)
+    no = client.set_timeout(req, 60s)
+    if no != "" { bad = no }
+    // By the proxy that this computer says, one on the computer itself too.
+    proxy = os.getenv("HTTPS_PROXY")
+    if proxy == null || proxy == "" { proxy = os.getenv("https_proxy") }
+    no = ""
+    if proxy != null && proxy != "" { no = client.use_http_proxy(req, proxy) }
+    if no != "" { bad = no }
+    no = client.set_max_response(req, 0)
+    if no != "" { bad = no }
+    if bad != "" { client.request_free(req)  return bad }
+    resp, err = client.send_stream(req)
+    client.request_free(req)
+    if err != "" { return err }
+    status = client.response_status(resp)
+    why = ""
+    if status != 200 { why = "it was answered ${status}" }
+    while why == "" {
+        some = client.response_read(resp, 262144)
+        if string.length(some) == 0 { why = string.copy(client.response_error(resp))  break }
+        if !(call(take, some) as bool) { break }
+    }
+    client.response_free(resp)
+    return why
+}
+
+// The model into that folder, by `line` as `over_https` is: under another name until all of it is
+// there and is what it should be. "" or why not, which is "" too when it was told to stop.
+fetch(m: Model, dir: string, line: fn, j: *Job) -> string {
+    to = "${dir}/${file_of(m.id)}"
+    part = "${to}.part"
+    if fs.mkdir_p(dir) != "" { return "${dir} cannot be made" }
+    f, e1 = fs.open(part, "wb")
+    if e1 != "" { return e1 }
+    sum, e2 = cryptography.digest_new("sha256")
+    if e2 != "" { fs.close(f)  return e2 }
+    long had = 0
+    full = ""
+    string why = call(line, address(m.id), |some: string| {
+        n = string.length(some)
+        if had + n > m.size { full = "it is not the file that it should be"  return false }
+        _n, bad = fs.pwrite(f, string.bytes(some), had)
+        if bad != "" { full = bad  return false }
+        _k, _b = cryptography.digest_update(sum, string.bytes(some))
+        had = had + n
+        j.done = had * 1.0 / m.size
+        return !j.stop
+    })
+    shut = fs.close(f)
+    got, _e = cryptography.digest_final_hex(sum)
+    if why == "" { why = full }
+    if why == "" { why = shut }
+    if why == "" && !j.stop && got != m.sum { why = "it is not the file that it should be"  if had < m.size { why = "it came to an end too soon" } }
+    if why != "" || j.stop { fs.delete(part)  return why }
+    return fs.rename(part, to)
+}

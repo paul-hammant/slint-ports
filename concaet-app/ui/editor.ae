@@ -10,7 +10,7 @@
 // Host.
 
 exports (
-    Drawer, drawer, use_card,
+    Drawer, Scribe, drawer, use_card,
     treat, show_meters, clear_clipped, step_meters,
     Verb, minded, settle, on_frame, ask_lines, FRAME,
     Editor, Host, Found, Page, new_editor, watch, changed, moved, now, say, notice_off, within_settings, wear, spoken, speak, languages,
@@ -30,6 +30,8 @@ exports (
 import core.beat
 import core.beat (Ear)
 import core.pauses
+import core.script
+import core.script (Script)
 import core.pauses (Pausing)
 import core.animate
 import core.cube
@@ -112,6 +114,7 @@ struct Host {
     shake: fn            // |path| -> string, what was measured of a file's, "" for nothing
     keep_shake: fn       // |path, text| { }
     talk: fn             // |path, index, Sound, |Talk, bool| { }| { }, how loud it is and where somebody speaks, now or later
+    scribe: Scribe       // what is said in them
     beats: fn            // |path, Sound, |Beats, bool| { }| { }, its beats, now or later, and whether it could be heard
     apart: fn(@keep fn, @keep fn) -> bool    // |work: || -> ptr, done: |ptr| { }|, on a thread of its own
     treat: fn            // |chain: string, s: Sound| -> Done, by FFmpeg's filters
@@ -128,6 +131,15 @@ struct Host {
     use_card: fn         // |on: bool| { }, whether that may be the graphics card
     encoder: Encoder
 }
+// The networks that hear words, by `id`, and what they heard: that and `talk` are as they were kept,
+// "" for nothing.
+struct Scribe {
+    has: fn              // |id| -> bool
+    fetch: fn            // |id, *Job, |why| { }| { }, got from far away
+    talk: fn             // |path, index| -> string, where somebody speaks
+    kept: fn             // |path, index, id| -> string
+    hear: fn             // |path, index, id, Sound, Talk, Said, Span[], *Job, |Said, why| { }| { }, what is said there and was not heard yet
+}
 // `name` is the graphics card's, "" when there is none that will do, and then `why` says so.
 struct Drawer { name: string  why: string  on: bool }
 
@@ -136,7 +148,7 @@ struct Drawer { name: string  why: string  on: bool }
 // that a project has been opened.
 enum Verb { Play, Seek, Stop, Leave, Pane, Opened }
 
-enum Page { Media, Text, Shapes, Effects, Filters, Layers, Transitions, Sounds, Pauses }
+enum Page { Media, Text, Shapes, Effects, Filters, Layers, Transitions, Sounds, Transcript }
 
 const RATE: int = 48000
 const FRAME: long = 14700            // ticks to a frame of sound
@@ -200,6 +212,7 @@ struct Editor {
     held_more: long      // whatever else the drag needs of where it began
     // Panes
     bin_y: float
+    bin_room: float      // how far down that page goes
     inspect_y: float
     inspect_room: float  // and how much of that is seen at once
     inspect_h: float
@@ -233,6 +246,7 @@ struct Editor {
     homes: Home[]        // of the effects that are not the app's own
     words: *Words        // what it says, in the language that is chosen
     look: Look           // the window's colours
+    script: *Script      // and of what they say
     pausing: *Pausing    // where somebody speaks in them, and the pauses that leaves
     ear: *Ear            // and of the beats of those that they are asked for
     steadier: *Steadier  // what is known of the shake of the files that are held steady
@@ -249,6 +263,7 @@ new_editor(p: @keep *Project, host: @keep Host, fonts: @keep Fonts, out: @keep O
     ed.treater = treated.new_treater(host.apart, host.treat)
     ed.ear = beat.new_ear()
     ed.pausing = pauses.new_pausing()
+    ed.script = script.new_script()
     ed.steadier = steadied.new_steadier(host.shake, host.keep_shake)
     kept = host.luts
     string[] files = call(kept)
@@ -256,6 +271,8 @@ new_editor(p: @keep *Project, host: @keep Host, fonts: @keep Fonts, out: @keep O
     read_effects(ed, false)
     remembered = host.setting
     string manners = call(remembered, "voiceover")
+    string model_ = call(remembered, "model")
+    ed.script.model = model_
     ed.voice = voice.new_voiceover(RATE, voice.manners_of(manners))
     string processor = call(remembered, "drawing")
     if processor == "processor" { off = host.use_card  call(off, false) }

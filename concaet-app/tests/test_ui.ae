@@ -34,7 +34,7 @@ import std.math
 import std.spec
 import std.string
 import ui.editor
-import ui.editor (Editor, Host, Found, Page, Drawer)
+import ui.editor (Editor, Host, Found, Page, Drawer, Scribe)
 import ui.export_dialog (export_dialog)
 import ui.inspector (inspector)
 import ui.keyframes_pane (keyframes_pane)
@@ -42,6 +42,13 @@ import ui.keying
 import core.beat
 import core.beat (Beat, Beats)
 import core.pauses (Talk, Span)
+import core.fillers (Kind)
+import core.job
+import core.said
+import core.said (Said, Word)
+import core.script (Work)
+import engine.speech
+import ui.transcribing
 import ui.beating
 import ui.dress (dress)
 import ui.pausing
@@ -69,6 +76,11 @@ struct World { asked: string  file: string  save_to: string  text: string  refus
     card: string
     no_card: bool
     kept_setting: string
+    // Hearing words: which network there is, "*" for any, and what is kept of a file
+    model: string
+    talk: string
+    said: string
+    job: *job.Job
 }
 
 world() -> *World {
@@ -77,6 +89,9 @@ world() -> *World {
     w.no_mic = ""
     w.card = ""
     w.kept_setting = ""
+    w.model = ""
+    w.talk = ""
+    w.said = ""
     w.file = ""
     w.save_to = ""
     w.text = ""
@@ -145,6 +160,17 @@ mock(w: @keep *World) -> Host {
         talk: |file: string, index: int, s: Sound, done: @keep fn| {
             w.asked = "${w.asked}talk:${file}#${index}@${s.frames} "
             w.tell = done
+        },
+        scribe: Scribe {
+            has: |id: string| { return w.model != "" && (w.model == "*" || w.model == id) },
+            fetch: |id: string, j: *job.Job, done: @keep fn| { w.asked = "${w.asked}fetch:${id} "  w.job = j  w.tell = done },
+            talk: |_file: string, _index: int| { return w.talk },
+            kept: |_file: string, _index: int, id: string| { if id == "base" { return w.said }  return "" },
+            hear: |file: string, index: int, id: string, _s: Sound, _t: Talk, _had: Said, wanted: Span[], j: *job.Job, done: @keep fn| {
+                w.asked = "${w.asked}hear:${id}:${file}#${index}:${wanted.len} "
+                w.job = j
+                w.tell = done
+            }
         },
         beats: |file: string, s: Sound, done: @keep fn| {
             w.asked = "${w.asked}beats:${file}@${s.frames} "
@@ -1840,6 +1866,165 @@ main() {
             editor.select_only(ed, clips(ed, 0)[0].id)
             editor.delete_selected(ed)
             spec.assert_contains(texts(s), "No clip on the timeline has sound", "")
+        }
+    }
+    spec.describe(fw, "the transcript") {
+        // Ten seconds, a word every half second from the first second on, and a long pause before the
+        // last two.
+        text = ["We", "um", "should", "go", "go", "home,", "now.", "", "", "", "", "Not", "later."]
+        said_ = || {
+            s = said.nothing()
+            s.tongue = "en"
+            s.heard.push(Span { from: 0.0, to: 10.0 })
+            for (i = 0; i < text.len; i++) { if text[i] != "" { s.words.push(Word { from: 1.0 + i * 0.5, to: 1.4 + i * 0.5, sure: 1.0, text: text[i] }) } }
+            return s
+        }
+        talk_ = || {
+            levels = make([]int, 1000)
+            for (i = 0; i < 1000; i++) { levels[i] = -60 }
+            Span[] speech = []
+            Said s = call(said_)
+            for k in s.words { speech.push(Span { from: k.from, to: k.to })  for (i = (k.from * 100.0 + 0.5) as int; i < (k.to * 100.0 + 0.5) as int; i++) { levels[i] = -20 } }
+            return Talk { seconds: 10.0, levels: levels, speech: speech }
+        }
+        // Where it was heard another time, and is kept.
+        kept = |w: *World| { Talk t = call(talk_)  Said s = call(said_)  w.model = "*"  w.talk = speech.to_text(t)  w.said = said.to_text(s) }
+        length = |ed: *Editor| { return model.seconds(editor.length(ed)) }
+        spec.it("gets what hears it only when that is asked, and then listens to where somebody speaks") callback {
+            w = world()
+            ed = with_clip(w)
+            t = timeline_of(ed)
+            press(t, "Remove pauses")
+            s = bin_of(ed)
+            spec.assert_contains(texts(s), "Download to transcribe, 148 MB", "")
+            spec.assert_str_eq(w.asked, "", "nothing by itself")
+            press(s, "Transcribe")
+            spec.assert_str_eq(w.asked, "fetch:base ", "")
+            w.job.done = 0.42
+            transcribing.step(ed)
+            spec.assert_contains(texts(s), "Downloading 42%", "")
+            w.model = "base"
+            call(w.tell, "")
+            spec.assert_str_eq(w.asked, "fetch:base talk:film.mp4#-1@48000 ", "where somebody speaks")
+            transcribing.step(ed)
+            spec.assert_str_eq(w.asked, "fetch:base talk:film.mp4#-1@48000 ", "which is waited for")
+            Talk k = call(talk_)
+            call(w.tell, k, true)
+            transcribing.step(ed)
+            spec.assert_contains(w.asked, "hear:base:film.mp4#-1:1 ", "")
+            w.job.done = 0.5
+            transcribing.step(ed)
+            spec.assert_contains(texts(s), "Transcribing 50%", "")
+            Said h = call(said_)
+            call(w.tell, h, "")
+            transcribing.step(ed)
+            spec.assert_contains(texts(s), "We um should go go home, now.", "")
+            spec.assert_false(shows(s, "Transcribe"), "all of it is known")
+        }
+        spec.it("can be told to stop, and says why it could not") callback {
+            w = world()
+            w.model = "*"
+            Talk k = call(talk_)
+            w.talk = speech.to_text(k)
+            ed = with_clip(w)
+            press(timeline_of(ed), "Remove pauses")
+            s = bin_of(ed)
+            press(s, "Transcribe")
+            transcribing.step(ed)
+            press(s, "Stop transcribing")
+            spec.assert_true(w.job.stop, "told")
+            call(w.tell, said.nothing(), "")
+            transcribing.step(ed)
+            spec.assert_true(shows(s, "Transcribe"), "and can be asked again")
+            press(s, "Transcribe")
+            transcribing.step(ed)
+            call(w.tell, said.nothing(), "the file is cut short")
+            transcribing.step(ed)
+            spec.assert_contains(texts(s), "the file is cut short", "")
+            spec.assert_true(ed.script.work == Work.Idle && !ed.script.wanted, "and is not tried again by itself")
+        }
+        spec.it("cuts the film by the words that are chosen, in one step") callback {
+            w = world()
+            call(kept, w)
+            ed = with_clip(w)
+            press(timeline_of(ed), "Remove pauses")
+            s = bin_of(ed)
+            spec.assert_contains(texts(s), "We um should", "it was heard before")
+            near(call(length, ed) as float, 10.0, 0.001, "")
+            press(s, "Word should")
+            spec.assert_true(transcribing.chosen(ed).len == 1, "one")
+            near(model.seconds(editor.playhead(ed)), 2.0, 0.05, "the playhead is there")
+            press(s, "Word um")
+            s.mods = 1
+            press(s, "Word should")
+            s.mods = 0
+            spec.assert_true(transcribing.chosen(ed).len == 2, "and to another with shift")
+            spec.assert_contains(texts(s), "Time saved 1.0 s", "")
+            steps = ed.doc.past.len
+            press(s, "Cut chosen")
+            spec.assert_eq(ed.doc.past.len, steps + 1, "one step")
+            near(call(length, ed) as float, 9.0, 0.1, "as much shorter")
+            spec.assert_contains(texts(s), "We go go home,", "")
+            spec.assert_eq(transcribing.chosen(ed).len, 0, "")
+            editor.undo(ed)
+            spec.assert_contains(texts(s), "We um should", "and back")
+        }
+        spec.it("is chosen along as it is dragged over") callback {
+            w = world()
+            call(kept, w)
+            ed = with_clip(w)
+            press(timeline_of(ed), "Remove pauses")
+            s = bin_of(ed)
+            x, y, _w, _h = touch_box(s, "Word um")
+            x2, y2, w2, _h2 = touch_box(s, "Word home,")
+            pointer_down(s, x + 4.0, y + 5.0)
+            pointer_move(s, x2 + w2 - 2.0, y2 + 5.0)
+            pointer_up(s, x2 + w2 - 2.0, y2 + 5.0)
+            spec.assert_eq(transcribing.chosen(ed).len, 5, "um should go go home,")
+        }
+        spec.it("loses its fillers of the kinds that are wanted") callback {
+            w = world()
+            call(kept, w)
+            ed = with_clip(w)
+            press(timeline_of(ed), "Remove pauses")
+            s = bin_of(ed)
+            spec.assert_true(transcribing.count_of(ed, Kind.Hesitation) == 1 && transcribing.count_of(ed, Kind.Repeat) == 1 && transcribing.count_of(ed, Kind.Phrase) == 0, "")
+            press(s, "Fold Remove filler words")
+            press(s, "Um, uh")
+            press(s, "Cut fillers")
+            spec.assert_contains(texts(s), "We um should go home,", "only what was said twice")
+        }
+        spec.it("is looked through, over and over, and the word that is said is lit") callback {
+            w = world()
+            call(kept, w)
+            ed = with_clip(w)
+            press(timeline_of(ed), "Remove pauses")
+            s = bin_of(ed)
+            press(s, "Find words")
+            editor.answer(ed, "GO")
+            spec.assert_contains(texts(s), "1/2", "")
+            near(model.seconds(editor.playhead(ed)), 2.5, 0.05, "")
+            press(s, "Next find")
+            near(model.seconds(editor.playhead(ed)), 3.0, 0.05, "")
+            press(s, "Next find")
+            spec.assert_contains(texts(s), "1/2", "round")
+            spec.assert_true(transcribing.light(ed) && !transcribing.light(ed), "lit once")
+            spec.assert_true(ed.script.lit.row == 0, "")
+        }
+        spec.it("is by another network when one is chosen, which is remembered") callback {
+            w = world()
+            call(kept, w)
+            ed = with_clip(w)
+            m = menu_of(ed)
+            press(timeline_of(ed), "Remove pauses")
+            s = bin_of(ed)
+            press(s, "Model")
+            press(m, "Menu Small (Multilingual)")
+            spec.assert_str_eq(w.kept_setting, "small", "")
+            spec.assert_false(shows(s, "should"), "what the other heard is not its")
+            press(s, "Model")
+            press(m, "Menu Base (Multilingual)")
+            spec.assert_contains(texts(s), "We um should", "and is there again")
         }
     }
     spec.describe(fw, "a film with several sounds") {

@@ -1,0 +1,53 @@
+// Getting a model, by a line that is made up here, into a folder of its own.
+import engine.models
+import engine.models (Model)
+import core.job
+import std.fs
+import std.os
+import std.spec
+import std.string
+
+main() {
+    fw = spec.init()
+    dir = "/tmp/concaet-models-${os.getpid()}"
+    // SHA-256 of "abcdef".
+    m = Model { id: "six", label: "", blurb: "", size: 6, sum: "bef57ec7f53a6d40beb640a780a639c83bc29ac8a9816f1fc6c5c6dcd93c4721" }
+    asked = ""
+    line = |parts: string[], why: string| { return |url: string, take: fn| {
+        asked = url
+        for p in parts { if !(call(take, p) as bool) { return "" } }
+        return why
+    } }
+    there = |name: string| { t, _e = fs.read("${dir}/${name}")  return t }
+    spec.describe(fw, "a model") {
+        spec.it("is got a piece at a time, and is there once it is whole") callback {
+            j = job.job()
+            fn good = call(line, ["ab", "cd", "ef"][..], "")
+            spec.assert_str_eq(models.fetch(m, dir, good, j), "", "")
+            string t = call(there, "ggml-six.bin")
+            spec.assert_str_eq(t, "abcdef", "")
+            spec.assert_true(j.done == 1.0, "")
+            spec.assert_str_eq(asked, models.address("six"), "")
+            fs.delete("${dir}/ggml-six.bin")
+        }
+        spec.it("is not there when it was cut short, is another or is larger, and why is said") callback {
+            want = ["it came to an end too soon", "it is not the file that it should be", "it is not the file that it should be", "no such host"]
+            fn a = call(line, ["ab"][..], "")
+            fn b = call(line, ["abcdeg"][..], "")
+            fn c = call(line, ["abcdef", "g"][..], "")
+            fn d = call(line, ["ab"][..], "no such host")
+            lines = [a, b, c, d]
+            for (i = 0; i < 4; i++) { spec.assert_str_eq(models.fetch(m, dir, lines[i], job.job()), want[i], "") }
+            spec.assert_true(fs.exists("${dir}/ggml-six.bin") == 0 && fs.exists("${dir}/ggml-six.bin.part") == 0, "nothing is left")
+        }
+        spec.it("is given up when that is asked, and that is no fault") callback {
+            j = job.job()
+            j.stop = true
+            fn a = call(line, ["ab", "cdef"][..], "")
+            spec.assert_str_eq(models.fetch(m, dir, a, j), "", "")
+            spec.assert_true(fs.exists("${dir}/ggml-six.bin") == 0 && fs.exists("${dir}/ggml-six.bin.part") == 0, "nothing is left")
+        }
+    }
+    fs.delete_dir(dir)
+    return spec.run_summary(fw)
+}

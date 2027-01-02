@@ -12,7 +12,6 @@ import core.effect_table (Sort)
 import core.effects
 import engine.looks
 import core.model
-import core.pauses
 import core.model (Clip, Media, MediaKind, ShapeKind)
 import engine.picture (Picture)
 import engine.thumbs
@@ -26,8 +25,8 @@ import ui.editor
 import ui.editor (Editor, Page)
 import ui.icons
 import ui.tokens
-import ui.pausing
-import ui.widgets (icon, button, rail)
+import ui.transcript_page (transcript_page, transcript_foot, FOOT)
+import ui.widgets (icon, button)
 
 const TABS: float = 50.0
 const SIDE: float = 110.0
@@ -82,6 +81,7 @@ media_pane(_ctx: ptr, ed: @keep *Editor) {
         touch_area(root, "Bin") {
             scrolled() callback |_dx: float, dy: float| {
                 ed.bin_y = ed.bin_y + dy
+                if ed.page == Page.Transcript { ed.bin_y = math.min_float(ed.bin_y, ed.bin_room) }
                 if ed.bin_y < 0.0 { ed.bin_y = 0.0 }
                 editor.changed(ed)
             }
@@ -89,7 +89,11 @@ media_pane(_ctx: ptr, ed: @keep *Editor) {
         inner = w - left - 1.0
         element(root, 8.0, 8.0 - ed.bin_y, inner - 16.0, h) {
             if ed.page == Page.Media { _files(ed, inner - 16.0) }
-            if ed.page == Page.Pauses { _pauses(ed, inner - 16.0) }
+            if ed.page == Page.Transcript {
+                tall = transcript_page(ed, inner - 16.0, h - TABS)
+                // No further than its end.
+                ed.bin_room = math.max_float(0.0, tall - (h - TABS) + 16.0)
+            }
             if ed.page == Page.Text { _titles(ed) }
             if ed.page == Page.Shapes { _shapes(ed, inner - 16.0) }
             if ed.page == Page.Effects { _looks(ed, inner - 16.0, Sort.Effect) }
@@ -100,31 +104,7 @@ media_pane(_ctx: ptr, ed: @keep *Editor) {
             if ed.page == Page.Transitions { _looks(ed, inner - 16.0, Sort.Transition) }
         }
     }
-}
-
-_tenths(v: float) -> string { n = math.round(v * 10.0) as int  return "${n / 10}.${n % 10}" }
-// What a talk is to lose, and how much that is.
-_pauses(_ctx: ptr, ed: *Editor, w: float) {
-    text_at(0.0, 12.0, "Remove pauses", tokens.FS_LG, paint.BOLD, tokens.FG)
-    y = 30.0
-    for line in lines_of(_ctx, "Finds where nobody speaks, and nothing else is heard that would be missed, and closes the timeline up over it.", tokens.FS_SM, w) { text_at(_ctx, 0.0, y + 8.0, line, tokens.FS_SM, paint.REGULAR, tokens.MUTED)  y = y + 17.0 }
-    y = y + 12.0
-    v = ed.pausing.shortest
-    text_at(_ctx, 0.0, y + 8.0, "Longer than", tokens.FS, paint.REGULAR, tokens.MUTED)
-    element(_ctx, 0.0, y, w, 16.0) { text_in("${_tenths(v)} s", tokens.FS, paint.REGULAR, paint.RIGHT, tokens.FG) }
-    rail(_ctx, 0.0, y + 20.0, w, (v - pausing.SHORT) / (pausing.LONG - pausing.SHORT), "Longer than", |pos: float, _phase: int| { pausing.set_shortest(ed, pausing.SHORT + pos * (pausing.LONG - pausing.SHORT)) }, || { pausing.set_shortest(ed, 0.6) })
-    y = y + 52.0
-    said = pausing.note(ed)
-    if said == "" && pausing.is_to_hear(ed) { button(_ctx, 0.0, y, 130.0, 28.0, "Find pauses", icons.SEARCH, true, "Find pauses") callback { pausing.find(ed) }  return }
-    if said == "" {
-        pl = pausing.plan(ed)
-        said = "${pl.gone.len} pauses, ${_tenths(pauses.saved(pl))} s shorter"
-        if pl.gone.len == 1 { said = "1 pause, ${_tenths(pauses.saved(pl))} s shorter" }
-        button(_ctx, 0.0, y, 110.0, 28.0, "Cut out", icons.RAZOR, true, "Cut out") callback { pausing.cut(ed) }
-        text_at(_ctx, 122.0, y + 14.0, said, tokens.FS, paint.REGULAR, tokens.FG)
-        return
-    }
-    text_at(_ctx, 0.0, y + 14.0, said, tokens.FS, paint.REGULAR, tokens.MUTED)
+    if ed.page == Page.Transcript { element(_ctx, 1.0, h - FOOT - 1.0, w - 2.0, FOOT) { transcript_foot(ed) } }
 }
 
 const FILTERS[] = ["All media", "Video", "Audio", "Images"]

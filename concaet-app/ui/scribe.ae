@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+//
+// scribe.ae: the real way to the networks that hear words: where they are kept, getting one from far
+// away, and hearing by one on a thread of its own. What is heard of a file is kept beside what else
+// is known of it, a stretch at a time.
+
+exports ( scribe )
+
+import core.job
+import core.job (Job)
+import core.pauses (Span, Talk)
+import core.said
+import core.said (Said, Word)
+import engine.models
+import engine.resample
+import engine.transcribe
+import engine.whisper
+import engine.whisper (Whisper)
+import soundkit.wav (Sound)
+import std.fs
+import std.math
+import std.string
+import std.worker
+import ui.editor (Scribe)
+
+// The one that was last heard by: to read one takes a second.
+struct Ear { w: *Whisper  id: string }
+struct Heard { s: Said  why: string }
+struct Got { why: string }
+
+// "" or why not.
+_read(e: *Ear, dir: string, id: string) -> string {
+    if e.w != null && e.id == id { return "" }
+    if e.w != null { heap.free(e.w)  e.w = null }
+    data, n, bad = fs.read_binary("${dir}/${models.file_of(id)}")
+    if bad != "" { return bad }
+    w, why = whisper.whisper(string.bytes(data), n as int)
+    if why != "" { return why }
+    e.w = w
+    e.id = id
+    return ""
+}
+
+// Each stretch of it that is wanted and was not listened to; `keep` is told after each.
+_hear(w: *Whisper, s: Sound, t: Talk, had: Said, wanted: Span[], j: *Job, keep: fn) -> Said {
+    out = had
+    x = resample.slowed(s, 16000)
+    all = said.missing(had, wanted, t)
+    whole = 0.0
+    for m in all { whole = whole + m.to - m.from }
+    done = 0.0
+    for m in all {
+        if j.stop { return out }
+        j.from = done / whole
+        j.much = (m.to - m.from) / whole
+        j.done = 0.0
+        a = math.max_int(0, math.min_int((m.from * 16000.0) as int, x.len))
+        b = math.max_int(a, math.min_int((m.to * 16000.0) as int, x.len))
+        Span[] speech = []
+        for k in t.speech { if k.from < m.to && k.to > m.from { speech.push(Span { from: math.max_float(k.from - m.from, 0.0), to: math.min_float(k.to, m.to) - m.from }) } }
+        words, tongue = transcribe.words(w, x[a..b], speech, "", j)
+        // Half of a stretch is none of it.
+        if j.stop { return out }
+        Word[] these = []
+        for k in words { these.push(Word { from: k.from + m.from, to: k.to + m.from, sure: k.sure, text: k.text }) }
+        out = said.add(out, m, said.settled(t, these), tongue)
+        call(keep, said.to_text(out))
+        done = done + m.to - m.from
+    }
+    return out
+}
+
+// `dir` is where they are kept, and |what, path, index| -> string where what is known of a file is,
+// "" for nowhere.
+scribe(dir: string, kept_as: @keep fn) -> Scribe {
+    e = heap.new(Ear)
+    at = |path: string, index: int, id: string| { string out = call(kept_as, "said-${id}", path, index)  return out }
+    return Scribe {
+        has: |id: string| { return fs.file_exists("${dir}/${models.file_of(id)}") == 1 },
+        fetch: |id: string, j: *Job, done: @keep fn| {
+            k = 0
+            for (i = 0; i < models.MODELS.len; i++) { if models.MODELS[i].id == id { k = i } }
+            worker.run(|| {
+                g = heap.new(Got)
+                g.why = models.fetch(models.MODELS[k], dir, |url: string, take: fn| { return models.over_https(url, take) }, j)
+                return g as ptr
+            }, |v: ptr| {
+                g = v as *Got
+                call(done, g.why)
+                heap.free(g)
+            })
+        },
+        talk: |path: string, index: int| { string file = call(kept_as, "speech", path, index)  t, _e = fs.read(file)  return t },
+        kept: |path: string, index: int, id: string| { string file = call(at, path, index, id)  t, _e = fs.read(file)  return t },
+        hear: |path: string, index: int, id_: string, s: Sound, t: Talk, had: Said, wanted_: Span[], j: *Job, done: @keep fn| {
+            string id = string.copy(id_)
+            string file = call(at, path, index, id)
+            Span[] wanted = []
+            for k in wanted_ { wanted.push(k) }
+            worker.run(|| {
+                h = heap.new(Heard)
+                h.s = had
+                h.why = _read(e, dir, id)
+                if h.why == "" { h.s = _hear(e.w, s, t, had, wanted, j, |text: string| { if file != "" { fs.mkdir_p(fs.path_dirname(file))  fs.write_atomic(file, string.bytes(text)) } }) }
+                return h as ptr
+            }, |v: ptr| {
+                h = v as *Heard
+                call(done, h.s, h.why)
+                heap.free(h)
+            })
+        }
+    }
+}

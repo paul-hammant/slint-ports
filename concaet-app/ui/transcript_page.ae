@@ -1,0 +1,232 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+// Ported to Aether from github.com/jub0t/Concat at 06ae7e5.
+//
+// transcript_page.ae: the Media pane's page of what is said on the timeline, as text that the film is
+// cut by. What goes a kind at a time, the pauses and the fillers, is above it.
+
+exports ( transcript_page, transcript_foot, FOOT )
+
+import core.fillers (Kind)
+import core.pauses
+import core.script (Work, Spot)
+import core.transcript
+import core.transcript (Piece, Row, Place)
+import engine.models
+import engine.models (Model)
+import scenekit.menu
+import scenekit.menu (MenuItem)
+import scenekit.paint
+import scenekit.scene
+import scenekit.scene (element, within, tint, wash, text_at, text_in, lines_of, touch_area, clicked, dragged, hovering, width_of)
+import std.math
+import ui.editor
+import ui.editor (Editor)
+import ui.icons
+import ui.pausing
+import ui.tokens
+import ui.transcribing
+import ui.widgets (icon, icon_button, button, choice, rail, switch_)
+
+_tenths(v: float) -> string { n = math.round(v * 10.0) as int  return "${n / 10}.${n % 10}" }
+// A name to press, for what is under it to be there or not. Whether it is.
+_fold(_ctx: ptr, ed: @keep *Editor, y: float, w: float, which: int, name: string) -> bool {
+    s = ed.script
+    open = s.folds[which]
+    element(_ctx, 0.0, y - 4.0, w, 24.0) {
+        text_at(0.0, 12.0, name, tokens.FS, paint.BOLD, tokens.FG)
+        d = icons.CHEVRON_RIGHT
+        if open { d = icons.CHEVRON_DOWN }
+        icon(d, w - 14.0, 6.0, 12.0, tokens.MUTED)
+        touch_area("Fold ${name}") { clicked() callback { s.folds[which] = !s.folds[which]  editor.changed(ed) } }
+    }
+    return open
+}
+_title(_ctx: ptr, y: float, name: string) { text_at(_ctx, 0.0, y + 8.0, name, tokens.FS_LG, paint.BOLD, tokens.FG) }
+// As many lines as it takes, and where the next thing is.
+_said(_ctx: ptr, y_: float, w: float, what: string) -> float {
+    y = y_
+    for line in lines_of(_ctx, what, tokens.FS_SM, w) { text_at(_ctx, 0.0, y + 8.0, line, tokens.FS_SM, paint.REGULAR, tokens.MUTED)  y = y + 17.0 }
+    return y
+}
+
+// How tall it all is, of which `seen` is from `ed.bin_y` on.
+transcript_page(_ctx: ptr, ed: @keep *Editor, w: float, seen: float) -> float {
+    transcribing.recall(ed)
+    _title(_ctx, 4.0, "Transcript")
+    y = 32.0
+    if transcribing.rows(ed).len == 0 { y = _said(_ctx, 26.0, w, "Everything said on the timeline, as text. Cut words here and they are cut from the video.") + 10.0 }
+    y = _ears(_ctx, ed, y, w)
+    tint(_ctx, 0.0, y, w, 1.0, tokens.WHITE, tokens.LINE)
+    if transcribing.rows(ed).len == 0 {
+        _title(_ctx, y + 14.0, "Remove pauses")
+        return _pauses(_ctx, ed, y + 34.0, w)
+    }
+    // The text has the page: what goes a kind at a time is folded away.
+    y = y + 12.0
+    if _fold(_ctx, ed, y, w, 0, "Remove pauses") { y = _pauses(_ctx, ed, y + 22.0, w) } else { y = y + 26.0 }
+    if _fold(_ctx, ed, y, w, 1, "Remove filler words") { y = _fillers(_ctx, ed, y + 26.0, w) } else { y = y + 26.0 }
+    tint(_ctx, 0.0, y, w, 1.0, tokens.WHITE, tokens.LINE)
+    y = _finder(_ctx, ed, y + 10.0, w)
+    ed.script.head = y
+    return _text(_ctx, ed, y, w, seen) + FOOT
+}
+
+// What hears the words, and having it do so.
+_ears(_ctx: ptr, ed: @keep *Editor, y_: float, w: float) -> float {
+    s = ed.script
+    y = y_
+    if pausing.clips(ed).len == 0 { return _said(_ctx, y, w, "No clip on the timeline has sound") + 12.0 }
+    if s.work == Work.Idle && !s.wanted {
+        m = transcribing.model_of(ed)
+        if transcribing.is_to_do(ed) {
+            name = "Transcribe"
+            long_ = 120.0
+            if transcribing.rows(ed).len > 0 { name = "Transcribe the rest"  long_ = 170.0 }
+            if !transcribing.is_ready(ed) { name = "Download to transcribe, ${transcribing.size_of(m)} MB"  long_ = 234.0 }
+            button(_ctx, 0.0, y, long_, 28.0, name, icons.TEXT_MARK, true, "Transcribe") callback { transcribing.transcribe(ed) }
+            y = y + 38.0
+        } else if transcribing.rows(ed).len == 0 { y = _said(_ctx, y, w, "Nobody speaks on this timeline.") + 8.0 }
+        // By the title, once there is a text and nothing else to do.
+        at = y
+        if transcribing.rows(ed).len > 0 && !transcribing.is_to_do(ed) { at = 0.0 } else { text_at(_ctx, 0.0, y + 13.0, "Model", tokens.FS, paint.REGULAR, tokens.MUTED)  y = y + 32.0 }
+        choice(_ctx, w - 190.0, at, 190.0, 26.0, m.label, "Model") callback |x: float, down: float| { _models(ed, x, down) }
+        if transcribing.is_to_do(ed) { y = _said(_ctx, y, w, m.blurb) }
+    } else {
+        what = "Transcribing"
+        if s.work == Work.Fetching { what = "Downloading" } else if s.work == Work.Idle { what = "Finding the pauses…" }
+        text_at(_ctx, 0.0, y + 8.0, what, tokens.FS, paint.REGULAR, tokens.FG)
+        done = transcribing.share(ed)
+        element(_ctx, 0.0, y, w - 28.0, 16.0) { text_in("${math.floor(done * 100.0 + 0.5) as int}%", tokens.FS, paint.REGULAR, paint.RIGHT, tokens.MUTED) }
+        wash(_ctx, 0.0, y + 20.0, w - 28.0, 4.0, 2.0, tokens.WELL, 1.0)
+        wash(_ctx, 0.0, y + 20.0, math.max_float(4.0, (w - 28.0) * done), 4.0, 2.0, tokens.ACCENT, 1.0)
+        icon_button(_ctx, w - 22.0, y + 2.0, 22.0, 22.0, icons.CLOSE, 11.0, false, true, "Stop transcribing") callback { transcribing.stop(ed) }
+        y = y + 28.0
+    }
+    if s.trouble != "" { y = _said(_ctx, y + 4.0, w, scene.as_is(s.trouble)) }
+    return y + 12.0
+}
+_models(ed: @keep *Editor, x: float, y: float) {
+    MenuItem[] m = []
+    on = transcribing.model_of(ed).id
+    for (i = 0; i < models.MODELS.len; i++) { k = models.MODELS[i]  m.push(menu.item(i, k.label, "${transcribing.size_of(k)} MB", k.id == on)) }
+    editor.open_menu(ed, m, x, y) callback |i: int| { transcribing.choose_model(ed, models.MODELS[i].id) }
+}
+
+// What a talk is to lose, and how much that is.
+_pauses(_ctx: ptr, ed: @keep *Editor, y_: float, w: float) -> float {
+    y = _said(_ctx, y_, w, "Finds where nobody speaks, and nothing else is heard that would be missed, and closes the timeline up over it.") + 10.0
+    v = ed.pausing.shortest
+    text_at(_ctx, 0.0, y + 8.0, "Longer than", tokens.FS, paint.REGULAR, tokens.MUTED)
+    element(_ctx, 0.0, y, w, 16.0) { text_in("${_tenths(v)} s", tokens.FS, paint.REGULAR, paint.RIGHT, tokens.FG) }
+    rail(_ctx, 0.0, y + 18.0, w, (v - pausing.SHORT) / (pausing.LONG - pausing.SHORT), "Longer than", |pos: float, _phase: int| { pausing.set_shortest(ed, pausing.SHORT + pos * (pausing.LONG - pausing.SHORT)) }, || { pausing.set_shortest(ed, 0.6) })
+    y = y + 50.0
+    said = pausing.note(ed)
+    if said == "" && pausing.is_to_hear(ed) { button(_ctx, 0.0, y, 130.0, 28.0, "Find pauses", icons.SEARCH, false, "Find pauses") callback { pausing.find(ed) }  return y + 42.0 }
+    if said == "" {
+        pl = pausing.plan(ed)
+        said = "${pl.gone.len} pauses, ${_tenths(pauses.saved(pl))} s shorter"
+        if pl.gone.len == 1 { said = "1 pause, ${_tenths(pauses.saved(pl))} s shorter" }
+        button(_ctx, 0.0, y, 110.0, 28.0, "Cut out", icons.RAZOR, false, "Cut out") callback { pausing.cut(ed) }
+        text_at(_ctx, 122.0, y + 14.0, said, tokens.FS, paint.REGULAR, tokens.FG)
+        return y + 42.0
+    }
+    text_at(_ctx, 0.0, y + 14.0, said, tokens.FS, paint.REGULAR, tokens.MUTED)
+    return y + 42.0
+}
+
+const KINDS[] = ["Um, uh", "Repeated words", "Filler phrases"]
+_fillers(_ctx: ptr, ed: @keep *Editor, y_: float, w: float) -> float {
+    y = y_
+    for (i = 0; i < KINDS.len; i++) {
+        kind = i as Kind
+        n = transcribing.count_of(ed, kind)
+        text_at(_ctx, 0.0, y + 9.0, KINDS[i], tokens.FS, paint.REGULAR, tokens.MUTED)
+        element(_ctx, 0.0, y, w - 40.0, 18.0) { text_in("${n}", tokens.FS, paint.REGULAR, paint.RIGHT, tokens.FG) }
+        switch_(_ctx, w - 30.0, y, ed.script.kinds[i], KINDS[i]) callback { transcribing.turn_kind(ed, kind) }
+        y = y + 25.0
+    }
+    pl = transcribing.filler_plan(ed)
+    if pl.gone.len == 0 { return y + 6.0 }
+    button(_ctx, 0.0, y + 4.0, 110.0, 28.0, "Cut out", icons.RAZOR, false, "Cut fillers") callback { transcribing.cut_fillers(ed) }
+    text_at(_ctx, 122.0, y + 18.0, "${_tenths(pauses.saved(pl))} s shorter", tokens.FS, paint.REGULAR, tokens.FG)
+    return y + 46.0
+}
+
+_finder(_ctx: ptr, ed: @keep *Editor, y: float, w: float) -> float {
+    s = ed.script
+    element(_ctx, 0.0, y, w - 60.0, 28.0) {
+        fill = tokens.FIELD
+        if hovering("Find words") { fill = tokens.FIELD_HOVER }
+        wash(0.0, 0.0, w - 60.0, 28.0, tokens.R_SM, fill, 1.0)
+        icon(icons.SEARCH, 9.0, 8.0, 12.0, tokens.DIM)
+        if s.query == "" { text_at(28.0, 14.0, "Find words", tokens.FS, paint.REGULAR, tokens.DIM) } else {
+            scene.text_elided(28.0, 14.0, w - 150.0, scene.as_is(s.query), tokens.FS, paint.REGULAR, tokens.FG)
+            n = s.finds.len / 2
+            at = 0
+            if n > 0 { at = s.find + 1 }
+            element(0.0, 0.0, w - 70.0, 28.0) { text_in("${at}/${n}", tokens.FS_SM, paint.REGULAR, paint.RIGHT, tokens.DIM) }
+        }
+        touch_area("Find words") { clicked() callback { editor.ask(ed, "Find words", s.query) callback |what: string| { transcribing.look_for(ed, what) } } }
+    }
+    any = s.finds.len > 0
+    icon_button(_ctx, w - 54.0, y + 1.0, 26.0, 26.0, icons.CHEVRON_UP, 12.0, false, any, "Previous find") callback { transcribing.go(ed, -1) }
+    icon_button(_ctx, w - 26.0, y + 1.0, 26.0, 26.0, icons.CHEVRON_DOWN, 12.0, false, any, "Next find") callback { transcribing.go(ed, 1) }
+    return y + 40.0
+}
+
+// The words, and the pauses between them. Only those that are seen are drawn.
+_text(_ctx: ptr, ed: @keep *Editor, top: float, w: float, seen: float) -> float {
+    s = ed.script
+    transcribing.lay_out(ed, w)
+    all = transcribing.rows(ed)
+    first = ed.bin_y - top - 30.0
+    last = ed.bin_y + seen - top + 10.0
+    for (r = 0; r < all.len; r++) {
+        line = s.spots[r][..]
+        if line[line.len - 1].y < first { continue }
+        if line[0].y > last { break }
+        at = math.floor(all[r].at * 1.0 / transcribing.SECOND) as int
+        two = "${at % 60}"
+        if at % 60 < 10 { two = "0${two}" }
+        text_at(_ctx, 0.0, top + line[0].y + 10.0, scene.as_is("${at / 60}:${two}"), tokens.FS_XS, paint.REGULAR, tokens.DIM)
+        for (k = 0; k < line.len; k++) { if line[k].y >= first && line[k].y <= last { _piece(_ctx, ed, Place { row: r, piece: k }, all[r].pieces[k], line[k], top) } }
+    }
+    return top + s.tall
+}
+_piece(_ctx: ptr, ed: @keep *Editor, at: Place, p: Piece, q: Spot, top: float) {
+    s = ed.script
+    pause = p.clip == transcript.PAUSED
+    on_it = scene.surface_of(_ctx)
+    element(_ctx, q.x, top + q.y, q.w, 20.0) {
+        on = transcript.within(at, s.from, s.to)
+        ink = tokens.FG
+        if p.why >= 0 { ink = tokens.ACCENT }
+        if s.lit.row == at.row && s.lit.piece == at.piece { wash(0.0, 1.0, q.w - 1.0, 18.0, tokens.R_XS, tokens.FIELD_ACTIVE, 1.0) }
+        if on { wash(0.0, 1.0, q.w, 18.0, tokens.R_XS, tokens.ACCENT, 1.0)  ink = tokens.ON_ACCENT }
+        if pause {
+            if !on { wash(2.0, 3.0, q.w - 5.0, 14.0, tokens.R_XS, tokens.WELL, 1.0)  ink = tokens.DIM }
+            element(0.0, 0.0, q.w - 1.0, 20.0) { text_in(scene.as_is("${_tenths((p.to - p.from) * 1.0 / transcribing.SECOND)} s"), tokens.FS_XS, paint.REGULAR, paint.CENTER, ink) }
+        } else { text_at(2.0, 10.0, scene.as_is(p.text), tokens.FS, paint.REGULAR, ink) }
+        name = "Word ${p.text}"
+        if pause { name = "Pause ${at.row}.${at.piece}" }
+        touch_area(name) {
+            dragged() callback |phase: int, x: float, y: float| {
+                if phase == scene.DRAG_START { transcribing.choose(ed, at, (scene.modifiers_of(on_it) & 1) == 1) } else if phase == scene.DRAG_MOVE { transcribing.choose(ed, transcribing.nearest(ed, q.x + x, q.y + y), true) }
+            }
+        }
+    }
+}
+
+const FOOT: float = 44.0
+// At the foot of the pane, when anything in the text is chosen.
+transcript_foot(_ctx: ptr, ed: @keep *Editor) {
+    if transcribing.chosen(ed).len == 0 { return }
+    w = width_of(_ctx)
+    wash(_ctx, 0.0, 0.0, w, FOOT, tokens.R_LG, tokens.RAISED, 1.0)
+    tint(_ctx, 0.0, 0.0, w, FOOT / 2.0, tokens.RAISED, 1.0)
+    tint(_ctx, 0.0, 0.0, w, 1.0, tokens.WHITE, tokens.LINE)
+    text_at(_ctx, 14.0, FOOT / 2.0, "Time saved", tokens.FS, paint.REGULAR, tokens.MUTED)
+    text_at(_ctx, 14.0 + scene.wide_of(_ctx, "Time saved", tokens.FS) + 8.0, FOOT / 2.0, "${_tenths(pauses.saved(transcribing.chosen_plan(ed)))} s", tokens.FS, paint.REGULAR, tokens.FG)
+    button(_ctx, w - 122.0, 8.0, 110.0, 28.0, "Cut out", icons.RAZOR, true, "Cut chosen") callback { transcribing.cut_chosen(ed) }
+}

@@ -98,14 +98,20 @@ Back to [the README](README.md).
   marked along its clips, edges catch on them, clips over the song are cut on them or laid one
   after another to change on them. A minute of music takes a few seconds, out of the window's way,
   and once.
+- What is said on the timeline, as text, heard by OpenAI's Whisper, which is written out here in
+  Aether and says what whisper.cpp does. It is got from whisper.cpp's author when a button asks for
+  it, 78 to 488 MB by its size, and hears on this computer: nothing is sent. Words that are chosen
+  in the text are cut out of the film, as are "um", a word said twice, and phrases like "you know";
+  what is heard is found again by its words, and is kept for the next time. Base takes some 5
+  seconds to a minute of talk on four cores.
 - Undo and redo, and the original's `.concat` project format. Opening a project
   that uses something this port lacks says so, because saving would lose it.
 - Export to MP4 in H.264, HEVC or AV1.
 
 ## Not ported
 
-Cutting people out by a model; effects from the original's Hub; captions, speech, voices, transcripts and every
-AI feature; stickers and templates;
+Cutting people out by a model; effects from the original's Hub; captions, shorts out of a talk, the original's faster
+model for some languages (Parakeet), speech, voices and every other AI feature; stickers and templates;
 HDR; movable panels and accounts.
 
 Films are decoded on the window's thread, and without a graphics card that will do pictures are
