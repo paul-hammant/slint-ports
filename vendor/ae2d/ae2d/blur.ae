@@ -1,13 +1,10 @@
 // ae2d/blur.ae — separable Gaussian blur on RGBA pixel buffers.
 //
 // Port of cosyne/src/cvg/blur.ts (Tier B, the start of the pixel
-// pipeline). Two-pass separable kernel: horizontal pass writes
-// pixels → temp, vertical pass writes temp → pixels. Edge pixels
-// are clamped (nearest-neighbour extension). Kernel radius is
-// ceil(3 * sigma).
-//
-// This is the first downstream use of bytes.copy_from_bytes (v0.192,
-// landed specifically for the σ=0 fall-through paths in this code).
+// pipeline). One direction and then the other. Edge pixels are clamped
+// (nearest-neighbour extension). A narrow blur weighs each pixel's neighbours
+// by a kernel of radius ceil(3 * sigma); from BOXES_FROM on it is three running
+// means, as SVG says it may be and browsers do it.
 //
 // Data model:
 //   pixels: ptr (std.bytes buffer of length w*h*4, RGBA row-major)
@@ -31,6 +28,12 @@ import std.bytes
 import std.mem
 import std.floatarr
 import std.math
+
+extern malloc(size: int) -> ptr
+extern free(p: ptr)
+
+const BOXES_FROM: float = 2.0
+const HALF: float = 0.500000001   // an exact half goes up on every machine
 
 // Aether has no `float as int` cast. libm's `lrint(double) -> long`
 // fills the gap for the hot inner loop (rounds-to-even, IEEE-754
@@ -83,18 +86,6 @@ build_kernel(sigma: float) -> ptr {
     return k
 }
 
-// ─── Make a fixed-size pixel buffer of `n` bytes ─────────────────
-//
-// bytes.new(n) creates a buffer of capacity n but logical length 0.
-// Touching index n-1 extends the length to n and zero-fills.
-mk_buf(n: int) -> ptr {
-    b = bytes.new(n)
-    // Extend length and zero-fill via a single write at the tail.
-    e = bytes.set(b, n - 1, 0)
-    if e < 0 { } // unreachable on a fresh buffer
-    return b
-}
-
 // Clamp x to [lo, hi].
 clamp_int(x: int, lo: int, hi: int) -> int {
     if x < lo { return lo }
@@ -117,6 +108,108 @@ round_clamp_byte(f: float) -> int {
     return math.clamp_int(v, 0, 255)
 }
 
+// ─── One direction ───────────────────────────────────────────────
+//
+// Each row of `src` (w x h) blurred, and written as a column of `dst`, which
+// is h wide and w high: done twice, both directions are blurred and the picture
+// is the right way up again, and either time it is rows that are read.
+
+blur_turned(src: ptr, w: int, h: int, sigma: float, dst: ptr) {
+    if sigma <= 0.0 {
+        for (y = 0; y < h; y++) {
+            for (x = 0; x < w; x++) { _c = mem.set_int_unchecked(dst, (x * h + y) * 4, mem.get_int_unchecked(src, (y * w + x) * 4)) }
+        }
+        return
+    }
+    kernel = null as ptr
+    line = null as ptr
+    r = 0
+    a = 0
+    c = 0
+    if sigma < BOXES_FROM {
+        kernel = build_kernel(sigma)
+        r = (floatarr.size(kernel) - 1) / 2
+    } else {
+        // Three running means one after the other, which is the Gaussian to
+        // about 3 parts in 100 and costs the same however wide it is. How wide
+        // each is, is SVG's own rule (feGaussianBlur): d, and where d is even
+        // the last is one more, so that the whole is not off by half a pixel.
+        a = math.floor(sigma * 3.0 * math.sqrt(2.0 * 3.141592653589793) / 4.0 + 0.5) as int
+        c = if a % 2 == 1 { a } else { a + 1 }
+        r = (a + a + c - 3) / 2
+        line = malloc((w + 2 * r) * 8)
+    }
+    for (y = 0; y < h; y++) {
+        row = y * w * 4
+        // Nothing in it is nothing out: most of a layer is such rows.
+        some_ = 0
+        for (i = row; i < row + w * 4; i = i + 4) { if mem.get_int_unchecked(src, i) != 0 { some_ = 1; break } }
+        if some_ == 0 {
+            for (x = 0; x < w; x++) { _z = mem.set_int_unchecked(dst, (x * h + y) * 4, 0) }
+            continue
+        }
+        if line != null { boxes_row(src, row, w, a, c, r, line, dst, y * 4, h * 4) }
+        else { kernel_row(src, row, w, kernel, r, dst, y * 4, h * 4) }
+    }
+    if kernel != null { floatarr.free(kernel) }
+    if line != null { free(line) }
+}
+
+kernel_row(src: ptr, row: int, w: int, kernel: ptr, r: int, dst: ptr, out: int, step: int) {
+    for (x = 0; x < w; x++) {
+        rr = 0.0
+        gg = 0.0
+        bb = 0.0
+        aa = 0.0
+        for (k = 0 - r; k <= r; k++) {
+            idx = row + clamp_int(x + k, 0, w - 1) * 4
+            weight = floatarr.get_unchecked(kernel, k + r)
+            rr = rr + mem.get_byte_unchecked(src, idx)     * weight
+            gg = gg + mem.get_byte_unchecked(src, idx + 1) * weight
+            bb = bb + mem.get_byte_unchecked(src, idx + 2) * weight
+            aa = aa + mem.get_byte_unchecked(src, idx + 3) * weight
+        }
+        o = out + x * step
+        _e1 = mem.set_byte_unchecked(dst, o,     round_clamp_byte(rr))
+        _e2 = mem.set_byte_unchecked(dst, o + 1, round_clamp_byte(gg))
+        _e3 = mem.set_byte_unchecked(dst, o + 2, round_clamp_byte(bb))
+        _e4 = mem.set_byte_unchecked(dst, o + 3, round_clamp_byte(aa))
+    }
+}
+
+// The sums of each `wide` of the first `n` numbers, where they are; how many.
+sums(line: ptr, n: int, wide: int) -> int {
+    s = 0.0
+    for (i = 0; i < wide; i++) { s = s + mem.get_float64_unchecked(line, i * 8) }
+    left = n - wide + 1
+    for (i = 0; i < left; i++) {
+        first = mem.get_float64_unchecked(line, i * 8)
+        _s = mem.set_float64_unchecked(line, i * 8, s)
+        if i + wide < n { s = s + mem.get_float64_unchecked(line, (i + wide) * 8) - first }
+    }
+    return left
+}
+
+// The sums are of whole numbers, far under what a float holds exactly.
+boxes_row(src: ptr, row: int, w: int, a: int, c: int, r: int, line: ptr, dst: ptr, out: int, step: int) {
+    part = 1.0 / (a as float * a as float * c as float)
+    for (ch = 0; ch < 4; ch++) {
+        first = mem.get_byte_unchecked(src, row + ch) as float
+        last = mem.get_byte_unchecked(src, row + (w - 1) * 4 + ch) as float
+        for (i = 0; i < r; i++) {
+            _l = mem.set_float64_unchecked(line, i * 8, first)
+            _r = mem.set_float64_unchecked(line, (r + w + i) * 8, last)
+        }
+        for (x = 0; x < w; x++) { _m = mem.set_float64_unchecked(line, (r + x) * 8, mem.get_byte_unchecked(src, row + x * 4 + ch) as float) }
+        n = sums(line, w + 2 * r, a)
+        n = sums(line, n, a)
+        _n = sums(line, n, c)
+        for (x = 0; x < w; x++) {
+            _p = mem.set_byte_unchecked(dst, out + x * step + ch, (mem.get_float64_unchecked(line, x * 8) * part + HALF) as int)
+        }
+    }
+}
+
 // ─── gaussian_blur ───────────────────────────────────────────────
 //
 // In-place blur on `pixels`. sigma_x is horizontal stddev; sigma_y
@@ -124,102 +217,11 @@ round_clamp_byte(f: float) -> int {
 // nothing — mutates `pixels` directly.
 
 gaussian_blur(pixels: ptr, w: int, h: int, sigma_x: float, sigma_y: float) {
-    if sigma_x <= 0.0 {
-        if sigma_y <= 0.0 { return }
-    }
-
-    n = w * h * 4
-    temp = mk_buf(n)
-    // Raw data pointers for the inlined accessors (see the import note).
-    // Neither buffer is appended to below, so the pointers stay valid.
-    // `px` is pixels' data: read by the horizontal pass, written by the
-    // vertical one (the passes ping-pong pixels -> temp -> pixels).
+    if sigma_x <= 0.0 && sigma_y <= 0.0 { return }
+    if w < 1 || h < 1 { return }
     px = bytes.data(pixels)
-    tmp = bytes.data(temp)
-
-    // ─── Horizontal pass: pixels → temp ──────────────────────────
-    if sigma_x > 0.0 {
-        kx = build_kernel(sigma_x)
-        kx_size = floatarr.size(kx)
-        // radius r = (size - 1) / 2 (integer division — exact since
-        // size is always odd).
-        rx = (kx_size - 1) / 2
-        y = 0
-        while y < h {
-            x = 0
-            while x < w {
-                rr = 0.0
-                gg = 0.0
-                bb = 0.0
-                aa = 0.0
-                k = 0 - rx
-                while k <= rx {
-                    sx = clamp_int(x + k, 0, w - 1)
-                    idx = (y * w + sx) * 4
-                    weight = floatarr.get_unchecked(kx, k + rx)
-                    rr = rr + mem.get_byte(px, idx)     * weight
-                    gg = gg + mem.get_byte(px, idx + 1) * weight
-                    bb = bb + mem.get_byte(px, idx + 2) * weight
-                    aa = aa + mem.get_byte(px, idx + 3) * weight
-                    k = k + 1
-                }
-                oi = (y * w + x) * 4
-                _e1 = mem.set_byte(tmp, oi,     round_clamp_byte(rr))
-                _e2 = mem.set_byte(tmp, oi + 1, round_clamp_byte(gg))
-                _e3 = mem.set_byte(tmp, oi + 2, round_clamp_byte(bb))
-                _e4 = mem.set_byte(tmp, oi + 3, round_clamp_byte(aa))
-                x = x + 1
-            }
-            y = y + 1
-        }
-        floatarr.free(kx)
-    } else {
-        // No horizontal pass — copy pixels → temp wholesale.
-        // This is the headline use case for bytes.copy_from_bytes
-        // (v0.192, landed for exactly this fall-through).
-        ce = bytes.copy_from_bytes(temp, 0, pixels, 0, n)
-        if ce < 0 { } // unreachable
-    }
-
-    // ─── Vertical pass: temp → pixels ────────────────────────────
-    if sigma_y > 0.0 {
-        ky = build_kernel(sigma_y)
-        ky_size = floatarr.size(ky)
-        ry = (ky_size - 1) / 2
-        y = 0
-        while y < h {
-            x = 0
-            while x < w {
-                rr = 0.0
-                gg = 0.0
-                bb = 0.0
-                aa = 0.0
-                k = 0 - ry
-                while k <= ry {
-                    sy2 = clamp_int(y + k, 0, h - 1)
-                    idx = (sy2 * w + x) * 4
-                    weight = floatarr.get_unchecked(ky, k + ry)
-                    rr = rr + mem.get_byte(tmp, idx)     * weight
-                    gg = gg + mem.get_byte(tmp, idx + 1) * weight
-                    bb = bb + mem.get_byte(tmp, idx + 2) * weight
-                    aa = aa + mem.get_byte(tmp, idx + 3) * weight
-                    k = k + 1
-                }
-                oi = (y * w + x) * 4
-                _e1 = mem.set_byte(px, oi,     round_clamp_byte(rr))
-                _e2 = mem.set_byte(px, oi + 1, round_clamp_byte(gg))
-                _e3 = mem.set_byte(px, oi + 2, round_clamp_byte(bb))
-                _e4 = mem.set_byte(px, oi + 3, round_clamp_byte(aa))
-                x = x + 1
-            }
-            y = y + 1
-        }
-        floatarr.free(ky)
-    } else {
-        // No vertical pass — copy temp → pixels wholesale.
-        ce = bytes.copy_from_bytes(pixels, 0, temp, 0, n)
-        if ce < 0 { } // unreachable
-    }
-
-    bytes.free(temp)
+    turned = malloc(w * h * 4)
+    blur_turned(px, w, h, sigma_x, turned)
+    blur_turned(turned, h, w, sigma_y, px)
+    free(turned)
 }

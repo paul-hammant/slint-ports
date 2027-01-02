@@ -21,7 +21,7 @@
 
 exports (
     backend_make, backend_free, backend_self, backend_set_image, backend_set_flat, backend_takes_flat,
-    backend_set_owner, backend_owner,
+    backend_set_owner, backend_owner, backend_note, backend_noted, ops_again, ops_free,
     OP_CIRCLE, OP_RECT, OP_LINE, OP_PATH, OP_TEXT, OP_RASTER, OP_TAPPABLE,
     dispatch_circle, dispatch_rectangle, dispatch_line,
     dispatch_path, dispatch_text, dispatch_raster, dispatch_tappable_raster,
@@ -31,6 +31,9 @@ exports (
 )
 
 import std.string
+import std.map
+import std.list
+import vg.grammar.flatpath
 
 extern malloc(size: int) -> ptr
 extern free(p: ptr)
@@ -55,6 +58,8 @@ struct Dispatch {
     flat: int      // 1: dispatch_path gives "flat", a *FlatPath (flatpath.ae),
                    //   in place of the "points" text
     owner: long    // whose ops follow (backend_set_owner); 0 for no one's
+    noted: ptr     // std.list of *Op: copies of the ops given since backend_note, or null
+    odd: int       // 1: one of them was of a kind that is not to be given again
 }
 
 // Construct a dispatch table. `be` is the concrete backend's handle;
@@ -66,6 +71,8 @@ backend_make(be: @keep ptr, cb: @keep fn) -> ptr {
     d.img_cb = null
     d.flat = 0
     d.owner = 0
+    d.noted = null
+    d.odd = 0
     return d
 }
 
@@ -90,6 +97,69 @@ backend_owner(p: ptr) -> long {
     if p == null { return 0 }
     d = p as *Dispatch
     return d.owner
+}
+
+// An op given to a backend, kept to be given again.
+struct Op {
+    op: int
+    opts: ptr
+}
+
+// backend_note(d) — from now until backend_noted, a copy of each op is kept.
+backend_note(p: ptr) {
+    d = p as *Dispatch
+    d.noted = list.new()
+    d.odd = 0
+}
+// backend_noted(d) — those copies, which ops_again gives to a backend that
+// takes paths as this one does and ops_free lets go; null when there was an op
+// in them that cannot be given twice (pixels, a layer, a clip).
+backend_noted(p: ptr) -> ptr {
+    d = p as *Dispatch
+    got = d.noted
+    d.noted = null
+    if got != null && d.odd == 1 { ops_free(got); return null }
+    return got
+}
+ops_again(p: ptr, ops: ptr) {
+    for (i = 0; i < list.size(ops); i++) {
+        it, _ = list.get(ops, i)
+        o = it as *Op
+        _ = run(p, o.op, o.opts)
+    }
+}
+ops_free(ops: ptr) {
+    for (i = 0; i < list.size(ops); i++) {
+        it, _ = list.get(ops, i)
+        o = it as *Op
+        flat, _ = map.get(o.opts, "flat")
+        if flat != null { flatpath.flat_let_go(flat) }
+        map.free(o.opts)
+        free(it)
+    }
+    list.free(ops)
+}
+
+_note(d: *Dispatch, op: int, opts: ptr) {
+    if op > OP_PATH { d.odd = 1; return }
+    o = malloc(sizeof(Op)) as *Op
+    o.op = op
+    o.opts = map.new()
+    ks = map.keys_raw(opts)
+    if ks != null {
+        for (i = 0; i < map.keys_size(ks); i++) {
+            k = map.keys_get(ks, i)
+            if string.equals(k, "flat") == 1 {
+                flat, _ = map.get(opts, k)
+                _ = map.put(o.opts, k, flatpath.flat_hold(flat))
+            } else {
+                v, _ = map.get_string(opts, k)
+                if v != null { _ = map.put(o.opts, k, string.copy(v)) }
+            }
+        }
+        map.keys_free(ks)
+    }
+    _ = list.add(d.noted, o as ptr)
 }
 
 // backend_set_image(d, cb) — install the image blit: cb(be, opts, rgba,
@@ -176,6 +246,7 @@ run_image(cb: fn, be: ptr, opts: ptr, rgba: ptr, byte_len: int) {
 
 run(p: ptr, op: int, opts: ptr) -> ptr {
     d = p as *Dispatch
+    if d.noted != null { _note(d, op, opts) }
     return inner(d.cb, d.be, op, opts)
 }
 inner(cb: fn, be: ptr, op: int, opts: ptr) -> ptr {

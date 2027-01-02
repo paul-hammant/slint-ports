@@ -212,7 +212,35 @@ struct VgPending {
                     //   kept as it was read, the document it is in; else null
     node: ptr       // that node, for kind 9
     kept: int       // 1: a kept()'s, not the recording's to free
+    memo: ptr       // *VgMemo: the ops it came to, or null
 }
+
+// What a circle, a rectangle, a line or a path came to when it was flushed,
+// for the next flush to give the backend as it is: in a scene painted again
+// and again most shapes are as they were. It is good while everything they
+// were worked out from is the same, all of which is here: nothing is ever
+// drawn from a near match.
+struct VgMemo {
+    at: int         // MEMO_SEEN, MEMO_HAS or MEMO_CANNOT
+    ops: ptr        // dispatch.ops_again's, when MEMO_HAS
+    el: int         // the element's look, the context's, its definitions', the
+    ctx: int        //   style's it inherits, and how the backend takes a path
+    defs: int
+    style: int
+    markers: int
+    flat: int
+    a: float        // the transform it was drawn in
+    b: float
+    c: float
+    d: float
+    e: float
+    f: float
+    asks: int       // 1: it asked for a gradient, so those count as well
+    paint: int
+}
+const MEMO_SEEN: int = 1        // flushed once like this: a second time, keep the ops
+const MEMO_HAS: int = 2
+const MEMO_CANNOT: int = 3      // pixels, say: worked out each time
 
 // A g() scope on the deferred path. Its modifiers that act on the group AS
 // ONE (opacity, clip_path) cannot be folded into each child: opacity must
@@ -296,6 +324,7 @@ _free_groups(s: *VgScene) {
 
 _free_pending(p: *VgPending) {
     if p.attrs != null { map.free(p.attrs) }
+    _memo_free(p)
     if p.kind == 4 { string_release(p.content); string_release(p.anchor) }
     if p.kind == 3 && string.length(p.content) > 0 { string_release(p.content) }
     _shape_el_free(p.element)
@@ -1188,6 +1217,7 @@ record_group_marker(scene: ptr, kind: int, alpha: float, grp: @keep ptr) {
     pend.drawing = null
     pend.node = null
     pend.kept = 0
+    pend.memo = null
     _gm = list.add(s.pending, pend as ptr)
 }
 
@@ -1864,6 +1894,7 @@ record_shape(_ctx: ptr, scene: @keep ptr, kind: int, attrs: @keep ptr) -> ptr {
     p.drawing = null
     p.node = null
     p.kept = 0
+    p.memo = null
     _ = list.add(s.pending, p)
     n = _mk_recorded_node(scene, el) as *VgNode
     n.group = p.group
@@ -1893,6 +1924,7 @@ record_text(_ctx: ptr, scene: @keep ptr, x: float, y: float, size: float, anchor
     p.drawing = null
     p.node = null
     p.kept = 0
+    p.memo = null
     _ = list.add(s.pending, p)
     n = _mk_recorded_node(scene, el) as *VgNode
     n.group = p.group
@@ -1914,10 +1946,19 @@ vg_flush(scene: ptr) {
     n = list.size(s.pending)
     s.flushed_n = n
     open = list.new()
+    in_group = null             // the group of the last shape drawn: one in
+    any = 0                     //   the same is where it is to be already
     i = 0
     while i < n {
         item, _ = list.get(s.pending, i)
         p = item as *VgPending
+        if any == 1 && p.group == in_group {
+            element.element_set_group_hidden(p.element, 0)
+            dispatch.backend_set_owner(be, mem.ptr_to_long(item))
+            flush_one_tracked(ctx, be, p, es)
+            i = i + 1
+            continue
+        }
         // Enter / leave group layers (g() opacity / clip_path) so this shape
         // draws inside exactly the layers of the groups it was made in.
         // A hidden group's shapes are only looked at, not drawn: no layer.
@@ -1934,6 +1975,8 @@ vg_flush(scene: ptr) {
         dispatch.backend_set_owner(be, mem.ptr_to_long(item))
         _sync_layers(ctx, be, open, want)
         list.free(want)
+        in_group = p.group
+        any = 1
         flush_one_tracked(ctx, be, p, es)
         i = i + 1
     }
@@ -2173,6 +2216,13 @@ _end_layer(be: ptr, alpha: float, mode: string) {
 _emit_clip(ctx: ptr, be: ptr, ref: string, has_bb: int, bx: float, by: float, bw: float, bh: float) {
     if string.starts_with(ref, "M") == 1 { clips.emit_clip_outline(ctx, be, ref); return }
     clips.emit_clip_path(ctx, be, utils.extract_url_id(ref), has_bb, bx, by, bw, bh)
+}
+
+_clip_in_box(ctx: ptr, ref: string) -> int {
+    if string.starts_with(ref, "M") == 1 { return 0 }
+    cp = context.get_clip_path(ctx, utils.extract_url_id(ref))
+    if cp == null { return 0 }
+    return vgdefs.clip_path_obb(cp)
 }
 
 // ─── data-driven shapes (bindTo) ─────────────────────────────────
@@ -2589,8 +2639,14 @@ flush_one_tracked(ctx: ptr, be: ptr, p: ptr, es: ptr) {
             _begin_layer(be)
             tf = element.element_last_transform(el)
             if string.length(tf) > 0 { rendering.push_transform_str(ctx, tf) }
-            has_bb, bx, by, bw, bh = _pending_bbox(pend)
-            _emit_clip(ctx, be, clp, has_bb, bx, by, bw, bh)
+            // (the shape's box is for a clip in units of it: of an outline of
+            // its own, or of any other, nothing is asked)
+            if _clip_in_box(ctx, clp) == 1 {
+                has_bb, bx, by, bw, bh = _pending_bbox(pend)
+                _emit_clip(ctx, be, clp, has_bb, bx, by, bw, bh)
+            } else {
+                _emit_clip(ctx, be, clp, 0, 0.0, 0.0, 0.0, 0.0)
+            }
             if string.length(tf) > 0 { rendering.pop_transform(ctx) }
             _flush_one_body(ctx, be, p, es)
             _end_layer(be, 1.0, element.element_blend(el))
@@ -2650,6 +2706,54 @@ _pending_bbox(pend: *VgPending) -> (int, float, float, float, float) {
     return 0, 0.0, 0.0, 0.0, 0.0
 }
 
+_memo_free(p: *VgPending) {
+    if p.memo == null { return }
+    m = p.memo as *VgMemo
+    if m.ops != null { dispatch.ops_free(m.ops) }
+    free(p.memo)
+    p.memo = null
+}
+
+// Whether the shape's ops are to be worked out (0), worked out and kept (1),
+// or are kept and as they would be again (2).
+_memo_state(ctx: ptr, be: ptr, pend: *VgPending) -> int {
+    el = pend.element
+    if pend.kind > 3 || element.element_pos_binding(el) != null { return 0 }
+    if element.element_shadow_on(el) == 1 || element.element_backdrop(el) > 0.0 { return 0 }
+    if context.ctx_effects(ctx) == 1 || string.length(context.ctx_one_colour(ctx)) > 0 { return 0 }
+    look, all = context.ctx_look(ctx)
+    t = rendering.current_transform(ctx)
+    a = xf.affine_a(t); b = xf.affine_b(t); c = xf.affine_c(t)
+    d = xf.affine_d(t); e = xf.affine_e(t); f = xf.affine_f(t)
+    own = element.element_look(el)
+    style_look = context.ctx_style_look(ctx)
+    markers = context.ctx_has_markers(ctx)
+    flat = dispatch.backend_takes_flat(be)
+    paint = context.ctx_paint_look(ctx)
+    if pend.memo == null {
+        made = malloc(sizeof(VgMemo)) as *VgMemo
+        made.at = 0
+        made.ops = null
+        made.asks = 0
+        pend.memo = made as ptr
+    }
+    m = pend.memo as *VgMemo
+    same = m.at != 0 && m.el == own && m.ctx == look && m.defs == all && m.style == style_look &&
+        m.markers == markers && m.flat == flat && m.a == a && m.b == b && m.c == c && m.d == d &&
+        m.e == e && m.f == f && (m.asks == 0 || m.paint == paint)
+    if same {
+        if m.at == MEMO_HAS { return 2 }
+        if m.at == MEMO_SEEN { return 1 }
+        return 0
+    }
+    if m.ops != null { dispatch.ops_free(m.ops); m.ops = null }
+    m.at = MEMO_SEEN
+    m.el = own; m.ctx = look; m.defs = all; m.style = style_look
+    m.markers = markers; m.flat = flat; m.paint = paint
+    m.a = a; m.b = b; m.c = c; m.d = d; m.e = e; m.f = f
+    return 0
+}
+
 _flush_one_body(ctx: ptr, be: ptr, p: ptr, es: ptr) {
     pend = p as *VgPending
     el = pend.element
@@ -2675,6 +2779,12 @@ _flush_one_body(ctx: ptr, be: ptr, p: ptr, es: ptr) {
     // hidden one drew anyway.
     if pend.kind == 4 {
         flush_text(ctx, be, pend)
+        return
+    }
+    keep = _memo_state(ctx, be, pend)
+    if keep == 2 {
+        again = pend.memo as *VgMemo
+        dispatch.ops_again(be, again.ops)
         return
     }
     a = pend.attrs
@@ -2775,10 +2885,19 @@ _flush_one_body(ctx: ptr, be: ptr, p: ptr, es: ptr) {
     }
     if glass != null { _glass_draw(be, el, glass) }
     drawn = null
+    if keep == 1 { context.ctx_ask_paint(ctx, 0); dispatch.backend_note(be) }
     if pend.kind == 0 { drawn = shapes.shape_circle(ctx, be, a) }
     if pend.kind == 1 { drawn = shapes.shape_rectangle(ctx, be, a) }
     if pend.kind == 2 { drawn = shapes.shape_line(ctx, be, a) }
     if pend.kind == 3 { drawn = shapes.shape_path(ctx, be, a) }
+    if keep == 1 {
+        memo = pend.memo as *VgMemo
+        memo.ops = dispatch.backend_noted(be)
+        memo.at = MEMO_HAS
+        if memo.ops == null { memo.at = MEMO_CANNOT }
+        memo.asks = context.ctx_paint_asked(ctx)
+        memo.paint = context.ctx_paint_look(ctx)
+    }
     if drawn != null {
         // Refresh the placeholder's hit-test bounds from the drawn element.
         if element.element_has_bounds(drawn) == 1 {
@@ -3741,8 +3860,8 @@ _svg_style_in(at: ptr, doc: ptr, node: ptr, group: int) {
     mix = loader.drawing_property(doc, node, "mix-blend-mode")
     if string.length(mix) > 0 { blend(at, mix) }
 
-    keys = ["fill-opacity", "stroke-opacity", "stroke-miterlimit", "font-size", "text-anchor", "font-family", "font-weight", "font-style", "marker", "marker-start", "marker-mid", "marker-end"]
-    for (i = 0; i < 12; i++) {
+    keys = ["fill-opacity", "stroke-opacity", "stroke-miterlimit", "font-size", "text-anchor", "font-family", "font-weight", "font-style", "marker", "marker-start", "marker-mid", "marker-end", "color"]
+    for (i = 0; i < 13; i++) {
         from = a
         if i == 8 { from = own }    // (marker="" says nothing, style="marker:" does)
         v = _svg_says(from, own, keys[i])

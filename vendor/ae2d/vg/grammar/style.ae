@@ -142,6 +142,7 @@ push_style(ctx: ptr, attrs: ptr, tag: string, class_name: string) {
 
     // The TS source enumerates ~15 properties. Same list here.
     cascade_one(merged, "fill",           attrs, inline_style, css, parent)
+    cascade_one(merged, "color",          attrs, inline_style, css, parent)
     cascade_one(merged, "stroke",         attrs, inline_style, css, parent)
     cascade_one(merged, "stroke-width",   attrs, inline_style, css, parent)
     cascade_one(merged, "stroke-linecap", attrs, inline_style, css, parent)
@@ -206,6 +207,7 @@ resolve_style(ctx: ptr, attrs: ptr, tag: string, class_name: string) -> ptr {
     css = css_props_for(ctx, attrs, tag, class_name)
 
     cascade_one(merged, "fill",           attrs, inline_style, css, parent)
+    cascade_one(merged, "color",          attrs, inline_style, css, parent)
     cascade_one(merged, "stroke",         attrs, inline_style, css, parent)
     cascade_one(merged, "stroke-width",   attrs, inline_style, css, parent)
     cascade_one(merged, "stroke-linecap", attrs, inline_style, css, parent)
@@ -248,12 +250,16 @@ resolve_style(ctx: ptr, attrs: ptr, tag: string, class_name: string) -> ptr {
 
 // A drawing in one colour (vg.icon): whatever is painted is painted in it,
 // a gradient or no `fill` at all (black) included, and what is "none" is
-// not. Without one, `currentColor` is black, as CSS has it to begin with.
+// not. Without one, `currentColor` is the `color` here, black to begin with.
 _one_colour(style: ptr, key: string, colour: string) {
     v, _ = map.get_string(style, key)
     if string.length(colour) == 0 {
         if v == null { return }
-        if string.equals(string.to_lower(v), "currentcolor") == 1 { _ = map.put(style, key, "black") }
+        if string.equals(string.to_lower(v), "currentcolor") == 1 {
+            own = style_get(style, "color")
+            if string.length(own) == 0 || string.equals(string.to_lower(own), "currentcolor") == 1 { own = "black" }
+            _ = map.put(style, key, string.copy(own))
+        }
         return
     }
     if v == null {

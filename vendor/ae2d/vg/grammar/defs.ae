@@ -16,8 +16,6 @@
 //   Stops: <stop offset=... stop-color=... stop-opacity=...>
 //
 // Out of scope:
-//   - xlink:href inheritance from another gradient (needs nodesById
-//     coordination + forward-reference resolution; deferred)
 //   - filter / clipPath / text / use / pathBuilder — separate
 //     follow-up commits inside defs.ae as needed
 //   - renderAsRaster (the bridge from filter/clipPath to the
@@ -33,7 +31,7 @@ exports (
     gradient_type, gradient_units, gradient_spread_method,
     gradient_x1, gradient_y1, gradient_x2, gradient_y2,
     gradient_cx, gradient_cy, gradient_r, gradient_fx, gradient_fy,
-    gradient_rx, gradient_ry, gradient_rot_deg,
+    gradient_rx, gradient_ry, gradient_rot_deg, gradient_frame,
     gradient_stops, gradient_stop_count,
     stop_offset, stop_color,
 
@@ -119,6 +117,18 @@ struct GradientDef {
     rx: float
     ry: float
     rot_deg: float
+    // The same whole, whatever the matrix: where the unit gradient goes in
+    // the gradient's units. A linear one's runs from (0, 0) to (1, 0), with
+    // (0, 1) straight across it; a radial one's is the unit circle.
+    ua: float
+    ub: float
+    uc: float
+    ud: float
+    ue: float
+    uf: float
+    // What it says of itself, and what those it hrefs say where it does not,
+    // as "x1:0;gradientUnits:userSpaceOnUse": for one that hrefs it in turn.
+    said: string
 }
 
 mk_gradient_def() -> *GradientDef {
@@ -141,6 +151,13 @@ mk_gradient_def() -> *GradientDef {
     g.rx = 0.5
     g.ry = 0.5
     g.rot_deg = 0.0
+    g.ua = 1.0
+    g.ub = 0.0
+    g.uc = 0.0
+    g.ud = 1.0
+    g.ue = 0.0
+    g.uf = 0.0
+    g.said = ""
     return g
 }
 
@@ -157,6 +174,7 @@ gradient_free(p: ptr) {
     list.free(g.stops)
     string_release(g.units)
     string_release(g.spread_method)
+    string_release(g.said)
     free(p)
 }
 
@@ -177,6 +195,7 @@ gradient_ry(p: ptr) -> float           { g = p as *GradientDef; return g.ry }
 gradient_rot_deg(p: ptr) -> float      { g = p as *GradientDef; return g.rot_deg }
 gradient_fx(p: ptr) -> float           { g = p as *GradientDef; return g.fx }
 gradient_fy(p: ptr) -> float           { g = p as *GradientDef; return g.fy }
+gradient_frame(p: ptr) -> (float, float, float, float, float, float) { g = p as *GradientDef; return g.ua, g.ub, g.uc, g.ud, g.ue, g.uf }
 gradient_stops(p: ptr) -> ptr          { g = p as *GradientDef; return g.stops }
 gradient_stop_count(p: ptr) -> int     { g = p as *GradientDef; return list.size(g.stops) }
 
@@ -218,6 +237,48 @@ grad_href(node: ptr) -> string {
         return string.substring(h, 1, string.length(h))
     }
     return h
+}
+
+// Every attribute one gradient hands to another that hrefs it, but for its
+// stops: an element's own, then those of the one it refers to, and so on.
+gradient_says(ctx: ptr, node: ptr) -> string {
+    names = ["gradientUnits", "gradientTransform", "spreadMethod", "x1", "y1", "x2", "y2", "cx", "cy", "r", "fx", "fy"]
+    said = ";"
+    at = node
+    for (hop = 0; hop < HREF_HOPS; hop++) {
+        for (i = 0; i < 12; i++) {
+            if parser.node_has_attr(at, names[i]) == 1 && string.contains(said, ";${names[i]}:") == 0 {
+                said = "${said}${names[i]}:${parser.node_attr(at, names[i])};"
+            }
+        }
+        href = grad_href(at)
+        if string.length(href) == 0 { return said }
+        next = context.get_node(ctx, href)
+        if next == null {
+            // Registered by an earlier call, whose tree is gone.
+            from = context.get_gradient(ctx, href)
+            if from == null { return said }
+            had = from as *GradientDef
+            m = utils.parse_style_attr(had.said)
+            for (i = 0; i < 12; i++) {
+                v, _ = map.get_string(m, names[i])
+                if v != null { if string.contains(said, ";${names[i]}:") == 0 { said = "${said}${names[i]}:${v};" } }
+            }
+            map.free(m)
+            return said
+        }
+        at = next
+    }
+    return said
+}
+
+// How far one is followed to the next: a ring of them ends.
+const HREF_HOPS: int = 16
+
+says_or(said: ptr, name: string, fallback: string) -> string {
+    v, _ = map.get_string(said, name)
+    if v == null { return fallback }
+    return v
 }
 
 // ─── parse_stops: walk <stop> children ───────────────────────────
@@ -310,54 +371,61 @@ parse_gradient(ctx: ptr, node: ptr) -> ptr {
     // commonly splits stops into a base linearGradient and references it from
     // a radialGradient that only carries coords). The referenced node is in
     // ctx.nodes_by_id (built by the loader's index_nodes first pass).
-    parse_stops(g.stops, node)
-    if list.size(g.stops) == 0 {
-        href = grad_href(node)
-        if string.length(href) > 0 {
-            parent = context.get_node(ctx, href)
-            if parent != null {
-                parse_stops(g.stops, parent)
-            } else {
-                // Registered by an earlier call, whose tree is gone.
-                copy_stops(g.stops, context.get_gradient(ctx, href))
-            }
+    at = node
+    for (hop = 0; hop < HREF_HOPS; hop++) {
+        parse_stops(g.stops, at)
+        if list.size(g.stops) > 0 { break }
+        href = grad_href(at)
+        if string.length(href) == 0 { break }
+        parent = context.get_node(ctx, href)
+        if parent == null {
+            // Registered by an earlier call, whose tree is gone.
+            copy_stops(g.stops, context.get_gradient(ctx, href))
+            break
         }
+        at = parent
     }
+    g.said = string.copy(gradient_says(ctx, node))
+    said = utils.parse_style_attr(g.said)
 
     // units & spreadMethod (pass-through strings; consumers default
     // when empty).
-    if parser.node_has_attr(node, "gradientUnits") == 1 {
-        g.units = string.copy(parser.node_attr(node, "gradientUnits"))
+    if map.has(said, "gradientUnits") == 1 {
+        g.units = string.copy(says_or(said, "gradientUnits", ""))
     }
-    if parser.node_has_attr(node, "spreadMethod") == 1 {
-        g.spread_method = string.copy(parser.node_attr(node, "spreadMethod"))
+    if map.has(said, "spreadMethod") == 1 {
+        g.spread_method = string.copy(says_or(said, "spreadMethod", ""))
     }
 
     // Coords + optional gradientTransform.
     if g.type_code == GRADIENT_RADIAL {
-        g.cx = parse_coord(attr_or(node, "cx", "0.5"), 0.5)
-        g.cy = parse_coord(attr_or(node, "cy", "0.5"), 0.5)
-        g.r  = parse_coord(attr_or(node, "r",  "0.5"), 0.5)
+        g.cx = parse_coord(says_or(said, "cx", "0.5"), 0.5)
+        g.cy = parse_coord(says_or(said, "cy", "0.5"), 0.5)
+        g.r  = parse_coord(says_or(said, "r",  "0.5"), 0.5)
         // Default the ellipse to the circle; the gradientTransform branch
         // below overwrites it when there is a matrix.
         g.rx = g.r
         g.ry = g.r
         g.rot_deg = 0.0
         // Focal point defaults to (cx, cy)
-        if parser.node_has_attr(node, "fx") == 1 {
-            g.fx = parse_coord(parser.node_attr(node, "fx"), g.cx)
+        if map.has(said, "fx") == 1 {
+            g.fx = parse_coord(says_or(said, "fx", ""), g.cx)
         } else {
             g.fx = g.cx
         }
-        if parser.node_has_attr(node, "fy") == 1 {
-            g.fy = parse_coord(parser.node_attr(node, "fy"), g.cy)
+        if map.has(said, "fy") == 1 {
+            g.fy = parse_coord(says_or(said, "fy", ""), g.cy)
         } else {
             g.fy = g.cy
         }
+        g.ua = g.r
+        g.ud = g.r
+        g.ue = g.cx
+        g.uf = g.cy
         // gradientTransform applied to (cx,cy) and (fx,fy); r scaled
         // by the matrix's averageScale.
-        if parser.node_has_attr(node, "gradientTransform") == 1 {
-            m = transform.parse_transform(parser.node_attr(node, "gradientTransform"))
+        if map.has(said, "gradientTransform") == 1 {
+            m = transform.parse_transform(says_or(said, "gradientTransform", ""))
             g0r = g.r          // radius BEFORE the scalar collapse below
             c = transform.affine_apply(m, g.cx, g.cy)
             g.cx = transform.pt_x(c)
@@ -389,12 +457,18 @@ parse_gradient(ctx: ptr, node: ptr) -> ptr {
         }
     } else {
         // Linear: x1/y1/x2/y2 default 0,0,1,0.
-        g.x1 = parse_coord(attr_or(node, "x1", "0"), 0.0)
-        g.y1 = parse_coord(attr_or(node, "y1", "0"), 0.0)
-        g.x2 = parse_coord(attr_or(node, "x2", "1"), 1.0)
-        g.y2 = parse_coord(attr_or(node, "y2", "0"), 0.0)
-        if parser.node_has_attr(node, "gradientTransform") == 1 {
-            m = transform.parse_transform(parser.node_attr(node, "gradientTransform"))
+        g.x1 = parse_coord(says_or(said, "x1", "0"), 0.0)
+        g.y1 = parse_coord(says_or(said, "y1", "0"), 0.0)
+        g.x2 = parse_coord(says_or(said, "x2", "1"), 1.0)
+        g.y2 = parse_coord(says_or(said, "y2", "0"), 0.0)
+        g.ua = g.x2 - g.x1
+        g.ub = g.y2 - g.y1
+        g.uc = 0.0 - g.ub
+        g.ud = g.ua
+        g.ue = g.x1
+        g.uf = g.y1
+        if map.has(said, "gradientTransform") == 1 {
+            m = transform.parse_transform(says_or(said, "gradientTransform", ""))
             p1 = transform.affine_apply(m, g.x1, g.y1)
             g.x1 = transform.pt_x(p1)
             g.y1 = transform.pt_y(p1)
@@ -403,6 +477,20 @@ parse_gradient(ctx: ptr, node: ptr) -> ptr {
             g.y2 = transform.pt_y(p2)
         }
     }
+
+    if map.has(said, "gradientTransform") == 1 {
+        m = transform.parse_transform(says_or(said, "gradientTransform", ""))
+        ma = transform.affine_a(m); mb = transform.affine_b(m)
+        mc = transform.affine_c(m); md = transform.affine_d(m)
+        a = g.ua; b = g.ub; c = g.uc; d = g.ud; e = g.ue; f = g.uf
+        g.ua = ma * a + mc * b; g.ub = mb * a + md * b
+        g.uc = ma * c + mc * d; g.ud = mb * c + md * d
+        g.ue = ma * e + mc * f + transform.affine_e(m)
+        g.uf = mb * e + md * f + transform.affine_f(m)
+        free(m as ptr)
+    }
+
+    map.free(said)
 
     // The one this replaces, if any: definitions are looked up at each paint,
     // so nothing holds it.

@@ -3,8 +3,8 @@
 | Directory | From | Commit | Licence |
 |---|---|---|---|
 | `aether/` | https://github.com/aether-lang-dev/aether | `38efac3e0b944a3668d50ec113bd53091fdb1781` (0.1061.0) | MIT, `aether/LICENSE` |
-| `aether-ui/` | https://github.com/aether-lang-dev/aether-ui | `4dc814490c35a182811b2467bc0aef5117eb52fa` | MIT, stated in `aether-ui/README.md` |
-| `ae2d/`, which aether-ui draws with | https://github.com/aether-lang-dev/ae2d | `e0843cdb65f17c30b68e659d9a3aa57c25840157`, the one aether-ui names | MIT, `ae2d/LICENSE` |
+| `aether-ui/` | https://github.com/aether-lang-dev/aether-ui | `243b42a08bd7e253fd2b0b68d1bfa99e9c02da96` | MIT, stated in `aether-ui/README.md` |
+| `ae2d/`, which aether-ui draws with | https://github.com/aether-lang-dev/ae2d | `1f3ae227e839487b15e60b51aa3629e24b1184fc`, the one aether-ui names | MIT, `ae2d/LICENSE` |
 
 The first commit of each, and of each later version, is upstream's files, unchanged. What was left out is
 whole directories a build does not read: Aether's `tests`, `docs` (but for

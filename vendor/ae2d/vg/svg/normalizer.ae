@@ -123,7 +123,8 @@ struct PathCommand {
 struct NormalizedCommand {
     type: int       // M, L, C, or Z (uppercase only)
     args: ptr       // *FloatArray, length = 2 (M/L), 6 (C), or 0 (Z)
-    goes_on: int    // 1: a piece of an arc, and not its last
+    goes_on: int    // 1: a piece of an arc, and not its last; or an M the path
+                    // data does not say, after a Z: no vertex of its own
 }
 
 // 1 where the path has no vertex: the next command is more of the same arc.
@@ -426,6 +427,12 @@ normalize_commands(cmds: ptr) -> ptr {
         abs = to_upper_cmd(ty)
         args = cmd.args
 
+        // What goes on after a Z with no M begins where the closed one did.
+        if to_upper_cmd(st.last_cmd) == Z_CHAR && abs != M_CHAR && abs != Z_CHAR {
+            again = mk_norm_cmd(M_CHAR, emit_args2(st.sx, st.sy))
+            again.goes_on = 1
+            list.add(out, again)
+        }
         if abs == M_CHAR {
             x = fa_get(args, 0)
             y = fa_get(args, 1)

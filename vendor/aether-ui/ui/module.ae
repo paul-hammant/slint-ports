@@ -14,7 +14,7 @@ exports (
     DIST_FILL, DIST_FILL_EQUALLY,
     root_vstack, root_hstack,
     window, window_run, render_to, record, surface_diagnostics, flush_deferred,
-    register_deferred_flush, canvas_on_resize, canvas_semantics, canvas_on_semantics, canvas_on_click, canvas_on_right_click, canvas_on_double_click, canvas_on_move, canvas_on_key,
+    register_deferred_flush, canvas_on_resize, canvas_semantics, canvas_on_semantics, canvas_semantics_told, canvas_on_click, canvas_on_right_click, canvas_on_double_click, canvas_on_move, canvas_on_key,
     canvas_on_key_release, canvas_on_text, canvas_on_release,
     canvas_on_right_press, canvas_on_right_release, canvas_pass_press, canvas_on_pointer_delta,
     canvas_capture_pointer, canvas_pointer_captured,
@@ -25,7 +25,7 @@ exports (
     splitview, split_position, split_set_position, on_layout, weight, style_weight, rtl, wrap,
     tabs, tab, on_tab_change, tab_select, tab_selected,
     richtext, span, span_color, span_link, richtext_add, richtext_add_color,
-    richtext_add_link, richtext_clear, richtext_on_link, tab_count, tab_remove, tab_move, tab_title, tab_set_title, open_with,
+    richtext_add_link, richtext_add_span, richtext_clear, richtext_on_link, tab_count, tab_remove, tab_move, tab_title, tab_set_title, open_with,
     nav_push, nav_pop, nav_depth, nav_page,
     text, text_wrapped, text_anchor, text_truncate, button, button_set_content, btn, spacer, divider,
     textfield, textfield_bound, textfield_select, textfield_insert, textfield_caret, securefield, on_submit, onsubmit, vslider,
@@ -67,7 +67,7 @@ exports (
     set_button_label, set_hidden, set_window_title,
     context_menu_item, context_menu_item_accel,
     shortcut, shortcut_when, shortcut_chord, widget_shortcut,
-    window_on_key, on_key, toolbar, toolbar_vertical, toolbar_active, kbd, on_file_drop, drop_position, draggable, reorderable, reorder_deliver, focus, set_focusable, focused_widget,
+    window_on_key, on_key, toolbar, toolbar_vertical, toolbar_active, kbd, on_file_drop, drop_position, draggable, reorderable, reorder_deliver, focus, set_focusable, focused_widget, focus_within,
     set_slider, get_slider, set_progress,
     bg_color, text_color, font_size, font_bold, corner_radius, flat,
     opacity, enabled, tooltip, onclick,
@@ -301,7 +301,8 @@ import std.mem
 import std.bytes (string_from_slice)   // clipboard_read_png
 import std.encoding (base64_decode)   // datagrid_cell_picture's pictures
 import ui.semantics (SemList, sem_list_new, sem_list_free, sem_list_root, sem_list_clip, sem_list_entries,
-    sem_list_errors, sem_list_hits, sem_list_act, sem_quoted)    // canvas_semantics
+    sem_list_errors, sem_list_hits, sem_list_act, sem_quoted,
+    sem_list_all, sem_item_words, sem_item_state, sem_item_more, sem_item_range, sem_item_place)    // canvas_semantics
 import ui.contrast (contrast_ratio)    // scheme_contrast_issues
 import ui.keys (key_canon, keys_canon, key_is_plain, key_mods, key_is_modifier_name, key_event_name,
                 context_canon, path_canon, path_depth, predicate_parse, predicate_error, predicate_free, predicate_depth)
@@ -329,6 +330,14 @@ extern aether_ui_surface_flush_deferred_impl()
 extern aether_ui_canvas_on_resize_impl(canvas_id: int, boxed_closure: ptr)
 extern aether_ui_semantics_reader(boxed: ptr)
 extern aether_ui_semantics_answer(status: int, json: string)
+extern aether_ui_canvas_semantics_impl(canvas_id: int) -> int
+extern aether_ui_semantics_source(boxed: ptr)
+extern aether_ui_semantics_entry(parent: int, id: string, role: string, name: string, description: string, value: string)
+extern aether_ui_semantics_entry_state(which: int, holds: int)
+extern aether_ui_semantics_entry_more(actions: int, live: int, index: int, count: int)
+extern aether_ui_semantics_entry_range(low: float, high: float, now: float, step: float)
+extern aether_ui_semantics_entry_place(x: float, y: float, w: float, h: float, vx: float, vy: float, vw: float, vh: float)
+extern aether_ui_semantics_done(ok: int)
 extern aether_ui_canvas_on_click_impl(canvas_id: int, boxed_closure: ptr)
 extern aether_ui_canvas_on_right_click_impl(canvas_id: int, boxed_closure: ptr)
 extern aether_ui_canvas_on_double_click_impl(canvas_id: int, boxed_closure: ptr)
@@ -1624,6 +1633,7 @@ struct SemCanvas {
     laid: int
     last: string         // the entries as they were last time, and how many
     frame: int           // times they have been others
+    told: int            // whether the system's accessibility hears of them
 }
 
 var _sem_all: ptr = null
@@ -1675,14 +1685,18 @@ _sem_drop_gone() {
 // is there, shown and not disabled, and takes the action: that has been looked
 // at again since. `value` is set_value's. Give it after the first.
 //
-// Who asks, today, is the driver: GET /canvas/{id}/semantics, GET /find and
-// POST /canvas/{id}/semantics/action (docs/design/accessibility.md). Nothing
-// here reaches the system's accessibility yet, so a screen reader is no wiser:
-// a11y_label on canvas_widget(cv) still names the whole.
+// Who asks: the driver (GET /canvas/{id}/semantics, GET /find and POST
+// /canvas/{id}/semantics/action, docs/design/accessibility.md), and on macOS
+// the system's accessibility, so that VoiceOver reads each thing and works it.
+// Once it has asked, it is told after a canvas_redraw what has changed: redraw
+// when what is said does, as when what is drawn does. Elsewhere a screen reader
+// is no wiser yet (canvas_semantics_told says 0), and a11y_label on
+// canvas_widget(cv) still names the whole.
 canvas_semantics(canvas: int, fill: @keep fn) {
     if _sem_all == null {
         _sem_all = list.new()
         aether_ui_semantics_reader(box_closure(|what: int, cv: int, a: string, b: string, c: string| { _sem_asked(what, cv, a, b, c) }))
+        aether_ui_semantics_source(box_closure(|cv: int, id: string, action: string, value: string| { _sem_system(cv, id, action, value) }))
     }
     _sem_drop_gone()
     s = _sem_of(canvas)
@@ -1697,6 +1711,49 @@ canvas_semantics(canvas: int, fill: @keep fn) {
     s.fill = fill
     s.hear = fill
     s.hears = 0
+    s.told = aether_ui_canvas_semantics_impl(canvas)
+}
+
+// 1 when what canvas_semantics says of it reaches the system's accessibility.
+canvas_semantics_told(canvas: int) -> int {
+    s = _sem_of(canvas)
+    if s == null { return 0 }
+    return s.told
+}
+
+// The system's accessibility asks: the list with no action, or one done.
+_sem_system(canvas: int, id: string, action: string, value: string) {
+    _sem_drop_gone()
+    s = _sem_of(canvas)
+    if s == null { return }
+    l = _sem_made(s)
+    if string.length(action) == 0 {
+        n = sem_list_all(l)
+        for (i = 0; i < n; i++) {
+            listed, up, key, role, name, about, holds = sem_item_words(l, i)
+            if listed == 1 {
+                aether_ui_semantics_entry(up, key, role, name, about, holds)
+                for (k = 0; k < 7; k++) { aether_ui_semantics_entry_state(k, sem_item_state(l, i, k)) }
+                actions, live, index, count = sem_item_more(l, i)
+                if s.hears == 0 { actions = 0 }
+                aether_ui_semantics_entry_more(actions, live, index, count)
+                ranged, low, high, now, step = sem_item_range(l, i)
+                if ranged == 1 { aether_ui_semantics_entry_range(low, high, now, step) }
+                x, y, w, h, vx, vy, vw, vh = sem_item_place(l, i)
+                aether_ui_semantics_entry_place(x, y, w, h, vx, vy, vw, vh)
+            }
+        }
+        sem_list_free(l)
+        aether_ui_semantics_done(1)
+        return
+    }
+    status, _why = sem_list_act(l, id, action)
+    sem_list_free(l)
+    if status != 200 || s.hears == 0 { return }
+    hear = s.hear
+    call(hear, string.concat(id, ""), string.concat(action, ""), string.concat(value, ""))
+    // After it: what it does may ask again.
+    aether_ui_semantics_done(1)
 }
 
 canvas_on_semantics(canvas: int, hear: @keep fn) {
@@ -1744,7 +1801,7 @@ _sem_asked(what: int, canvas: int, a: string, b: string, c: string) {
             s.frame = s.frame + 1
         }
         x, y, w, h = widget_rect(aether_ui_canvas_get_widget(canvas))
-        aether_ui_semantics_answer(200, "{\"canvas\":${canvas},\"frame\":${s.frame},\"at\":[${x},${y},${w},${h}],\"entries\":${now},\"errors\":${sem_list_errors(l)}}")
+        aether_ui_semantics_answer(200, "{\"canvas\":${canvas},\"frame\":${s.frame},\"told\":${s.told},\"at\":[${x},${y},${w},${h}],\"entries\":${now},\"errors\":${sem_list_errors(l)}}")
         sem_list_free(l)
         return
     }
@@ -2324,8 +2381,8 @@ text(_ctx: ptr, label: string) {
 // A style is any of "bold", "italic", "mono", "strike" and "underline", as
 // "bold italic"; "" is plain. The spans are one text: a space between two is in
 // one of them, and "\n" begins a line. font_size() and text_color() come
-// before the first span. richtext_add, richtext_add_color, richtext_add_link
-// and richtext_clear write it anew later. The driver reports "spans" and
+// before the first span. richtext_add, richtext_add_color, richtext_add_link,
+// richtext_add_span and richtext_clear write it anew later. The driver reports "spans" and
 // follows a link with POST /widget/{id}/follow?i=N.
 richtext(_ctx: ptr, wrap_px: int) {
     if wrap_px <= 0 { wrap_px = 320 }
@@ -2354,10 +2411,15 @@ richtext_add_color(handle: Widget, words: string, style: string, r: float, g: fl
         (r * 255.0) as int * 65536 + (g * 255.0) as int * 256 + (b * 255.0) as int, "")
 }
 // Words that lead somewhere. A click opens it (open_url), or, once there is
-// one, calls richtext_on_link(h) callback |to: string| { … } instead (on
-// Android a tap always opens it).
+// one, calls richtext_on_link(h) callback |to: string| { … } instead. On a
+// desktop, pointed at, it says where it leads.
 richtext_add_link(handle: Widget, words: string, to: string) {
     aether_ui_richtext_add(handle, words, 0, -1, to)
+}
+// Words with any of it at once: a style, a colour as 0xrrggbb or -1 for the
+// text's own, and where they lead, or "" for nowhere.
+richtext_add_span(handle: Widget, words: string, style: string, rgb: int, to: string) {
+    aether_ui_richtext_add(handle, words, _span_style(style), rgb, to)
 }
 richtext_clear(handle: Widget) { aether_ui_richtext_clear(handle) }
 richtext_on_link(handle: Widget, cb: fn) { aether_ui_richtext_on_link(handle, box_closure(cb)) }
@@ -3719,25 +3781,27 @@ key_claim() {
 
 on_key(widget: Widget, cb: fn) {
     window_on_key(|k: string, m: int| {
-        if _focus_within(widget) == 1 { cb(k, m) }
+        if focus_within(widget) == 1 { cb(k, m) }
     })
 }
 
-// _focus_within(widget) -> 1 when keyboard focus is ON `widget` or anywhere
-// INSIDE it. focused_widget() names the nearest REGISTERED widget at the
-// focus -- for a field inside a panel that is the field, never the panel -- so
-// an equality test made every container scope dead while one of its children
-// had focus. The ancestry walk is aether_ui_widget_parent_impl, which every
-// backend answers as the nearest registered ancestor.
-_focus_within(widget: Widget) -> int {
+// focus_within(widget) -> 1 when keyboard focus is ON `widget` or anywhere
+// INSIDE it, else 0: what to ask when the question is "is the person in this
+// panel, this text?". An app-wide Primary+C, say, that must leave selected
+// words alone:
+//   shortcut_when("Primary+C", || { return 1 - focus_within(page) }, || { copy_files() })
+// Comparing focused_widget() with the handle is not the same: it names the
+// nearest registered widget at the focus, which for a panel is the field
+// inside it, and on macOS for a textarea is its inner part. The walk up is
+// aether_ui_widget_parent_impl, which every backend answers as the nearest
+// registered ancestor.
+focus_within(widget: Widget) -> int {
     if widget == 0 { return 0 }
     f = focused_widget()
     if f == 0 { return 0 }
     return _style_is_under(f, widget)
 }
 
-// focused_widget() -> the registry handle of the widget with keyboard focus
-// (0 = none). The building block for per-widget shortcut scopes.
 // set_focusable(handle, on) — let a widget take keyboard focus. Native
 // controls decide for themselves; a CONTAINER (a stack used as a list row)
 // accepts none by default on any backend, which is what kept listbox rows
@@ -3746,6 +3810,8 @@ set_focusable(handle: Widget, on: int) {
     aether_ui_set_focusable_impl(handle, on)
 }
 
+// focused_widget() -> the registry handle of the widget with keyboard focus
+// (0 = none). To ask about a widget you have, use focus_within(widget).
 focused_widget() -> Widget {
     return aether_ui_focused_widget()
 }
@@ -3756,7 +3822,7 @@ focused_widget() -> Widget {
 // it's inert (the key propagates) when focus is elsewhere.
 //   widget_shortcut(search_box, "Enter", || run_search())
 widget_shortcut(widget: Widget, combo: string, cb: fn) {
-    shortcut_when(combo, || { return _focus_within(widget) }, cb)
+    shortcut_when(combo, || { return focus_within(widget) }, cb)
 }
 
 // ── toolbar: one Tab stop, arrow keys across it (toolkit-envy T9) ────
@@ -6922,7 +6988,7 @@ command_palette_highlighted(pp: ptr) -> ptr {
 _palette_key(pp: ptr, k: string) {
     p = pp as *Palette
     if command_palette_is_open(pp) == 0 { return }
-    if _focus_within(p.field) == 0 { return }
+    if focus_within(p.field) == 0 { return }
     if string.equals(k, "Down") == 1 {
         _palette_step(pp, 1)
         key_claim()
@@ -14114,7 +14180,7 @@ _datagrid_focus_left(gp: ptr) {
 _datagrid_editing_here(gp: ptr) -> int {
     g = gp as *DataGrid
     if g.edit_field == 0 { return 0 }
-    return _focus_within(g.edit_field)
+    return focus_within(g.edit_field)
 }
 
 // Tab in the editor: commit, and the cursor moves along the row by `dir`.

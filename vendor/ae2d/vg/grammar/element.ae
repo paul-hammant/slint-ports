@@ -105,7 +105,7 @@ exports (
     element_set_dash, element_last_dash, element_set_dash_offset, element_last_dash_offset, element_set_css, element_last_css,
     element_set_clip, element_last_clip,
     element_set_class, element_last_class,
-    element_set_id, element_last_id,
+    element_set_id, element_last_id, element_look,
     element_set_text, element_last_text,
     element_set_pos_props, element_last_pos_props,
 
@@ -229,6 +229,9 @@ struct AevgElement {
     last_clip: string         // clip-path reference ("url(#c)"), "" if none
     last_class: string        // CSS class list ("a b"), "" if none
     last_id: string           // CSS id (matched by `#id` rules), "" if none
+    look: int                 // how often any of these that are paint has become
+                              //   another: what was worked out from them holds
+                              //   while it is the same
 
     // ─── Shape geometry state (for bindPos → bounds recompute) ──
     // shape_type: 0=none/unknown, 1=circle, 2=rect, 3=line.
@@ -349,6 +352,7 @@ element_new(underlying: @keep ptr) -> ptr {
     e.last_clip = ""
     e.last_class = ""
     e.last_id = ""
+    e.look = 0
     e.shape_type = 0
     e.geo0 = 0.0
     e.geo1 = 0.0
@@ -830,7 +834,9 @@ element_text_moved(p: ptr) -> int { e = p as *AevgElement; return e.text_moved }
 
 element_set_fill(p: ptr, color: string) {
     e = p as *AevgElement
+    if string.equals(e.last_fill, color) == 1 { return }
     e.last_fill = string.copy(color)
+    e.look = e.look + 1
 }
 
 element_last_fill(p: ptr) -> string {
@@ -848,6 +854,8 @@ element_last_fill(p: ptr) -> string {
 
 element_set_stroke(p: ptr, color: string, width: float) {
     e = p as *AevgElement
+    if e.last_stroke_set == 1 && e.last_stroke_width == width && string.equals(e.last_stroke_color, color) == 1 { return }
+    e.look = e.look + 1
     e.last_stroke_color = string.copy(color)
     e.last_stroke_width = width
     e.last_stroke_set = 1
@@ -870,6 +878,8 @@ element_has_stroke(p: ptr) -> int {
 
 element_set_opacity(p: ptr, value: float) {
     e = p as *AevgElement
+    if e.last_opacity_set == 1 && e.last_opacity == value { return }
+    e.look = e.look + 1
     e.last_opacity = value
     e.last_opacity_set = 1
 }
@@ -890,7 +900,9 @@ element_has_opacity(p: ptr) -> int {
 // can carry an SVG transform the same way it carries fill/stroke.
 element_set_transform(p: ptr, t: string) {
     e = p as *AevgElement
+    if string.equals(e.last_transform, t) == 1 { return }
     e.last_transform = string.copy(t)
+    e.look = e.look + 1
 }
 
 element_last_transform(p: ptr) -> string {
@@ -902,7 +914,9 @@ element_last_transform(p: ptr) -> string {
 // flush (apply_cached_style) so shape_path's emit_stroke_caps reaches cairo.
 element_set_linecap(p: ptr, v: string) {
     e = p as *AevgElement
+    if string.equals(e.last_linecap, v) == 1 { return }
     e.last_linecap = string.copy(v)
+    e.look = e.look + 1
 }
 element_last_linecap(p: ptr) -> string {
     e = p as *AevgElement
@@ -910,7 +924,9 @@ element_last_linecap(p: ptr) -> string {
 }
 element_set_linejoin(p: ptr, v: string) {
     e = p as *AevgElement
+    if string.equals(e.last_linejoin, v) == 1 { return }
     e.last_linejoin = string.copy(v)
+    e.look = e.look + 1
 }
 element_last_linejoin(p: ptr) -> string {
     e = p as *AevgElement
@@ -920,7 +936,9 @@ element_last_linejoin(p: ptr) -> string {
 // fill-rule, folded in the same way.
 element_set_fill_rule(p: ptr, v: string) {
     e = p as *AevgElement
+    if string.equals(e.last_fill_rule, v) == 1 { return }
     e.last_fill_rule = string.copy(v)
+    e.look = e.look + 1
 }
 element_last_fill_rule(p: ptr) -> string {
     e = p as *AevgElement
@@ -930,7 +948,9 @@ element_last_fill_rule(p: ptr) -> string {
 // stroke-dasharray / stroke-dashoffset caches, folded in the same way.
 element_set_dash(p: ptr, v: string) {
     e = p as *AevgElement
+    if string.equals(e.last_dash, v) == 1 { return }
     e.last_dash = string.copy(v)
+    e.look = e.look + 1
 }
 element_last_dash(p: ptr) -> string {
     e = p as *AevgElement
@@ -938,10 +958,14 @@ element_last_dash(p: ptr) -> string {
 }
 element_set_dash_offset(p: ptr, v: string) {
     e = p as *AevgElement
+    if string.equals(e.last_dash_offset, v) == 1 { return }
     e.last_dash_offset = string.copy(v)
+    e.look = e.look + 1
 }
 element_set_css(p: ptr, v: string) {
     e = p as *AevgElement
+    if string.equals(e.last_css, v) == 1 { return }
+    e.look = e.look + 1
     string_release(e.last_css)
     e.last_css = string.copy(v)
 }
@@ -960,13 +984,19 @@ element_set_clip(p: ptr, v: string) {
 element_last_clip(p: ptr) -> string { e = p as *AevgElement; return e.last_clip }
 element_set_class(p: ptr, v: string) {
     e = p as *AevgElement
+    if string.equals(e.last_class, v) == 1 { return }
     e.last_class = string.copy(v)
+    e.look = e.look + 1
 }
 element_last_class(p: ptr) -> string { e = p as *AevgElement; return e.last_class }
 element_set_id(p: ptr, v: string) {
     e = p as *AevgElement
+    if string.equals(e.last_id, v) == 1 { return }
     e.last_id = string.copy(v)
+    e.look = e.look + 1
 }
+// How often its paint, transform, class or id has become another.
+element_look(p: ptr) -> int { e = p as *AevgElement; return e.look }
 element_last_id(p: ptr) -> string { e = p as *AevgElement; return e.last_id }
 
 element_set_text(p: ptr, content: string) {

@@ -193,9 +193,7 @@ needs_raster(filter_id: string, clip_id: string) -> int {
 // fill path). Mirrors TS resolveGradientFill + buildFillGradient.
 //
 // Geometry is resolved to canvas/pixel space here (the adapter has
-// no ctx). objectBoundingBox units (the SVG default) map the 0..1
-// gradient coords onto the shape's canvas-space bbox (bx,by,bw,bh);
-// userSpaceOnUse maps the raw coords through the viewBox transform.
+// no ctx), under any transform: gradient_units_on_canvas.
 //
 // Opts emitted:
 //   gradType  = "linear" | "radial"
@@ -215,23 +213,44 @@ style_gradient_id(style: ptr) -> string {
     return style_grad_id_of(style, "fill")
 }
 
+// Where a gradient's units go on the canvas, painting the shape whose
+// outline `box` is: a matrix's six numbers, and 1 when its units are the
+// shape's own box, which is turned and stretched as the shape is.
+gradient_units_on_canvas(gdef: ptr, box: ptr) -> (float, float, float, float, float, float, int) {
+    a, b, c, d, e, f = flatpath.flat_matrix(box)
+    in_box = 1
+    if string.equals(defs.gradient_units(gdef), "userSpaceOnUse") == 1 { in_box = 0 }
+    if in_box == 1 {
+        if b == 0.0 && c == 0.0 && a > 0.0 && d > 0.0 {
+            a = flatpath.flat_max_x(box) - flatpath.flat_min_x(box)
+            d = flatpath.flat_max_y(box) - flatpath.flat_min_y(box)
+            e = flatpath.flat_min_x(box)
+            f = flatpath.flat_min_y(box)
+        } else {
+            x, y, w, h = flatpath.flat_own_box(box)
+            e = a * x + c * y + e
+            f = b * x + d * y + f
+            a = a * w
+            b = b * w
+            c = c * h
+            d = d * h
+        }
+    }
+    return a, b, c, d, e, f, in_box
+}
+
 // Emit gradient opts if `source_key` (fill / stroke) references a
 // registered gradient. Opt keys are `${prefix}Type`/`${prefix}X1`/…/
 // `${prefix}Stops` (prefix "grad" for fill, "strokeGrad" for stroke).
-// bx,by,bw,bh = the shape's canvas-space bounding box. Returns 1 if a
+// box = the shape's outline (flatpath). Returns 1 if a
 // gradient descriptor was emitted.
-emit_gradient_for(ctx: ptr, style: ptr, opts: ptr, source_key: string, prefix: string,
-                  bx: float, by: float, bw: float, bh: float) -> int {
+emit_gradient_for(ctx: ptr, style: ptr, opts: ptr, source_key: string, prefix: string, box: ptr) -> int {
     gid = style_grad_id_of(style, source_key)
     if string.length(gid) == 0 { return 0 }
+    context.ctx_ask_paint(ctx, 1)
     if context.has_gradient(ctx, gid) == 0 { return 0 }
     gdef = context.get_gradient(ctx, gid)
     if gdef == null { return 0 }
-
-    gtype = defs.gradient_type(gdef)
-    units = defs.gradient_units(gdef)
-    user_space = 0
-    if string.equals(units, "userSpaceOnUse") == 1 { user_space = 1 }
 
     // spreadMethod → ${prefix}Spread opt (the adapter maps it to a cairo
     // extend mode). Default "pad" when unset.
@@ -239,78 +258,79 @@ emit_gradient_for(ctx: ptr, style: ptr, opts: ptr, source_key: string, prefix: s
     if string.length(spread) == 0 { spread = "pad" }
     opt_set_s(opts, string.concat(prefix, "Spread"), spread)
 
-    if gtype == defs.GRADIENT_RADIAL {
-        opt_set_s(opts, string.concat(prefix, "Type"), "radial")
+    ma, mb, mc, md, me, mf, in_box = gradient_units_on_canvas(gdef, box)
+    ua, ub, uc, ud, _ue, _uf = defs.gradient_frame(gdef)
+    // where the unit gradient goes on the canvas
+    a = ma * ua + mc * ub
+    b = mb * ua + md * ub
+    c = ma * uc + mc * ud
+    d = mb * uc + md * ud
+    // Is what was square still square? All but a stretched or slanted one is,
+    // and there the answers are the plain ones.
+    square = math.abs_float(a * c + b * d) <= 0.000000001 * (a * a + b * b + c * c + d * d)
+    if defs.gradient_type(gdef) == defs.GRADIENT_RADIAL {
         gcx = defs.gradient_cx(gdef)
         gcy = defs.gradient_cy(gdef)
-        gr  = defs.gradient_r(gdef)
         gfx = defs.gradient_fx(gdef)
         gfy = defs.gradient_fy(gdef)
-        // Ellipse geometry carried ALONGSIDE the scalar R (step 2 of the
-        // ratchet in TODO.md). ${prefix}RX/${prefix}RY/${prefix}ROT describe
-        // what the gradient actually is; R keeps the old average-scale
-        // answer so a backend that has not been converted still works.
-        // A backend reads RX/RY when present and falls back to R.
-        grx = defs.gradient_rx(gdef)
-        gry = defs.gradient_ry(gdef)
-        grot = defs.gradient_rot_deg(gdef)
-        if user_space == 1 {
-            pc_x, pc_y = rendering.map_xy(ctx, gcx, gcy)
-            pf_x, pf_y = rendering.map_xy(ctx, gfx, gfy)
-            avg = transform.affine_average_scale_p(rendering.current_transform(ctx))
-            opt_set_f(opts, string.concat(prefix, "CX"), pc_x)
-            opt_set_f(opts, string.concat(prefix, "CY"), pc_y)
-            opt_set_f(opts, string.concat(prefix, "R"),  rendering.map_length(ctx, gr) * avg)
-            opt_set_f(opts, string.concat(prefix, "FX"), pf_x)
-            opt_set_f(opts, string.concat(prefix, "FY"), pf_y)
-            // The current transform is applied to each semi-axis the same
-            // way R gets it. This is the SECOND loss site: a non-uniform
-            // CURRENT transform would flatten the ellipse again even after
-            // defs.ae preserved it, so both axes travel through map_length.
-            opt_set_f(opts, string.concat(prefix, "RX"),
-                      rendering.map_length(ctx, grx) * avg)
-            opt_set_f(opts, string.concat(prefix, "RY"),
-                      rendering.map_length(ctx, gry) * avg)
-            opt_set_f(opts, string.concat(prefix, "ROT"), grot)
-        } else {
-            // objectBoundingBox: 0..1 over the shape bbox.
-            opt_set_f(opts, string.concat(prefix, "CX"), bx + gcx * bw)
-            opt_set_f(opts, string.concat(prefix, "CY"), by + gcy * bh)
-            // radius scales by the bbox (use the larger extent, as
-            // most renderers do for a circle-in-bbox approximation).
-            rext = bw
-            if bh > rext { rext = bh }
-            opt_set_f(opts, string.concat(prefix, "R"),  gr * rext)
-            opt_set_f(opts, string.concat(prefix, "FX"), bx + gfx * bw)
-            opt_set_f(opts, string.concat(prefix, "FY"), by + gfy * bh)
-            // THE THIRD LOSS SITE, and the one `max(bw,bh)` above embodies:
-            // objectBoundingBox maps the unit gradient circle THROUGH the
-            // bbox, so a non-square shape gives an ellipse. Each axis scales
-            // by its own extent -- no max(), no approximation.
-            opt_set_f(opts, string.concat(prefix, "RX"), grx * bw)
-            opt_set_f(opts, string.concat(prefix, "RY"), gry * bh)
-            opt_set_f(opts, string.concat(prefix, "ROT"), grot)
+        rx = math.sqrt(a * a + b * b)
+        ry = math.sqrt(c * c + d * d)
+        rot = 0.0
+        if b != 0.0 { rot = math.atan2(b, a) * 180.0 / math.pi() }
+        if !square {
+            // The ellipse's own axes, which are where no two points of the
+            // circle's were: the matrix's singular values, and the turn of them.
+            p1 = (a + d) / 2.0
+            p2 = (a - d) / 2.0
+            q1 = (b + c) / 2.0
+            q2 = (b - c) / 2.0
+            long_ = math.sqrt(p1 * p1 + q2 * q2)
+            short_ = math.sqrt(p2 * p2 + q1 * q1)
+            rx = long_ + short_
+            ry = math.abs_float(long_ - short_)
+            rot = (math.atan2(q2, p1) + math.atan2(q1, p2)) * 90.0 / math.pi()
         }
+        opt_set_s(opts, string.concat(prefix, "Type"), "radial")
+        opt_set_f(opts, string.concat(prefix, "CX"), ma * gcx + mc * gcy + me)
+        opt_set_f(opts, string.concat(prefix, "CY"), mb * gcx + md * gcy + mf)
+        // One radius, for a backend that has no ellipse.
+        r = (rx + ry) / 2.0
+        if in_box == 1 { r = math.max_float(rx, ry) }
+        opt_set_f(opts, string.concat(prefix, "R"), r)
+        opt_set_f(opts, string.concat(prefix, "FX"), ma * gfx + mc * gfy + me)
+        opt_set_f(opts, string.concat(prefix, "FY"), mb * gfx + md * gfy + mf)
+        opt_set_f(opts, string.concat(prefix, "RX"), rx)
+        opt_set_f(opts, string.concat(prefix, "RY"), ry)
+        opt_set_f(opts, string.concat(prefix, "ROT"), rot)
     } else {
-        opt_set_s(opts, string.concat(prefix, "Type"), "linear")
-        gx1 = defs.gradient_x1(gdef)
-        gy1 = defs.gradient_y1(gdef)
-        gx2 = defs.gradient_x2(gdef)
-        gy2 = defs.gradient_y2(gdef)
-        if user_space == 1 {
-            p1_x, p1_y = rendering.map_xy(ctx, gx1, gy1)
-            p2_x, p2_y = rendering.map_xy(ctx, gx2, gy2)
-            opt_set_f(opts, string.concat(prefix, "X1"), p1_x)
-            opt_set_f(opts, string.concat(prefix, "Y1"), p1_y)
-            opt_set_f(opts, string.concat(prefix, "X2"), p2_x)
-            opt_set_f(opts, string.concat(prefix, "Y2"), p2_y)
-        } else {
-            opt_set_f(opts, string.concat(prefix, "X1"), bx + gx1 * bw)
-            opt_set_f(opts, string.concat(prefix, "Y1"), by + gy1 * bh)
-            opt_set_f(opts, string.concat(prefix, "X2"), bx + gx2 * bw)
-            opt_set_f(opts, string.concat(prefix, "Y2"), by + gy2 * bh)
+        // A backend's gradient is the same straight across its line, so the
+        // line given is the one across which this one is: where the far end
+        // goes, unless (0, 1), straight across it, is slanted on the canvas.
+        gx = defs.gradient_x1(gdef)
+        gy = defs.gradient_y1(gdef)
+        x1 = ma * gx + mc * gy + me
+        y1 = mb * gx + md * gy + mf
+        gx = defs.gradient_x2(gdef)
+        gy = defs.gradient_y2(gdef)
+        x2 = ma * gx + mc * gy + me
+        y2 = mb * gx + md * gy + mf
+        if !square {
+            det = a * d - b * c
+            l2 = c * c + d * d
+            x2 = x1 + d * det / l2
+            y2 = y1 - c * det / l2
         }
+        opt_set_s(opts, string.concat(prefix, "Type"), "linear")
+        opt_set_f(opts, string.concat(prefix, "X1"), x1)
+        opt_set_f(opts, string.concat(prefix, "Y1"), y1)
+        opt_set_f(opts, string.concat(prefix, "X2"), x2)
+        opt_set_f(opts, string.concat(prefix, "Y2"), y2)
     }
+
+    // How much of the paint there is, as of a plain colour's.
+    faint = 1.0
+    if string.equals(source_key, "fill") == 1 { faint = utils.effective_alpha(style) } else { faint = utils.effective_stroke_alpha(style) }
+    faint = math.max_float(0.0, math.min_float(faint, 1.0))
 
     // Stops → "off,r,g,b,a ..." with rgba parsed to 0..255 ints.
     sb = strbuilder.new(64)
@@ -330,7 +350,7 @@ emit_gradient_for(ctx: ptr, style: ptr, opts: ptr, source_key: string, prefix: s
         _ = strbuilder.append(sb, ",")
         _ = strbuilder.append(sb, string.from_int(rasterize.rgba_b(rgba)))
         _ = strbuilder.append(sb, ",")
-        _ = strbuilder.append(sb, string.from_int(rasterize.rgba_a(rgba)))
+        _ = strbuilder.append(sb, string.from_int((rasterize.rgba_a(rgba) * faint + 0.5) as int))
         free(rgba)
         si = si + 1
     }
@@ -339,9 +359,8 @@ emit_gradient_for(ctx: ptr, style: ptr, opts: ptr, source_key: string, prefix: s
 }
 
 // Fill-gradient shorthand (the common case).
-emit_gradient_opts(ctx: ptr, style: ptr, opts: ptr,
-                   bx: float, by: float, bw: float, bh: float) -> int {
-    return emit_gradient_for(ctx, style, opts, "fill", "grad", bx, by, bw, bh)
+emit_gradient_opts(ctx: ptr, style: ptr, opts: ptr, box: ptr) -> int {
+    return emit_gradient_for(ctx, style, opts, "fill", "grad", box)
 }
 
 // ─── shape_circle ────────────────────────────────────────────────
@@ -868,9 +887,6 @@ path_opts(ctx: ptr, backend: ptr, style: ptr, d: string, pts: @keep ptr, box: pt
             if op < 1.0 { stroke_color = utils.apply_opacity_to_color(stroke_color, op) }
         }
     }
-    mnx = flatpath.flat_min_x(box); mny = flatpath.flat_min_y(box)
-    mxx = flatpath.flat_max_x(box); mxy = flatpath.flat_max_y(box)
-
     opts = map.new()
     opt_set_s(opts, "d", d)                          // raw, for reference
     // The mapped polyline: as numbers to a backend that takes them, else as
@@ -886,12 +902,11 @@ path_opts(ctx: ptr, backend: ptr, style: ptr, d: string, pts: @keep ptr, box: pt
     // stroke over a solid stroke color. Bbox drives objectBoundingBox.
     if flatpath.flat_has_points(box) == 1 {
         is_grad = 0
-        if with_fill == 1 { is_grad = emit_gradient_opts(ctx, style, opts, mnx, mny, mxx - mnx, mxy - mny) }
+        if with_fill == 1 { is_grad = emit_gradient_opts(ctx, style, opts, box) }
         if is_grad == 0 { opt_set_s(opts, "fillColor", fill_color) }
         is_sgrad = 0
         if with_stroke == 1 {
-            is_sgrad = emit_gradient_for(ctx, style, opts, "stroke", "strokeGrad",
-                                         mnx, mny, mxx - mnx, mxy - mny)
+            is_sgrad = emit_gradient_for(ctx, style, opts, "stroke", "strokeGrad", box)
         }
         if is_sgrad == 0 { opt_set_s(opts, "strokeColor", stroke_color) }
     } else {

@@ -101,9 +101,13 @@ walk_node(ctx: ptr, backend: ptr, node_h: ptr) {
         faint = _faint(style.own_property(ctx, attrs, tag, _attr_or(attrs, "class", ""), "opacity"))
         if faint <= 0.0 { return }
     }
-    if faint < 1.0 { _layer_op(backend, 1, faint) }
+    // How it mixes with what the drawing, or the group it is in, has so far.
+    mix = string.trim(style.own_property(ctx, attrs, tag, _attr_or(attrs, "class", ""), "mix-blend-mode"))
+    if string.equals(mix, "normal") == 1 { mix = "" }
+    layer = faint < 1.0 || string.length(mix) > 0
+    if layer { _layer_op(backend, 1, faint) }
     if _with_effects(ctx, backend, node_h, tag, attrs) == 0 { _walk_plain(ctx, backend, node_h, tag, attrs) }
-    if faint < 1.0 { _layer_op(backend, 0, faint) }
+    if layer { _layer_end(backend, faint, mix) }
 }
 
 // "0.5" or "50%" -> 0.5, and 1 for what is not a number.
@@ -172,6 +176,14 @@ _own_url(ctx: ptr, attrs: ptr, tag: string, cls: string, key: string) -> string 
     v = style.own_property(ctx, attrs, tag, cls, key)
     if string.length(v) == 0 { return "" }
     return utils.extract_url_id(v)
+}
+
+_layer_end(be: ptr, alpha: float, mix: string) {
+    o = map.new()
+    _1 = map.put(o, "alpha", string.from_float(alpha))
+    if string.length(mix) > 0 { _2 = map.put(o, "blend", mix) }
+    _3 = dispatch.dispatch_group_end(be, o)
+    map.free(o)
 }
 
 _layer_op(be: ptr, begin: int, alpha: float) {
@@ -1346,6 +1358,7 @@ seed_root_style(ctx: ptr, root: ptr) {
     base = style.current_style(ctx)
     if base == null { return }
     seed_one(base, root, "fill")
+    seed_one(base, root, "color")
     seed_one(base, root, "stroke")
     seed_one(base, root, "stroke-width")
     seed_one(base, root, "stroke-linecap")

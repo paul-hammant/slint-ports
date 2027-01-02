@@ -996,7 +996,13 @@ void aether_ui_richtext_render_impl(int handle) {
     for (int i = 0; i < aether_ui_richtext_count(handle); i++) {
         int st = aether_ui_richtext_style(handle, i), rgb = aether_ui_richtext_rgb(handle, i);
         int link = aether_ui_richtext_link(handle, i)[0] != 0;
-        if (link) g_string_append_printf(m, "<a href=\"%d\">", i);
+        if (link) {   // pointed at, it says where it leads
+            char* to = g_markup_escape_text(aether_ui_richtext_link(handle, i), -1);
+            char* tip = g_markup_escape_text(to, -1);   // the tip is markup too
+            g_string_append_printf(m, "<a href=\"%d\" title=\"%s\">", i, tip);
+            g_free(tip);
+            g_free(to);
+        }
         g_string_append(m, "<span");
         if (st & AETHER_UI_SPAN_BOLD) g_string_append(m, " weight=\"bold\"");
         if (st & AETHER_UI_SPAN_ITALIC) g_string_append(m, " style=\"italic\"");
@@ -1916,6 +1922,11 @@ static void aeui_flex_layout_measure(GtkLayoutManager* lm, GtkWidget* widget,
         int cmin = 0, cnat = 0;
         int cfor = (orientation == self->orient)
             ? aeui_child_cross(c, self->orient, child_for) : child_for;
+        // A label that wraps is as wide as was asked. Measured for no width in
+        // particular, as a row's height is, it is as tall as one letter a line.
+        if (orientation == GTK_ORIENTATION_VERTICAL && cfor < 0
+            && g_object_get_data(G_OBJECT(c), "aeui-wrap-label"))
+            gtk_widget_get_size_request(c, &cfor, NULL);
         gtk_widget_measure(c, orientation, cfor, &cmin, &cnat, NULL, NULL);
         min_sum += cmin;
         nat_sum += cnat;
@@ -2800,7 +2811,15 @@ static void aeui_sb_render(AeuiScrollbar* s) {
     gtk_adjustment_configure(a, s->value, s->min, s->max < s->min + s->page ? s->min + s->page : s->max,
                              s->step, aeui_sb_page_step(s), s->page);
     aeui_sb_rendering = 0;
-    gtk_widget_set_sensitive(w, aeui_sb_proportion(s) < 1.0);
+    int scrolls = aeui_sb_proportion(s) < 1.0;
+    gtk_widget_set_sensitive(w, scrolls);
+    // With nothing to scroll the theme still fills the track, a solid band
+    // from end to end. A GtkScrolledWindow takes its bar away then; this one
+    // keeps its room, so nothing is laid out again, and draws nothing in it.
+    // (By a class, whose rule aether_ui_scrollbar_create gave: an opacity set
+    // on the widget would be the app's own.)
+    if (scrolls) gtk_widget_remove_css_class(w, "aui-all-in-view");
+    else gtk_widget_add_css_class(w, "aui-all-in-view");
 }
 
 static void on_scrollbar_changed(GtkAdjustment* a, gpointer data) {
@@ -2820,6 +2839,13 @@ int aether_ui_scrollbar_create(int vertical, double min, double max, double page
     else gtk_widget_set_hexpand(sb, TRUE);
     int h = aether_ui_register_widget(sb);
     s->handle = h;
+    char cls[32], key[64], css[256];
+    snprintf(cls, sizeof(cls), "aui-%d", h);
+    gtk_widget_add_css_class(sb, cls);
+    snprintf(key, sizeof(key), "%s/all-in-view", cls);
+    snprintf(css, sizeof(css), ".%s.aui-all-in-view { background: none; border-color: transparent; box-shadow: none; }"
+                               " .%s.aui-all-in-view > * { opacity: 0; }", cls, cls);
+    widget_css_set(h, key, css);
     aeui_sb_render(s);
     g_signal_connect(adj, "value-changed", G_CALLBACK(on_scrollbar_changed), GINT_TO_POINTER(h));
     return h;
@@ -5406,6 +5432,9 @@ void aether_ui_a11y_set_description_impl(int handle, const char* desc) {
     g_object_set_data_full(G_OBJECT(w), "aeui-a11y-desc",
                            g_strdup(desc), g_free);
 }
+
+// Not yet: what is drawn on a canvas is not given to GTK here.
+int aether_ui_canvas_semantics_impl(int canvas_id) { (void)canvas_id; return 0; }
 
 void aether_ui_a11y_announce_impl(int handle, const char* text) {
     GtkWidget* w = aether_ui_get_widget(handle);
@@ -14099,6 +14128,8 @@ static void screenshot_wait_for_paint(GtkWidget* toplevel) {
     g_signal_handler_disconnect(clock, b);
 }
 
+static void aeui_drv_settle_for(gint64 budget_us);
+
 static gboolean screenshot_idle_cb(gpointer data) {
     (void)data;
     ss_result_data = NULL;
@@ -14136,6 +14167,14 @@ static gboolean screenshot_idle_cb(gpointer data) {
     GtkWidget* shot_mapped[8];
     int shot_mapped_n = 0;
     int unpresented = GTK_IS_WINDOW(toplevel) && !gtk_widget_get_mapped(toplevel);
+    // The first picture of one may be asked for before it has been laid out
+    // and its on_layout handlers and canvases have had their sizes, which on a
+    // busy machine is more than a request's usual settling: it was blank under
+    // the menu bar. As long as a window that is shown gets for a frame.
+    if (unpresented && !g_object_get_data(G_OBJECT(toplevel), "aeui-pictured")) {
+        g_object_set_data(G_OBJECT(toplevel), "aeui-pictured", GINT_TO_POINTER(1));
+        aeui_drv_settle_for(1000000);
+    }
     if (unpresented) {
         for (GtkWidget* c = gtk_widget_get_first_child(toplevel); c; c = gtk_widget_get_next_sibling(c)) {
             if (gtk_widget_get_visible(c) && !gtk_widget_get_mapped(c) && shot_mapped_n < 8) {
@@ -14340,7 +14379,7 @@ typedef struct { void (*fn)(void*); void* arg; volatile int done; } AeuiUiCall;
 // after AEUI_SETTLE_BUDGET_US once the allocation has been made and one round
 // has run.
 #define AEUI_SETTLE_BUDGET_US 30000
-static void aeui_drv_settle_layout(void) {
+static void aeui_drv_settle_for(gint64 budget_us) {
     gint64 started = g_get_monotonic_time();
     for (int pass = 0; pass < 32; pass++) {
         GListModel* tops = gtk_window_get_toplevels();
@@ -14406,9 +14445,11 @@ static void aeui_drv_settle_layout(void) {
             if (cwid > 0 && chei > 0) canvas_fire_resize(cs, cwid, chei);
         }
         if (!g_main_context_iteration(NULL, FALSE)) break;
-        if (g_get_monotonic_time() - started > AEUI_SETTLE_BUDGET_US) break;
+        if (g_get_monotonic_time() - started > budget_us) break;
     }
 }
+
+static void aeui_drv_settle_layout(void) { aeui_drv_settle_for(AEUI_SETTLE_BUDGET_US); }
 
 static gboolean aeui_ui_call_idle(gpointer data) {
     AeuiUiCall* c = (AeuiUiCall*)data;

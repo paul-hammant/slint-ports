@@ -20,9 +20,9 @@
 // transform, compared exactly: nothing is ever drawn from a near match.
 
 exports (
-    path_flat, path_flat_done, ctx_keep_paths, ctx_drop_paths, paths_kept, paths_kept_bytes,
+    path_flat, path_flat_done, flat_hold, flat_let_go, ctx_keep_paths, ctx_drop_paths, paths_kept, paths_kept_bytes,
     flat_data, flat_count, flat_has_points, flat_min_x, flat_min_y, flat_max_x, flat_max_y,
-    flat_points_string, flat_dashed, FLAT_MARK, KEEP_BYTES
+    flat_points_string, flat_dashed, flat_matrix, flat_own_box, FLAT_MARK, KEEP_BYTES
 )
 
 import std.string
@@ -77,6 +77,7 @@ struct FlatPath {
     e: float
     f: float
     kept: int       // 1 = the store's; 0 = the caller's, freed by path_flat_done
+    held: int       // by how many: not freed while it is, whoever is done with it
     next: ptr       // the same path data under another transform
 }
 
@@ -94,6 +95,36 @@ flat_min_x(p: ptr) -> float { v = p as *FlatPath; return v.mnx }
 flat_min_y(p: ptr) -> float { v = p as *FlatPath; return v.mny }
 flat_max_x(p: ptr) -> float { v = p as *FlatPath; return v.mxx }
 flat_max_y(p: ptr) -> float { v = p as *FlatPath; return v.mxy }
+
+// The transform the points were mapped through.
+flat_matrix(p: ptr) -> (float, float, float, float, float, float) {
+    v = p as *FlatPath
+    return v.a, v.b, v.c, v.d, v.e, v.f
+}
+
+// The path's box before it was mapped: x, y, width and height, which for a
+// path drawn turned is not a box of the canvas at all.
+flat_own_box(h: ptr) -> (float, float, float, float) {
+    p = h as *FlatPath
+    det = p.a * p.d - p.b * p.c
+    if p.has_pt == 0 || det == 0.0 { return 0.0, 0.0, 0.0, 0.0 }
+    x0 = 0.0; y0 = 0.0; x1 = 0.0; y1 = 0.0
+    any = 0
+    for (i = 0; i < p.n; i++) {
+        px = floatarr.get_unchecked(p.data, 2 * i)
+        if px == FLAT_MARK { continue }
+        qx = px - p.e
+        qy = floatarr.get_unchecked(p.data, 2 * i + 1) - p.f
+        x = (p.d * qx - p.c * qy) / det
+        y = (p.a * qy - p.b * qx) / det
+        if any == 0 { x0 = x; x1 = x; y0 = y; y1 = y; any = 1; continue }
+        if x < x0 { x0 = x }
+        if x > x1 { x1 = x }
+        if y < y0 { y0 = y }
+        if y > y1 { y1 = y }
+    }
+    return x0, y0, x1 - x0, y1 - y0
+}
 
 // ctx_keep_paths(ctx) — keep this context's paths from now on.
 ctx_keep_paths(ctx: ptr) {
@@ -204,6 +235,15 @@ path_flat_done(p: ptr) {
     if v.kept == 0 { _flat_free(p) }
 }
 
+// A path held stays when its store or its maker is done with it, and goes
+// when the last that holds it lets go.
+flat_hold(p: @keep ptr) -> ptr { v = p as *FlatPath; v.held = v.held + 1; return p }
+flat_let_go(p: ptr) {
+    v = p as *FlatPath
+    v.held = v.held - 1
+    if v.held == 0 && v.kept == 0 { _flat_free(p) }
+}
+
 _generation_free(m: ptr) {
     ks = map.keys_raw(m)
     if ks != null {
@@ -223,6 +263,7 @@ _generation_free(m: ptr) {
 
 _flat_free(h: ptr) {
     p = h as *FlatPath
+    if p.held > 0 { p.kept = 0; p.next = null; return }
     floatarr.free(p.data)
     free(h)
 }
@@ -305,6 +346,7 @@ _work_out(d: string, ma: float, mb: float, mc: float, md: float, me: float, mf: 
     v.n = pairs
     v.a = ma; v.b = mb; v.c = mc; v.d = md; v.e = me; v.f = mf
     v.kept = 0
+    v.held = 0
     v.next = null
 
     has_pt = 0
@@ -536,6 +578,7 @@ flat_dashed(h: ptr, pattern: string, offset: float) -> ptr {
     v.n = out.n / 2
     v.a = p.a; v.b = p.b; v.c = p.c; v.d = p.d; v.e = p.e; v.f = p.f
     v.kept = 0
+    v.held = 0
     v.next = null
     v.has_pt = 0
     v.mnx = 0.0; v.mny = 0.0; v.mxx = 0.0; v.mxy = 0.0
